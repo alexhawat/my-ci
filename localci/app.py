@@ -11,7 +11,7 @@ import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
@@ -437,14 +437,6 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         if not rows:
             raise HTTPException(404)
         return rows[0]
-
-    @app.get("/api/runs/{rid}/log")
-    def log(rid: str):
-        get_run(rid)
-        path = root / "logs" / f"{rid}.log"
-        return PlainTextResponse(
-            path.read_text(errors="replace")[-200_000:] if path.exists() else "Waiting for worker…"
-        )
 
     @app.get("/api/runs/{rid}/artifacts")
     def artifacts(rid: str):

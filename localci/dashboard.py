@@ -7,8 +7,8 @@ from datetime import datetime
 from typing import Literal
 
 import httpx
-from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from localci import updater
@@ -21,6 +21,15 @@ from localci.policy import (
     workflow,
 )
 from localci.results import check_summary
+from localci.service_logs import (
+    PREVIEW_BYTES,
+    SERVICES,
+    clean_output,
+    export_run_logs,
+    log_chunks,
+    open_log,
+    retained_logs,
+)
 
 PR_TRIGGER_HELP = "my-ci runs workflows for pull requests; keep an on: pull_request trigger"
 
@@ -150,6 +159,78 @@ def enrich_run(run: dict, store) -> dict:
 
 def register_dashboard(app, controller, repo_name, get_run):
     store = controller.store
+
+    @app.get("/api/logs/runs")
+    def log_runs(offset: int = Query(default=0, ge=0, le=2**63 - 1)):
+        rows = store.rows(
+            "SELECT id,repo,pr,attempt,created FROM runs WHERE started IS NOT NULL "
+            "ORDER BY created DESC, rowid DESC LIMIT 51 OFFSET ?",
+            (offset,),
+        )
+        return {"runs": rows[:50], "more": len(rows) > 50}
+
+    def service_log_text(source: str, *, full: bool):
+        texts = []
+        truncated = False
+        for service in SERVICES:
+            if source not in ("all", service):
+                continue
+            try:
+                text, partial = retained_logs(controller.root, service, full=full)
+            except OSError:
+                raise HTTPException(503, f"Unable to read retained {service} logs") from None
+            if text:
+                texts.append((service, text))
+            truncated |= partial
+        if source in ("all", "update"):
+            update = updater.load(store)
+            text = update.get("log") or update.get("error")
+            if text:
+                try:
+                    token = controller.github.token()
+                except (OSError, RuntimeError):
+                    token = ""
+                texts.append(("update", clean_output(text, [token])))
+        output = "\n\n".join(
+            f"=== {name.title()} ===\n{text}" if source == "all" else text for name, text in texts
+        )
+        return output, truncated
+
+    @app.get("/api/logs")
+    def system_logs(source: Literal["all", "dashboard", "worker", "update"] = "all", download: bool = False):
+        output, truncated = service_log_text(source, full=download)
+        if download:
+            return PlainTextResponse(
+                output,
+                headers={"Content-Disposition": f'attachment; filename="my-ci-{source}-logs.log"'},
+            )
+        return {"text": output, "truncated": truncated}
+
+    @app.get("/api/logs/export")
+    def export_logs():
+        output, _ = service_log_text("all", full=True)
+
+        def runs():
+            # Page by rowid so appends and retention cleanup cannot shift offsets.
+            before = store.rows("SELECT COALESCE(MAX(rowid),0)+1 AS boundary FROM runs")[0]["boundary"]
+            while rows := store.rows(
+                "SELECT rowid,id,repo,pr,attempt FROM runs WHERE rowid<? AND started IS NOT NULL "
+                "ORDER BY rowid DESC LIMIT 100",
+                (before,),
+            ):
+                yield from rows
+                before = rows[-1]["rowid"]
+
+        def sections():
+            if output:
+                yield output.encode()
+            yield from export_run_logs(controller.root, runs())
+
+        return StreamingResponse(
+            sections(),
+            media_type="text/plain",
+            headers={"Content-Disposition": 'attachment; filename="my-ci-retained-logs.log"'},
+        )
 
     @app.get("/api/runs/{rid}/reports")
     def run_reports(rid: str):
@@ -552,16 +633,39 @@ def register_dashboard(app, controller, repo_name, get_run):
         )
         return rows
 
+    @app.get("/api/runs/{rid}/log")
+    def log(rid: str):
+        get_run(rid)
+        path = controller.root / "logs" / f"{rid}.log"
+        try:
+            with open_log(path) as (stream, metadata):
+                stream.seek(max(0, metadata.st_size - PREVIEW_BYTES))
+                content = stream.read(PREVIEW_BYTES).decode(errors="replace")
+        except FileNotFoundError:
+            content = "Waiting for worker…"
+        except OSError:
+            raise HTTPException(404, "Retained run log is unavailable") from None
+        return PlainTextResponse(content)
+
     @app.get("/api/runs/{rid}/download-log")
     def download_log(rid: str):
         get_run(rid)
         path = controller.root / "logs" / f"{rid}.log"
-        if not path.exists():
-            return PlainTextResponse(
-                "Waiting for worker…",
-                headers={"Content-Disposition": f'attachment; filename="my-ci-{rid}.log"'},
-            )
-        return FileResponse(path, filename=f"my-ci-{rid}.log", media_type="text/plain")
+
+        def content():
+            try:
+                with open_log(path) as (stream, metadata):
+                    yield from log_chunks(stream, metadata.st_size)
+            except FileNotFoundError:
+                yield "Waiting for worker…"
+            except OSError:
+                yield "Retained run log is unavailable"
+
+        return StreamingResponse(
+            content(),
+            media_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="my-ci-{rid}.log"'},
+        )
 
     @app.get("/api/runs/{rid}/resources")
     def resources(rid: str):

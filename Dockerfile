@@ -16,4 +16,4 @@ ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
 # The commit this image was built from, shown on the dashboard; the self-update helper sets it.
 ARG LOCALCI_VERSION=""
 ENV LOCALCI_VERSION=$LOCALCI_VERSION
-CMD ["uvicorn", "localci.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8787", "--no-access-log"]
+CMD ["python", "-m", "localci.web"]

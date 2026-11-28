@@ -67,6 +67,10 @@ Set `LOCALCI_URL` to the complete external origin, including `:9443`; write requ
 
 Open the configured dashboard URL, select **Repositories → Configure**, choose CI workflows, add any required variables and credentials, and explicitly enable the repository. Repositories start disabled. To see a repository's PRs and GitHub CI without running anything, tick **Just watch this repo** instead (see [Watching a repository](#watching-a-repository)). mergeCraft review appears in **Configure** once it is added under **Settings → Integrations**. The dashboard URL is included in public commit statuses and PR comments, so do not use a hostname you need to keep private.
 
+## Logs
+
+Open **Logs** in the sidebar to inspect dashboard and execution worker diagnostics, the latest retained update helper output, or a specific workflow run. Copy and Download include the full retained log for the selected source. Export all logs downloads a single file with the retained service, update, and workflow run output. The dashboard and worker each keep three rotating files of about 1 MiB in the data volume. Service diagnostics start accumulating after upgrading to a version with the Logs tab. Earlier container output is available through Docker while it is retained there.
+
 ## Configuration
 
 - `LOCALCI_URL`: exact external dashboard origin, without a trailing slash.

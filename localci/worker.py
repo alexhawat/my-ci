@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import fcntl
 import json
+import logging
 import os
 import signal
 import sqlite3
@@ -12,6 +13,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from localci.controller import Controller
+from localci.service_logs import retain_logs
+
+log = logging.getLogger("localci.worker")
 
 ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
@@ -40,6 +44,9 @@ def healthy(root: Path) -> bool:
 
 async def serve(root: Path, stop: asyncio.Event | None = None):
     with worker_lock(root):
+        if stop is None:
+            retain_logs(root, "worker")
+        log.info("Execution worker starting")
         controller = Controller(root)
         stopped = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -58,6 +65,9 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
                 for task in done:
                     task.result()
                 raise RuntimeError("Execution service task stopped unexpectedly")
+        except Exception:
+            log.exception("Execution worker failed")
+            raise
         finally:
             for task in [*tasks, shutdown]:
                 task.cancel()
@@ -69,6 +79,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
                 (json.dumps({**controller.status(), "heartbeat": 0}),),
             )
             await asyncio.to_thread(controller.store.close)
+            log.info("Execution worker stopped")
 
 
 def main():

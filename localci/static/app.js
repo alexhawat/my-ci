@@ -1,3 +1,4 @@
+import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
@@ -35,8 +36,9 @@ async function view(name) {
   renderRunLimit();
   currentView=name; document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!==name);
   document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===name));
-  $('heading').textContent={overview:'Overview',repositories:'Repositories',prs:'PRs',runs:'Run history',analytics:'Usage & analytics',execution:'Execution settings',preferences:'Settings'}[name];
+  $('heading').textContent={overview:'Overview',repositories:'Repositories',prs:'PRs',runs:'Run history',analytics:'Usage & analytics',logs:'Logs',execution:'Execution settings',preferences:'Settings'}[name];
   if(name==='preferences') renderPreferences();
+  if(name==='logs') await loadLogs({reloadRuns:true});
   if(name==='prs') await loadPRs(); if(name==='execution') await loadExecution(); if(name==='analytics') await loadAnalytics();
 }
 function runTable(runs, selectable=false, sortable=false) {
@@ -498,6 +500,81 @@ async function loadAnalytics() {
   replaceHTML($('analytics-chart'),data.daily.length?data.daily.map(d=>`<div class="chart-row"><span>${d.day}</span><meter min="0" max="${max}" value="${d.minutes}" aria-label="${d.day}: ${fixed(d.minutes)} run minutes"></meter><span>${fixed(d.minutes)} min</span></div>`).join(''):'<p class="muted">Usage appears as new runs execute. Historical compute usage cannot be reconstructed.</p>');
   replaceHTML($('analytics-repos'),`<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Runs</th><th>Passed</th><th>Failed / blocked</th><th>Run minutes</th><th>CPU core-minutes</th><th>Peak memory</th><th>Measured runs</th></tr></thead><tbody>${data.repositories.map(r=>`<tr><td>${esc(r.repo)}</td><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${fixed(r.cpu_minutes)}</td><td>${memory(r.peak_memory_bytes)}</td><td>${r.measured_runs}</td></tr>`).join('')}</tbody></table></div>`);
 }
+let logsRequest = 0, logsOffset = 0, logDownloadPath = null;
+async function loadLogs({reloadRuns = false} = {}) {
+  const request = ++logsRequest, source = $('logs-source').value;
+  const runPicker = $('logs-run'), download = $('logs-download'), status = $('logs-status');
+  const output = $('logs-output'), copy = $('logs-copy');
+  $('logs-runs').hidden = source !== 'run';
+  logDownloadPath = null;
+  copy.disabled = true;
+  download.hidden = output.hidden = true;
+  status.textContent = 'Loading logs…';
+  try {
+    if (source === 'run' && reloadRuns) {
+      $('logs-prev').disabled = $('logs-next').disabled = true;
+      runPicker.disabled = true;
+      const selected = runPicker.value;
+      const page = await api(`/logs/runs?offset=${logsOffset}`);
+      if (request !== logsRequest) return;
+      runPicker.replaceChildren(...page.runs.map(run => new Option(
+        `${run.repo} #${run.pr} · attempt ${run.attempt} · ${date(run.created)}`, run.id
+      )));
+      if (page.runs.some(run => run.id === selected)) runPicker.value = selected;
+      runPicker.disabled = !page.runs.length;
+      $('logs-prev').disabled = !logsOffset;
+      $('logs-next').disabled = !page.more;
+    }
+    if (source === 'run' && !runPicker.value) {
+      status.textContent = 'No workflow runs are available on this page.';
+      return;
+    }
+    const paths = logPaths(source, runPicker.value);
+    if (!paths) throw new Error('Invalid log source');
+    const preview = await api(paths.preview);
+    if (request !== logsRequest) return;
+    const log = source === 'run' ? preview : preview.text;
+    if (!log || log === 'Waiting for worker…') {
+      status.textContent = 'No retained log output for this source.';
+      return;
+    }
+    output.textContent = log;
+    output.hidden = false;
+    output.scrollTop = source === 'all' ? 0 : output.scrollHeight;
+    logDownloadPath = paths.download;
+    download.href = logDownloadPath;
+    download.hidden = copy.disabled = false;
+    status.textContent = preview.truncated ? 'Older output is available in the full log.' : '';
+  } catch (error) {
+    if (request === logsRequest) status.textContent = `Unable to load logs. ${error.message}`;
+  }
+}
+$('logs-refresh').addEventListener('click', () => loadLogs({reloadRuns:true}));
+$('logs-source').addEventListener('change', () => { logsOffset = 0; loadLogs({reloadRuns:true}); });
+$('logs-run').addEventListener('change', () => loadLogs());
+$('logs-prev').addEventListener('click', () => { logsOffset -= 50; loadLogs({reloadRuns:true}); });
+$('logs-next').addEventListener('click', () => { logsOffset += 50; loadLogs({reloadRuns:true}); });
+$('logs-copy').addEventListener('click', async () => {
+  const request = logsRequest, path = logDownloadPath;
+  if (!path) return;
+  try {
+    const readLog = async () => {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(`Request failed (${response.status})`);
+      return response.text();
+    };
+    if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+      await navigator.clipboard.write([new ClipboardItem({'text/plain':readLog().then(
+        value => new Blob([value], {type:'text/plain'})
+      )})]);
+    } else {
+      await navigator.clipboard.writeText(await readLog());
+    }
+    if (request === logsRequest) $('logs-status').textContent = 'Full retained log copied.';
+  } catch (error) {
+    if (request === logsRequest) $('logs-status').textContent = `Copy failed. ${error.message}. Use Download .log.`;
+  }
+});
 document.addEventListener('click',async e=>{const target=e.target.closest('button');if(!target)return;try{
   if(target.dataset.view)await view(target.dataset.view);
   if(target.dataset.close)$(target.dataset.close).close();
