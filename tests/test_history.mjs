@@ -27,3 +27,19 @@ test('the Overview can search the displayed merge badge without changing Run his
   assert.deepEqual(historyRows(runs,{query:'merged',includeMerge:true},format).map(r=>r.id),['a']);
   assert.deepEqual(historyRows(runs,{query:'merged'},format),[]);
 });
+
+test('run date filtering uses the local calendar and includes both selected days', () => {
+  const start = new Date(2026, 2, 29).getTime() / 1000;
+  const next = new Date(2026, 2, 30).getTime() / 1000;
+  const afterRange = new Date(2026, 2, 31).getTime() / 1000;
+  const runs = [
+    run('before',1,{created:start-1}), run('start',2,{created:start}),
+    run('end',3,{created:next-1}), run('next',4,{created:next}),
+    run('after',5,{created:afterRange}),
+  ];
+  const ids = filters => historyRows(runs,filters,format).map(r=>r.id);
+  assert.deepEqual(ids({from:'2026-03-29'}),['end','start']);
+  assert.deepEqual(ids({through:'2026-03-29'}),['end','start']);
+  assert.deepEqual(ids({from:'2026-03-29',through:'2026-03-30'}),['next','end','start']);
+  assert.deepEqual(ids({from:'2026-03-30',through:'2026-03-29'}),[]);
+});

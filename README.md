@@ -231,6 +231,10 @@ Base images are pinned by digest. The job image installs Chrome from Google's si
 
 ## GitHub CI and merging
 
+Use **Pause PR** on the PRs tab to stop that PR’s queued and running work and suspend local CI and mergeCraft across new commits and worker restarts. **Resume PR** lets the worker evaluate the current revision again. Repositories can also [opt in to pausing GitHub Actions](docs/github-actions-pause.md).
+
+PR references in the dashboard open the pull request on GitHub in a new tab. In Overview and Run history, choose **Created → Custom period** for a calendar day or inclusive range in your browser’s timezone. The PRs tab offers the same option under **Opened**.
+
 The **PRs** view shows two results for each open pull request. **my-ci** is the run on your worker. **GitHub CI** is what GitHub reports for the PR's head commit: GitHub Actions check runs and commit statuses from other integrations, with a link to each. The `my-ci` result this service publishes, and the `local-ci` result it published before the rename, are left out of that column. GitHub CI is display only: it never starts, cancels or changes a local run. It is read with the worker's GitHub login (one GraphQL request per enabled or watched repository, cached for 20 seconds) and covers the 200 most recently updated open PRs of a repository and the first 100 checks of each.
 
 **Merge** asks GitHub to merge the pull request as the worker's GitHub login, using the merge method you choose from those the repository allows. The request names the head commit shown in the dashboard, so GitHub refuses it if the PR has changed since. my-ci does not gate the button: the confirmation lists a local or GitHub result that is not green, and GitHub's branch protection, required checks and required reviews decide whether the merge is accepted. Draft PRs and PRs with merge conflicts cannot be merged from the dashboard. The login needs write access to the repository; anyone who can reach the dashboard can merge with it.

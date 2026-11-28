@@ -65,3 +65,9 @@ test('pending PR actions disable every row of that PR and do not affect other PR
     assert.equal(result.get(id).disabled, false, id);
   }
 });
+
+test('a paused PR cannot start another run even with retry budget available', () => {
+  const result = actions([run('paused', 1, 'cancelled', {pr_paused: true})]);
+  assert.equal(result.get('paused').disabled, true);
+  assert.match(result.get('paused').title, /Resume/);
+});

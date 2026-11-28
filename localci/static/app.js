@@ -5,6 +5,7 @@ import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {replaceHTML} from './render.mjs';
 import {githubNotes, localResult, mergeMethods, prColumns, prRows, prState} from './prs.mjs';
+import {prLink, linkPRReferences} from './pr-link.mjs';
 const $ = id => document.getElementById(id);
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
 let openPRs = [], prMode = 'open', prRequest = 0;
@@ -25,7 +26,7 @@ let mergeTarget=null, mergeInFlight=false;
 let prSynced = 0, prSort = 'updated', prDirection = 'desc';
 const openChecks=new Set();
 const pipeline = pipelineEditor({get:$, escape:esc});
-function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').textContent=message; $('notice').hidden=!message;}
+function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').innerHTML=linkPRReferences(message); $('notice').hidden=!message;}
 async function api(path, options={}) {
   const response=await fetch('/api'+path,{...options,headers:{'Content-Type':'application/json',...options.headers}});
   if(!response.ok) {const body=await response.json().catch(()=>({})); throw new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`));}
@@ -44,7 +45,7 @@ async function view(name) {
 function runTable(runs, selectable=false, sortable=false) {
   const sort=selectable?overviewSort:historySort;
   if(!runs.length) return '<div class="empty"><strong>No matching runs.</strong>Enable a repository to check its open pull requests.</div>';
-  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${sort.key===key?(sort.direction==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" ${selectable&&selectionAction?'disabled':''} aria-label="Sort by ${label}">${label} ${sort.key===key?(sort.direction==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${selectionAction?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong>${selectable&&r.pr_merged?'<span class="badge merged">Merged</span>':''}<small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${sort.key===key?(sort.direction==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" ${selectable&&selectionAction?'disabled':''} aria-label="Sort by ${label}">${label} ${sort.key===key?(sort.direction==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${selectionAction?'disabled':''} title="Select this run"></td>`:''}<td><strong>${prLink(r.repo, r.pr)}</strong>${r.pr_paused?'<span class="badge paused">Paused</span>':''}${selectable&&r.pr_merged?'<span class="badge merged">Merged</span>':''}<small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 async function loadPRs() {
   if (mergePopover.matches(':popover-open')) return;
@@ -72,6 +73,58 @@ function mergeUnavailable(p) {
   if (!p.github.current) return 'Waiting for the next GitHub sync';
   if (p.github.mergeable === 'CONFLICTING') return 'Resolve merge conflicts first';
   return p.merge_methods.length ? '' : 'No merge method available';
+}
+const changingPRs = new Set();
+function pauseButton(pr) {
+  if (pr.state !== 'open' && !pr.paused && !pr.github_actions_pending) return '';
+  const key = `${pr.repo}#${pr.number}`;
+  const disabled = changingPRs.has(key) ? 'disabled' : '';
+  const action = pr.paused ? 'Resume' : 'Pause';
+  const title = pr.paused ? 'Allow checks to run again' : 'Stop active checks and pause future checks for this PR';
+  const control = (kind, label, hint) => `<button type="button" class="button" data-pr-action="${kind}" data-pr-key="${esc(key)}" aria-label="${label} for ${esc(pr.repo)} #${pr.number}" title="${hint}" ${disabled}>${label}</button>`;
+  return control(action.toLowerCase(), action+' PR', title) + (pr.github_actions_pending
+    ? control(pr.paused ? 'pause' : 'resume', 'Retry GitHub sync', 'Apply the current pause setting to GitHub Actions again') : '');
+}
+
+function pauseMessage(pr, result) {
+  const text = [`${result.paused ? 'Paused' : 'Resumed'} local CI and mergeCraft for ${pr.repo} #${pr.number}.`];
+  const hosted = result.github_actions;
+  if (hosted) {
+    if (hosted.label_synced) text.push(result.paused ? 'GitHub pause label applied.' : 'GitHub pause label removed.');
+    if (hosted.cancellation_requests) text.push(`Requested cancellation of ${hosted.cancellation_requests} GitHub Actions run(s).`);
+    if (hosted.unverified_runs) text.push(`GitHub could not confirm the PR for ${hosted.unverified_runs} run(s). Check those in GitHub Actions.`);
+    if (hosted.errors.length) text.push(...hosted.errors);
+    if (result.github_actions_pending) text.push('GitHub sync is pending. Use Retry GitHub sync to try again.');
+  }
+  return text.join(' ');
+}
+async function changePRPause(button) {
+  const key = button.dataset.prKey, action = button.dataset.prAction;
+  const pr = openPRs.find(row => `${row.repo}#${row.number}` === key);
+  if (!pr || changingPRs.has(key)) return;
+  changingPRs.add(key);
+  button.disabled = true;
+  try {
+    const result = await api(`/repos/${pr.repo}/prs/${pr.number}/${action}`, {method:'POST'});
+    ++prRequest; // Ignore a PR list fetched before the action completed.
+    const current = openPRs.find(row => row.repo === pr.repo && row.number === pr.number);
+    if (current) {
+      current.paused = result.paused;
+      current.github_actions_pending = result.github_actions_pending;
+    }
+    for (const run of [...state.runs, ...(state.latest_runs || [])]) {
+      if (run.repo === pr.repo && run.pr === pr.number) run.pr_paused = result.paused;
+    }
+    renderOverviewRuns();
+    filterRuns();
+    notice(pauseMessage(pr, result));
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    changingPRs.delete(key);
+    filterPRs();
+    await loadPRs();
+  }
 }
 function mergeButton(p) {
   if (p.state !== 'open') return '';
@@ -107,7 +160,7 @@ function openMerge(key, method) {
   if (!p || p.state !== 'open' || mergeUnavailable(p) || !p.merge_methods.includes(method) || mergeInFlight) return;
   mergeTarget = {pr: p, method};
   const g = p.github;
-  $('merge-title').textContent=`${p.repo} #${p.number}`;
+  $('merge-title').innerHTML=prLink(p.repo, p.number);
   $('merge-summary').innerHTML=`<strong>${esc(p.title)}</strong><br>${esc(p.branch)} → ${esc(p.base_branch)} · <code>${esc(p.head.slice(0,8))}</code>`;
   const local=localResult(p);
   const warnings=[];
@@ -139,13 +192,13 @@ function filterPRs() {
   const statuses = prMode === 'open' ? ['Open', 'Draft'] : ['Closed', 'Merged'];
   setFilterOptions($('pr-status'), statuses.map(status => [status.toLowerCase(), status]), 'All statuses');
   const prs = prRows(openPRs, {query: $('pr-search').value, repo: $('pr-repo').value,
-    status: $('pr-status').value, result: $('pr-result').value, days: Number($('pr-period').value),
+    status: $('pr-status').value, result: $('pr-result').value, ...periodFilter('pr'),
     sort: prSort, direction: prDirection}, date);
   $('pr-summary').textContent = `${prs.length} of ${openPRs.length} ${prMode === 'closed' ? 'closed / merged' : 'open'} · ${prSynced ? 'synced ' + date(prSynced) : 'waiting for first sync'}`;
   const iso=t=>t?date(Date.parse(t)/1000):'—';
   replaceHTML($('pr-list'),prs.length?`<div class="table-wrap"><table class="pr-table"><thead><tr>${prColumns.map(column => prSortHeader(column, prSort, prDirection)).join('')}<th scope="col">Actions</th></tr></thead><tbody>${prs.map(p=>{
     const r=p.latest_run,current=r?.current,status=r?badge(localResult(p)):'<span class="muted">Not run</span>';
-    return `<tr><td><a class="text-button" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${esc(p.repo)} #${p.number} ↗</a></td><td><strong>${esc(p.title)}</strong></td><td>${esc(p.author)}<small>${prState(p)}${p.fork?' · Fork':''}</small></td><td>${esc(p.branch)} → ${esc(p.base_branch)}<small><code>${esc(p.head.slice(0,8))}</code></small></td><td>${status}<small>${esc(p.ci_eligibility)}</small>${p.sync_error?'<small>Sync needs attention</small>':''}</td><td>${r?`${current?'':'Previous revision: '}${esc(r.checks_summary||r.state)}`:'—'}</td><td>${githubCell(p)}</td><td>${iso(p.updated)}</td><td>${iso(p.created)}</td><td><div class="button-row">${r?`<button class="button" data-run="${esc(r.id)}">View run ↗</button>`:''}${mergeButton(p)}</div></td></tr>`;
+    return `<tr><td>${prLink(p.repo, p.number)}${p.paused?'<span class="badge paused">Paused</span>':''}</td><td><strong>${esc(p.title)}</strong></td><td>${esc(p.author)}<small>${prState(p)}${p.fork?' · Fork':''}</small></td><td>${esc(p.branch)} → ${esc(p.base_branch)}<small><code>${esc(p.head.slice(0,8))}</code></small></td><td>${status}<small>${esc(p.ci_eligibility)}</small>${p.sync_error?'<small>Sync needs attention</small>':''}</td><td>${r?`${current?'':'Previous revision: '}${esc(r.checks_summary||r.state)}`:'—'}</td><td>${githubCell(p)}</td><td>${iso(p.updated)}</td><td>${iso(p.created)}</td><td><div class="button-row">${r?`<button class="button" data-run="${esc(r.id)}">View run ↗</button>`:''}${pauseButton(p)}${mergeButton(p)}</div></td></tr>`;
   }).join('')}</tbody></table></div>`:`<div class="empty"><strong>No matching ${prMode} pull requests.</strong>${openPRs.length ? '' : 'Only repositories that run checks here or that you watch appear here.'}</div>`);
 }
 function selectionRuns() {return [...new Map([...state.runs,...(state.latest_runs||[])].map(r=>[r.id,r])).values()].sort((a,b)=>b.created-a.created);}
@@ -169,9 +222,9 @@ function updateRunSelection(visible=overviewRuns()) {
   const ready=availableForRerun(runs,state.repos);
   const stoppable=stoppableRuns(runs,selectedRuns).length;
   const retry=$('run-selected'),stop=$('stop-selected');
-  retry.disabled=!!selectionAction||!count;
+  retry.disabled=!!selectionAction||!prs.some(run=>!run.pr_paused);
   stop.disabled=!!selectionAction||!stoppable;
-  for(const id of ['clear-selection','overview-limit','overview-latest','overview-search','overview-repo','overview-result','overview-period','overview-reset'])$(id).disabled=!!selectionAction;
+  for(const id of ['clear-selection','overview-limit','overview-latest','overview-search','overview-repo','overview-result','overview-period','overview-dates','overview-reset'])$(id).disabled=!!selectionAction;
   retry.textContent=selectionAction==='retry'?'Creating new runs…':`Run selected as new runs${count?' ('+count+')':''}`;
   stop.textContent=selectionAction==='stop'?'Stopping runs…':`Stop selected${stoppable?' ('+stoppable+')':''}`;
   $('selection-count').textContent=`${selectedRuns.size} selected · ${count} unique PR${count===1?'':'s'} · ${prs.filter(r=>ready.has(r.id)).length} ready to rerun`;
@@ -195,7 +248,7 @@ $('run-selected').addEventListener('click',async()=>{
     const results=await retrySelected(runs,selection,id=>api(`/runs/${id}/retry`,{method:'POST'}));
     const queued=results.filter(r=>r.state==='queued'),active=results.filter(r=>r.state==='active'),errors=results.filter(r=>r.state==='error');
     for(const result of results)if(result.state!=='error')for(const r of runs)if(r.repo===result.run.repo&&r.pr===result.run.pr)selectedRuns.delete(r.id);
-    $('selection-result').textContent=`Created ${queued.length} new run${queued.length===1?'':'s'}.${active.length?' '+active.length+' PRs already have an active run.':''}${errors.length?' '+errors.map(r=>`${r.run.repo} #${r.run.pr}: ${r.message}`).join(' · '):''}`;
+    $('selection-result').innerHTML=linkPRReferences(`Created ${queued.length} new run${queued.length===1?'':'s'}.${active.length?' '+active.length+' PRs already have an active run.':''}${results.some(r=>r.state==='paused')?' Paused PRs were skipped.':''}${errors.length?' '+errors.map(r=>`${r.run.repo} #${r.run.pr}: ${r.message}`).join(' · '):''}`);
   }finally{await refresh();selectionAction='';renderOverviewRuns();}
 });
 $('stop-selected').addEventListener('click',async()=>{
@@ -212,7 +265,7 @@ $('stop-selected').addEventListener('click',async()=>{
       else errors.push(`${run.repo} #${run.pr}, attempt ${run.attempt||1}: ${result.reason.message}`);
     });
     const accepted=runs.length-errors.length;
-    $('selection-result').textContent=`Requested cancellation for ${accepted} run${accepted===1?'':'s'}.${errors.length?' '+errors.join(' · '):''}`;
+    $('selection-result').innerHTML=linkPRReferences(`Requested cancellation for ${accepted} run${accepted===1?'':'s'}.${errors.length?' '+errors.join(' · '):''}`);
   }finally{await refresh();selectionAction='';renderOverviewRuns();}
 });
 function repoCards(repos) {return repos.length?`<div class="repo-grid">${repos.map(r=>`<article class="repo-card"><div class="eyebrow">${r.private?'PRIVATE':'PUBLIC'}</div><h3>${esc(r.name)}</h3><p>${esc(r.description||'No description')}</p><div class="bottom">${badge(r.enabled?'enabled':watchOnly(r)?'watching':'disabled')}<button class="button" data-repo="${esc(r.name)}">Configure</button></div>${r.error?`<p>${esc(r.error)}</p>`:''}</article>`).join('')}</div>`:'<div class="empty"><strong>No repositories here yet.</strong>Choose a repository to start.</div>';}
@@ -220,12 +273,41 @@ function filterRepos() {const q=$('search').value.toLowerCase(); replaceHTML($('
 const watchOnly=r=>!r.enabled&&!!r.config?.watch_only;
 const mergecraft=()=>!!state.integrations?.mergecraft;
 const agentAccess=()=>!!state.integrations?.agent_access;
+const dateHint = 'Choose one date for a single day, or both for a date range.';
+function periodFilter(prefix) {
+  const period = $(prefix+'-period').value;
+  if (period !== 'custom') return {days: Number(period)};
+  return {from: $(prefix+'-from').value, through: $(prefix+'-through').value};
+}
+function updatePeriodFields(prefix) {
+  const custom = $(prefix+'-period').value === 'custom';
+  const from = $(prefix+'-from'), through = $(prefix+'-through');
+  const reversed = custom && from.value && through.value && from.valueAsNumber > through.valueAsNumber;
+  $(prefix+'-dates').hidden = !custom;
+  through.setAttribute('aria-invalid', String(Boolean(reversed)));
+  $(prefix+'-date-hint').textContent = reversed ? 'Choose a Through date on or after the From date.' : dateHint;
+}
+function bindPeriodFilter(prefix, renderTable) {
+  const update = () => {
+    updatePeriodFields(prefix);
+    renderTable();
+  };
+  $(prefix+'-period').addEventListener('change', update);
+  for (const key of ['from', 'through']) $(prefix+'-'+key).addEventListener('input', update);
+  updatePeriodFields(prefix);
+}
+function resetPeriodFilter(prefix) {
+  $(prefix+'-period').value = '0';
+  for (const key of ['from', 'through']) $(prefix+'-'+key).value = '';
+  updatePeriodFields(prefix);
+}
 function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false) {
-  for(const key of ['repo','result','period'])$(prefix+'-'+key).addEventListener('change',renderTable);
+  for(const key of ['repo','result'])$(prefix+'-'+key).addEventListener('change',renderTable);
+  bindPeriodFilter(prefix,renderTable);
   $(prefix+'-search').addEventListener('input',renderTable);
   $(resetId).addEventListener('click',()=>{
     for(const key of ['search','repo','result'])$(prefix+'-'+key).value='';
-    $(prefix+'-period').value='0';Object.assign(sort,defaultRunSort);renderTable();
+    resetPeriodFilter(prefix);Object.assign(sort,defaultRunSort);renderTable();
   });
   $(tableId).addEventListener('click',e=>{
     const button=e.target.closest('[data-sort]');
@@ -243,7 +325,7 @@ function updateRunRepositories(id,runs) {
   }
 }
 function filteredRuns(runs,prefix,sort) {
-  return historyRows(runs,{query:$(prefix+'-search').value,repo:$(prefix+'-repo').value,result:$(prefix+'-result').value,days:Number($(prefix+'-period').value),sort:sort.key,direction:sort.direction,includeMerge:prefix==='overview'},{date,elapsed,fixed,memory});
+  return historyRows(runs,{query:$(prefix+'-search').value,repo:$(prefix+'-repo').value,result:$(prefix+'-result').value,...periodFilter(prefix),sort:sort.key,direction:sort.direction,includeMerge:prefix==='overview'},{date,elapsed,fixed,memory});
 }
 function filterRuns() {
   updateRunRepositories('run-repo',state.runs);
@@ -304,7 +386,7 @@ function variables() {
 }
 async function configure(name) {
   selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
-  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-watch-only').checked=watchOnly(r);$('repo-enabled').checked=!!r.enabled;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-watch-only').checked=watchOnly(r);$('repo-enabled').checked=!!r.enabled;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
   $('repo-github-auth').value=r.config.github_auth||'none';$('repo-parallel').value=r.config.job_parallelism||1;$('repo-timeout').value=(r.config.timeout||7200)/60;$('repo-review-timeout').value=(r.config.review_timeout||3000)/60;$('repo-review-token-ceiling').value=r.config.review_token_ceiling??'';
   variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
   $('add-workflow').open=false;for(const id of ['add-path','add-name','add-yaml','add-file'])$(id).value='';$('add-workflow-result').textContent='';
@@ -421,11 +503,11 @@ function reviewRecord(report) {
 async function refreshRun() {
   const id=selectedRun;const [r,files,log,events,samples,reports]=await Promise.all([api(`/runs/${id}`),api(`/runs/${id}/artifacts`),api(`/runs/${id}/log`),api(`/runs/${id}/events`),api(`/runs/${id}/resources`),api(`/runs/${id}/reports`)]);
   if(selectedRun!==id)return;
-  $('run-title').textContent=`${r.repo} · PR #${r.pr}`;
+  $('run-title').innerHTML=prLink(r.repo, r.pr);
   replaceHTML($('run-summary'),`${badge(r.state)} &nbsp; ${esc(r.title)}<br>${esc(r.message||`Executing on ${state.host||'configured worker'}`)}${r.publish_error?'<br>GitHub reporting: '+esc(r.publish_error):''}`);
   replaceHTML($('run-metadata'),meta('Run / attempt',`${esc(r.id)} / ${r.attempt}`)+meta('Retry budget',`${r.retries_remaining} left · ${r.max_attempts} total attempts per PR revision`)+meta('Branch / actor',`${esc(r.branch||'—')} / ${esc(r.actor||'—')}`)+meta('Event / runner',`pull_request / ${state.host||'configured worker'} · Docker`)+meta('Created',date(r.created))+meta('Started',date(r.started))+meta('Finished',date(r.finished))+meta('Queue / elapsed',`${r.started?elapsed(r.started-r.created):'Waiting'} / ${duration(r)}`)+meta('CPU / peak memory',`${r.usage?.samples?fixed(r.usage.cpu_seconds/60)+' core-min':'Not measured'} / ${memory(r.usage?.peak_memory_bytes)}`)+meta('Parallel jobs / resource limit',`${r.job_parallelism} / ${r.execution.cpus_per_run||'—'} CPUs · ${r.execution.memory_gb_per_run||'—'} GiB`)+meta('Review time limit',`${r.review_timeout/60} minutes`)+meta('GitHub authentication',r.github_auth==='gh'?'Host gh login (CI only)':'No token in CI')+meta('Repository reporting method',esc(r.reporting))+meta('Head commit',esc(r.head))+meta('Base commit',esc(r.base))+meta('Workflow definitions',(r.workflow_sources||[]).map(w=>`${esc(w.path)}<br>${w.version?'Local v'+w.version:'GitHub base'} · ${esc(w.source_ref.slice(0,12))}`).join('<br>')||'Review only'));
   replaceHTML($('run-steps'),`<div class="table-wrap"><table><thead><tr><th>Check</th><th>Status</th><th>Started</th><th>Finished</th><th>Duration</th><th>Detail</th></tr></thead><tbody>${r.steps.map(s=>`<tr><td>${esc(s.name)}</td><td>${badge(s.state)}</td><td>${date(s.started)}</td><td>${date(s.finished)}</td><td>${s.started?elapsed((s.finished||Date.now()/1000)-s.started):'—'}</td><td>${esc(s.message)}</td></tr>`).join('')}</tbody></table></div>`+Object.entries(reports).map(([kind,report])=>`<section><h3>${kind==='ci'?'CI result':'mergeCraft review'} · ${esc(report.result_label||report.state)}</h3>${report.policy_adjustment?'<p>This legacy result was re-evaluated from retained evidence; CI was not rerun.</p>':''}${kind==='ci'?ciJobs(report):report.findings_source==='evidence'?'<p>Recovered entries from retained evidence; draft/final entries may overlap. Recovery does not establish review completion.</p>':report.findings_source==='unavailable'?'<p>Findings unavailable; missing evidence is not a clean review.</p>':report.findings_source==='primary'&&!report.findings.length?'<p>No change-scoped findings in the available primary report. This alone is not an approval.</p>':''}${report.findings.map(f=>`<article><h4>${esc(f.severity)} · ${esc(f.path)}:${esc(f.start_line)}</h4><p>${esc(f.message)}</p>${f.evidence.map(e=>`<p>${esc(e)}</p>`).join('')}${f.remediation?`<p><strong>Suggested fix:</strong> ${esc(f.remediation)}</p>`:''}</article>`).join('')}${kind==='review'?`${reviewRecord(report)}${reviewProfile(report.record?.profile)}<details><summary>Analyzer results</summary>${(report.analyzers||[]).map(a=>`<p>${esc(a.name)}: ${esc(a.status)}</p>`).join('')}</details><details><summary>Run health · ${(report.run_health||[]).length} advisories</summary>${(report.run_health||[]).map(f=>`<p><strong>${esc(f.severity)}</strong> · ${esc(f.path)}: ${esc(f.message)} ${esc(f.remediation)}</p>`).join('')}</details>${report.narrative?`<details open><summary>Agent review summary</summary><pre>${esc(report.narrative)}</pre></details>`:''}`:''}${report.diagnostics.length?`<details open><summary>Diagnostic details</summary><pre>${esc(report.diagnostics.join('\n'))}</pre></details>`:''}</section>`).join(''));
-  $('cancel').hidden=!['running','queued'].includes(r.state);$('retry').hidden=['running','queued'].includes(r.state);$('retry').disabled=!!r.retry_limit_reached;$('retry').textContent=r.retry_limit_reached?'Retry limit reached':`↻ Retry latest PR (${r.retries_remaining} left)`;
+  $('cancel').hidden=!['running','queued'].includes(r.state);$('retry').hidden=['running','queued'].includes(r.state);$('retry').disabled=!!(r.pr_paused||r.retry_limit_reached);$('retry').textContent=r.pr_paused?'PR paused':r.retry_limit_reached?'Retry limit reached':`↻ Retry latest PR (${r.retries_remaining} left)`;
   replaceHTML($('run-artifacts'),files.length?'<h3>Artifacts</h3>'+files.map(f=>`<p><a class="text-button" href="/api/runs/${r.id}/artifact?path=${encodeURIComponent(f.path)}">↓ ${esc(f.path)} (${Math.ceil(f.bytes/1024)} KB)</a></p>`).join(''):'');
   $('export-log').href=`/api/runs/${r.id}/download-log`;
   const pre=$('run-log'),bottom=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-30;pre.textContent=log;if(bottom)pre.scrollTop=pre.scrollHeight;
@@ -506,6 +588,7 @@ async function loadLogs({reloadRuns = false} = {}) {
   const runPicker = $('logs-run'), download = $('logs-download'), status = $('logs-status');
   const output = $('logs-output'), copy = $('logs-copy');
   $('logs-runs').hidden = source !== 'run';
+  $('logs-pr-link').replaceChildren();
   logDownloadPath = null;
   copy.disabled = true;
   download.hidden = output.hidden = true;
@@ -517,9 +600,12 @@ async function loadLogs({reloadRuns = false} = {}) {
       const selected = runPicker.value;
       const page = await api(`/logs/runs?offset=${logsOffset}`);
       if (request !== logsRequest) return;
-      runPicker.replaceChildren(...page.runs.map(run => new Option(
-        `${run.repo} #${run.pr} · attempt ${run.attempt} · ${date(run.created)}`, run.id
-      )));
+      runPicker.replaceChildren(...page.runs.map(run => {
+        const option = new Option(`${run.repo} #${run.pr} · attempt ${run.attempt} · ${date(run.created)}`, run.id);
+        option.dataset.repo = run.repo;
+        option.dataset.pr = run.pr;
+        return option;
+      }));
       if (page.runs.some(run => run.id === selected)) runPicker.value = selected;
       runPicker.disabled = !page.runs.length;
       $('logs-prev').disabled = !logsOffset;
@@ -528,6 +614,10 @@ async function loadLogs({reloadRuns = false} = {}) {
     if (source === 'run' && !runPicker.value) {
       status.textContent = 'No workflow runs are available on this page.';
       return;
+    }
+    if (source === 'run') {
+      const {repo, pr} = runPicker.selectedOptions[0].dataset;
+      $('logs-pr-link').innerHTML = prLink(repo, pr);
     }
     const paths = logPaths(source, runPicker.value);
     if (!paths) throw new Error('Invalid log source');
@@ -605,15 +695,18 @@ for(const mode of ['open','closed'])$('prs-'+mode).addEventListener('click',asyn
   $('pr-summary').textContent='Loading…';$('pr-errors').textContent='';$('pr-list').innerHTML='';
   await loadPRs();
 });
-for (const id of ['pr-repo', 'pr-status', 'pr-result', 'pr-period']) $(id).addEventListener('change', filterPRs);
+for (const id of ['pr-repo', 'pr-status', 'pr-result']) $(id).addEventListener('change', filterPRs);
+bindPeriodFilter('pr', filterPRs);
 $('pr-reset').addEventListener('click', () => {
   for (const id of ['pr-search', 'pr-repo', 'pr-status', 'pr-result']) $(id).value = '';
-  $('pr-period').value = '0';
+  resetPeriodFilter('pr');
   prSort = 'updated';
   prDirection = 'desc';
   filterPRs();
 });
 $('pr-list').addEventListener('click', e => {
+  const pause = e.target.closest('[data-pr-action]');
+  if (pause) { changePRPause(pause); return; }
   const merge = e.target.closest('[data-merge]');
   if (merge) showMergeMethods(merge);
   const sort = e.target.closest('[data-sort]')?.dataset.sort;
@@ -656,7 +749,7 @@ $('merge-confirm').addEventListener('click', async () => {
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
-$('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{const watch=$('repo-watch-only').checked,config={watch_only:watch,enabled:!watch&&$('repo-enabled').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&!watch?pipeline.payload():{})};await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});$('settings').close();notice(watch?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds; nothing runs on this worker.`:'Settings saved. Existing runs keep their snapshot; Retry uses your latest configuration.');await refresh();}catch(e){notice(e.message);}});
+$('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{const watch=$('repo-watch-only').checked,config={watch_only:watch,github_actions_pause:$('repo-hosted-pause').checked,enabled:!watch&&$('repo-enabled').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&!watch?pipeline.payload():{})};await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});$('settings').close();notice(watch?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds; nothing runs on this worker.`:'Settings saved. Existing runs keep their snapshot; Retry uses your latest configuration.');await refresh();}catch(e){notice(e.message);}});
 $('secret-choice').addEventListener('change',credentialHelp);$('workflow-options').addEventListener('change',credentialChoices);
 async function saveCredential(scope,name,valueInput) {
   const repo=selectedRepo;
