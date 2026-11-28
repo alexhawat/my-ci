@@ -71,6 +71,8 @@ Open the configured dashboard URL, select **Repositories → Configure**, choose
 
 Open **Logs** in the sidebar to inspect dashboard and execution worker diagnostics, the latest retained update helper output, or a specific workflow run. Copy and Download include the full retained log for the selected source. Export all logs downloads a single file with the retained service, update, and workflow run output. The dashboard and worker each keep three rotating files of about 1 MiB in the data volume. Service diagnostics start accumulating after upgrading to a version with the Logs tab. Earlier container output is available through Docker while it is retained there.
 
+The **Timeline** combines system events and workflow runs. Filter by level, tag, repository, PR number, run attempt, or merge SHA, and search message text and identifiers. A merge is numbered by its GitHub PR and includes the merge commit SHA when known. Run attempts are counted per PR revision. Use **Older events** to continue searching previous batches. The worker gradually indexes older raw-only run logs after upgrade. **Raw output** and exports can be used while indexing runs.
+
 ## Configuration
 
 - `LOCALCI_URL`: exact external dashboard origin, without a trailing slash.

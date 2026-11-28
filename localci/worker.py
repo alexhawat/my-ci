@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from localci.controller import Controller
+from localci.log_context import log_context
 from localci.service_logs import retain_logs
 
 log = logging.getLogger("localci.worker")
@@ -46,7 +47,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
     with worker_lock(root):
         if stop is None:
             retain_logs(root, "worker")
-        log.info("Execution worker starting")
+        log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
         controller = Controller(root)
         stopped = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -57,6 +58,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(controller.monitor()),
             asyncio.create_task(controller.worker()),
             asyncio.create_task(controller.heartbeat()),
+            asyncio.create_task(controller.index_legacy_logs()),
         ]
         shutdown = asyncio.create_task(stopped.wait())
         try:
@@ -66,7 +68,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
                     task.result()
                 raise RuntimeError("Execution service task stopped unexpectedly")
         except Exception:
-            log.exception("Execution worker failed")
+            log.exception("Execution worker failed", extra=log_context("worker-lifecycle"))
             raise
         finally:
             for task in [*tasks, shutdown]:
@@ -79,7 +81,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
                 (json.dumps({**controller.status(), "heartbeat": 0}),),
             )
             await asyncio.to_thread(controller.store.close)
-            log.info("Execution worker stopped")
+            log.info("Execution worker stopped", extra=log_context("worker-lifecycle"))
 
 
 def main():
