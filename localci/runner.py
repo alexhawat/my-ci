@@ -719,9 +719,16 @@ class Runner:
                         message = raw_message
                     level = (
                         "error"
-                        if re.search(
-                            r"error|failed|failure|❌|command not found|permission denied", message, re.I
+                        if result == "failure"
+                        or re.search(
+                            r"^\s*(?:errors?|fatal|failed|failure)\b|❌|\b(?:command not found|permission denied)\b",
+                            message,
+                            re.I,
                         )
+                        else "success"
+                        if result == "success"
+                        else "warning"
+                        if re.search(r"^\s*warn(?:ing)?\b|⚠", message, re.I)
                         else "info"
                     )
                     events.append((self.run["id"], timestamp, self.phase, job, level, message))

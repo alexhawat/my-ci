@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import time
 from functools import partial
 from pathlib import Path
@@ -13,6 +14,8 @@ from cryptography.fernet import Fernet
 
 from localci import updater
 from localci.github import GitHub
+from localci.log_context import log_context
+from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
@@ -145,6 +148,7 @@ class Controller:
         self.login, repos = await self.github.discover()
         await asyncio.to_thread(self.store.discover, repos)
         self.last_discovery = time.time()
+        log.info("Discovered %d GitHub repositories", len(repos), extra=log_context("github-sync"))
 
     async def poll(self):
         async with self.lock:
@@ -191,7 +195,12 @@ class Controller:
                         self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                     )
                 except Exception as exc:
-                    log.warning("Pull request sync failed for %s", repo["name"], exc_info=True)
+                    log.warning(
+                        "Pull request sync failed for %s",
+                        repo["name"],
+                        exc_info=True,
+                        extra=log_context("github-sync", repo=repo["name"]),
+                    )
                     await asyncio.to_thread(
                         self.store.execute, "UPDATE repos SET error=? WHERE name=?", (str(exc), repo["name"])
                     )
@@ -214,6 +223,11 @@ class Controller:
             else:
                 merged = bool(pr and (pr.get("merged_at") or pr.get("merged")))
             await asyncio.to_thread(self.store.record_dashboard_pr_status, repo, number, merged)
+            if merged:
+                log.info(
+                    "GitHub reported this pull request as merged",
+                    extra=log_context("merge", repo=repo, pr=number, merge=pr.get("merge_commit_sha") or ""),
+                )
 
         await asyncio.gather(*map(check, candidates))
 
@@ -309,7 +323,12 @@ class Controller:
                 failures = self.publish_retries.get(run["id"], (0, 0))[0] + int(permanent)
                 if permanent:
                     self.publish_retries[run["id"]] = (failures, 0.0)
-                log.warning("GitHub publication failed for run %s", run["id"], exc_info=True)
+                log.warning(
+                    "GitHub publication failed for run %s",
+                    run["id"],
+                    exc_info=True,
+                    extra=log_context("github-report", run=run),
+                )
                 if failures >= PUBLISH_ATTEMPTS:
                     # Only a final target that is missing or invalid is unrecoverable.
                     # Network, authentication, server and rate-limit failures keep retrying.
@@ -345,7 +364,7 @@ class Controller:
                 await self.sync_dashboard_pr_statuses()
             except Exception as exc:
                 if not self.poll_error or self.poll_error != str(exc):
-                    log.warning("GitHub monitor failed", exc_info=True)
+                    log.warning("GitHub monitor failed", exc_info=True, extra=log_context("github-sync"))
                 self.poll_error = str(exc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), 60)
@@ -368,6 +387,8 @@ class Controller:
             self.store.execute("DELETE FROM run_events WHERE run_id=?", (run["id"],))
             self.store.execute("DELETE FROM resource_samples WHERE run_id=?", (run["id"],))
             self.store.execute("DELETE FROM runs WHERE id=?", (run["id"],))
+            self.store.execute("DELETE FROM legacy_log_events WHERE run_id=?", (run["id"],))
+            self.store.execute("DELETE FROM legacy_log_imports WHERE run_id=?", (run["id"],))
             self.publish_retries.pop(run["id"], None)
             self.publish_backoff.pop(run["id"], None)
         self.store.execute(
@@ -376,6 +397,17 @@ class Controller:
             )""",
             (cutoff,),
         )
+
+    async def index_legacy_logs(self):
+        while True:
+            try:
+                imported = await asyncio.to_thread(index_legacy_run, self.root, self.store)
+            except (OSError, sqlite3.Error):
+                log.warning(
+                    "Could not index legacy run output", exc_info=True, extra=log_context("log-index")
+                )
+                imported = False
+            await asyncio.sleep(1 if imported else 60)
 
     async def worker(self):
         # Only the exclusive worker service may recover runs and manage containers.
@@ -414,14 +446,15 @@ class Controller:
 
     async def execute_run(self, run):
         runner = Runner(self.store, self.github, self.root, self.secrets)
-        log.info("Starting run %s for %s #%s", run["id"], run["repo"], run["pr"])
+        log.info("Execution started", extra=log_context("run-start", run=run))
         try:
             await runner.execute(run)
         except Exception:
-            log.exception("Setup failed for run %s", run["id"])
+            log.exception("Run execution failed", extra=log_context("run-failure", run=run))
             await asyncio.to_thread(
                 self.store.finish, run["id"], "error", "Worker setup failed; inspect execution worker logs"
             )
+        log.info("Execution finalized", extra=log_context("run-finish", run=run))
         # Resume may already have triggered a poll before cancellation finished.
         if await asyncio.to_thread(
             self.store.rows,
@@ -444,8 +477,9 @@ class Controller:
                     try:
                         task.result()
                     except Exception as exc:
-                        rid = active[task]["run_id"]
-                        log.exception("Run %s could not be finalized", rid)
+                        run = active[task]["run"]
+                        rid = run["id"]
+                        log.exception("Could not finalize the run", extra=log_context("run-failure", run=run))
                         self.run_errors[rid] = (f"Run {rid[:8]} finalization failed: {exc}", time.time())
                     del active[task]
                 await asyncio.to_thread(self.expire_run_errors)
@@ -484,7 +518,7 @@ class Controller:
                     run = await asyncio.to_thread(self.store.claim, settings)
                     if not run:
                         break
-                    active[asyncio.create_task(self.execute_run(run))] = {**settings, "run_id": run["id"]}
+                    active[asyncio.create_task(self.execute_run(run))] = {**settings, "run": run}
                 # Recomputed every pass, so it clears as soon as the queued run fits or leaves.
                 self.capacity_error = (
                     "Queued run does not fit configured host capacity; reduce CPU/memory limits "
