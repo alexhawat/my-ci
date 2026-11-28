@@ -1,6 +1,7 @@
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
+import {historyRunActions} from './selection.mjs';
 import {replaceHTML} from './render.mjs';
 const $ = id => document.getElementById(id);
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
@@ -141,6 +142,7 @@ function filterRuns() {
   const runs=historyRows(state.runs,{query:$('run-search').value,repo:repo.value,result:$('run-result').value,days:Number($('run-period').value),sort:historySort,direction:historyDirection},{date,elapsed,fixed,memory});
   $('history-count').textContent=`${runs.length} of ${state.runs.length} recent runs (latest 100)`;
   replaceHTML($('all-runs'),runTable(runs,false,true));
+  renderHistoryActions();
 }
 function render() {
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
@@ -458,6 +460,48 @@ $('workflow-yaml').addEventListener('keydown',e=>{if(e.key==='Tab'){e.preventDef
 $('log-view').addEventListener('change',renderEvents);$('log-filter').addEventListener('input',renderEvents);
 $('copy-log').addEventListener('click',async()=>{try{const log=await api(`/runs/${selectedRun}/download-log`);await navigator.clipboard.writeText(log);$('log-feedback').textContent='Full retained log copied.';}catch(e){$('log-feedback').textContent='Copy failed: '+e.message+'. Use Export to download the log.';}});
 $('sync').addEventListener('click',async()=>{try{await api('/sync',{method:'POST'});notice('Checking GitHub now: new repositories and pull requests appear within a few seconds. This happens on its own every 60 seconds for PRs and every 10 minutes for repositories.');}catch(e){notice(e.message);}});
+const pendingHistoryPRs = new Set();
+function renderHistoryActions() {
+  const actions = historyRunActions(selectionRuns(), state.repos, pendingHistoryPRs);
+  for (const view of $('all-runs').querySelectorAll('button[data-run]')) {
+    const runId = view.dataset.run;
+    const {kind, label, disabled, title, ariaLabel} = actions.get(runId);
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = kind === 'cancel' ? 'button danger' : 'button';
+    action.textContent = label;
+    action.setAttribute('aria-label', ariaLabel);
+    action.dataset.historyAction = kind;
+    action.dataset.runId = runId;
+    action.disabled = disabled;
+    action.title = title;
+    const group = document.createElement('div');
+    group.className = 'button-row';
+    view.replaceWith(group);
+    group.append(view, action);
+  }
+}
+$('all-runs').addEventListener('click', async event => {
+  const button = event.target.closest('[data-history-action]');
+  if (!button || button.disabled) return;
+  const run = state.runs.find(item => item.id === button.dataset.runId);
+  if (!run) return;
+  const key = `${run.repo}#${run.pr}`;
+  if (pendingHistoryPRs.has(key)) return;
+  const action = button.dataset.historyAction;
+  pendingHistoryPRs.add(key);
+  filterRuns();
+  try {
+    await api(`/runs/${run.id}/${action}`, {method:'POST'});
+    notice(action === 'cancel' ? `Stop requested for ${key} (attempt ${run.attempt || 1}).` : `Queued a new run for ${key}.`);
+    await refresh();
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    pendingHistoryPRs.delete(key);
+    filterRuns();
+  }
+});
 $('cancel').addEventListener('click',async()=>{try{await api(`/runs/${selectedRun}/cancel`,{method:'POST'});await refresh();}catch(e){notice(e.message);}});
 $('retry').addEventListener('click',async()=>{try{await api(`/runs/${selectedRun}/retry`,{method:'POST'});$('run-detail').close();await refresh();}catch(e){notice(e.message);}});
 $('execution-form').addEventListener('input',capacityPlan);
