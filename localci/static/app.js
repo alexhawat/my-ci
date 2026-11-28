@@ -1,12 +1,11 @@
 import {historyColumns, historyRows} from './history.mjs';
-import {githubNotes, localResult, mergeMethods, prColumns, prRows, prState} from './prs.mjs';
 import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {replaceHTML} from './render.mjs';
+import {githubNotes, localResult, mergeMethods, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
-let openPRs = [], prMode = 'open', prRequest = 0, prSynced = 0;
-let prSort = 'updated', prDirection = 'desc';
+let openPRs = [], prMode = 'open', prRequest = 0;
 let historySort = 'created', historyDirection = 'desc';
 const selectedRuns = new Set();
 let retryingSelection = false;
@@ -20,6 +19,7 @@ function elapsed(seconds) { if(seconds == null) return '—'; const s=Math.max(0
 function duration(r) {return r.started ? elapsed((r.finished||Date.now()/1000)-r.started) : '—';}
 let workerError='';
 let mergeTarget=null, mergeInFlight=false;
+let prSynced = 0, prSort = 'updated', prDirection = 'desc';
 const openChecks=new Set();
 const pipeline = pipelineEditor({get:$, escape:esc});
 function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').textContent=message; $('notice').hidden=!message;}
@@ -37,7 +37,7 @@ async function view(name) {
 }
 function runTable(runs, selectable=false, sortable=false) {
   if(!runs.length) return '<div class="empty"><strong>No matching runs.</strong>Enable a repository to check its open pull requests.</div>';
-  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?sortHeader([key,label],historySort,historyDirection):`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${retryingSelection?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong><small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${historySort===key?(historyDirection==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" aria-label="Sort by ${label}">${label} ${historySort===key?(historyDirection==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${retryingSelection?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong><small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 async function loadPRs() {
   const mode=prMode, request=++prRequest;
@@ -121,7 +121,7 @@ function setFilterOptions(select, values, placeholder) {
   select.value = values.some(([key]) => key === selected) ? selected : '';
   select.dataset.options = options;
 }
-function sortHeader([key, label], sort, direction) {
+function prSortHeader([key, label], sort, direction) {
   return `<th scope="col" aria-sort="${sort === key ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}"><button class="sort-column" data-sort="${key}" aria-label="Sort by ${label}">${label} ${sort === key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</button></th>`;
 }
 function filterPRs() {
@@ -135,7 +135,7 @@ function filterPRs() {
     sort: prSort, direction: prDirection}, date);
   $('pr-summary').textContent = `${prs.length} of ${openPRs.length} ${prMode === 'closed' ? 'closed / merged' : 'open'} · ${prSynced ? 'synced ' + date(prSynced) : 'waiting for first sync'}`;
   const iso=t=>t?date(Date.parse(t)/1000):'—';
-  replaceHTML($('pr-list'),prs.length?`<div class="table-wrap"><table class="pr-table"><thead><tr>${prColumns.map(column => sortHeader(column, prSort, prDirection)).join('')}<th scope="col">Actions</th></tr></thead><tbody>${prs.map(p=>{
+  replaceHTML($('pr-list'),prs.length?`<div class="table-wrap"><table class="pr-table"><thead><tr>${prColumns.map(column => prSortHeader(column, prSort, prDirection)).join('')}<th scope="col">Actions</th></tr></thead><tbody>${prs.map(p=>{
     const r=p.latest_run,current=r?.current,status=r?badge(localResult(p)):'<span class="muted">Not run</span>';
     return `<tr><td><a class="text-button" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${esc(p.repo)} #${p.number} ↗</a></td><td><strong>${esc(p.title)}</strong></td><td>${esc(p.author)}<small>${prState(p)}${p.fork?' · Fork':''}</small></td><td>${esc(p.branch)} → ${esc(p.base_branch)}<small><code>${esc(p.head.slice(0,8))}</code></small></td><td>${status}<small>${esc(p.ci_eligibility)}</small>${p.sync_error?'<small>Sync needs attention</small>':''}</td><td>${r?`${current?'':'Previous revision: '}${esc(r.checks_summary||r.state)}`:'—'}</td><td>${githubCell(p)}</td><td>${iso(p.updated)}</td><td>${iso(p.created)}</td><td><div class="button-row">${r?`<button class="button" data-run="${esc(r.id)}">View run ↗</button>`:''}${mergeButton(p)}</div></td></tr>`;
   }).join('')}</tbody></table></div>`:`<div class="empty"><strong>No matching ${prMode} pull requests.</strong>${openPRs.length ? '' : 'Only repositories that run checks here or that you watch appear here.'}</div>`);
@@ -182,9 +182,12 @@ const watchOnly=r=>!r.enabled&&!!r.config?.watch_only;
 const mergecraft=()=>!!state.integrations?.mergecraft;
 const agentAccess=()=>!!state.integrations?.agent_access;
 function filterRuns() {
-  const repo=$('run-repo');
+  const repo=$('run-repo'), selected=repo.value;
   const names=[...new Set(state.runs.map(r=>r.repo))].sort();
-  setFilterOptions(repo, names.map(name => [name, name]), 'All repositories');
+  if(repo.dataset.names!==JSON.stringify(names)){
+    repo.innerHTML='<option value="">All repositories</option>'+names.map(name=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
+    repo.value=names.includes(selected)?selected:'';repo.dataset.names=JSON.stringify(names);
+  }
   const runs=historyRows(state.runs,{query:$('run-search').value,repo:repo.value,result:$('run-result').value,days:Number($('run-period').value),sort:historySort,direction:historyDirection},{date,elapsed,fixed,memory});
   $('history-count').textContent=`${runs.length} of ${state.runs.length} recent runs (latest 100)`;
   replaceHTML($('all-runs'),runTable(runs,false,true));
