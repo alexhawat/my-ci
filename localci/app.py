@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from localci.agent_tokens import token_store_from_controller
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
 from localci.github import GitHubError, app_jwt
+from localci.log_context import log_context
 from localci.policy import (
     WORKFLOW_PATH_HELP,
     eligible,
@@ -34,6 +36,8 @@ from localci.policy import (
 )
 from localci.review_pipeline import ReviewChain, validate_pipeline
 from localci.store import DASHBOARD_LATEST_RUNS
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
@@ -392,6 +396,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
     @app.post("/api/sync")
     async def sync():
         controller.notify(discover=True)
+        logger.info("GitHub sync requested from the dashboard", extra=log_context("github-sync"))
         return {"ok": True}
 
     @app.put("/api/github-app")
@@ -464,9 +469,10 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
 
     @app.post("/api/runs/{rid}/cancel")
     def cancel(rid: str):
-        get_run(rid)
+        run = get_run(rid)
         # An operator's cancel is final for this revision until the operator retries it.
         controller.store.request_cancel(rid, "operator", "Cancelled by operator")
+        logger.info("Run cancellation requested from the dashboard", extra=log_context("run-cancel", run=run))
         controller.notify()
         return {"ok": True}
 

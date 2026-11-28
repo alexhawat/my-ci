@@ -582,17 +582,62 @@ async function loadAnalytics() {
   replaceHTML($('analytics-chart'),data.daily.length?data.daily.map(d=>`<div class="chart-row"><span>${d.day}</span><meter min="0" max="${max}" value="${d.minutes}" aria-label="${d.day}: ${fixed(d.minutes)} run minutes"></meter><span>${fixed(d.minutes)} min</span></div>`).join(''):'<p class="muted">Usage appears as new runs execute. Historical compute usage cannot be reconstructed.</p>');
   replaceHTML($('analytics-repos'),`<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Runs</th><th>Passed</th><th>Failed / blocked</th><th>Run minutes</th><th>CPU core-minutes</th><th>Peak memory</th><th>Measured runs</th></tr></thead><tbody>${data.repositories.map(r=>`<tr><td>${esc(r.repo)}</td><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${fixed(r.cpu_minutes)}</td><td>${memory(r.peak_memory_bytes)}</td><td>${r.measured_runs}</td></tr>`).join('')}</tbody></table></div>`);
 }
+let timelineRequest = 0, logCursors = [''], logNextPage = null;
+const logSourceLabels = {run:'Workflow', dashboard:'Dashboard', worker:'Worker', update:'Update'};
+const logLevelClasses = {debug:'', info:'running', success:'success', warning:'blocked', error:'error'};
+
+async function loadTimeline({resetPage = false} = {}) {
+  if (resetPage) logCursors = [''];
+  const request = ++timelineRequest;
+  const status = $('logs-page-status'), table = $('logs-event-table'), controls = $('logs-page-controls');
+  logNextPage = null;
+  controls.hidden = table.hidden = true;
+  status.textContent = 'Loading log events…';
+  try {
+    const params = new URLSearchParams();
+    const source = $('logs-source').value;
+    const run = $('logs-run').value;
+    params.set('source', source);
+    if (source === 'run' && run) params.set('run', run);
+    if (logCursors.at(-1)) params.set('before', logCursors.at(-1));
+    for (const [key,value] of new FormData($('logs-filters'))) {
+      if (value.trim()) params.set(key, value.trim());
+    }
+    const data = await api('/logs/events?' + params);
+    if (request !== timelineRequest || $('logs-mode').value !== 'structured') return;
+    const {events, next} = data;
+    logNextPage = next;
+    $('logs-newer-events').disabled = logCursors.length < 2;
+    $('logs-older-events').disabled = !next;
+    controls.hidden = !next && logCursors.length === 1;
+    status.textContent = events.length ? `${events.length} log event${events.length === 1 ? '' : 's'}` :
+      next ? 'No matches in this range. Search older events to continue.' : 'No matching log events.';
+    if (!events.length) return;
+    replaceHTML(table, `<table><thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Tags</th><th scope="col">PR</th><th scope="col">Run / merge</th><th scope="col">Message</th></tr></thead><tbody>${events.map(entry => {
+      const tags = [entry.tag, entry.phase, entry.job].filter(Boolean);
+      const pr = entry.pr && entry.repo ? prLinks.prLink(entry.repo, entry.pr) : esc(entry.repo || '—');
+      const run = entry.run ? `${entry.attempt ? 'Attempt ' + esc(entry.attempt) : 'Run'} <code title="${esc(entry.run)}">${esc(entry.run.slice(0,8))}</code>` :
+        entry.tag === 'merge' && entry.pr ? `Merge #${esc(entry.pr)}${entry.merge ? ` <code title="${esc(entry.merge)}">${esc(entry.merge.slice(0,12))}</code>` : ''}` : '—';
+      return `<tr><td>${esc(date(entry.timestamp))}</td><td><span class="badge ${esc(logLevelClasses[entry.level] || '')}">${esc(entry.level)}</span></td><td>${esc(logSourceLabels[entry.source] || entry.source)}</td><td>${tags.map(tag => `<span class="log-tag">${esc(tag)}</span>`).join(' ')}</td><td>${pr}</td><td>${run}</td><td class="log-message">${esc(entry.message)}</td></tr>`;
+    }).join('')}</tbody></table>`);
+    table.hidden = false;
+  } catch (error) {
+    if (request === timelineRequest) status.textContent = `Unable to load log events. ${error.message}`;
+  }
+}
+
 let logsRequest = 0, logsOffset = 0, logDownloadPath = null;
 async function loadLogs({reloadRuns = false} = {}) {
   const request = ++logsRequest, source = $('logs-source').value;
   const runPicker = $('logs-run'), download = $('logs-download'), status = $('logs-status');
-  const output = $('logs-output'), copy = $('logs-copy');
+  const output = $('logs-output'), copy = $('logs-copy'), structured = $('logs-mode').value === 'structured';
+  $('logs-filters').hidden = $('logs-timeline').hidden = !structured;
   $('logs-runs').hidden = source !== 'run';
   $('logs-pr-link').replaceChildren();
   logDownloadPath = null;
   copy.disabled = true;
   download.hidden = output.hidden = true;
-  status.textContent = 'Loading logs…';
+  status.textContent = structured ? '' : 'Loading logs…';
   try {
     if (source === 'run' && reloadRuns) {
       $('logs-prev').disabled = $('logs-next').disabled = true;
@@ -600,7 +645,7 @@ async function loadLogs({reloadRuns = false} = {}) {
       const selected = runPicker.value;
       const page = await api(`/logs/runs?offset=${logsOffset}`);
       if (request !== logsRequest) return;
-      runPicker.replaceChildren(...page.runs.map(run => {
+      runPicker.replaceChildren(new Option('All workflow runs', ''), ...page.runs.map(run => {
         const option = new Option(`${run.repo} #${run.pr} · attempt ${run.attempt} · ${date(run.created)}`, run.id);
         option.dataset.repo = run.repo;
         option.dataset.pr = run.pr;
@@ -611,16 +656,24 @@ async function loadLogs({reloadRuns = false} = {}) {
       $('logs-prev').disabled = !logsOffset;
       $('logs-next').disabled = !page.more;
     }
+    if (structured) await loadTimeline({resetPage:true});
+    if (request !== logsRequest) return;
     if (source === 'run' && !runPicker.value) {
-      status.textContent = 'No workflow runs are available on this page.';
+      if (!structured) status.textContent = 'Select an individual workflow run to view its raw output.';
       return;
     }
     if (source === 'run') {
       const {repo, pr} = runPicker.selectedOptions[0].dataset;
       $('logs-pr-link').innerHTML = prLinks.prLink(repo, pr);
     }
-    const paths = logPaths(source, runPicker.value);
+    const paths = logPaths(source === 'service' ? 'all' : source, runPicker.value);
     if (!paths) throw new Error('Invalid log source');
+    if (structured) {
+      logDownloadPath = paths.download;
+      download.href = logDownloadPath;
+      download.hidden = copy.disabled = false;
+      return;
+    }
     const preview = await api(paths.preview);
     if (request !== logsRequest) return;
     const log = source === 'run' ? preview : preview.text;
@@ -639,6 +692,11 @@ async function loadLogs({reloadRuns = false} = {}) {
     if (request === logsRequest) status.textContent = `Unable to load logs. ${error.message}`;
   }
 }
+$('logs-mode').addEventListener('change', () => loadLogs());
+$('logs-filters').addEventListener('submit', event => { event.preventDefault(); loadTimeline({resetPage:true}); });
+$('logs-filters').addEventListener('reset', () => setTimeout(() => loadTimeline({resetPage:true}),0));
+$('logs-newer-events').addEventListener('click', () => { if (logCursors.length > 1) {logCursors.pop(); loadTimeline();} });
+$('logs-older-events').addEventListener('click', () => { if (logNextPage) {logCursors.push(logNextPage); loadTimeline();} });
 $('logs-refresh').addEventListener('click', () => loadLogs({reloadRuns:true}));
 $('logs-source').addEventListener('change', () => { logsOffset = 0; loadLogs({reloadRuns:true}); });
 $('logs-run').addEventListener('change', () => loadLogs());

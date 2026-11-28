@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from localci import updater
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
+from localci.log_context import log_context
+from localci.log_timeline import SQLITE_MAX, parse_cursor, timeline
 from localci.policy import (
     WORKFLOW_PATH_HELP,
     is_local_workflow,
@@ -175,6 +177,43 @@ def register_dashboard(app, controller, repo_name, get_run):
             (offset,),
         )
         return {"runs": rows[:50], "more": len(rows) > 50}
+
+    @app.get("/api/logs/events")
+    def log_events(
+        source: Literal["all", "service", "dashboard", "worker", "update", "run"] = "all",
+        before: str = Query(default="", max_length=100),
+        run: str = Query(default="", pattern=r"^(?:[0-9a-f]{32})?$"),
+        q: str = Query(default="", max_length=200),
+        level: Literal["", "debug", "info", "success", "warning", "error"] = "",
+        tag: str = Query(default="", max_length=100),
+        repo: str = Query(default="", max_length=140),
+        pr: int | None = Query(default=None, ge=1, le=SQLITE_MAX),
+        attempt: int | None = Query(default=None, ge=1, le=SQLITE_MAX),
+        merge: str = Query(default="", pattern=r"^[0-9a-fA-F]{0,64}$"),
+    ):
+        try:
+            cursor = parse_cursor(before)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        try:
+            token = controller.github.token()
+        except (OSError, RuntimeError):
+            token = ""
+        return timeline(
+            controller.root,
+            store,
+            source=source,
+            cursor=cursor,
+            run_id=run,
+            query=q.strip(),
+            severity=level,
+            tag=tag.strip(),
+            repo=repo.strip(),
+            pr=pr,
+            attempt=attempt,
+            merge=merge,
+            redactions=[token],
+        )
 
     def service_log_text(source: str, *, full: bool):
         texts = []
@@ -505,6 +544,10 @@ def register_dashboard(app, controller, repo_name, get_run):
             ) from None
         if not (result or {}).get("merged"):
             raise HTTPException(502, "GitHub did not confirm the merge; check the pull request")
+        logger.info(
+            "GitHub confirmed the pull request merge",
+            extra=log_context("merge", repo=name, pr=number, merge=result.get("sha") or ""),
+        )
         # Show the result now; the executor's next poll replaces the snapshot and cancels
         # any run still active for the merged PR.
         await asyncio.to_thread(store.execute, "DELETE FROM prs WHERE repo=? AND number=?", (name, number))
@@ -587,6 +630,7 @@ def register_dashboard(app, controller, repo_name, get_run):
         }
         if not updater.transition(store, (None, "succeeded", "failed", "cancelled"), value):
             raise HTTPException(409, "An update is already pending or running")
+        logger.info("Dashboard update requested", extra=log_context("update"))
         controller.notify()
         return update_status()
 
@@ -597,6 +641,7 @@ def register_dashboard(app, controller, repo_name, get_run):
             store, ("requested",), {**state, "state": "cancelled", "finished": time.time()}
         ):
             raise HTTPException(409, "Only an update that has not started can be cancelled")
+        logger.info("Pending dashboard update cancelled", extra=log_context("update"))
         controller.notify()
         return update_status()
 

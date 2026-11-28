@@ -1,5 +1,7 @@
 """Retained diagnostics for the dashboard and execution services."""
 
+import errno
+import json
 import logging
 import os
 import re
@@ -49,7 +51,18 @@ class ServiceFormatter(logging.Formatter):
     def format(self, record):
         # A console handler may have already cached an unfiltered traceback.
         record = logging.makeLogRecord({**record.__dict__, "exc_text": None})
-        return clean_output(super().format(record))[:RECORD_CHARS]
+        clean = clean_output(super().format(record))[:RECORD_CHARS]
+        # Write metadata in the first line and preserve multiline diagnostics.
+        first, newline, rest = clean.partition("\n")
+        stamp, _, remainder = first.partition(" ")
+        level, _, message = remainder.partition(" ")
+        if not level.startswith("["):
+            return clean
+        metadata = {"tag": getattr(record, "event_tag", record.name.removeprefix("localci."))}
+        for key in ("repo", "pr", "run", "attempt", "merge"):
+            if value := getattr(record, f"event_{key}", None):
+                metadata[key] = value
+        return f"{stamp} {level}\t{json.dumps(metadata, separators=(',', ':'))}\t{message}{newline}{rest}"
 
 
 class PrivateLogHandler(RotatingFileHandler):
@@ -72,7 +85,9 @@ def retain_logs(root: Path, source: Service) -> None:
         logging.getLogger("localci").exception("Unable to open retained %s logs", source)
         return
 
-    handler.setFormatter(ServiceFormatter("%(asctime)sZ [%(levelname)s] %(message)s", "%Y-%m-%dT%H:%M:%S"))
+    handler.setFormatter(
+        ServiceFormatter("%(asctime)s.%(msecs)03dZ [%(levelname)s] %(message)s", "%Y-%m-%dT%H:%M:%S")
+    )
     for name in ("localci", "uvicorn.error"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
@@ -85,7 +100,7 @@ def open_log(path: Path):
     with os.fdopen(fd, "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
-            raise OSError("Retained log is not a regular file")
+            raise OSError(errno.EINVAL, "Retained log is not a regular file")
         yield stream, metadata
 
 

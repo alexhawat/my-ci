@@ -120,6 +120,15 @@ class Store:
                     phase TEXT NOT NULL, job TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run ON run_events(run_id,id);
+                CREATE INDEX IF NOT EXISTS events_run_time ON run_events(run_id,timestamp,id);
+                CREATE INDEX IF NOT EXISTS events_time ON run_events(timestamp,id);
+                CREATE TABLE IF NOT EXISTS legacy_log_imports (run_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS legacy_log_events (
+                    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, timestamp REAL NOT NULL,
+                    level TEXT NOT NULL, message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS legacy_log_time ON legacy_log_events(timestamp,id);
+                CREATE INDEX IF NOT EXISTS legacy_log_run_time ON legacy_log_events(run_id,timestamp,id);
                 CREATE TABLE IF NOT EXISTS run_usage (
                     run_id TEXT PRIMARY KEY, repo TEXT NOT NULL, created REAL NOT NULL,
                     cpu_seconds REAL NOT NULL DEFAULT 0, peak_memory_bytes INTEGER NOT NULL DEFAULT 0,
