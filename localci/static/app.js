@@ -1,6 +1,7 @@
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
+import {historyRunActions} from './selection.mjs';
 import {replaceHTML} from './render.mjs';
 const $ = id => document.getElementById(id);
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
@@ -430,24 +431,19 @@ $('copy-log').addEventListener('click',async()=>{try{const log=await api(`/runs/
 $('sync').addEventListener('click',async()=>{try{await api('/sync',{method:'POST'});notice('Checking GitHub now: new repositories and pull requests appear within a few seconds. This happens on its own every 60 seconds for PRs and every 10 minutes for repositories.');}catch(e){notice(e.message);}});
 const pendingHistoryPRs = new Set();
 function renderHistoryActions() {
-  const runs = selectionRuns();
-  const byId = new Map(runs.map(run => [run.id, run]));
-  const ready = availableForRerun(runs, state.repos);
+  const actions = historyRunActions(selectionRuns(), state.repos, pendingHistoryPRs);
   for (const view of $('all-runs').querySelectorAll('button[data-run]')) {
-    const run = byId.get(view.dataset.run);
-    const active = run.state === 'running' || run.state === 'queued';
-    const stopping = active && !!run.cancel;
+    const runId = view.dataset.run;
+    const {kind, label, disabled, title, ariaLabel} = actions.get(runId);
     const action = document.createElement('button');
     action.type = 'button';
-    action.className = active ? 'button danger' : 'button';
-    action.textContent = active ? (stopping ? 'Stopping…' : 'Stop run') : 'Start run';
-    action.dataset.historyAction = active ? 'cancel' : 'retry';
-    action.dataset.runId = run.id;
-    action.disabled = stopping || pendingHistoryPRs.has(`${run.repo}#${run.pr}`) || (!active && !ready.has(run.id));
-    action.title = active ? 'Stop this run' : 'Start a new attempt for the latest PR revision';
-    if (!active && !ready.has(run.id)) {
-      action.title = run.retry_limit_reached ? 'Retry limit reached for this revision' : 'Requires an enabled repository with no active run for this PR';
-    }
+    action.className = kind === 'cancel' ? 'button danger' : 'button';
+    action.textContent = label;
+    action.setAttribute('aria-label', ariaLabel);
+    action.dataset.historyAction = kind;
+    action.dataset.runId = runId;
+    action.disabled = disabled;
+    action.title = title;
     const group = document.createElement('div');
     group.className = 'button-row';
     view.replaceWith(group);
