@@ -67,6 +67,8 @@ def persist_repo_config(controller, name: str, config) -> None:
             )
         current = json.loads(db.execute("SELECT config FROM repos WHERE name=?", (name,)).fetchone()[0])
         saved = config.model_dump()
+        if "github_actions_pause" not in config.model_fields_set:
+            saved["github_actions_pause"] = current.get("github_actions_pause", False)
         if "review_pipeline" not in config.model_fields_set:
             saved["review_pipeline"] = current.get("review_pipeline", [])
         if not active["mergecraft"] and (

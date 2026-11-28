@@ -39,6 +39,7 @@ ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
 
 class RepoConfig(BaseModel):
+    github_actions_pause: bool = False
     enabled: bool = False
     # Show the repository's PRs and GitHub's own checks without running anything locally.
     watch_only: bool = False
