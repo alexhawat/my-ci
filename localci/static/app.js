@@ -40,10 +40,11 @@ function runTable(runs, selectable=false, sortable=false) {
   return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${historySort===key?(historyDirection==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" aria-label="Sort by ${label}">${label} ${historySort===key?(historyDirection==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${retryingSelection?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong><small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 async function loadPRs() {
+  if (mergePopover.matches(':popover-open')) return;
   const mode=prMode, request=++prRequest;
   try {
     const data=await api(`/prs?state=${mode}`);
-    if(request!==prRequest || mode!==prMode)return;
+    if(request!==prRequest || mode!==prMode || mergePopover.matches(':popover-open'))return;
     openPRs=data.prs;
     if(mode==='open')$('pr-count').textContent=openPRs.length;
     prSynced=data.last_poll;
@@ -210,7 +211,7 @@ function render() {
   else if(workerError){if($('notice').textContent===workerError)$('notice').hidden=true;workerError='';}
   $('worker-notice').hidden=!state.worker || state.worker.online;
 }
-async function refresh() {if(loading)return;loading=true;try{state=await api('/state');render();if(selectedRun&&$('run-detail').open)await refreshRun();if(currentView==='analytics')await loadAnalytics();if(currentView==='prs'&&prMode==='open'&&!mergePopover.matches(':popover-open'))await loadPRs();}catch(e){notice(e.message);}finally{loading=false;}}
+async function refresh() {if(loading)return;loading=true;try{state=await api('/state');render();if(selectedRun&&$('run-detail').open)await refreshRun();if(currentView==='analytics')await loadAnalytics();if(currentView==='prs'&&prMode==='open')await loadPRs();}catch(e){notice(e.message);}finally{loading=false;}}
 function variableRows(values) {
   $('variable-rows').innerHTML=''; for(const [name,value] of Object.entries(values)) addVariable(name,value);
   $('repo-vars').value=JSON.stringify(values,null,2);
@@ -434,7 +435,9 @@ for(const id of ['run-repo','run-result','run-period'])$(id).addEventListener('c
 $('history-reset').addEventListener('click',()=>{for(const id of ['run-search','run-repo','run-result'])$(id).value='';$('run-period').value='0';historySort='created';historyDirection='desc';filterRuns();});
 $('all-runs').addEventListener('click',e=>{const button=e.target.closest('[data-sort]');if(!button)return;historyDirection=historySort===button.dataset.sort && historyDirection==='asc'?'desc':'asc';historySort=button.dataset.sort;filterRuns();});
 for(const mode of ['open','closed'])$('prs-'+mode).addEventListener('click',async()=>{
-  if(prMode===mode)return;prMode=mode;openPRs=[];prSynced=0;
+  if(prMode===mode)return;
+  mergePopover.hidePopover();
+  prMode=mode;openPRs=[];prSynced=0;
   for(const value of ['open','closed']){$('prs-'+value).setAttribute('aria-pressed',String(value===mode));$('prs-'+value).classList.toggle('primary',value===mode);}
   $('pr-title').textContent=mode==='open'?'Open pull requests':'Closed & merged pull requests';
   $('pr-summary').textContent='Loading…';$('pr-errors').textContent='';$('pr-list').innerHTML='';
