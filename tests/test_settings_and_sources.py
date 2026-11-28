@@ -105,9 +105,9 @@ async def test_poll_lists_watched_prs_without_queueing_or_cancelling(tmp_path):
     controller.github.branch_tip = AsyncMock(return_value="b" * 40)
     cancel_stale, calls = controller.store.cancel_stale, []
 
-    def tracked(name, prs):
+    def tracked(name, prs, **kwargs):
         calls.append(name)
-        return cancel_stale(name, prs)
+        return cancel_stale(name, prs, **kwargs)
 
     controller.store.cancel_stale = tracked  # type: ignore[method-assign]
     await controller.poll()
