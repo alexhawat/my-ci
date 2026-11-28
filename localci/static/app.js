@@ -1,3 +1,4 @@
+import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
@@ -360,12 +361,13 @@ async function loadAnalytics() {
   replaceHTML($('analytics-chart'),data.daily.length?data.daily.map(d=>`<div class="chart-row"><span>${d.day}</span><meter min="0" max="${max}" value="${d.minutes}" aria-label="${d.day}: ${fixed(d.minutes)} run minutes"></meter><span>${fixed(d.minutes)} min</span></div>`).join(''):'<p class="muted">Usage appears as new runs execute. Historical compute usage cannot be reconstructed.</p>');
   replaceHTML($('analytics-repos'),`<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Runs</th><th>Passed</th><th>Failed / blocked</th><th>Run minutes</th><th>CPU core-minutes</th><th>Peak memory</th><th>Measured runs</th></tr></thead><tbody>${data.repositories.map(r=>`<tr><td>${esc(r.repo)}</td><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${fixed(r.cpu_minutes)}</td><td>${memory(r.peak_memory_bytes)}</td><td>${r.measured_runs}</td></tr>`).join('')}</tbody></table></div>`);
 }
-let logsRequest = 0, logsOffset = 0;
+let logsRequest = 0, logsOffset = 0, logDownloadPath = null;
 async function loadLogs({reloadRuns = false} = {}) {
   const request = ++logsRequest, source = $('logs-source').value;
   const runPicker = $('logs-run'), download = $('logs-download'), status = $('logs-status');
   const output = $('logs-output'), copy = $('logs-copy');
   $('logs-runs').hidden = source !== 'run';
+  logDownloadPath = null;
   copy.disabled = true;
   download.hidden = output.hidden = true;
   status.textContent = 'Loading logs…';
@@ -388,8 +390,9 @@ async function loadLogs({reloadRuns = false} = {}) {
       status.textContent = 'No workflow runs are available on this page.';
       return;
     }
-    const path = source === 'run' ? `/runs/${runPicker.value}/log` : `/logs?source=${source}`;
-    const preview = await api(path);
+    const paths = logPaths(source, runPicker.value);
+    if (!paths) throw new Error('Invalid log source');
+    const preview = await api(paths.preview);
     if (request !== logsRequest) return;
     const log = source === 'run' ? preview : preview.text;
     if (!log || log === 'Waiting for worker…') {
@@ -399,7 +402,8 @@ async function loadLogs({reloadRuns = false} = {}) {
     output.textContent = log;
     output.hidden = false;
     output.scrollTop = source === 'all' ? 0 : output.scrollHeight;
-    download.href = '/api' + (source === 'run' ? path.replace(/log$/, 'download-log') : path + '&download=true');
+    logDownloadPath = paths.download;
+    download.href = logDownloadPath;
     download.hidden = copy.disabled = false;
     status.textContent = preview.truncated ? 'Older output is available in the full log.' : '';
   } catch (error) {
@@ -412,10 +416,11 @@ $('logs-run').addEventListener('change', () => loadLogs());
 $('logs-prev').addEventListener('click', () => { logsOffset -= 50; loadLogs({reloadRuns:true}); });
 $('logs-next').addEventListener('click', () => { logsOffset += 50; loadLogs({reloadRuns:true}); });
 $('logs-copy').addEventListener('click', async () => {
-  const request = logsRequest, link = $('logs-download');
+  const request = logsRequest, path = logDownloadPath;
+  if (!path) return;
   try {
     const readLog = async () => {
-      const response = await fetch(link.href);
+      const response = await fetch(path);
       if (!response.ok) throw new Error(`Request failed (${response.status})`);
       return response.text();
     };
