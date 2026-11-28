@@ -1,3 +1,4 @@
+import {matchesPeriod} from './period.mjs';
 export const prColumns = [
   ['repository', 'Repository / PR'], ['title', 'Title'], ['state', 'Author / state'],
   ['branch', 'Branch → base'], ['local', 'my-ci'], ['checks', 'Checks'],
@@ -59,14 +60,15 @@ function prValues(pr, date) {
   return {text, sort: {...text, local: localResult(pr), github: github?.state ?? null, updated, created}};
 }
 
-export function prRows(prs, {query = '', repo = '', status = '', result = '', days = 0,
+export function prRows(prs, {query = '', repo = '', status = '', result = '', days = 0, from = '', through = '',
   sort = 'updated', direction = 'desc'} = {}, date, now = Date.now()) {
+  const inPeriod = matchesPeriod({days, from, through}, now);
   const search = query.trim().toLocaleLowerCase();
   return prs
     .filter(pr => (!repo || repo === pr.repo) &&
       (!status || status === prState(pr).toLowerCase()) &&
       (!result || result === localResult(pr)) &&
-      (!days || timestamp(pr.created) >= now - days * 86400000))
+      inPeriod(timestamp(pr.created)))
     .map(pr => ({pr, values: prValues(pr, date)}))
     .filter(({values}) => !search || Object.values(values.text).join(' ').toLocaleLowerCase().includes(search))
     .sort((a, b) => {

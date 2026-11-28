@@ -60,5 +60,8 @@ input[type=radio]{accent-color:var(--green);width:15px;height:15px;margin:0;padd
 #base-credentials {margin-top:20px}
 #slot-editor {width:min(480px,92vw)}
 #slot-error {color:var(--warning-text)}
+.pr-link{color:var(--green);text-decoration:underline;text-underline-offset:.15em;overflow-wrap:anywhere}
+.badge.paused{color:var(--warning-text);margin-inline-start:.5em}
 .badge.merged{color:var(--success-text);background:var(--success-bg);border-color:var(--success-border);margin-left:8px}
 @media(max-width:700px){#overview .section-head{flex-wrap:wrap}#overview-search{order:1;width:100%;min-width:0}}
+.history-filters .custom-dates{display:flex;flex-wrap:wrap;gap:6px 12px;margin:0;padding:0;border:0;min-width:0}.custom-dates legend{font-size:12px;color:var(--muted);padding:0}.history-filters .custom-dates label{min-width:0}.custom-dates input{display:block;width:100%;color-scheme:inherit}.custom-dates small{flex-basis:100%}

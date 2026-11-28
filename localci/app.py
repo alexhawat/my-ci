@@ -43,6 +43,7 @@ ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
 
 class RepoConfig(BaseModel):
+    github_actions_pause: bool = False
     enabled: bool = False
     # Show the repository's PRs and GitHub's own checks without running anything locally.
     watch_only: bool = False
@@ -191,6 +192,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         secret_labels = {}
         for row in controller.store.rows("SELECT repo,name FROM secrets"):
             secret_labels.setdefault(row["repo"], []).append(row["name"])
+        pr_execution = controller.store.dashboard_pr_execution()
         pr_data = {}
         for row in controller.store.rows("SELECT repo,data FROM prs"):
             pr_data.setdefault(row["repo"], []).append(json.loads(row["data"]))
@@ -212,6 +214,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                     "head": p["head"]["sha"],
                     "draft": p["draft"],
                     "eligible": eligible(p, repo["name"]),
+                    "paused": bool(pr_execution.get((repo["name"], p["number"]), {}).get("paused")),
                 }
                 for p in pr_data.get(repo["name"], [])
             ]
@@ -219,10 +222,12 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         runs = controller.store.rows("SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 100")
         # Deduplicate before limiting so a busy PR cannot hide other PRs' latest runs.
         latest = controller.store.rows(DASHBOARD_LATEST_RUNS)
-        recent = {run["id"]: enrich_run(run, controller.store) for run in runs}
-        latest = [
-            recent[run["id"]] if run["id"] in recent else enrich_run(run, controller.store) for run in latest
-        ]
+
+        def dashboard_run(run):
+            return enrich_run(run, controller.store, pr_execution=pr_execution.get((run["repo"], run["pr"])))
+
+        recent = {run["id"]: dashboard_run(run) for run in runs}
+        latest = [recent[run["id"]] if run["id"] in recent else dashboard_run(run) for run in latest]
         merged = {
             (row["repo"], row["number"])
             for row in controller.store.rows("SELECT repo,number FROM dashboard_pr_status WHERE merged=1")

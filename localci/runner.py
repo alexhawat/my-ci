@@ -41,7 +41,7 @@ from localci.review_evidence import (
     terminal_event,
 )
 from localci.review_pipeline import configure_pipeline
-from localci.store import Store
+from localci.store import PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
 
@@ -736,9 +736,13 @@ class Runner:
         self.store.append_events(events)
 
     def cancelled(self):
-        rows = self.store.rows("SELECT cancel FROM runs WHERE id=?", (self.run["id"],))
+        rows = self.store.rows("SELECT cancel,end_reason FROM runs WHERE id=?", (self.run["id"],))
         if rows and rows[0]["cancel"]:
-            raise Cancelled("Cancelled by operator or superseded PR revision")
+            raise Cancelled(
+                PR_PAUSED_MESSAGE
+                if rows[0]["end_reason"] == PR_PAUSED
+                else "Cancelled by operator or superseded PR revision"
+            )
         if time.monotonic() > self.deadline:
             raise TimeoutError("Run exceeded its wall-clock limit")
 
@@ -1080,6 +1084,7 @@ class Runner:
         executed = 0  # CI jobs that ran, plus the review.
         ci_jobs = 0  # CI jobs alone: a passing review must not stand in for CI that never ran.
         try:
+            await asyncio.to_thread(self.cancelled)
             work.mkdir(parents=True, mode=0o700)
             control.mkdir()
             token = self.github.token()

@@ -41,3 +41,14 @@ test('bulk stop targets selected active attempts and skips already requested can
     {...run('stopping',3,'running'),cancel:1},run('unselected',4,'queued')];
   assert.deepEqual(stoppableRuns(runs,new Set(['queued','running','finished','stopping'])).map(r=>r.id),['queued','running']);
 });
+
+test('bulk retries skip a paused PR and continue with selected active repositories', async () => {
+  const runs = [{...run('paused', 1), pr_paused:true}, run('ready', 2)];
+  const calls = [];
+  const results = await retrySelected(runs, new Set(['paused','ready']), async id => {
+    calls.push(id);
+    return {id:'new'};
+  });
+  assert.deepEqual(calls, ['ready']);
+  assert.deepEqual(results.map(result => result.state), ['paused','queued']);
+});
