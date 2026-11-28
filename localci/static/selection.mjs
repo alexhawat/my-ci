@@ -5,6 +5,9 @@ export function availableForRerun(runs, repos) {
   const busy = new Set(runs.filter(active).map(key));
   return new Set(runs.filter(run => enabled.has(run.repo) && !active(run) && !busy.has(key(run)) && !run.retry_limit_reached).map(run => run.id));
 }
+export function stoppableRuns(runs, selected) {
+  return runs.filter(run => selected.has(run.id) && active(run) && !run.cancel);
+}
 export function selectedPRs(runs, selected) {
   const unique = new Map();
   for (const run of runs) if (selected.has(run.id) && !unique.has(key(run))) unique.set(key(run), run);

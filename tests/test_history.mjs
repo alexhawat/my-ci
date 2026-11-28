@@ -22,3 +22,8 @@ test('repository, result, created date and text filters combine',()=>{
   const runs=[run('match',124,{created:99999}),run('old',124),run('failed',124,{created:99999,state:'failure'}),run('other',124,{created:99999,repo:'other/repo'})];
   assert.deepEqual(historyRows(runs,{query:'124',repo:'owner/project',result:'success',days:1},format,100000).map(r=>r.id),['match']);
 });
+test('the Overview can search the displayed merge badge without changing Run history search',()=>{
+  const runs=[run('a',124,{pr_merged:true}),run('b',9,{pr_merged:false})];
+  assert.deepEqual(historyRows(runs,{query:'merged',includeMerge:true},format).map(r=>r.id),['a']);
+  assert.deepEqual(historyRows(runs,{query:'merged'},format),[]);
+});

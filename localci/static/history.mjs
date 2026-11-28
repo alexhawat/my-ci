@@ -25,11 +25,12 @@ export function historyValues(run, format, now=Date.now()/1000) {
     created:run.created || null, started:run.started || null, finished:run.finished || null,
     queue, duration, cpu, memory}};
 }
-export function historyRows(runs, {query='',repo='',result='',days=0,sort='created',direction='desc'}={}, format, now=Date.now()/1000) {
+export function historyRows(runs, {query='',repo='',result='',days=0,sort='created',direction='desc',includeMerge=false}={}, format, now=Date.now()/1000) {
   const q=query.trim().toLocaleLowerCase();
   const rows=runs.filter(r=>(!repo || r.repo===repo) && (!result || r.state===result) && (!days || r.created >= now-Number(days)*86400))
     .map(run=>({run,values:historyValues(run,format,now)}))
-    .filter(({values})=>!q || Object.values(values.text).join(' ').toLocaleLowerCase().includes(q));
+    .filter(({run,values})=>!q || [...Object.values(values.text), includeMerge && run.pr_merged ? 'Merged' : '']
+      .join(' ').toLocaleLowerCase().includes(q));
   rows.sort((a,b)=>{
     const x=a.values.sort[sort], y=b.values.sort[sort];
     if(x==null || y==null)return x==null ? (y==null ? 0 : 1) : -1;
