@@ -1,9 +1,11 @@
 import asyncio
 import base64
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -194,6 +196,44 @@ class GitHub:
             self.pages("user/repos?affiliation=owner,collaborator,organization_member"),
         )
         return user["login"], [r for r in repos if not r["archived"] and r.get("permissions", {}).get("push")]
+
+    async def branch_tip(self, repo: str, branch: str) -> str:
+        """The commit a branch points at now (exact ref match, never a prefix match)."""
+        result = await self.request("GET", f"repos/{repo}/git/ref/heads/{quote(branch, safe='/')}")
+        sha = ((result or {}).get("object") or {}).get("sha", "") if isinstance(result, dict) else ""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise RuntimeError(f"GitHub returned no commit for branch {branch!r} of {repo}")
+        return sha
+
+    async def resolve_bases(self, repo: str, prs: list[dict]) -> list[dict]:
+        """Return the PRs with ``base.sha`` set to the current tip of each base branch.
+
+        GitHub's ``pull.base.sha`` is where the base branch stood when the PR was opened,
+        retargeted or last had its base recorded; it does not follow the branch. Testing
+        against it merges into a stale base, reads stale workflow files and hides conflicts
+        with the branch as it is now. Every place that names a run's revision (enqueue,
+        stale-run cancellation, publish recheck, the dashboard's "current" flag) reads the
+        PR through this, so a base-branch advance is a new revision like a new head commit.
+        A base branch that no longer exists (404) keeps GitHub's value: GitHub closes or
+        retargets such a PR, and the next poll sees that.
+        """
+        tips: dict[str, str | None] = {}
+        resolved = []
+        for pr in prs:
+            branch = (pr.get("base") or {}).get("ref")
+            if not branch:
+                resolved.append(pr)
+                continue
+            if branch not in tips:
+                try:
+                    tips[branch] = await self.branch_tip(repo, branch)
+                except GitHubError as exc:
+                    if exc.status != 404:
+                        raise
+                    tips[branch] = None
+            tip = tips[branch]
+            resolved.append({**pr, "base": {**pr["base"], "sha": tip}} if tip else pr)
+        return resolved
 
     async def content(self, repo: str, path: str, ref: str) -> str:
         result = await self.request("GET", f"repos/{repo}/contents/{path}", params={"ref": ref})

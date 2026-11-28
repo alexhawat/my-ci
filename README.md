@@ -215,6 +215,8 @@ A selected workflow can come from:
 
 Every source must be a GitHub Actions workflow with an `on: pull_request` trigger. A file that is missing from a PR's base commit, or a local workflow deleted after it was selected, blocks that workflow's check with a message instead of running something else. Each workflow runs under its file name; when two selected workflows share a name, later ones get `-2`, `-3` and so on.
 
+A PR's base commit is the current tip of its base branch, looked up on every poll. GitHub's `pull.base.sha` is not used: it stays where the branch stood when the PR was opened or retargeted. When the base branch advances, the PR's latest run is no longer current. A queued or running run for the old tip is cancelled, and a new run tests the merge into the new tip using that tip's workflow files. Results for an old tip are not reported to GitHub.
+
 ### Workflow overrides
 
 **Repositories → Configure** includes a workflow editor. Saving creates a new local version that replaces the base-revision workflow file for that repository in later runs; the file must keep its `pull_request` trigger. Earlier versions stay viewable, each run records which version it used, and reverting returns to the file from the PR's base revision.

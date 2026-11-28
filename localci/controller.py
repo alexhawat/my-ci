@@ -152,6 +152,8 @@ class Controller:
                     prs = await self.github.pages(
                         f"repos/{repo['name']}/pulls?state=open&sort=created&direction=asc"
                     )
+                    # Before anything compares or stores revisions: see GitHub.resolve_bases.
+                    prs = await self.github.resolve_bases(repo["name"], prs)
                     if not repo["enabled"]:
                         # Watched only: list its PRs for the dashboard, never run or report.
                         await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
@@ -230,6 +232,7 @@ class Controller:
                 # Recheck before final phase comments as well as aggregate results.
                 if state != "pending" or evidence:
                     current = await self.github.request("GET", f"repos/{run['repo']}/pulls/{run['pr']}")
+                    [current] = await self.github.resolve_bases(run["repo"], [current])
                     if (current["head"]["sha"], current["base"]["sha"]) != (run["head"], run["base"]):
                         await asyncio.to_thread(
                             self.store.execute,
