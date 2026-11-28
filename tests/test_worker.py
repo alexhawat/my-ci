@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -97,6 +99,38 @@ async def test_worker_supervision_stops_and_releases_ownership(tmp_path, monkeyp
     assert not healthy(tmp_path)
     with worker_lock(tmp_path):
         pass
+
+
+def test_worker_module_retains_lifecycle_logs(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALCI_DATA", str(tmp_path))
+    # Run the worker as __main__ so the test exercises the actual launcher.
+    # The subprocess isolates signal hooks and logging handlers from pytest.
+    launcher = """
+import asyncio
+import os
+import runpy
+import signal
+
+from localci.controller import Controller
+
+
+async def idle(self):
+    await asyncio.Event().wait()
+
+
+async def stop_worker(self):
+    os.kill(os.getpid(), signal.SIGTERM)
+    await idle(self)
+
+
+Controller.monitor = idle
+Controller.worker = stop_worker
+runpy.run_module("localci.worker", run_name="__main__", alter_sys=True)
+"""
+    subprocess.run([sys.executable, "-c", launcher], check=True, timeout=10)
+    retained = (tmp_path / "service-logs" / "worker.log").read_text()
+    assert "Execution worker starting" in retained
+    assert "Execution worker stopped" in retained
 
 
 def test_web_cannot_enable_legacy_execution(tmp_path):

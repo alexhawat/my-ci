@@ -15,7 +15,7 @@ from pathlib import Path
 from localci.controller import Controller
 from localci.service_logs import retain_logs
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("localci.worker")
 
 ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
