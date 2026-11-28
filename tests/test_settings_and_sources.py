@@ -102,6 +102,7 @@ async def test_poll_lists_watched_prs_without_queueing_or_cancelling(tmp_path):
         return listed[path.split("/pulls")[0].removeprefix("repos/")]
 
     controller.github.pages = AsyncMock(side_effect=pages)
+    controller.github.branch_tip = AsyncMock(return_value="b" * 40)
     cancel_stale, calls = controller.store.cancel_stale, []
 
     def tracked(name, prs):

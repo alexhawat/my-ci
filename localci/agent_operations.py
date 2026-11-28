@@ -20,6 +20,7 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
     if not controller.store.repo(run["repo"])["enabled"]:
         raise HTTPException(400, "Enable the repository before retrying")
     pr = await controller.github.request("GET", f"repos/{run['repo']}/pulls/{run['pr']}")
+    [pr] = await controller.github.resolve_bases(run["repo"], [pr])
     if not eligible(pr, run["repo"]):
         raise HTTPException(400, "Only open, non-draft, same-repository PRs can run")
     config = json.loads(controller.store.repo(run["repo"])["config"])
