@@ -503,16 +503,17 @@ def register_dashboard(app, controller, repo_name, get_run):
                 pending = not result["label_synced"] or bool(result["errors"])
                 if not pending:
                     await asyncio.to_thread(store.confirm_pr_actions_synced, name, number, paused=paused)
+            safe_event_repo = name.replace("\r", "").replace("\n", "")
             safe_event_pr = str(int(number))
             logger.info(
-                "%s local workflows for %s #%d%s",
+                "%s local workflows for %s #%s%s",
                 "Paused" if paused else "Resumed",
-                name,
-                number,
+                safe_event_repo,
+                safe_event_pr,
                 " (GitHub Actions synchronization pending)" if pending else "",
                 extra={
                     "event_tag": "pr-pause" if paused else "pr-resume",
-                    "event_repo": name,
+                    "event_repo": safe_event_repo,
                     "event_pr": safe_event_pr,
                 },
             )
