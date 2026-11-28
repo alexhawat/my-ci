@@ -89,6 +89,13 @@ def open_log(path: Path):
         yield stream, metadata
 
 
+def log_chunks(stream, remaining: int):
+    """Read a fixed snapshot of the file size observed when it was opened."""
+    while remaining and (chunk := stream.read(min(remaining, 64 * 1024))):
+        yield chunk
+        remaining -= len(chunk)
+
+
 def export_run_logs(root: Path, runs):
     for run in runs:
         run_id = run["id"]
@@ -97,10 +104,7 @@ def export_run_logs(root: Path, runs):
         try:
             with open_log(root / "logs" / f"{run_id}.log") as (stream, metadata):
                 yield f"\n\n=== Run {run_id} · {run['repo']} #{run['pr']} · attempt {run['attempt']} ===\n".encode()
-                remaining = metadata.st_size
-                while remaining and (chunk := stream.read(min(remaining, 64 * 1024))):
-                    yield chunk
-                    remaining -= len(chunk)
+                yield from log_chunks(stream, metadata.st_size)
         except FileNotFoundError:
             continue  # A run with no output, or one pruned during the export.
         except OSError:

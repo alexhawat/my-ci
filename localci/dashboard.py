@@ -8,7 +8,7 @@ from typing import Literal
 
 import httpx
 from fastapi import HTTPException, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from localci import updater
@@ -21,7 +21,15 @@ from localci.policy import (
     workflow,
 )
 from localci.results import check_summary
-from localci.service_logs import SERVICES, clean_output, export_run_logs, retained_logs
+from localci.service_logs import (
+    PREVIEW_BYTES,
+    SERVICES,
+    clean_output,
+    export_run_logs,
+    log_chunks,
+    open_log,
+    retained_logs,
+)
 
 PR_TRIGGER_HELP = "my-ci runs workflows for pull requests; keep an on: pull_request trigger"
 
@@ -624,16 +632,39 @@ def register_dashboard(app, controller, repo_name, get_run):
         )
         return rows
 
+    @app.get("/api/runs/{rid}/log")
+    def log(rid: str):
+        get_run(rid)
+        path = controller.root / "logs" / f"{rid}.log"
+        try:
+            with open_log(path) as (stream, metadata):
+                stream.seek(max(0, metadata.st_size - PREVIEW_BYTES))
+                content = stream.read(PREVIEW_BYTES).decode(errors="replace")
+        except FileNotFoundError:
+            content = "Waiting for worker…"
+        except OSError:
+            raise HTTPException(404, "Retained run log is unavailable") from None
+        return PlainTextResponse(content)
+
     @app.get("/api/runs/{rid}/download-log")
     def download_log(rid: str):
         get_run(rid)
         path = controller.root / "logs" / f"{rid}.log"
-        if not path.exists():
-            return PlainTextResponse(
-                "Waiting for worker…",
-                headers={"Content-Disposition": f'attachment; filename="my-ci-{rid}.log"'},
-            )
-        return FileResponse(path, filename=f"my-ci-{rid}.log", media_type="text/plain")
+
+        def content():
+            try:
+                with open_log(path) as (stream, metadata):
+                    yield from log_chunks(stream, metadata.st_size)
+            except FileNotFoundError:
+                yield "Waiting for worker…"
+            except OSError:
+                yield "Retained run log is unavailable"
+
+        return StreamingResponse(
+            content(),
+            media_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="my-ci-{rid}.log"'},
+        )
 
     @app.get("/api/runs/{rid}/resources")
     def resources(rid: str):

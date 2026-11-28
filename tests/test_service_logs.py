@@ -74,7 +74,9 @@ def test_export_includes_workflow_logs_without_following_symlinks(tmp_path, monk
         )
     directory = tmp_path / "logs"
     directory.mkdir()
-    (directory / f"{run_ids[0]}.log").write_text("old workflow output\n")
+    (directory / f"{run_ids[0]}.log").write_text(
+        "old workflow output\n" + "x" * service_logs.PREVIEW_BYTES + "recent workflow output\n"
+    )
     (directory / f"{run_ids[-1]}.log").write_text("latest workflow output\n")
     private = tmp_path / "private.txt"
     private.write_text("private-file-contents")
@@ -92,3 +94,15 @@ def test_export_includes_workflow_logs_without_following_symlinks(tmp_path, monk
         assert "latest workflow output" in response.text
         assert "Unable to read retained log" in response.text
         assert "private-file-contents" not in response.text
+
+        preview = client.get(f"/api/runs/{run_ids[0]}/log", headers=OWNER)
+        assert len(preview.content) == service_logs.PREVIEW_BYTES
+        assert "old workflow output" not in preview.text
+        assert "recent workflow output" in preview.text
+        individual = client.get(f"/api/runs/{run_ids[0]}/download-log", headers=OWNER)
+        assert "old workflow output" in individual.text
+        assert "recent workflow output" in individual.text
+        blocked_preview = client.get(f"/api/runs/{run_ids[1]}/log", headers=OWNER)
+        assert blocked_preview.status_code == 404
+        blocked_download = client.get(f"/api/runs/{run_ids[1]}/download-log", headers=OWNER)
+        assert blocked_download.text == "Retained run log is unavailable"
