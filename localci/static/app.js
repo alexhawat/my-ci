@@ -34,9 +34,10 @@ async function view(name) {
   if(name==='preferences') renderPreferences();
   if(name==='prs') await loadPRs(); if(name==='execution') await loadExecution(); if(name==='analytics') await loadAnalytics();
 }
-function runTable(runs, sort, selectable=false) {
+function runTable(runs, selectable=false, sortable=false) {
+  const sort=selectable?overviewSort:historySort;
   if(!runs.length) return '<div class="empty"><strong>No matching runs.</strong>Enable a repository to check its open pull requests.</div>';
-  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>`<th scope="col" aria-sort="${sort.key===key?(sort.direction==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" ${selectable&&selectionAction?'disabled':''} aria-label="Sort by ${label}">${label} ${sort.key===key?(sort.direction==='asc'?'↑':'↓'):'↕'}</button></th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${selectionAction?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong>${selectable&&r.pr_merged?'<span class="badge merged">Merged</span>':''}<small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${sort.key===key?(sort.direction==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" ${selectable&&selectionAction?'disabled':''} aria-label="Sort by ${label}">${label} ${sort.key===key?(sort.direction==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${selectionAction?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong>${selectable&&r.pr_merged?'<span class="badge merged">Merged</span>':''}<small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 async function loadPRs() {
   const mode=prMode, request=++prRequest;
@@ -103,7 +104,7 @@ function renderOverviewRuns() {
   const rows=matching.slice(0,Number($('overview-limit').value)), visible=new Set(rows.map(r=>r.id));
   if(!selectionAction)for(const id of selectedRuns)if(!visible.has(id))selectedRuns.delete(id);
   $('overview-count').textContent=`Showing ${rows.length} of ${matching.length} matching runs`;
-  replaceHTML($('recent-runs'),runTable(rows,overviewSort,true));updateRunSelection(rows);
+  replaceHTML($('recent-runs'),runTable(rows,true,true));updateRunSelection(rows);
 }
 function updateRunSelection(visible=overviewRuns()) {
   const runs=selectionRuns(),prs=selectedPRs(runs,selectedRuns),count=prs.length;
@@ -161,6 +162,20 @@ function filterRepos() {const q=$('search').value.toLowerCase(); replaceHTML($('
 const watchOnly=r=>!r.enabled&&!!r.config?.watch_only;
 const mergecraft=()=>!!state.integrations?.mergecraft;
 const agentAccess=()=>!!state.integrations?.agent_access;
+function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false) {
+  for(const key of ['repo','result','period'])$(prefix+'-'+key).addEventListener('change',renderTable);
+  $(prefix+'-search').addEventListener('input',renderTable);
+  $(resetId).addEventListener('click',()=>{
+    for(const key of ['search','repo','result'])$(prefix+'-'+key).value='';
+    $(prefix+'-period').value='0';Object.assign(sort,defaultRunSort);renderTable();
+  });
+  $(tableId).addEventListener('click',e=>{
+    const button=e.target.closest('[data-sort]');
+    if(!button||isBusy())return;
+    sort.direction=sort.key===button.dataset.sort && sort.direction==='asc'?'desc':'asc';
+    sort.key=button.dataset.sort;renderTable();
+  });
+}
 function updateRunRepositories(id,runs) {
   const repo=$(id), selected=repo.value;
   const names=[...new Set(runs.map(r=>r.repo))].sort();
@@ -176,21 +191,7 @@ function filterRuns() {
   updateRunRepositories('run-repo',state.runs);
   const runs=filteredRuns(state.runs,'run',historySort);
   $('history-count').textContent=`${runs.length} of ${state.runs.length} recent runs (latest 100)`;
-  replaceHTML($('all-runs'),runTable(runs,historySort));
-}
-function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false) {
-  for(const key of ['repo','result','period'])$(prefix+'-'+key).addEventListener('change',renderTable);
-  $(prefix+'-search').addEventListener('input',renderTable);
-  $(resetId).addEventListener('click',()=>{
-    for(const key of ['search','repo','result'])$(prefix+'-'+key).value='';
-    $(prefix+'-period').value='0';Object.assign(sort,defaultRunSort);renderTable();
-  });
-  $(tableId).addEventListener('click',e=>{
-    const button=e.target.closest('[data-sort]');
-    if(!button||isBusy())return;
-    sort.direction=sort.key===button.dataset.sort && sort.direction==='asc'?'desc':'asc';
-    sort.key=button.dataset.sort;renderTable();
-  });
+  replaceHTML($('all-runs'),runTable(runs,false,true));
 }
 function render() {
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
