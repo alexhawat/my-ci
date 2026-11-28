@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import time
@@ -16,6 +17,8 @@ from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.runner import Runner, redaction_values
 from localci.store import Store
+
+log = logging.getLogger(__name__)
 
 PUBLISH_ATTEMPTS = 3  # Only permanent failures of a final publication count toward abandonment.
 NETWORK_SWEEP_SECONDS = 600
@@ -182,6 +185,7 @@ class Controller:
                         self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                     )
                 except Exception as exc:
+                    log.warning("Pull request sync failed for %s", repo["name"], exc_info=True)
                     await asyncio.to_thread(
                         self.store.execute, "UPDATE repos SET error=? WHERE name=?", (str(exc), repo["name"])
                     )
@@ -281,6 +285,7 @@ class Controller:
                 failures = self.publish_retries.get(run["id"], (0, 0))[0] + int(permanent)
                 if permanent:
                     self.publish_retries[run["id"]] = (failures, 0.0)
+                log.warning("GitHub publication failed for run %s", run["id"], exc_info=True)
                 if failures >= PUBLISH_ATTEMPTS:
                     # Only a final target that is missing or invalid is unrecoverable.
                     # Network, authentication, server and rate-limit failures keep retrying.
@@ -314,6 +319,8 @@ class Controller:
                 await self.poll()
                 await asyncio.to_thread(self.prune)
             except Exception as exc:
+                if not self.poll_error or self.poll_error != str(exc):
+                    log.warning("GitHub monitor failed", exc_info=True)
                 self.poll_error = str(exc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), 60)
@@ -350,6 +357,7 @@ class Controller:
         output, _ = await proc.communicate()
         info = json.loads(output)
         self.capacity = {"cpus": info["NCPU"], "memory_gb": int(info["MemTotal"] / 2**30)}
+        log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
         proc = await asyncio.create_subprocess_exec(
             "docker", "ps", "-aq", "--filter", "label=localci.worker=true", stdout=asyncio.subprocess.PIPE
         )
@@ -375,9 +383,11 @@ class Controller:
 
     async def execute_run(self, run):
         runner = Runner(self.store, self.github, self.root, self.secrets)
+        log.info("Starting run %s for %s #%s", run["id"], run["repo"], run["pr"])
         try:
             await runner.execute(run)
         except Exception:
+            log.exception("Setup failed for run %s", run["id"])
             await asyncio.to_thread(
                 self.store.finish, run["id"], "error", "Worker setup failed; inspect execution worker logs"
             )
@@ -396,6 +406,7 @@ class Controller:
                         task.result()
                     except Exception as exc:
                         rid = active[task]["run_id"]
+                        log.exception("Run %s could not be finalized", rid)
                         self.run_errors[rid] = (f"Run {rid[:8]} finalization failed: {exc}", time.time())
                     del active[task]
                 await asyncio.to_thread(self.expire_run_errors)
