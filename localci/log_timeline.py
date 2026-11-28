@@ -121,6 +121,9 @@ def service_entries(text: str, source: str):
                 metadata = {"run": rid, "repo": repo, "pr": int(number), "tag": "run-start"}
             elif related := OLD_RUN_MESSAGE.fullmatch(message):
                 metadata = {"run": related[1], "tag": "legacy-worker"}
+        number = metadata.get("pr")
+        if isinstance(number, str) and re.fullmatch(r"[1-9][0-9]{0,18}", number):
+            number = int(number)
         entry = Entry(
             timestamp,
             source,
@@ -129,7 +132,7 @@ def service_entries(text: str, source: str):
             str(metadata.get("tag", source)),
             message,
             repo=str(metadata.get("repo", "")),
-            pr=metadata.get("pr") if type(metadata.get("pr")) is int else None,
+            pr=number if type(number) is int else None,
             run=str(metadata.get("run", "")),
             attempt=metadata.get("attempt") if type(metadata.get("attempt")) is int else None,
             merge=str(metadata.get("merge", "")),

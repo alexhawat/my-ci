@@ -126,6 +126,16 @@ def test_update_timeline_redacts_before_splitting_lines():
     assert value not in next(entries).message
 
 
+def test_pause_event_keeps_its_pr_in_filtered_results(logs):
+    client, _, root = logs
+    directory = root / "service-logs"
+    directory.mkdir()
+    metadata = json.dumps({"repo": "owner/repo", "pr": "8", "tag": "pr-pause"})
+    (directory / "dashboard.log").write_text(f"1970-01-01T00:00:08Z [INFO]\t{metadata}\tPaused\n")
+    event = query(client, pr=8, tag="pr-pause")["events"][0]
+    assert (event["repo"], event["pr"]) == ("owner/repo", 8)
+
+
 def test_legacy_index_retries_a_temporarily_unreadable_run(logs, monkeypatch):
     import errno
 
