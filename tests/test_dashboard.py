@@ -121,11 +121,27 @@ def test_execution_bounds_and_config_preservation(client):
     }
     assert http.put("/api/execution", json=valid).status_code == 200
     assert http.get("/api/execution").json()["settings"] == valid
+    lowered = {**valid, "max_parallel_runs": 2}
+    assert http.put("/api/execution", json=lowered).json()["settings"] == lowered
+    assert http.get("/api/state").json()["execution"] == lowered
     assert http.put("/api/execution", json={**valid, "max_parallel_runs": 8}).status_code == 400
     assert http.put("/api/execution", json={**valid, "memory_gb_per_run": 64}).status_code == 400
     assert http.put("/api/execution", json={**valid, "max_parallel_runs": 0}).status_code == 422
     assert http.put("/api/repos/o/r", json={"job_parallelism": 4, "timeout": 600}).status_code == 200
     assert json.loads(c.store.repo("o/r")["config"])["job_parallelism"] == 4
+
+
+def test_queue_counts_include_active_runs_outside_recent_history(client):
+    http, controller = client
+    store = controller.store
+    store.enqueue("o/r", pr(), {})
+    store.claim()
+    for number in range(2, 103):
+        store.enqueue("o/r", pr(number), {})
+    state = http.get("/api/state").json()
+    assert len(state["runs"]) == 100
+    assert all(run["state"] == "queued" for run in state["runs"])
+    assert state["queue"] == {"running": 1, "queued": 101}
 
 
 def test_logs_export_timestamp_and_usage(client):
@@ -357,6 +373,37 @@ def test_overview_latest_per_repo_pr_is_selected_before_history_limit(client):
     assert older not in {r["id"] for r in result["runs"]}
     assert [r["id"] for r in result["latest_runs"]] == [newest, other_repo, older]
     assert len({(r["repo"], r["pr"]) for r in result["latest_runs"]}) == 3
+
+
+def test_overview_backfills_and_persists_confirmed_merges(client):
+    http, c = client
+    c.store.execute("UPDATE repos SET enabled=1 WHERE name='o/r'")
+    c.store.replace_prs("o/r", [pr(3)])
+    for number in (1, 2, 3):
+        c.store.enqueue("o/r", pr(number), {})
+    other_head = pr(1)
+    other_head["head"]["sha"] = "c" * 40
+    c.store.enqueue("o/r", other_head, {})
+    c.store.enqueue("other/repo", pr(1), {})
+
+    def lookup(method, path, *, timeout):
+        assert method == "GET" and timeout == 5
+        assert path in {"repos/o/r/pulls/1", "repos/o/r/pulls/2", "repos/other/repo/pulls/1"}
+        return {
+            "state": "closed",
+            "merged_at": "2026-11-14T11:00:00Z" if path == "repos/o/r/pulls/1" else None,
+        }
+
+    c.github.request = AsyncMock(side_effect=lookup)
+    assert not any(r["pr_merged"] for r in http.get("/api/state").json()["runs"])
+    c.github.request.assert_not_called()
+    asyncio.run(c.sync_dashboard_pr_statuses())
+    asyncio.run(c.sync_dashboard_pr_statuses())  # Worker wakes do not bypass throttling.
+    assert c.github.request.call_count == 3
+    Store(c.store.path).record_dashboard_pr_status("o/r", 1, False)  # A stale lookup cannot clear a merge.
+    result = http.get("/api/state").json()
+    assert [(r["repo"], r["pr"]) for r in result["runs"] if r["pr_merged"]] == [("o/r", 1), ("o/r", 1)]
+    assert [(r["repo"], r["pr"]) for r in result["latest_runs"] if r["pr_merged"]] == [("o/r", 1)]
 
 
 def test_closed_prs_are_display_only_cached_and_limited_to_enabled_repos(client):
@@ -642,6 +689,7 @@ def test_merge_button_merges_the_reviewed_commit_and_reports_refusals(client):
     assert http.post("/api/repos/o/r/prs/1/merge", json=body).status_code == 400  # Not enabled.
     assert http.put("/api/repos/o/r", json={"enabled": True, "review": True}).status_code == 200
     c.store.replace_prs("o/r", [pr(1), pr(2)])
+    rid = c.store.enqueue("o/r", pr(1), {})
     c.github.pull_request_checks = AsyncMock(return_value={"merge_methods": ["squash"], "prs": {}})
     assert len(http.get("/api/prs").json()["prs"]) == 2
     assert http.post("/api/repos/o/r/prs/1/merge", json={**body, "sha": "main"}).status_code == 422
@@ -656,6 +704,7 @@ def test_merge_button_merges_the_reviewed_commit_and_reports_refusals(client):
     response = http.post("/api/repos/o/r/prs/1/merge", json=body)
     assert response.status_code == 200 and response.json() == {"merged": True, "sha": "d" * 40}
     c.github.merge.assert_awaited_once_with("o/r", 1, "a" * 40, "squash")
+    assert [(r["id"], r["pr_merged"]) for r in http.get("/api/state").json()["runs"]] == [(rid, True)]
     # The merged PR leaves the list at once and GitHub is asked again for the rest.
     assert [p["number"] for p in http.get("/api/prs").json()["prs"]] == [2]
     assert c.github.pull_request_checks.await_count == 2

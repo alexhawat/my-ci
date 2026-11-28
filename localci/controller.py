@@ -8,6 +8,7 @@ import time
 from functools import partial
 from pathlib import Path
 
+import httpx
 from cryptography.fernet import Fernet
 
 from localci import updater
@@ -46,6 +47,7 @@ class Controller:
         self.run_errors: dict[str, tuple[str, float]] = {}
         self.last_poll = 0.0
         self.last_discovery = 0.0
+        self.last_dashboard_pr_sync = float("-inf")
         self.lock = asyncio.Lock()
         self.publish_lock = asyncio.Lock()
         # Permanent final failures and transient/pending backoff have separate budgets.
@@ -193,6 +195,24 @@ class Controller:
             self.poll_error = ""
             await self.publish()
 
+    async def sync_dashboard_pr_statuses(self):
+        if time.monotonic() - self.last_dashboard_pr_sync < 60:
+            return
+        self.last_dashboard_pr_sync = time.monotonic()
+        candidates = await asyncio.to_thread(self.store.dashboard_pr_status_candidates, time.time() - 3600)
+
+        async def check(candidate):
+            repo, number = candidate["repo"], candidate["pr"]
+            try:
+                pr = await self.github.request("GET", f"repos/{repo}/pulls/{number}", timeout=5)
+            except (RuntimeError, httpx.HTTPError, OSError):
+                merged = False
+            else:
+                merged = bool(pr and (pr.get("merged_at") or pr.get("merged")))
+            await asyncio.to_thread(self.store.record_dashboard_pr_status, repo, number, merged)
+
+        await asyncio.gather(*map(check, candidates))
+
     def reports(self, run):
         if run["end_reason"] == "awaiting_approval":
             return {}  # Nothing ran; the commit status alone explains the hold.
@@ -318,6 +338,7 @@ class Controller:
             try:
                 await self.poll()
                 await asyncio.to_thread(self.prune)
+                await self.sync_dashboard_pr_statuses()
             except Exception as exc:
                 if not self.poll_error or self.poll_error != str(exc):
                     log.warning("GitHub monitor failed", exc_info=True)
@@ -345,6 +366,12 @@ class Controller:
             self.store.execute("DELETE FROM runs WHERE id=?", (run["id"],))
             self.publish_retries.pop(run["id"], None)
             self.publish_backoff.pop(run["id"], None)
+        self.store.execute(
+            """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
+                SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number
+            )""",
+            (cutoff,),
+        )
 
     async def worker(self):
         # Only the exclusive worker service may recover runs and manage containers.

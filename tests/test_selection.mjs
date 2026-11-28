@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from '../localci/static/selection.mjs';
+import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from '../localci/static/selection.mjs';
 const run = (id, pr, state='failure', repo='o/r') => ({id, pr, state, repo});
 test('allows finished results but excludes disabled repositories and already active PRs', () => {
   const runs=[run('failed',1),run('passed',2,'success'),run('cancelled',3,'cancelled'),run('old',4),run('new',4,'running'),run('queued',5,'queued'),run('disabled',6,'failure','o/off')];
@@ -35,4 +35,9 @@ test('settings save sends the ticked workflows once the list has loaded', () => 
 test('a saved workflow that failed to load stays selected', () => {
   const choices=[{path:'a.yml',error:'Not found on main'},{path:'b.yml'}];
   assert.deepEqual(workflowsToSave({saved:['a.yml','b.yml'],choices,checked:['b.yml'],loaded:true}),['b.yml','a.yml']);
+});
+test('bulk stop targets selected active attempts and skips already requested cancellations', () => {
+  const runs=[run('queued',1,'queued'),run('running',1,'running'),run('finished',2),
+    {...run('stopping',3,'running'),cancel:1},run('unselected',4,'queued')];
+  assert.deepEqual(stoppableRuns(runs,new Set(['queued','running','finished','stopping'])).map(r=>r.id),['queued','running']);
 });

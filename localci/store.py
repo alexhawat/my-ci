@@ -17,7 +17,13 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
+    SELECT id, ROW_NUMBER() OVER (
+        PARTITION BY repo,pr ORDER BY created DESC,rowid DESC
+    ) AS position FROM runs
+) ranked ON ranked.id=r.id WHERE ranked.position=1
+ORDER BY r.created DESC,r.rowid DESC LIMIT 100"""
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
 
 
@@ -60,6 +66,11 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS prs (
                     repo TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY(repo, number)
+                );
+                CREATE TABLE IF NOT EXISTS dashboard_pr_status (
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    merged INTEGER NOT NULL, checked REAL NOT NULL,
                     PRIMARY KEY(repo, number)
                 );
                 CREATE TABLE IF NOT EXISTS runs (
@@ -269,6 +280,36 @@ class Store:
                 "INSERT INTO prs(repo,number,data) VALUES(?,?,?)",
                 [(repo, pr["number"], json.dumps(pr)) for pr in prs],
             )
+            db.execute(
+                """DELETE FROM dashboard_pr_status WHERE repo=? AND merged=0 AND number IN (
+                    SELECT number FROM prs WHERE repo=?
+                )""",
+                (repo, repo),
+            )
+
+    def dashboard_pr_status_candidates(self, cutoff: float) -> list[dict]:
+        # Check only PRs whose runs can appear in the Overview. Prefer unknown PRs.
+        return self.rows(
+            f"""SELECT r.repo,r.pr FROM ({DASHBOARD_LATEST_RUNS}) r
+            LEFT JOIN repos ON repos.name=r.repo
+            LEFT JOIN dashboard_pr_status status ON status.repo=r.repo AND status.number=r.pr
+            LEFT JOIN prs open_pr ON open_pr.repo=r.repo AND open_pr.number=r.pr
+                AND (repos.enabled OR json_extract(repos.config,'$.watch_only'))
+                AND repos.error=''
+            WHERE status.merged IS NOT 1 AND (status.checked IS NULL OR status.checked<?)
+                AND open_pr.number IS NULL
+            ORDER BY status.checked,r.created DESC LIMIT 5""",
+            (cutoff,),
+        )
+
+    def record_dashboard_pr_status(self, repo: str, number: int, merged: bool) -> None:
+        # GitHub merges are permanent. A late lookup must never replace a confirmed merge.
+        self.execute(
+            """INSERT INTO dashboard_pr_status VALUES(?,?,?,?)
+            ON CONFLICT(repo,number) DO UPDATE SET
+                merged=MAX(merged,excluded.merged),checked=excluded.checked""",
+            (repo, number, merged, time.time()),
+        )
 
     def repo(self, name: str) -> dict:
         rows = self.rows("SELECT * FROM repos WHERE name=?", (name,))
