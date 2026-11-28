@@ -33,3 +33,26 @@ export function workflowsToSave({saved = [], choices = [], checked = [], loaded 
   const unavailable = new Set(choices.filter(w => w.error).map(w => w.path));
   return [...checked, ...saved.filter(path => unavailable.has(path) && !checked.includes(path))];
 }
+
+export function historyRunActions(runs, repos, pendingPRs) {
+  const ready = availableForRerun(runs, repos);
+  return new Map(runs.map(run => {
+    const pending = pendingPRs.has(key(run));
+    if (active(run)) {
+      const stopping = Boolean(run.cancel);
+      const label = stopping ? 'Stopping…' : 'Stop run';
+      return [run.id, {
+        kind: 'cancel', label, disabled: stopping || pending, title: 'Stop this run',
+        ariaLabel: `${label} ${run.repo} #${run.pr} attempt ${run.attempt || 1}`,
+      }];
+    }
+    const canStart = ready.has(run.id);
+    const title = canStart ? 'Start a new attempt for the latest PR revision' :
+      run.retry_limit_reached ? 'Retry limit reached for this revision' :
+      'Requires an enabled repository with no active run for this PR';
+    return [run.id, {
+      kind: 'retry', label: 'Start run', disabled: pending || !canStart, title,
+      ariaLabel: `Start run ${run.repo} #${run.pr} attempt ${run.attempt || 1}`,
+    }];
+  }));
+}
