@@ -42,3 +42,13 @@ input[type=radio]{accent-color:var(--green);width:15px;height:15px;margin:0;padd
 #base-credentials {margin-top:20px}
 #slot-editor {width:min(480px,92vw)}
 #slot-error {color:var(--warning-text)}
+
+#pr-search{min-width:min(340px,100%)}
+.pr-table th,.merge-toggle{white-space:nowrap}
+.merge-toggle:disabled{cursor:not-allowed}
+#pr-merge-options{inset:auto;margin:0;width:min(270px,calc(100vw - 16px));padding:5px;border:1px solid var(--button-border);border-radius:8px;background:var(--panel);color:var(--text);box-shadow:0 6px 18px var(--backdrop)}
+#pr-merge-options button{display:block;width:100%;padding:9px 12px;background:none;border:0;border-radius:5px;text-align:left;color:inherit}
+#pr-merge-options button:not(:disabled):hover,#pr-merge-options button:focus-visible{background:var(--button-hover)}
+#pr-merge-options button:focus-visible{outline-offset:-2px}
+#pr-merge-options button:disabled{cursor:not-allowed;color:var(--muted)}
+#pr-merge-options small{display:block;margin-top:4px;color:var(--muted)}
