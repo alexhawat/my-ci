@@ -785,3 +785,29 @@ async def test_in_flight_poll_cannot_admit_a_snapshot_from_before_pause_and_resu
     await controller.poll()
     assert store.claim()["head"] == current["head"]["sha"]
     store.close()
+
+
+async def test_in_flight_poll_does_not_cancel_a_fresh_retry_after_resume(tmp_path):
+    controller = Controller(tmp_path / "data")
+    store = controller.store
+    store.discover([repo()])
+    store.execute("UPDATE repos SET enabled=1")
+    store.replace_prs(REPO, [pr()])
+    controller.last_discovery = float("inf")
+    controller.publish = AsyncMock()
+    fresh = pr(head="c" * 40)
+    retry = None
+
+    async def old_pages(path):
+        nonlocal retry
+        store.set_pr_paused(REPO, fresh["number"], paused=True)
+        store.set_pr_paused(REPO, fresh["number"], paused=False)
+        _, generation = store.pr_execution_state(REPO, fresh["number"])
+        retry = store.enqueue(REPO, fresh, {}, retry=True, pr_generation=generation)
+        return [pr()]
+
+    controller.github.pages = old_pages
+    await controller.poll()
+    assert store.claim()["id"] == retry
+    assert store.rows("SELECT head,state FROM runs") == [{"head": fresh["head"]["sha"], "state": "running"}]
+    store.close()

@@ -167,7 +167,9 @@ class Controller:
                             self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                         )
                         continue
-                    await asyncio.to_thread(self.store.cancel_stale, repo["name"], prs)
+                    await asyncio.to_thread(
+                        self.store.cancel_stale, repo["name"], prs, pr_generations=generations
+                    )
                     await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
                     config = json.loads(repo["config"])
                     for pr in prs:

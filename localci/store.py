@@ -791,12 +791,19 @@ class Store:
                 (max(0, cpu_percent) * max(0, interval) / 100, memory, timestamp, rid),
             )
 
-    def cancel_stale(self, repo: str, prs: list[dict]):
+    def cancel_stale(self, repo: str, prs: list[dict], *, pr_generations: dict[int, int] | None = None):
         current = {p["number"]: p for p in prs}
-        active = self.rows("SELECT * FROM runs WHERE repo=? AND state IN ('queued','running')", (repo,))
+        active = self.rows(
+            """SELECT r.id,r.pr,r.head,r.base,r.state,COALESCE(p.generation,0) AS generation
+            FROM runs r LEFT JOIN pr_execution p ON p.repo=r.repo AND p.number=r.pr
+            WHERE r.repo=? AND r.state IN ('queued','running')""",
+            (repo,),
+        )
         active_ids = {run["id"] for run in active}
         self._missing_pr_observations.intersection_update(active_ids)
         for run in active:
+            if pr_generations is not None and pr_generations.get(run["pr"], 0) != run["generation"]:
+                continue
             pr = current.get(run["pr"])
             if not pr:
                 # Pagination can omit an open PR when another PR closes between pages.
