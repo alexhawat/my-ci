@@ -1,13 +1,14 @@
 import {historyColumns, historyRows} from './history.mjs';
-import {availableForRerun, selectedPRs, retrySelected, workflowsToSave} from './selection.mjs';
+import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {replaceHTML} from './render.mjs';
 const $ = id => document.getElementById(id);
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
 let openPRs = [], prMode = 'open', prRequest = 0;
-let historySort = 'created', historyDirection = 'desc';
+const defaultRunSort = {key:'created', direction:'desc'};
+const historySort = {...defaultRunSort}, overviewSort = {...defaultRunSort};
 const selectedRuns = new Set();
-let retryingSelection = false;
+let selectionAction = '';
 let loading = false, currentView = 'overview', workflowChoices = [], workflowsLoaded = false, editor = null, logEvents = [];
 const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
@@ -33,9 +34,9 @@ async function view(name) {
   if(name==='preferences') renderPreferences();
   if(name==='prs') await loadPRs(); if(name==='execution') await loadExecution(); if(name==='analytics') await loadAnalytics();
 }
-function runTable(runs, selectable=false, sortable=false) {
+function runTable(runs, sort, selectable=false) {
   if(!runs.length) return '<div class="empty"><strong>No matching runs.</strong>Enable a repository to check its open pull requests.</div>';
-  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>sortable?`<th scope="col" aria-sort="${historySort===key?(historyDirection==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" aria-label="Sort by ${label}">${label} ${historySort===key?(historyDirection==='asc'?'↑':'↓'):'↕'}</button></th>`:`<th scope="col">${label}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${retryingSelection?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong><small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table class="history-table ${selectable?'selectable-table':''}"><thead><tr>${selectable?'<th class="select-column"><input id="select-visible-runs" type="checkbox" aria-label="Select all visible runs"></th>':''}${historyColumns.map(([key,label])=>`<th scope="col" aria-sort="${sort.key===key?(sort.direction==='asc'?'ascending':'descending'):'none'}"><button class="sort-column" data-sort="${key}" ${selectable&&selectionAction?'disabled':''} aria-label="Sort by ${label}">${label} ${sort.key===key?(sort.direction==='asc'?'↑':'↓'):'↕'}</button></th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${runs.map(r=>`<tr>${selectable?`<td class="select-column"><input type="checkbox" data-select-run="${esc(r.id)}" aria-label="Select ${esc(r.repo)} #${r.pr} attempt ${r.attempt||1}" ${selectedRuns.has(r.id)?'checked':''} ${selectionAction?'disabled':''} title="Select this run"></td>`:''}<td><strong>${esc(r.repo)} #${r.pr}</strong>${selectable&&r.pr_merged?'<span class="badge merged">Merged</span>':''}<small>${esc(r.title)}</small><small>${esc(r.id.slice(0,8))}</small></td><td>${badge(r.state)}${r.publish_error?'<small>Reporting needs attention</small>':''}</td><td>${esc(r.checks_summary||'Waiting for checks')}</td><td>${esc(r.branch||'—')}<small>${esc(r.actor)}</small></td><td>${esc(r.event)}<small>Attempt ${r.attempt||1}</small></td><td>${(r.workflow_sources||[]).map(w=>`<small>${esc(w.path.split('/').pop())} · ${w.version?'local v'+w.version:'GitHub base'}</small>`).join('')||'Review only'}</td><td>${date(r.created)}</td><td>${date(r.started)}</td><td>${date(r.finished)}</td><td>${elapsed((r.started||r.finished||Date.now()/1000)-r.created)}</td><td>${duration(r)}</td><td>${r.usage?.samples?fixed(r.usage.cpu_seconds/60):'—'}</td><td>${memory(r.usage?.peak_memory_bytes)}</td><td><code>${esc(r.head.slice(0,8))}</code></td><td><button class="button" data-run="${r.id}">View run ↗</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 async function loadPRs() {
   const mode=prMode, request=++prRequest;
@@ -89,23 +90,37 @@ function filterPRs() {
   }).join('')}</tbody></table></div>`:`<div class="empty"><strong>No matching ${prMode} pull requests.</strong>Only repositories that run checks here or that you watch appear here.</div>`);
 }
 function selectionRuns() {return [...new Map([...state.runs,...(state.latest_runs||[])].map(r=>[r.id,r])).values()].sort((a,b)=>b.created-a.created);}
-function overviewRuns() {return ($('overview-latest').checked?(state.latest_runs||state.runs):state.runs).slice(0,Number($('overview-limit').value));}
-function renderOverviewRuns() {
-  const visible=new Set(overviewRuns().map(r=>r.id));
-  if(!retryingSelection)for(const id of selectedRuns)if(!visible.has(id))selectedRuns.delete(id);
-  replaceHTML($('recent-runs'),runTable(overviewRuns(),true));updateRunSelection();
+function overviewSource() {
+  return $('overview-latest').checked?(state.latest_runs||state.runs):state.runs;
 }
-function updateRunSelection() {
-  const count=selectedPRs(selectionRuns(),selectedRuns).length,button=$('run-selected');
-  button.disabled=retryingSelection||!count;$('clear-selection').disabled=retryingSelection;$('overview-limit').disabled=retryingSelection;$('overview-latest').disabled=retryingSelection;
-  button.textContent=retryingSelection?'Creating new runs…':`Run selected as new runs${count?' ('+count+')':''}`;
-  const available=availableForRerun(selectionRuns(),state.repos),ready=selectedPRs(selectionRuns(),selectedRuns).filter(r=>available.has(r.id)).length;
-  $('selection-count').textContent=`${selectedRuns.size} selected · ${count} unique PR${count===1?'':'s'} · ${ready} ready to rerun`;
-  const visible=overviewRuns(),all=$('select-visible-runs');
-  if(all){all.disabled=retryingSelection||!visible.length;all.checked=!!visible.length&&visible.every(r=>selectedRuns.has(r.id));all.indeterminate=visible.some(r=>selectedRuns.has(r.id))&&!all.checked;}
+function overviewRuns() {
+  return filteredRuns(overviewSource(),'overview',overviewSort).slice(0,Number($('overview-limit').value));
+}
+function renderOverviewRuns() {
+  const source=overviewSource();
+  updateRunRepositories('overview-repo',source);
+  const matching=filteredRuns(source,'overview',overviewSort);
+  const rows=matching.slice(0,Number($('overview-limit').value)), visible=new Set(rows.map(r=>r.id));
+  if(!selectionAction)for(const id of selectedRuns)if(!visible.has(id))selectedRuns.delete(id);
+  $('overview-count').textContent=`Showing ${rows.length} of ${matching.length} matching runs`;
+  replaceHTML($('recent-runs'),runTable(rows,overviewSort,true));updateRunSelection(rows);
+}
+function updateRunSelection(visible=overviewRuns()) {
+  const runs=selectionRuns(),prs=selectedPRs(runs,selectedRuns),count=prs.length;
+  const ready=availableForRerun(runs,state.repos);
+  const stoppable=stoppableRuns(runs,selectedRuns).length;
+  const retry=$('run-selected'),stop=$('stop-selected');
+  retry.disabled=!!selectionAction||!count;
+  stop.disabled=!!selectionAction||!stoppable;
+  for(const id of ['clear-selection','overview-limit','overview-latest','overview-search','overview-repo','overview-result','overview-period','overview-reset'])$(id).disabled=!!selectionAction;
+  retry.textContent=selectionAction==='retry'?'Creating new runs…':`Run selected as new runs${count?' ('+count+')':''}`;
+  stop.textContent=selectionAction==='stop'?'Stopping runs…':`Stop selected${stoppable?' ('+stoppable+')':''}`;
+  $('selection-count').textContent=`${selectedRuns.size} selected · ${count} unique PR${count===1?'':'s'} · ${prs.filter(r=>ready.has(r.id)).length} ready to rerun`;
+  const all=$('select-visible-runs');
+  if(all){all.disabled=!!selectionAction||!visible.length;all.checked=!!visible.length&&visible.every(r=>selectedRuns.has(r.id));all.indeterminate=visible.some(r=>selectedRuns.has(r.id))&&!all.checked;}
 }
 $('recent-runs').addEventListener('change',e=>{
-  if(retryingSelection)return;
+  if(selectionAction)return;
   if(e.target.id==='select-visible-runs'){
     for(const r of overviewRuns()){if(e.target.checked)selectedRuns.add(r.id);else selectedRuns.delete(r.id);}
     renderOverviewRuns();
@@ -113,32 +128,69 @@ $('recent-runs').addEventListener('change',e=>{
 });
 $('overview-limit').addEventListener('change',renderOverviewRuns);
 $('overview-latest').addEventListener('change',renderOverviewRuns);
-$('clear-selection').addEventListener('click',()=>{if(retryingSelection)return;selectedRuns.clear();renderOverviewRuns();});
+$('clear-selection').addEventListener('click',()=>{if(selectionAction)return;selectedRuns.clear();renderOverviewRuns();});
 $('run-selected').addEventListener('click',async()=>{
-  if(retryingSelection||!selectedRuns.size)return;
-  retryingSelection=true;const runs=selectionRuns(),selection=new Set(selectedRuns);renderOverviewRuns();
+  if(selectionAction||!selectedRuns.size)return;
+  selectionAction='retry';const runs=selectionRuns(),selection=new Set(selectedRuns);renderOverviewRuns();
   try{
     const results=await retrySelected(runs,selection,id=>api(`/runs/${id}/retry`,{method:'POST'}));
     const queued=results.filter(r=>r.state==='queued'),active=results.filter(r=>r.state==='active'),errors=results.filter(r=>r.state==='error');
     for(const result of results)if(result.state!=='error')for(const r of runs)if(r.repo===result.run.repo&&r.pr===result.run.pr)selectedRuns.delete(r.id);
     $('selection-result').textContent=`Created ${queued.length} new run${queued.length===1?'':'s'}.${active.length?' '+active.length+' PRs already have an active run.':''}${errors.length?' '+errors.map(r=>`${r.run.repo} #${r.run.pr}: ${r.message}`).join(' · '):''}`;
-  }finally{retryingSelection=false;await refresh();renderOverviewRuns();}
+  }finally{await refresh();selectionAction='';renderOverviewRuns();}
+});
+$('stop-selected').addEventListener('click',async()=>{
+  if(selectionAction)return;
+  const runs=stoppableRuns(selectionRuns(),selectedRuns);
+  if(!runs.length)return;
+  selectionAction='stop';renderOverviewRuns();
+  try{
+    const results=await Promise.allSettled(runs.map(r=>api(`/runs/${r.id}/cancel`,{method:'POST'})));
+    const errors=[];
+    results.forEach((result,index)=>{
+      const run=runs[index];
+      if(result.status==='fulfilled')selectedRuns.delete(run.id);
+      else errors.push(`${run.repo} #${run.pr}, attempt ${run.attempt||1}: ${result.reason.message}`);
+    });
+    const accepted=runs.length-errors.length;
+    $('selection-result').textContent=`Requested cancellation for ${accepted} run${accepted===1?'':'s'}.${errors.length?' '+errors.join(' · '):''}`;
+  }finally{await refresh();selectionAction='';renderOverviewRuns();}
 });
 function repoCards(repos) {return repos.length?`<div class="repo-grid">${repos.map(r=>`<article class="repo-card"><div class="eyebrow">${r.private?'PRIVATE':'PUBLIC'}</div><h3>${esc(r.name)}</h3><p>${esc(r.description||'No description')}</p><div class="bottom">${badge(r.enabled?'enabled':watchOnly(r)?'watching':'disabled')}<button class="button" data-repo="${esc(r.name)}">Configure</button></div>${r.error?`<p>${esc(r.error)}</p>`:''}</article>`).join('')}</div>`:'<div class="empty"><strong>No repositories here yet.</strong>Choose a repository to start.</div>';}
 function filterRepos() {const q=$('search').value.toLowerCase(); replaceHTML($('repo-list'),repoCards(state.repos.filter(r=>r.name.toLowerCase().includes(q))));}
 const watchOnly=r=>!r.enabled&&!!r.config?.watch_only;
 const mergecraft=()=>!!state.integrations?.mergecraft;
 const agentAccess=()=>!!state.integrations?.agent_access;
-function filterRuns() {
-  const repo=$('run-repo'), selected=repo.value;
-  const names=[...new Set(state.runs.map(r=>r.repo))].sort();
+function updateRunRepositories(id,runs) {
+  const repo=$(id), selected=repo.value;
+  const names=[...new Set(runs.map(r=>r.repo))].sort();
   if(repo.dataset.names!==JSON.stringify(names)){
     repo.innerHTML='<option value="">All repositories</option>'+names.map(name=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
     repo.value=names.includes(selected)?selected:'';repo.dataset.names=JSON.stringify(names);
   }
-  const runs=historyRows(state.runs,{query:$('run-search').value,repo:repo.value,result:$('run-result').value,days:Number($('run-period').value),sort:historySort,direction:historyDirection},{date,elapsed,fixed,memory});
+}
+function filteredRuns(runs,prefix,sort) {
+  return historyRows(runs,{query:$(prefix+'-search').value,repo:$(prefix+'-repo').value,result:$(prefix+'-result').value,days:Number($(prefix+'-period').value),sort:sort.key,direction:sort.direction,includeMerge:prefix==='overview'},{date,elapsed,fixed,memory});
+}
+function filterRuns() {
+  updateRunRepositories('run-repo',state.runs);
+  const runs=filteredRuns(state.runs,'run',historySort);
   $('history-count').textContent=`${runs.length} of ${state.runs.length} recent runs (latest 100)`;
-  replaceHTML($('all-runs'),runTable(runs,false,true));
+  replaceHTML($('all-runs'),runTable(runs,historySort));
+}
+function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false) {
+  for(const key of ['repo','result','period'])$(prefix+'-'+key).addEventListener('change',renderTable);
+  $(prefix+'-search').addEventListener('input',renderTable);
+  $(resetId).addEventListener('click',()=>{
+    for(const key of ['search','repo','result'])$(prefix+'-'+key).value='';
+    $(prefix+'-period').value='0';Object.assign(sort,defaultRunSort);renderTable();
+  });
+  $(tableId).addEventListener('click',e=>{
+    const button=e.target.closest('[data-sort]');
+    if(!button||isBusy())return;
+    sort.direction=sort.key===button.dataset.sort && sort.direction==='asc'?'desc':'asc';
+    sort.key=button.dataset.sort;renderTable();
+  });
 }
 function render() {
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
@@ -378,9 +430,8 @@ function setMenu(open) {
 let menuOpen=true;try{menuOpen=localStorage.getItem('localci-menu')!=='closed';}catch{}
 setMenu(menuOpen);
 $('menu-toggle').addEventListener('click',()=>setMenu($('sidebar').hidden));
-for(const id of ['run-repo','run-result','run-period'])$(id).addEventListener('change',filterRuns);
-$('history-reset').addEventListener('click',()=>{for(const id of ['run-search','run-repo','run-result'])$(id).value='';$('run-period').value='0';historySort='created';historyDirection='desc';filterRuns();});
-$('all-runs').addEventListener('click',e=>{const button=e.target.closest('[data-sort]');if(!button)return;historyDirection=historySort===button.dataset.sort && historyDirection==='asc'?'desc':'asc';historySort=button.dataset.sort;filterRuns();});
+bindRunFilters('run','history-reset','all-runs',historySort,filterRuns);
+bindRunFilters('overview','overview-reset','recent-runs',overviewSort,renderOverviewRuns,()=>!!selectionAction);
 for(const mode of ['open','closed'])$('prs-'+mode).addEventListener('click',async()=>{
   if(prMode===mode)return;prMode=mode;openPRs=[];
   for(const value of ['open','closed']){$('prs-'+value).setAttribute('aria-pressed',String(value===mode));$('prs-'+value).classList.toggle('primary',value===mode);}
@@ -398,7 +449,7 @@ $('merge-confirm').addEventListener('click',async()=>{
     $('merge-dialog').close();notice(`Merged ${p.repo} #${p.number}.`);await loadPRs();
   }catch(e){$('merge-result').textContent=e.message;$('merge-confirm').disabled=false;}
 });
-$('search').addEventListener('input',filterRepos);$('run-search').addEventListener('input',filterRuns);$('pr-search').addEventListener('input',filterPRs);
+$('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
 $('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{const watch=$('repo-watch-only').checked,config={watch_only:watch,enabled:!watch&&$('repo-enabled').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&!watch?pipeline.payload():{})};await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});$('settings').close();notice(watch?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds; nothing runs on this worker.`:'Settings saved. Existing runs keep their snapshot; Retry uses your latest configuration.');await refresh();}catch(e){notice(e.message);}});

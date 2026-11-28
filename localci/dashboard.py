@@ -354,6 +354,7 @@ def register_dashboard(app, controller, repo_name, get_run):
         # Show the result now; the executor's next poll replaces the snapshot and cancels
         # any run still active for the merged PR.
         await asyncio.to_thread(store.execute, "DELETE FROM prs WHERE repo=? AND number=?", (name, number))
+        await asyncio.to_thread(store.record_dashboard_pr_status, name, number, True)
         remote_cache.pop(name, None)
         closed_cache.pop(name, None)
         controller.notify()

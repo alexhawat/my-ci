@@ -33,6 +33,7 @@ from localci.policy import (
     workflow,
 )
 from localci.review_pipeline import ReviewChain, validate_pipeline
+from localci.store import DASHBOARD_LATEST_RUNS
 
 ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
@@ -211,19 +212,20 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 for p in pr_data.get(repo["name"], [])
             ]
             repos.append(repo)
-        runs = controller.store.rows("SELECT * FROM runs ORDER BY created DESC LIMIT 100")
-        runs = [enrich_run(run, controller.store) for run in runs]
+        runs = controller.store.rows("SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 100")
         # Deduplicate before limiting so a busy PR cannot hide other PRs' latest runs.
-        latest = controller.store.rows("""SELECT r.* FROM runs r JOIN (
-            SELECT id, ROW_NUMBER() OVER (
-                PARTITION BY repo,pr ORDER BY created DESC,rowid DESC
-            ) AS position FROM runs
-        ) ranked ON ranked.id=r.id WHERE ranked.position=1
-        ORDER BY r.created DESC,r.rowid DESC LIMIT 100""")
-        recent = {run["id"]: run for run in runs}
+        latest = controller.store.rows(DASHBOARD_LATEST_RUNS)
+        recent = {run["id"]: enrich_run(run, controller.store) for run in runs}
         latest = [
             recent[run["id"]] if run["id"] in recent else enrich_run(run, controller.store) for run in latest
         ]
+        merged = {
+            (row["repo"], row["number"])
+            for row in controller.store.rows("SELECT repo,number FROM dashboard_pr_status WHERE merged=1")
+        }
+        runs = list(recent.values())
+        for run in [*runs, *latest]:
+            run["pr_merged"] = (run["repo"], run["pr"]) in merged
         disk = shutil.disk_usage(controller.root)
         worker = controller.status()
         return {

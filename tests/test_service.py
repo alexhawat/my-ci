@@ -19,7 +19,7 @@ from localci.app import Controller, RepoConfig, create_app
 from localci.github import GitHub, app_jwt
 from localci.policy import Blocked, eligible, is_pr_workflow, plan, review_state, workflow
 from localci.runner import Runner, redact
-from localci.store import Store
+from localci.store import SCHEMA_VERSION, Store
 
 
 def pr(head="a" * 40, base="b" * 40):
@@ -663,7 +663,7 @@ def test_v2_upgrade_backfills_budget_and_keeps_v2_restore_backup(tmp_path):
         db.execute("DROP TABLE revision_attempts")
         db.execute("PRAGMA user_version=2")
     upgraded = Store(path)
-    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == 6
+    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
     with pytest.raises(RetryLimitReached):
         upgraded.enqueue("owner/repo", pr(), {}, retry=True)
     upgraded.close()
