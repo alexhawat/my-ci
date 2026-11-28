@@ -28,6 +28,8 @@ async function api(path, options={}) {
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }
 async function view(name) {
+  pendingRunLimit=null;
+  renderRunLimit();
   currentView=name; document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!==name);
   document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===name));
   $('heading').textContent={overview:'Overview',repositories:'Repositories',prs:'PRs',runs:'Run history',analytics:'Usage & analytics',execution:'Execution settings',preferences:'Settings'}[name];
@@ -146,8 +148,8 @@ function render() {
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
   $('host-label').textContent=state.host||'local worker'; document.title=`my-ci · ${state.host||'local worker'}`;
   $('repo-count').textContent=state.repos.length; $('enabled').textContent=enabled.length; $('discovered').textContent=`${state.repos.length} repositories available${watched.length?` · ${watched.length} watched`:''}`;
-  $('queue').textContent=`${state.runs.filter(r=>r.state==='running').length} / ${state.runs.filter(r=>r.state==='queued').length}`;
-  $('parallel-summary').textContent=`${state.execution.max_parallel_runs} parallel run slots${state.execution.paused?' · queue paused':''}`;
+  $('queue').textContent=`${state.queue.running} / ${state.queue.queued}`;
+  renderRunLimit();
   $('pass').textContent=done.length?Math.round(done.filter(r=>r.state==='success').length/done.length*100)+'%':'—';
   $('disk').textContent=Math.floor((state.disk_free||0)/2**30)+' GB';
   $('account').textContent=state.login?`● ${state.login} · GitHub connected`:'Waiting for GitHub login';
@@ -160,7 +162,25 @@ function render() {
   else if(workerError){if($('notice').textContent===workerError)$('notice').hidden=true;workerError='';}
   $('worker-notice').hidden=!state.worker || state.worker.online;
 }
-async function refresh() {if(loading)return;loading=true;try{state=await api('/state');render();if(selectedRun&&$('run-detail').open)await refreshRun();if(currentView==='analytics')await loadAnalytics();if(currentView==='prs'&&prMode==='open')await loadPRs();}catch(e){notice(e.message);}finally{loading=false;}}
+async function refresh() {
+  if (loading) return;
+  loading = true;
+  try {
+    const revision = executionRevision;
+    const next = await api('/state');
+    // A poll started before a successful save can carry the previous limit.
+    if (revision !== executionRevision) next.execution = state.execution;
+    state = next;
+    render();
+    if (selectedRun && $('run-detail').open) await refreshRun();
+    if (currentView === 'analytics') await loadAnalytics();
+    if (currentView === 'prs' && prMode === 'open') await loadPRs();
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    loading = false;
+  }
+}
 function variableRows(values) {
   $('variable-rows').innerHTML=''; for(const [name,value] of Object.entries(values)) addVariable(name,value);
   $('repo-vars').value=JSON.stringify(values,null,2);
@@ -352,6 +372,17 @@ async function loadUpdate() {
   $('update-log-box').hidden=!u.log; $('update-log').textContent=u.log||'';
   if(active&&currentView==='execution') updateTimer=setTimeout(loadUpdate,5000);
 }
+let executionRevision = 0, pendingRunLimit = null;
+function renderRunLimit() {
+  const {max_parallel_runs: limit, paused} = state.execution;
+  if (limit == null) return;
+  const pending = pendingRunLimit != null && pendingRunLimit !== limit;
+  $('parallel-summary').textContent = [
+    `Limit: ${limit} simultaneous PR run${limit === 1 ? '' : 's'}`,
+    paused && 'queue paused',
+    pending && `unsaved limit: ${pendingRunLimit}`,
+  ].filter(Boolean).join(' · ');
+}
 function capacityPlan() {$('capacity-plan').textContent=`At full concurrency: up to ${Number($('max-runs').value)*Number($('run-cpus').value)} CPU cores and ${Number($('max-runs').value)*Number($('run-memory').value)} GiB allocated across workers. These are limits, not measured usage.`;}
 async function loadAnalytics() {
   const data=await api(`/analytics?days=${$('analytics-days').value}`),t=data.totals;
@@ -483,7 +514,35 @@ $('update-cancel').addEventListener('click',async()=>{
   try {await api('/update',{method:'DELETE'}); notice('');} catch(error) {notice(error.message);}
   await loadUpdate();
 });
-$('execution-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/execution',{method:'PUT',body:JSON.stringify({max_parallel_runs:Number($('max-runs').value),max_retries:Number($('max-retries').value),cpus_per_run:Number($('run-cpus').value),memory_gb_per_run:Number($('run-memory').value),paused:$('queue-paused').checked})});$('execution-result').textContent='Saved. New containers start on demand within these limits.';await refresh();}catch(e){$('execution-result').textContent=e.message;}});
+$('max-runs').addEventListener('change', () => {
+  pendingRunLimit = Number($('max-runs').value);
+  renderRunLimit();
+});
+$('execution-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button');
+  if (button.disabled) return;
+  const settings = {
+    max_parallel_runs: Number($('max-runs').value),
+    max_retries: Number($('max-retries').value),
+    cpus_per_run: Number($('run-cpus').value),
+    memory_gb_per_run: Number($('run-memory').value),
+    paused: $('queue-paused').checked,
+  };
+  button.disabled = true;
+  try {
+    const saved = await api('/execution', {method:'PUT', body:JSON.stringify(settings)});
+    executionRevision++;
+    state.execution = saved.settings;
+    if (pendingRunLimit === saved.settings.max_parallel_runs) pendingRunLimit = null;
+    renderRunLimit();
+    $('execution-result').textContent = 'Saved. New containers start on demand within these limits.';
+  } catch (error) {
+    $('execution-result').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 $('analytics-days').addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
 $('app-form').addEventListener('submit',async e=>{e.preventDefault();try{const file=$('app-key').files[0];if(!file||file.size>20000)throw new Error('Choose a PEM key under 20 KB');const result=await api('/github-app',{method:'PUT',body:JSON.stringify({app_id:$('app-id').value,private_key:await file.text()})});$('app-key').value='';$('app-id').value='';$('app-result').textContent=`Connected ${result.name}. New results are published as Check Runs.`;await refresh();}catch(e){$('app-result').textContent=e.message;}});
 function renderPreferences() {
