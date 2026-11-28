@@ -121,11 +121,27 @@ def test_execution_bounds_and_config_preservation(client):
     }
     assert http.put("/api/execution", json=valid).status_code == 200
     assert http.get("/api/execution").json()["settings"] == valid
+    lowered = {**valid, "max_parallel_runs": 2}
+    assert http.put("/api/execution", json=lowered).json()["settings"] == lowered
+    assert http.get("/api/state").json()["execution"] == lowered
     assert http.put("/api/execution", json={**valid, "max_parallel_runs": 8}).status_code == 400
     assert http.put("/api/execution", json={**valid, "memory_gb_per_run": 64}).status_code == 400
     assert http.put("/api/execution", json={**valid, "max_parallel_runs": 0}).status_code == 422
     assert http.put("/api/repos/o/r", json={"job_parallelism": 4, "timeout": 600}).status_code == 200
     assert json.loads(c.store.repo("o/r")["config"])["job_parallelism"] == 4
+
+
+def test_queue_counts_include_active_runs_outside_recent_history(client):
+    http, controller = client
+    store = controller.store
+    store.enqueue("o/r", pr(), {})
+    store.claim()
+    for number in range(2, 103):
+        store.enqueue("o/r", pr(number), {})
+    state = http.get("/api/state").json()
+    assert len(state["runs"]) == 100
+    assert all(run["state"] == "queued" for run in state["runs"])
+    assert state["queue"] == {"running": 1, "queued": 101}
 
 
 def test_logs_export_timestamp_and_usage(client):

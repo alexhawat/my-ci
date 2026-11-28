@@ -228,6 +228,11 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             run["pr_merged"] = (run["repo"], run["pr"]) in merged
         disk = shutil.disk_usage(controller.root)
         worker = controller.status()
+        queue = {"queued": 0, "running": 0}
+        for row in controller.store.rows(
+            "SELECT state, COUNT(*) AS count FROM runs WHERE state IN ('queued','running') GROUP BY state"
+        ):
+            queue[row["state"]] = row["count"]
         return {
             "login": worker["login"],
             "repos": repos,
@@ -241,7 +246,8 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "integrations": controller.store.integrations(),
             "host": controller.host_label,
             "retention_days": 14,
-            "execution": controller.store.settings(),
+            "queue": queue,
+            "execution": controller.store.settings(worker["capacity"]),
             "capacity": worker["capacity"],
             "worker": worker,
         }
