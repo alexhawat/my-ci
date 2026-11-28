@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import logging
 import time
 from datetime import datetime
 from typing import Literal
+from weakref import WeakValueDictionary
 
 import httpx
-from fastapi import HTTPException, Query, Request
+from fastapi import HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -30,6 +32,8 @@ from localci.service_logs import (
     open_log,
     retained_logs,
 )
+
+logger = logging.getLogger(__name__)
 
 PR_TRIGGER_HELP = "my-ci runs workflows for pull requests; keep an on: pull_request trigger"
 
@@ -116,13 +120,16 @@ def github_checks(node: dict) -> dict:
     }
 
 
-def enrich_run(run: dict, store) -> dict:
+def enrich_run(run: dict, store, *, pr_execution: dict | None = None) -> dict:
     result = {**run}
+    pr_execution = pr_execution or {}
     snapshot = json.loads(result.pop("snapshot", "{}"))
     config = json.loads(result.pop("config", "{}"))
     result["steps"] = json.loads(result["steps"]) if isinstance(result["steps"], str) else result["steps"]
     result.update(
         checks_summary=check_summary(result["steps"]),
+        pr_paused=bool(pr_execution.get("paused")),
+        pr_github_actions_pending=bool(pr_execution.get("github_actions_pending")),
         github_auth=config.get("github_auth", "none"),
         title=snapshot.get("title", ""),
         branch=snapshot.get("head", {}).get("ref", ""),
@@ -347,6 +354,7 @@ def register_dashboard(app, controller, repo_name, get_run):
             ) ranked ON ranked.id=r.id WHERE ranked.position=1""",
         )
         latest_by_pr = {(r["repo"], r["pr"]): r for r in latest_rows}
+        execution = await asyncio.to_thread(store.dashboard_pr_execution)
         items = []
         for row in rows:
             pr = json.loads(row["data"])
@@ -365,6 +373,8 @@ def register_dashboard(app, controller, repo_name, get_run):
                 github["current"] = github["head"] == pr["head"]["sha"]
             fork = (pr["head"].get("repo") or {}).get("full_name") != row["repo"]
             watch_only = not watched[row["repo"]]["enabled"]
+            controls = execution.get((row["repo"], row["number"]), {})
+            paused = bool(controls.get("paused"))
             items.append(
                 {
                     "repo": row["repo"],
@@ -383,8 +393,12 @@ def register_dashboard(app, controller, repo_name, get_run):
                     "created": pr.get("created_at"),
                     "updated": pr.get("updated_at"),
                     "watch_only": watch_only,
+                    "paused": paused,
+                    "github_actions_pending": bool(controls.get("github_actions_pending")),
                     "ci_eligibility": "Closed — not scheduled"
                     if state == "closed"
+                    else "Paused — not scheduled"
+                    if paused
                     else "Watch only — not run locally"
                     if watch_only
                     else "Draft — not scheduled"
@@ -406,6 +420,63 @@ def register_dashboard(app, controller, repo_name, get_run):
             "errors": errors,
             "github_errors": github_errors,
         }
+
+    # A request holds a strong reference while waiting or applying the change.
+    pr_execution_locks: WeakValueDictionary[tuple[str, int], asyncio.Lock] = WeakValueDictionary()
+
+    @app.post("/api/repos/{owner}/{repo}/prs/{number}/pause")
+    async def pause_pr(owner: str, repo: str, number: int = Path(gt=0, le=2**63 - 1)):
+        return await set_pr_paused(owner, repo, number, paused=True)
+
+    @app.post("/api/repos/{owner}/{repo}/prs/{number}/resume")
+    async def resume_pr(owner: str, repo: str, number: int = Path(gt=0, le=2**63 - 1)):
+        return await set_pr_paused(owner, repo, number, paused=False)
+
+    async def set_pr_paused(owner: str, repo: str, number: int, *, paused: bool):
+        name = await asyncio.to_thread(repo_name, owner, repo)
+        async with pr_execution_locks.setdefault((name, number), asyncio.Lock()):
+            config = json.loads((await asyncio.to_thread(store.repo, name))["config"])
+            try:
+                sync_actions = await asyncio.to_thread(
+                    store.set_pr_paused,
+                    name,
+                    number,
+                    paused=paused,
+                    github_actions=bool(config.get("github_actions_pause")),
+                )
+            except KeyError:
+                raise HTTPException(404, "Unknown pull request") from None
+            controller.notify()
+            result = None
+            pending = sync_actions
+            if sync_actions:
+                try:
+                    result = await controller.github.set_pull_request_actions_paused(
+                        name, number, paused=paused
+                    )
+                except (GitHubError, RuntimeError, httpx.HTTPError, OSError) as exc:
+                    result = {
+                        "label_synced": False,
+                        "cancellation_requests": 0,
+                        "unverified_runs": 0,
+                        "errors": [f"GitHub did not confirm workflow controls ({type(exc).__name__})"],
+                    }
+                pending = not result["label_synced"] or bool(result["errors"])
+                if not pending:
+                    await asyncio.to_thread(store.confirm_pr_actions_synced, name, number, paused=paused)
+            logger.info(
+                "%s local workflows for %s #%d%s",
+                "Paused" if paused else "Resumed",
+                name,
+                number,
+                " (GitHub Actions synchronization pending)" if pending else "",
+                extra={
+                    "event_tag": "pr-pause" if paused else "pr-resume",
+                    "event_repo": name,
+                    "event_pr": number,
+                },
+            )
+            return {"paused": paused, "github_actions": result, "github_actions_pending": pending}
 
     @app.post("/api/repos/{owner}/{repo}/prs/{number}/merge")
     async def merge_pr(owner: str, repo: str, number: int, body: MergeRequest):
@@ -622,7 +693,9 @@ def register_dashboard(app, controller, repo_name, get_run):
 
     @app.get("/api/runs/{rid}")
     def run_detail(rid: str):
-        return enrich_run(get_run(rid), store)
+        run = get_run(rid)
+        controls = store.dashboard_pr_execution().get((run["repo"], run["pr"]))
+        return enrich_run(run, store, pr_execution=controls)
 
     @app.get("/api/runs/{rid}/events")
     def events(rid: str, level: Literal["all", "error"] = "all"):

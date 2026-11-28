@@ -716,3 +716,71 @@ def test_merge_button_merges_the_reviewed_commit_and_reports_refusals(client):
     c.github.merge = AsyncMock(return_value={"merged": False})
     assert http.post("/api/repos/o/r/prs/2/merge", json=body).status_code == 502
     assert [p["number"] for p in http.get("/api/prs").json()["prs"]] == [2]
+
+
+def test_pr_pause_requires_dashboard_auth_and_blocks_retries(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"enabled": True, "review": True}).status_code == 200
+    c.store.replace_prs("o/r", [pr()])
+    rid = c.store.enqueue("o/r", pr(), {})
+    pause = "/api/repos/o/r/prs/1/pause"
+    assert http.post(pause, headers={"Tailscale-User-Login": ""}).status_code == 403
+    assert http.post(pause, headers={"Origin": "https://wrong.example"}).status_code == 403
+    assert http.post("/api/repos/o/r/prs/2/pause").status_code == 404
+    assert http.post(pause).json() == {
+        "paused": True,
+        "github_actions_pending": False,
+        "github_actions": None,
+    }
+    c.github.request = AsyncMock()
+    c.github.pull_request_checks = AsyncMock(return_value={"merge_methods": [], "prs": {}})
+    retry = http.post(f"/api/runs/{rid}/retry")
+    assert retry.status_code == 409 and "Resume" in retry.json()["detail"]
+    c.github.request.assert_not_awaited()
+    assert http.get("/api/prs").json()["prs"][0]["paused"]
+    state = http.get("/api/state").json()
+    assert state["repos"][0]["prs"][0]["paused"]
+    assert state["runs"][0]["pr_paused"] and state["runs"][0]["state"] == "cancelled"
+    assert http.get(f"/api/runs/{rid}").json()["pr_paused"]
+    assert http.post("/api/repos/o/r/prs/1/resume").json()["paused"] is False
+    assert http.get("/api/prs").json()["prs"][0]["paused"] is False
+
+
+def test_pr_pause_preserves_pending_github_control_until_retry_and_cleanup(client, monkeypatch, caplog):
+    http, c = client
+    c.store.execute(
+        "UPDATE repos SET enabled=1,config=? WHERE name='o/r'",
+        (json.dumps({"github_actions_pause": True}),),
+    )
+    c.store.replace_prs("o/r", [pr()])
+    rid = c.store.enqueue("o/r", pr(), {})
+    success = {"label_synced": True, "cancellation_requests": 1, "unverified_runs": 0, "errors": []}
+    failure = {**success, "label_synced": False, "errors": ["Host refused"]}
+    remote = AsyncMock(side_effect=[failure, success, failure, success])
+    c.github.pull_request_checks = AsyncMock(return_value={"merge_methods": [], "prs": {}})
+    monkeypatch.setattr(c.github, "set_pull_request_actions_paused", remote, raising=False)
+
+    pause = "/api/repos/o/r/prs/1/pause"
+    resume = "/api/repos/o/r/prs/1/resume"
+    with caplog.at_level("INFO", logger="localci.dashboard"):
+        assert http.post(pause).json()["github_actions_pending"]
+    assert len(caplog.records) == 1
+    event = caplog.records[0]
+    assert (event.event_tag, event.event_repo, event.event_pr) == ("pr-pause", "o/r", 1)
+    assert event.getMessage() == "Paused local workflows for o/r #1 (GitHub Actions synchronization pending)"
+    assert http.get("/api/prs").json()["prs"][0]["github_actions_pending"]
+    assert http.get("/api/state").json()["runs"][0]["pr_github_actions_pending"]
+    assert http.get(f"/api/runs/{rid}").json()["state"] == "cancelled"
+    assert http.post(pause).json()["github_actions_pending"] is False
+    c.store.execute("UPDATE repos SET config='{}' WHERE name='o/r'")
+
+    assert http.post(resume).json() == {
+        "paused": False,
+        "github_actions_pending": True,
+        "github_actions": failure,
+    }
+    row = http.get("/api/prs").json()["prs"][0]
+    assert row["paused"] is False and row["github_actions_pending"]
+    assert http.post(resume).json()["github_actions_pending"] is False
+    assert http.post(resume).json()["github_actions"] is None
+    assert [call.kwargs["paused"] for call in remote.await_args_list] == [True, True, False, False]

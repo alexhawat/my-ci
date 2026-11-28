@@ -9,7 +9,7 @@ from functools import partial
 from fastapi import HTTPException
 
 from localci.policy import BOT_HOLD, bot_pr, eligible
-from localci.store import RetryLimitReached, RevisionChanged
+from localci.store import PullRequestPaused, RetryLimitReached, RevisionChanged
 
 
 async def retry_pull_request_run(controller, run_id: str) -> str:
@@ -19,6 +19,9 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
     run = rows[0]
     if not controller.store.repo(run["repo"])["enabled"]:
         raise HTTPException(400, "Enable the repository before retrying")
+    paused, generation = await asyncio.to_thread(controller.store.pr_execution_state, run["repo"], run["pr"])
+    if paused:
+        raise HTTPException(409, "Resume the pull request before retrying")
     pr = await controller.github.request("GET", f"repos/{run['repo']}/pulls/{run['pr']}")
     [pr] = await controller.github.resolve_bases(run["repo"], [pr])
     if not eligible(pr, run["repo"]):
@@ -33,11 +36,12 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
                 config,
                 retry=True,
                 require_enabled=True,
+                pr_generation=generation,
                 bot_hold=BOT_HOLD if bot_pr(pr) else None,
                 reviewed=(run["head"], run["base"]),
             )
         )
-    except (RetryLimitReached, RevisionChanged) as exc:
+    except (PullRequestPaused, RetryLimitReached, RevisionChanged) as exc:
         raise HTTPException(409, str(exc)) from None
     if new_id is None:
         if not controller.store.repo(run["repo"])["enabled"]:

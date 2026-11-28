@@ -17,7 +17,9 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+PR_PAUSED = "pr_paused"
+PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
     SELECT id, ROW_NUMBER() OVER (
         PARTITION BY repo,pr ORDER BY created DESC,rowid DESC
@@ -36,6 +38,10 @@ def _on_event_loop() -> bool:
 
 
 class RetryLimitReached(RuntimeError):
+    pass
+
+
+class PullRequestPaused(RuntimeError):
     pass
 
 
@@ -68,6 +74,13 @@ class Store:
                     repo TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL,
                     PRIMARY KEY(repo, number)
                 );
+                CREATE TABLE IF NOT EXISTS pr_execution (
+                    repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    paused INTEGER NOT NULL, generation INTEGER NOT NULL,
+                    github_label_cleanup INTEGER NOT NULL DEFAULT 0,
+                    github_actions_pending INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(repo, number)
+                );
                 CREATE TABLE IF NOT EXISTS dashboard_pr_status (
                     repo TEXT NOT NULL, number INTEGER NOT NULL,
                     merged INTEGER NOT NULL, checked REAL NOT NULL,
@@ -87,6 +100,8 @@ class Store:
                     repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL,
                     attempts INTEGER NOT NULL, recoveries INTEGER NOT NULL DEFAULT 0,
                     approved INTEGER NOT NULL DEFAULT 0,
+                    pause_interrupted INTEGER NOT NULL DEFAULT 0,
+                    resumes INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(repo,pr,head,base)
                 );
                 CREATE TABLE IF NOT EXISTS secrets (
@@ -126,6 +141,11 @@ class Store:
             if "approved" not in budget_columns:
                 # Whether an operator started this revision; nothing earlier recorded that.
                 db.execute("ALTER TABLE revision_attempts ADD COLUMN approved INTEGER NOT NULL DEFAULT 0")
+            for column in ("pause_interrupted", "resumes"):
+                if column not in budget_columns:
+                    db.execute(
+                        f"ALTER TABLE revision_attempts ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    )
             if version == 3:
                 # The previous release re-ran these system-ended runs by matching their
                 # message; keep them recoverable now that the reason is a column.
@@ -287,6 +307,68 @@ class Store:
                 (repo, repo),
             )
 
+    def dashboard_pr_execution(self) -> dict[tuple[str, int], dict]:
+        return {
+            (row["repo"], row["number"]): row
+            for row in self.rows(
+                "SELECT repo,number,paused,github_actions_pending FROM pr_execution "
+                "WHERE paused=1 OR github_actions_pending=1"
+            )
+        }
+
+    def pr_execution_state(self, repo: str, number: int) -> tuple[bool, int]:
+        rows = self.rows(
+            "SELECT paused,generation FROM pr_execution WHERE repo=? AND number=?", (repo, number)
+        )
+        return (bool(rows[0]["paused"]), rows[0]["generation"]) if rows else (False, 0)
+
+    def pr_execution_generations(self, repo: str) -> dict[int, int]:
+        return {
+            row["number"]: row["generation"]
+            for row in self.rows("SELECT number,generation FROM pr_execution WHERE repo=?", (repo,))
+        }
+
+    def set_pr_paused(self, repo: str, number: int, *, paused: bool, github_actions: bool = False) -> bool:
+        """Apply local control and record any GitHub label that may need cleanup."""
+
+        key = (repo, number)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                "SELECT 1 FROM prs WHERE repo=? AND number=? "
+                "UNION ALL SELECT 1 FROM runs WHERE repo=? AND pr=? "
+                "UNION ALL SELECT 1 FROM pr_execution WHERE repo=? AND number=? LIMIT 1",
+                (*key, *key, *key),
+            ).fetchone():
+                raise KeyError(key)
+            change = db.execute(
+                """INSERT INTO pr_execution(repo,number,paused,generation,github_label_cleanup)
+                VALUES(?,?,?,1,?) ON CONFLICT(repo,number) DO UPDATE SET
+                    paused=excluded.paused,
+                    generation=generation+(paused!=excluded.paused),
+                    github_label_cleanup=MAX(github_label_cleanup,excluded.github_label_cleanup)
+                RETURNING github_label_cleanup""",
+                (*key, int(paused), int(paused and github_actions)),
+            ).fetchone()
+            sync_actions = github_actions or (not paused and bool(change["github_label_cleanup"]))
+            db.execute(
+                "UPDATE pr_execution SET github_actions_pending=? WHERE repo=? AND number=?",
+                (int(sync_actions), *key),
+            )
+            if paused:
+                for run in db.execute(
+                    "SELECT id FROM runs WHERE repo=? AND pr=? AND state IN ('queued','running')", key
+                ).fetchall():
+                    self._request_cancel(db, run["id"], PR_PAUSED, PR_PAUSED_MESSAGE)
+            return sync_actions
+
+    def confirm_pr_actions_synced(self, repo: str, number: int, *, paused: bool) -> None:
+        self.execute(
+            "UPDATE pr_execution SET github_actions_pending=0,github_label_cleanup=? "
+            "WHERE repo=? AND number=? AND paused=?",
+            (int(paused), repo, number, int(paused)),
+        )
+
     def dashboard_pr_status_candidates(self, cutoff: float) -> list[dict]:
         # Check only PRs whose runs can appear in the Overview. Prefer unknown PRs.
         return self.rows(
@@ -394,6 +476,7 @@ class Store:
         bot_hold: str | None = None,
         reviewed: tuple[str, str] | None = None,
         require_enabled: bool = False,
+        pr_generation: int | None = None,
     ) -> str | None:
         """Queue a run for the PR's current head/base revision.
 
@@ -408,11 +491,30 @@ class Store:
         recovery of a never-approved revision becomes a held run, and a retry must name
         the revision the operator ``reviewed`` (head, base) or RevisionChanged is raised.
         ``require_enabled`` makes the repository's enabled flag part of the transaction.
+        ``pr_generation`` rejects GitHub snapshots collected before a pause or resume.
         """
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         key = (repo, pr["number"], head, base)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
+                "SELECT paused,generation FROM pr_execution WHERE repo=? AND number=?", key[:2]
+            ).fetchone()
+            if execution and execution["paused"]:
+                if retry:
+                    raise PullRequestPaused("Resume the pull request before retrying")
+                return None
+            if pr_generation is not None and pr_generation != (execution["generation"] if execution else 0):
+                if retry:
+                    raise RevisionChanged("This pull request was paused or resumed; retry again")
+                return None
+            if db.execute(
+                "SELECT 1 FROM runs WHERE repo=? AND pr=? AND state='running' AND end_reason=? LIMIT 1",
+                (*key[:2], PR_PAUSED),
+            ).fetchone():
+                if retry:
+                    raise PullRequestPaused("Wait for the paused run to stop before retrying")
+                return None
             previous = db.execute(
                 "SELECT state,end_reason FROM runs WHERE repo=? AND pr=? AND head=? AND base=? "
                 "ORDER BY created DESC,rowid DESC LIMIT 1",
@@ -426,11 +528,14 @@ class Store:
             if require_enabled and (not watched or not watched["enabled"]):
                 return None
             budget = db.execute(
-                "SELECT attempts,recoveries,approved FROM revision_attempts "
+                "SELECT attempts,recoveries,approved,pause_interrupted,resumes FROM revision_attempts "
                 "WHERE repo=? AND pr=? AND head=? AND base=?",
                 key,
             ).fetchone()
-            attempts, recoveries, approved = tuple(budget) if budget else (0, 0, 0)
+            attempts, recoveries, approved, pause_interrupted, resumes = (
+                tuple(budget) if budget else (0, 0, 0, 0, 0)
+            )
+            resuming = bool(not retry and pause_interrupted)
             # Read here, not by the caller before its slow GitHub request: an operator who
             # just switched automatic bot runs off must not be overtaken by a poll or retry.
             gated = bool(bot_hold) and not (watched and json.loads(watched["config"]).get("run_bot_prs"))
@@ -450,7 +555,7 @@ class Store:
             )
             # An interrupted bot run nobody approved (auto-run before the option was switched
             # off, or by a release that had no gate) is held for approval, not re-run.
-            hold_recovery = recovery and gated
+            hold_recovery = (recovery or resuming) and gated
             recovery = recovery and not gated
             # ``attempts`` outlives pruned run rows, so a completed revision is never re-run
             # automatically just because its history aged out.
@@ -458,7 +563,11 @@ class Store:
             release = bool(
                 not retry and hold is None and previous and previous["end_reason"] == "awaiting_approval"
             )
-            if (previous or attempts) and not retry and not recovery and not release and not hold_recovery:
+            if (
+                (previous or attempts)
+                and not retry
+                and not (recovery or release or hold_recovery or resuming)
+            ):
                 return None
             hold = None if (previous and not hold_recovery) or retry else hold
             if retry:
@@ -487,7 +596,7 @@ class Store:
             highest = db.execute(
                 "SELECT COALESCE(MAX(attempt),0) FROM runs WHERE repo=? AND pr=? AND head=? AND base=?", key
             ).fetchone()[0]
-            attempt = max(highest, attempts + recoveries) + 1  # Stays monotonic after pruning.
+            attempt = max(highest, attempts + recoveries + resumes) + 1  # Stays monotonic after pruning.
             rid, now = uuid.uuid4().hex, time.time()
             db.execute(
                 "INSERT INTO runs(id,repo,pr,head,base,attempt,state,created,snapshot,config) VALUES(?,?,?,?,?,?,'queued',?,?,?)",
@@ -498,14 +607,14 @@ class Store:
                     "UPDATE runs SET state='blocked',message=?,finished=?,end_reason='awaiting_approval' WHERE id=?",
                     (hold, now, rid),
                 )
-            billed = 0 if recovery or hold else 1
+            billed = 0 if recovery or resuming or hold else 1
             db.execute(
-                "INSERT INTO revision_attempts(repo,pr,head,base,attempts,recoveries,approved) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(repo,pr,head,base) DO UPDATE SET "
+                "INSERT INTO revision_attempts(repo,pr,head,base,attempts,recoveries,approved,resumes) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(repo,pr,head,base) DO UPDATE SET "
                 "attempts=attempts+excluded.attempts,recoveries=recoveries+excluded.recoveries,"
-                "approved=MAX(approved,excluded.approved)",
+                "approved=MAX(approved,excluded.approved),resumes=resumes+excluded.resumes,pause_interrupted=0",
                 # A retry is an operator starting this exact revision.
-                (*key, billed, int(recovery), int(retry)),
+                (*key, billed, int(recovery), int(retry), int(resuming)),
             )
             return rid
 
@@ -514,23 +623,25 @@ class Store:
         a running one is finalized by its worker, which keeps the recorded reason."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            # An operator's cancel is final: a later system cancel of the same still-running
-            # run (repository disabled, PR drafted) must not make it recoverable again.
-            db.execute(
-                "UPDATE runs SET cancel=1,"
-                "end_reason=CASE WHEN end_reason='operator' THEN 'operator' ELSE ? END "
-                "WHERE id=? AND state IN ('queued','running')",
-                (reason, rid),
-            )
-            # Same transaction, so a crash cannot leave a queued row that nothing claims
-            # or finalizes. A run a worker already claimed is left for that worker to end.
-            self._finish(db, rid, "cancelled", message, expected_state="queued")
+            self._request_cancel(db, rid, reason, message)
+
+    def _request_cancel(self, db, rid: str, reason: str, message: str) -> None:
+        # A later poll must not overwrite operator intent while a worker is stopping.
+        db.execute(
+            "UPDATE runs SET cancel=1,end_reason=CASE "
+            "WHEN end_reason='operator' OR (end_reason=? AND ?!='operator') THEN end_reason ELSE ? END "
+            "WHERE id=? AND state IN ('queued','running')",
+            (PR_PAUSED, reason, reason, rid),
+        )
+        # A queued run is finalized atomically with its cancellation request.
+        self._finish(db, rid, "cancelled", message, expected_state="queued")
 
     def claim(self, execution: dict | None = None) -> dict | None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT * FROM runs WHERE state='queued' AND cancel=0 ORDER BY created LIMIT 1"
+                "SELECT * FROM runs r WHERE state='queued' AND cancel=0 AND NOT EXISTS "
+                "(SELECT 1 FROM pr_execution p WHERE p.repo=r.repo AND p.number=r.pr AND p.paused=1) ORDER BY created LIMIT 1"
             ).fetchone()
             if not row:
                 return None
@@ -568,13 +679,23 @@ class Store:
 
     @staticmethod
     def _finish(db, rid, state, message, *, expected_state=None, reason=None):
-        row = db.execute("SELECT steps,state,end_reason FROM runs WHERE id=?", (rid,)).fetchone()
+        row = db.execute(
+            "SELECT steps,state,end_reason,repo,pr,head,base FROM runs WHERE id=?", (rid,)
+        ).fetchone()
         if (
             not row
             or row["state"] not in ACTIVE
             or (expected_state is not None and row["state"] != expected_state)
         ):
             return
+        requested = row["end_reason"]
+        if requested == PR_PAUSED:
+            # A pause that commits first wins over a worker's late result or restart recovery.
+            state, message, reason = "cancelled", PR_PAUSED_MESSAGE, PR_PAUSED
+            db.execute(
+                "UPDATE revision_attempts SET pause_interrupted=1 WHERE repo=? AND pr=? AND head=? AND base=?",
+                (row["repo"], row["pr"], row["head"], row["base"]),
+            )
         steps = json.loads(row["steps"])
         now = time.time()
         for step in steps:
@@ -584,7 +705,6 @@ class Store:
                     step["never_started"] = True
                 step.update(state=state, message=message, finished=now)
         state, message = aggregate(steps, state, message)
-        requested = row["end_reason"]
         if requested == "operator" and (state == "cancelled" or reason):
             end_reason = "operator"  # A worker stop must not resurrect an operator's cancel.
         elif reason is not None:

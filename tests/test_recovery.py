@@ -11,7 +11,7 @@ from localci.controller import Controller
 from localci.github import GitHub
 from localci.policy import BOT_HOLD, bot_pr
 from localci.results import aggregate
-from localci.store import MAX_RECOVERIES, SCHEMA_VERSION, RetryLimitReached, Store
+from localci.store import MAX_RECOVERIES, SCHEMA_VERSION, PullRequestPaused, RetryLimitReached, Store
 from tests.test_service import client, pr, repo  # noqa: F401  (client is a fixture)
 
 REPO = "owner/repo"
@@ -339,6 +339,9 @@ def test_version_3_database_migrates_without_rebilling_and_keeps_recovery(tmp_pa
         db.execute("ALTER TABLE runs DROP COLUMN end_reason")
         db.execute("ALTER TABLE revision_attempts DROP COLUMN recoveries")
         db.execute("ALTER TABLE revision_attempts DROP COLUMN approved")
+        db.execute("ALTER TABLE revision_attempts DROP COLUMN pause_interrupted")
+        db.execute("ALTER TABLE revision_attempts DROP COLUMN resumes")
+        db.execute("DROP TABLE pr_execution")
         for number, (state, message) in enumerate(revisions.values(), start=1):
             snapshot = {**pr(head=f"{number:040x}"), "number": number}
             # Run number 2 after one billed attempt: the old release's unbilled recovery.
@@ -600,6 +603,9 @@ def test_upgrade_does_not_rerun_a_bot_pr_that_the_old_release_ran_without_approv
         db.execute("ALTER TABLE runs DROP COLUMN end_reason")
         db.execute("ALTER TABLE revision_attempts DROP COLUMN recoveries")
         db.execute("ALTER TABLE revision_attempts DROP COLUMN approved")
+        db.execute("ALTER TABLE revision_attempts DROP COLUMN pause_interrupted")
+        db.execute("ALTER TABLE revision_attempts DROP COLUMN resumes")
+        db.execute("DROP TABLE pr_execution")
         db.execute(
             "INSERT INTO runs(id,repo,pr,head,base,attempt,state,created,finished,snapshot,config,message) "
             "VALUES(?,?,?,?,?,1,'error',1,2,?,'{}',?)",
@@ -699,3 +705,83 @@ async def test_idle_scheduler_sweeps_networks_in_the_background(tmp_path, monkey
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         controller.store.close()
+
+
+def test_pause_cancels_queued_and_running_revisions_until_worker_teardown(tmp_path):
+    store = Store(tmp_path / "db")
+    running = store.enqueue(REPO, pr(), {})
+    assert store.claim()["id"] == running
+    newer = pr(head="c" * 40)
+    queued = store.enqueue(REPO, newer, {})
+    other = store.enqueue(REPO, {**pr(), "number": pr()["number"] + 1}, {})
+
+    store.set_pr_paused(REPO, pr()["number"], paused=True)
+    assert (run(store, running)["state"], run(store, running)["cancel"]) == ("running", 1)
+    assert (run(store, queued)["state"], run(store, queued)["end_reason"]) == ("cancelled", "pr_paused")
+    with pytest.raises(PullRequestPaused, match="Resume"):
+        store.enqueue(REPO, newer, {}, retry=True)
+    assert store.claim()["id"] == other
+    assert store.claim() is None
+
+    store.set_pr_paused(REPO, pr()["number"], paused=False)
+    assert store.enqueue(REPO, newer, {}) is None
+    store.request_cancel(running, "pr_inactive", "Changed")
+    store.finish(running, "error", "Restarted", reason="worker_interrupted")
+    assert (run(store, running)["state"], run(store, running)["end_reason"]) == ("cancelled", "pr_paused")
+    resumed = store.enqueue(REPO, newer, {})
+    assert (run(store, resumed)["head"], run(store, resumed)["attempt"]) == (newer["head"]["sha"], 2)
+    assert store.enqueue(REPO, newer, {}) is None
+    store.close()
+
+
+def test_pause_survives_restart_new_revisions_and_interrupted_run_retention(tmp_path):
+    path = tmp_path / "db"
+    store = Store(path)
+    original = store.enqueue(REPO, pr(), {})
+    store.set_pr_paused(REPO, pr()["number"], paused=True)
+    store.execute("DELETE FROM runs WHERE id=?", (original,))
+    store.close()
+
+    store = Store(path)
+    assert store.pr_execution_state(REPO, pr()["number"]) == (True, 1)
+    assert store.enqueue(REPO, pr(head="c" * 40), {}) is None
+    assert store.enqueue(REPO, pr(), {}) is None
+    store.set_pr_paused(REPO, pr()["number"], paused=False)
+    for attempt in range(2, MAX_RECOVERIES + 5):
+        resumed = store.enqueue(REPO, pr(), {})
+        assert run(store, resumed)["attempt"] == attempt
+        store.set_pr_paused(REPO, pr()["number"], paused=True)
+        store.execute("DELETE FROM runs WHERE id=?", (resumed,))
+        store.set_pr_paused(REPO, pr()["number"], paused=False)
+    assert budget(store) == {"attempts": 1, "recoveries": 0}
+
+    completed = store.enqueue(REPO, pr(), {})
+    store.finish(completed, "success", "Passed")
+    store.set_pr_paused(REPO, pr()["number"], paused=True)
+    store.set_pr_paused(REPO, pr()["number"], paused=False)
+    assert store.enqueue(REPO, pr(), {}) is None
+    store.close()
+
+
+async def test_in_flight_poll_cannot_admit_a_snapshot_from_before_pause_and_resume(tmp_path):
+    controller = Controller(tmp_path / "data")
+    store = controller.store
+    store.discover([repo()])
+    store.execute("UPDATE repos SET enabled=1")
+    store.replace_prs(REPO, [pr()])
+    controller.last_discovery = float("inf")
+    controller.publish = AsyncMock()
+
+    async def old_pages(path):
+        store.set_pr_paused(REPO, pr()["number"], paused=True)
+        store.set_pr_paused(REPO, pr()["number"], paused=False)
+        return [pr()]
+
+    controller.github.pages = old_pages
+    await controller.poll()
+    assert store.claim() is None
+    current = pr(head="c" * 40)
+    controller.github.pages = AsyncMock(return_value=[current])
+    await controller.poll()
+    assert store.claim()["head"] == current["head"]["sha"]
+    store.close()
