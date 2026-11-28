@@ -766,7 +766,7 @@ def test_pr_pause_preserves_pending_github_control_until_retry_and_cleanup(clien
         assert http.post(pause).json()["github_actions_pending"]
     assert len(caplog.records) == 1
     event = caplog.records[0]
-    assert (event.event_tag, event.event_repo, event.event_pr) == ("pr-pause", "o/r", 1)
+    assert (event.event_tag, event.event_repo, event.event_pr) == ("pr-pause", "o/r", "1")
     assert event.getMessage() == "Paused local workflows for o/r #1 (GitHub Actions synchronization pending)"
     assert http.get("/api/prs").json()["prs"][0]["github_actions_pending"]
     assert http.get("/api/state").json()["runs"][0]["pr_github_actions_pending"]
