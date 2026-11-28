@@ -15,8 +15,8 @@ def log_context(tag: str, *, run=None, repo: str = "", pr: int | None = None, me
         }
     return {
         "event_tag": tag,
-        "event_repo": repo,
-        "event_pr": pr,
+        "event_repo": repo.replace("\r", "").replace("\n", ""),
+        "event_pr": str(int(pr)) if pr is not None else None,
         "event_merge": merge
         if isinstance(merge, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merge)
         else "",
