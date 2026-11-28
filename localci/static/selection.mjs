@@ -3,7 +3,7 @@ const key = run => `${run.repo}#${run.pr}`;
 export function availableForRerun(runs, repos) {
   const enabled = new Set(repos.filter(repo => repo.enabled).map(repo => repo.name));
   const busy = new Set(runs.filter(active).map(key));
-  return new Set(runs.filter(run => enabled.has(run.repo) && !active(run) && !busy.has(key(run)) && !run.retry_limit_reached).map(run => run.id));
+  return new Set(runs.filter(run => enabled.has(run.repo) && !run.pr_paused && !active(run) && !busy.has(key(run)) && !run.retry_limit_reached).map(run => run.id));
 }
 export function stoppableRuns(runs, selected) {
   return runs.filter(run => selected.has(run.id) && active(run) && !run.cancel);
@@ -16,6 +16,10 @@ export function selectedPRs(runs, selected) {
 export async function retrySelected(runs, selected, retry) {
   const results = [];
   for (const run of selectedPRs(runs, selected)) {
+    if (run.pr_paused) {
+      results.push({run, state: 'paused'});
+      continue;
+    }
     try {
       const result = await retry(run.id);
       results.push({run, id: result.id, state: result.id ? 'queued' : 'active'});
@@ -50,7 +54,7 @@ export function historyRunActions(runs, repos, pendingPRs) {
       }];
     }
     const canStart = ready.has(run.id);
-    const title = canStart ? 'Start a new attempt for the latest PR revision' :
+    const title = run.pr_paused ? 'Resume this PR before starting another run' : canStart ? 'Start a new attempt for the latest PR revision' :
       run.retry_limit_reached ? 'Retry limit reached for this revision' :
       'Requires an enabled repository with no active run for this PR';
     return [run.id, {

@@ -324,6 +324,16 @@ def test_write_runs_retry_allowed(env):
     assert http.post(f"/api/agent/v1/runs/{rid}/retry", headers=agent_headers(raw)).status_code == 200
 
 
+def test_agent_retry_cannot_start_a_paused_pull_request(env):
+    http, controller, raw, _ = env
+    controller.github.request = AsyncMock(return_value=_pr())
+    rid = controller.store.enqueue("o/r", _pr(), {"workflows": []})
+    controller.store.set_pr_paused("o/r", _pr()["number"], paused=True)
+    result = http.post(f"/api/agent/v1/runs/{rid}/retry", headers=agent_headers(raw))
+    assert result.status_code == 409 and "Resume" in result.json()["detail"]
+    controller.github.request.assert_not_awaited()
+
+
 def test_write_runs_denied_without_scope(env):
     http, controller, raw, token_store = env
     cfg_only, _ = token_store.create("cfg", ["write-config"])

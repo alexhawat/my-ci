@@ -17,7 +17,7 @@ from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.runner import Runner, redaction_values
-from localci.store import Store
+from localci.store import PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
 
@@ -152,6 +152,7 @@ class Controller:
                 await self.discover()
             for repo in await asyncio.to_thread(self.store.watched_repos):
                 try:
+                    generations = await asyncio.to_thread(self.store.pr_execution_generations, repo["name"])
                     # Oldest first: a PR closing between page requests then shifts later
                     # pages toward newer PRs less often than the default newest-first order.
                     prs = await self.github.pages(
@@ -166,7 +167,9 @@ class Controller:
                             self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                         )
                         continue
-                    await asyncio.to_thread(self.store.cancel_stale, repo["name"], prs)
+                    await asyncio.to_thread(
+                        self.store.cancel_stale, repo["name"], prs, pr_generations=generations
+                    )
                     await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
                     config = json.loads(repo["config"])
                     for pr in prs:
@@ -181,6 +184,7 @@ class Controller:
                                     config,
                                     bot_hold=BOT_HOLD if bot_pr(pr) else None,
                                     require_enabled=True,
+                                    pr_generation=generations.get(pr["number"], 0),
                                 )
                             )
                     await asyncio.to_thread(
@@ -418,6 +422,14 @@ class Controller:
             await asyncio.to_thread(
                 self.store.finish, run["id"], "error", "Worker setup failed; inspect execution worker logs"
             )
+        # Resume may already have triggered a poll before cancellation finished.
+        if await asyncio.to_thread(
+            self.store.rows,
+            "SELECT 1 FROM runs r JOIN pr_execution p ON p.repo=r.repo AND p.number=r.pr "
+            "WHERE r.id=? AND r.end_reason=? AND r.state='cancelled' AND p.paused=0",
+            (run["id"], PR_PAUSED),
+        ):
+            self.wake.set()
         await self.publish()
 
     async def schedule(self):

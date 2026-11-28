@@ -65,6 +65,44 @@ LEGACY_CHECK_NAME = "local-ci"
 RETIRED_SUMMARY = f"Renamed to {CHECK_NAME}; see the {CHECK_NAME} result for this commit."
 
 
+PR_PAUSE_LABEL = "my-ci:paused"
+_PR_WORKFLOW_EVENTS = frozenset({"pull_request", "pull_request_target"})
+_ACTIVE_WORKFLOW_STATES = ("in_progress", "queued", "requested", "waiting", "pending")
+
+
+def _workflow_pr_association(run: dict, repo: str, number: int) -> bool | None:
+    """True for an exclusive association, False for another PR, None when unclear."""
+    associations = run.get("pull_requests")
+    if not isinstance(associations, list) or not associations:
+        return None
+    if not all(isinstance(pr, dict) and type(pr.get("number")) is int for pr in associations):
+        return None
+    target = [pr for pr in associations if pr["number"] == number]
+    if not target:
+        return False
+    if len(associations) != 1:
+        return None
+    base = target[0].get("base")
+    base_repo = base.get("repo") if isinstance(base, dict) else None
+    if not isinstance(base_repo, dict):
+        return None
+    full_name = base_repo.get("full_name")
+    if isinstance(full_name, str):
+        return full_name.casefold() == repo.casefold()
+    base_id = base_repo.get("id")
+    run_repo = run.get("repository")
+    run_repo_id = run_repo.get("id") if isinstance(run_repo, dict) else None
+    if type(base_id) is int and type(run_repo_id) is int:
+        return base_id == run_repo_id
+    return None
+
+
+def _actions_failure(operation: str, exc: Exception) -> str:
+    if isinstance(exc, GitHubError):
+        return f"{operation} (GitHub HTTP {exc.status})."
+    return f"{operation} ({type(exc).__name__})."
+
+
 class GitHubError(RuntimeError):
     def __init__(self, status: int, method: str, path: str, retry_after: float | None = None):
         self.status, self.method, self.path = status, method, path.split("?")[0]
@@ -182,6 +220,115 @@ class GitHub:
         if default in methods:
             methods.insert(0, methods.pop(methods.index(default)))
         return {"merge_methods": methods, "prs": {pr["number"]: pr for pr in prs if pr}}
+
+    async def _set_pull_request_pause_label(self, repo: str, number: int, *, paused: bool) -> None:
+        label = quote(PR_PAUSE_LABEL, safe="")
+        issue_labels = f"repos/{repo}/issues/{number}/labels"
+        if paused:
+            try:
+                definition = await self.request("GET", f"repos/{repo}/labels/{label}", timeout=10)
+            except GitHubError as exc:
+                if exc.status != 404:
+                    raise
+                raise ValueError(f"Create the {PR_PAUSE_LABEL} label on GitHub before pausing.") from None
+            if not isinstance(definition, dict) or definition.get("name") != PR_PAUSE_LABEL:
+                raise ValueError(f"Create the exact {PR_PAUSE_LABEL} label on GitHub before pausing.")
+            labels = await self.request("POST", issue_labels, json={"labels": [PR_PAUSE_LABEL]}, timeout=10)
+            if not any(
+                label.get("name") == PR_PAUSE_LABEL for label in labels or [] if isinstance(label, dict)
+            ):
+                raise ValueError("GitHub did not confirm that the pause label was applied.")
+            return
+        try:
+            await self.request("DELETE", f"{issue_labels}/{label}", timeout=10)
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
+            # A repeated resume may return 404. Verify that the PR is accessible and the label is absent.
+            pr = await self.request("GET", f"repos/{repo}/pulls/{number}", timeout=10)
+            labels = pr.get("labels") if isinstance(pr, dict) else None
+            if not isinstance(labels, list) or any(
+                label.get("name") == PR_PAUSE_LABEL for label in labels if isinstance(label, dict)
+            ):
+                raise
+
+    async def _active_pr_workflow_runs(self, repo: str, status: str):
+        """Yield available rows and surface incomplete listing at GitHub's search limit."""
+        for page in range(1, 11):
+            result = await self.request(
+                "GET", f"repos/{repo}/actions/runs?status={status}&per_page=100&page={page}", timeout=10
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("workflow_runs"), list):
+                raise RuntimeError("Unexpected GitHub workflow list")
+            rows = result["workflow_runs"]
+            for run in rows:
+                if isinstance(run, dict) and run.get("event") in _PR_WORKFLOW_EVENTS:
+                    yield run
+            if len(rows) < 100:
+                return
+        if result.get("total_count", 1001) > 1000:
+            raise RuntimeError("GitHub workflow search limit reached")
+
+    async def _cancel_pr_workflow(self, repo: str, run_id: int) -> bool:
+        path = f"repos/{repo}/actions/runs/{run_id}"
+        try:
+            await self.request("POST", f"{path}/cancel", timeout=10)
+        except GitHubError as exc:
+            if exc.status != 409:
+                raise
+            latest = await self.request("GET", path, timeout=10)
+            if isinstance(latest, dict) and latest.get("status") == "completed":
+                return False
+            raise
+        return True
+
+    async def set_pull_request_actions_paused(self, repo: str, number: int, *, paused: bool) -> dict:
+        """Synchronize the reserved GitHub label and request cancellation for verified PR runs."""
+        errors: list[str] = []
+        label_synced = False
+        cancellation_requests = 0
+        unverified_runs = 0
+        try:
+            await self._set_pull_request_pause_label(repo, number, paused=paused)
+            label_synced = True
+        except ValueError as exc:
+            errors.append(str(exc))
+        except (RuntimeError, httpx.HTTPError, OSError) as exc:
+            errors.append(_actions_failure("Could not synchronize the GitHub pause label", exc))
+
+        if paused:
+            runs: dict[int, dict] = {}
+            for status in _ACTIVE_WORKFLOW_STATES:
+                try:
+                    async for run in self._active_pr_workflow_runs(repo, status):
+                        run_id = run.get("id")
+                        if (
+                            type(run_id) is int
+                            and run_id > 0
+                            and run.get("status") in _ACTIVE_WORKFLOW_STATES
+                        ):
+                            runs.setdefault(run_id, run)
+                except (RuntimeError, httpx.HTTPError, OSError) as exc:
+                    errors.append(_actions_failure(f"Could not list all {status} GitHub workflow runs", exc))
+
+            # Gather candidates first so our cancellations cannot shift unread search pages.
+            for run_id, run in runs.items():
+                association = _workflow_pr_association(run, repo, number)
+                if association is None:
+                    unverified_runs += 1
+                if association is not True:
+                    continue
+                try:
+                    cancellation_requests += await self._cancel_pr_workflow(repo, run_id)
+                except (RuntimeError, httpx.HTTPError, OSError) as exc:
+                    errors.append(_actions_failure(f"Could not cancel GitHub workflow run {run_id}", exc))
+
+        return {
+            "label_synced": label_synced,
+            "cancellation_requests": cancellation_requests,
+            "unverified_runs": unverified_runs,
+            "errors": errors,
+        }
 
     async def merge(self, repo: str, number: int, sha: str, method: str):
         """Merge as the authenticated user. ``sha`` binds the merge to the head commit the

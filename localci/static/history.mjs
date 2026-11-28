@@ -1,3 +1,4 @@
+import {matchesPeriod} from './period.mjs';
 export const historyColumns = [
   ['repository','Repository / PR'], ['result','Result'], ['checks','Checks'],
   ['branch','Branch / actor'], ['trigger','Trigger / attempt'], ['workflow','Workflow source'],
@@ -25,9 +26,10 @@ export function historyValues(run, format, now=Date.now()/1000) {
     created:run.created || null, started:run.started || null, finished:run.finished || null,
     queue, duration, cpu, memory}};
 }
-export function historyRows(runs, {query='',repo='',result='',days=0,sort='created',direction='desc',includeMerge=false}={}, format, now=Date.now()/1000) {
+export function historyRows(runs, {query='',repo='',result='',days=0,from='',through='',sort='created',direction='desc',includeMerge=false}={}, format, now=Date.now()/1000) {
   const q=query.trim().toLocaleLowerCase();
-  const rows=runs.filter(r=>(!repo || r.repo===repo) && (!result || r.state===result) && (!days || r.created >= now-Number(days)*86400))
+  const inPeriod=matchesPeriod({days,from,through},now*1000);
+  const rows=runs.filter(r=>(!repo || r.repo===repo) && (!result || r.state===result) && inPeriod(r.created*1000))
     .map(run=>({run,values:historyValues(run,format,now)}))
     .filter(({run,values})=>!q || [...Object.values(values.text), includeMerge && run.pr_merged ? 'Merged' : '']
       .join(' ').toLocaleLowerCase().includes(q));

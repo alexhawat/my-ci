@@ -38,3 +38,11 @@ test('PR rows sort by default update time and sort numbers naturally in both dir
   assert.deepEqual(prRows(prs, {sort: 'repository', direction: 'asc'}, date), [missing, base, newer]);
   assert.deepEqual(prRows(prs, {sort: 'repository', direction: 'desc'}, date), [newer, base, missing]);
 });
+
+test('custom opening dates filter by PR creation, including the last local minute', () => {
+  const matches = {...base, created: new Date(2026, 10, 26, 23, 59).toISOString()};
+  const older = {...base, created: new Date(2026, 10, 25, 23, 59).toISOString()};
+  const newer = {...base, created: new Date(2026, 10, 27).toISOString()};
+  assert.deepEqual(prRows([older, matches, newer], {from: '2026-11-26'}, date), [matches]);
+  assert.deepEqual(prRows([older, matches, newer], {from: '2026-11-26', through: '2026-11-27'}, date), [matches, newer]);
+});
