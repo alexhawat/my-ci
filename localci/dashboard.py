@@ -48,6 +48,10 @@ class ExecutionSettings(BaseModel):
     max_retries: int = Field(default=2, ge=0, le=5)
 
 
+class AutoMergeSettings(BaseModel):
+    interval_seconds: int = Field(default=60, ge=15, le=3600)
+
+
 class WorkflowEdit(BaseModel):
     path: str
     content: str = Field(min_length=1, max_length=200000)
@@ -575,6 +579,16 @@ def register_dashboard(app, controller, repo_name, get_run):
             raise HTTPException(400, "Combined memory limits must leave host memory free where possible.")
         store.save_settings(value.model_dump())
         return execution()
+
+    @app.get("/api/auto-merge")
+    def auto_merge():
+        return {"settings": store.auto_merge_settings(), "results": store.auto_merge_results()}
+
+    @app.put("/api/auto-merge")
+    def save_auto_merge(value: AutoMergeSettings):
+        # The worker reads it every second; the next pass starts on the new interval.
+        store.save_auto_merge_settings(value.model_dump())
+        return auto_merge()
 
     latest: dict = {}
 

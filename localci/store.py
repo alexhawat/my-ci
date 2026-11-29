@@ -777,6 +777,30 @@ class Store:
             (json.dumps(value),),
         )
 
+    def auto_merge_settings(self) -> dict:
+        """Global auto-merge options; per-repository ones live in each repository's config."""
+        rows = self.rows("SELECT value FROM settings WHERE key='auto_merge'")
+        return {"interval_seconds": 60, **(json.loads(rows[0]["value"]) if rows else {})}
+
+    def save_auto_merge_settings(self, value: dict):
+        self.execute(
+            "INSERT INTO settings VALUES('auto_merge',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(value),),
+        )
+
+    def record_auto_merge_result(self, repo: str, value: dict):
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"auto_merge_result:{repo}", json.dumps(value)),
+        )
+
+    def auto_merge_results(self) -> dict[str, dict]:
+        """The last auto-merge pass per repository."""
+        return {
+            row["key"].split(":", 1)[1]: json.loads(row["value"])
+            for row in self.rows("SELECT key,value FROM settings WHERE substr(key,1,18)='auto_merge_result:'")
+        }
+
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")

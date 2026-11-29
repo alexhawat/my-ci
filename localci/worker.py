@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from localci.auto_merge import AutoMerger
 from localci.controller import Controller
 from localci.log_context import log_context
 from localci.service_logs import retain_logs
@@ -59,6 +60,10 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(controller.worker()),
             asyncio.create_task(controller.heartbeat()),
             asyncio.create_task(controller.index_legacy_logs()),
+            # Only this exclusive service merges, so two processes can never race a merge.
+            asyncio.create_task(
+                AutoMerger(controller.store, controller.github, on_merged=controller.wake.set).loop()
+            ),
         ]
         shutdown = asyncio.create_task(stopped.wait())
         try:

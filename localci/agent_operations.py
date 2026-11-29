@@ -75,6 +75,9 @@ def persist_repo_config(controller, name: str, config) -> None:
             saved["github_actions_pause"] = current.get("github_actions_pause", False)
         if "review_pipeline" not in config.model_fields_set:
             saved["review_pipeline"] = current.get("review_pipeline", [])
+        if "auto_merge" not in config.model_fields_set:
+            # A client that does not know about auto-merge must not switch it off.
+            saved["auto_merge"] = current.get("auto_merge", saved["auto_merge"])
         if not active["mergecraft"] and (
             config.review_key_updates or saved["review_pipeline"] != current.get("review_pipeline", [])
         ):

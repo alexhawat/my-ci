@@ -10,6 +10,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 - Shows the checks and statuses GitHub itself reports for every open PR (GitHub Actions and other integrations) next to the local result, including draft and fork PRs that do not run locally.
 - Watches a repository without running anything: **Just watch this repo** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
+- Optionally auto-merges labelled PRs per repository once every check, my-ci's own result and its review have passed (see [Auto-merge](#auto-merge)).
 - Runs selected Linux GitHub Actions workflows with pinned `act` compatibility fixes, from `.github/workflows/`, any other YAML file in the repository, or a file you upload or paste.
 - Supports matrices, parallel jobs, PostgreSQL services, browser tests, and artifacts.
 - Optionally adds mergeCraft AI review, run independently of CI and in parallel with it.
@@ -240,6 +241,29 @@ PR references in the dashboard open the pull request on GitHub in a new tab. In 
 The **PRs** view shows two results for each open pull request. **my-ci** is the run on your worker. **GitHub CI** is what GitHub reports for the PR's head commit: GitHub Actions check runs and commit statuses from other integrations, with a link to each. The `my-ci` result this service publishes, and the `local-ci` result it published before the rename, are left out of that column. GitHub CI is display only: it never starts, cancels or changes a local run. It is read with the worker's GitHub login (one GraphQL request per enabled or watched repository, cached for 20 seconds) and covers the 200 most recently updated open PRs of a repository and the first 100 checks of each.
 
 **Merge** asks GitHub to merge the pull request as the worker's GitHub login, using the merge method you choose from those the repository allows. The request names the head commit shown in the dashboard, so GitHub refuses it if the PR has changed since. my-ci does not gate the button: the confirmation lists a local or GitHub result that is not green, and GitHub's branch protection, required checks and required reviews decide whether the merge is accepted. Draft PRs and PRs with merge conflicts cannot be merged from the dashboard. The login needs write access to the repository; anyone who can reach the dashboard can merge with it.
+
+### Auto-merge
+
+my-ci can merge labelled pull requests itself once they are green. It is off for every repository until you switch it on in **Repositories → Configure → Auto-merge**. Under **Auto-merge options**:
+
+- **Label** marks a pull request for auto-merge (default `execution-files`).
+- **Allowed path prefix** is optional. When set, every changed file, and a renamed file's old path, must sit under it. `execution_files` and `execution_files/` both mean the directory `execution_files/`. Empty allows any path.
+- **Merge method**: merge commit (default), squash or rebase. The repository must allow it.
+- **Delete the branch after merging** (default on). The branch is kept when it is the default branch, when another open pull request targets it, or when someone pushed to it after the merged commit.
+
+The execution worker checks every repository with auto-merge on, and only that service does, so two processes never merge the same pull request. It checks every **Auto-merge interval** (Execution settings, default 60 seconds, 15–3600). On each pass it reads the repository's open pull requests from GitHub and merges one only when all of these hold:
+
+1. It is not a draft. It comes from the same repository (not a fork) and targets the default branch.
+2. It carries the configured label, and every changed file is under the allowed prefix when one is set.
+3. Every check run and commit status on its head commit has finished as success, skipped or neutral, and at least one succeeded. A check that is queued, in progress, or has no conclusion or state counts as pending. With more than 100 checks on the head, the pass does not merge, because it cannot confirm them all.
+4. For a repository that runs checks on this worker, the head also carries a `my-ci` result. my-ci's latest run of the pull request must be of exactly this head and the default branch's current tip, and must have passed. When my-ci reviews the repository, that run's mergeCraft review must have passed at the repository's current failure threshold or a stricter one.
+5. GitHub reports it `MERGEABLE`. `UNKNOWN` means GitHub has not worked it out yet; the next pass tries again.
+
+Each pass merges at most one pull request per repository. A merge moves the default branch, so the others are checked again against the new tip on the next pass. The merge names the head commit the pass checked (the API's `sha`), so GitHub refuses it if the pull request moved on. Afterwards my-ci reads the pull request back. It records a merge only when GitHub reports the pull request merged. A merge queue may accept the request and merge later, so that pull request stays open and is checked again on the next pass. Auto-merge only merges. It never approves, closes, comments on or reruns a pull request, and branch protection still applies.
+
+Each decision is logged by the worker with the `auto-merge` tag (a merge with the `merge` tag), as `not merged: <reason>` or as the merge; an unchanged refusal is logged once. Find them under **Logs**. The repository card and its Configure dialog show the result of the last pass for each labelled pull request.
+
+Auto-merge uses the GitHub login my-ci already reports with; it needs no new credential. That login needs write access to the repository: **Contents: Read and write** for a fine-grained token, or the `repo` scope for a classic token (what `gh auth login` grants by default). If it lacks that access, the dashboard shows which permission is missing, and no merge is attempted until it is granted on the worker host. my-ci does not change the login itself.
 
 ### Watching a repository
 
