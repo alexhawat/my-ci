@@ -55,6 +55,52 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 
 
+# What the auto-merge gate reads for each open PR (see localci.auto_merge).
+AUTO_MERGE_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    viewerPermission
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    defaultBranchRef { name target { oid } }
+    pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        isDraft
+        isCrossRepository
+        headRepository { nameWithOwner }
+        baseRefName
+        headRefName
+        headRefOid
+        mergeable
+        labels(first: 100) { nodes { name } }
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              statusCheckRollup {
+                contexts(first: 100) {
+                  totalCount
+                  nodes {
+                    __typename
+                    ... on CheckRun { name status conclusion }
+                    ... on StatusContext { context state }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 # The name of the commit status context and Check Run this service publishes.
 CHECK_NAME = "my-ci"
 # The name it published under before the rename. Still read, so that a result posted
@@ -336,6 +382,25 @@ class GitHub:
         return await self.request(
             "PUT", f"repos/{repo}/pulls/{number}/merge", json={"sha": sha, "merge_method": method}
         )
+
+    async def auto_merge_candidates(self, repo: str, *, max_pages: int = 20) -> tuple[dict, list[dict]]:
+        """The repository (permission, merge methods, default branch and its tip) and every
+        open PR with what the auto-merge gate needs. Never a partial list."""
+        owner, name = repo.split("/", 1)
+        prs, cursor, repository = [], None, {}
+        for _ in range(max_pages):
+            data = await self.graphql(AUTO_MERGE_QUERY, {"owner": owner, "name": name, "cursor": cursor})
+            repository = data.get("repository") or {}
+            page = repository.get("pullRequests") or {}
+            prs.extend(pr for pr in page.get("nodes") or [] if pr)
+            info = page.get("pageInfo") or {}
+            if not info.get("hasNextPage"):
+                return {k: v for k, v in repository.items() if k != "pullRequests"}, prs
+            cursor = info.get("endCursor")
+        raise RuntimeError(f"More than {max_pages * 50} open pull requests; refusing a partial list")
+
+    async def delete_branch(self, repo: str, branch: str):
+        await self.request("DELETE", f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}")
 
     async def discover(self):
         user, repos = await asyncio.gather(

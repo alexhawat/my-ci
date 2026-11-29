@@ -268,7 +268,17 @@ $('stop-selected').addEventListener('click',async()=>{
     $('selection-result').innerHTML=prLinks.linkPRReferences(`Requested cancellation for ${accepted} run${accepted===1?'':'s'}.${errors.length?' '+errors.join(' · '):''}`);
   }finally{await refresh();selectionAction='';renderOverviewRuns();}
 });
-function repoCards(repos) {return repos.length?`<div class="repo-grid">${repos.map(r=>`<article class="repo-card"><div class="eyebrow">${r.private?'PRIVATE':'PUBLIC'}</div><h3>${esc(r.name)}</h3><p>${esc(r.description||'No description')}</p><div class="bottom">${badge(r.enabled?'enabled':watchOnly(r)?'watching':'disabled')}<button class="button" data-repo="${esc(r.name)}">Configure</button></div>${r.error?`<p>${esc(r.error)}</p>`:''}</article>`).join('')}</div>`:'<div class="empty"><strong>No repositories here yet.</strong>Choose a repository to start.</div>';}
+// The last auto-merge pass of a repository, in one line.
+function autoMergeSummary(result) {
+  if(!result)return 'Auto-merge: no pass yet';
+  const when=`Auto-merge checked ${date(result.checked)}`;
+  if(result.error)return `${when}: ${result.error}`;
+  const decisions=(result.decisions||[]).map(d=>`#${d.pr} ${d.merged?'merged'+(d.branch?` (${d.branch})`:''):d.reason}`);
+  if(result.permission&&!decisions.length)decisions.push(result.permission);
+  if(!decisions.length)decisions.push(`no open pull request carries the label${result.unlabelled?` (${result.unlabelled} without it)`:''}`);
+  return `${when}: ${decisions.join(' · ')}`;
+}
+function repoCards(repos) {return repos.length?`<div class="repo-grid">${repos.map(r=>`<article class="repo-card"><div class="eyebrow">${r.private?'PRIVATE':'PUBLIC'}</div><h3>${esc(r.name)}</h3><p>${esc(r.description||'No description')}</p><div class="bottom"><span>${badge(r.enabled?'enabled':watchOnly(r)?'watching':'disabled')}${r.config.auto_merge?.enabled?badge('auto-merge'):''}</span><button class="button" data-repo="${esc(r.name)}">Configure</button></div>${r.config.auto_merge?.enabled?`<p class="auto-merge-line">${esc(autoMergeSummary(r.auto_merge_result))}</p>`:''}${r.error?`<p>${esc(r.error)}</p>`:''}</article>`).join('')}</div>`:'<div class="empty"><strong>No repositories here yet.</strong>Choose a repository to start.</div>';}
 function filterRepos() {const q=$('search').value.toLowerCase(); replaceHTML($('repo-list'),repoCards(state.repos.filter(r=>r.name.toLowerCase().includes(q))));}
 const watchOnly=r=>!r.enabled&&!!r.config?.watch_only;
 const mergecraft=()=>!!state.integrations?.mergecraft;
@@ -387,6 +397,7 @@ function variables() {
 async function configure(name) {
   selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
   $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-watch-only').checked=watchOnly(r);$('repo-enabled').checked=!!r.enabled;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  const merge=r.config.auto_merge||{};$('repo-auto-merge').checked=!!merge.enabled;$('repo-auto-merge-label').value=merge.label||'execution-files';$('repo-auto-merge-prefix').value=merge.path_prefix||'';$('repo-auto-merge-method').value=merge.method||'merge';$('repo-auto-merge-delete-branch').checked=merge.delete_branch??true;$('auto-merge-options').open=!!merge.enabled;$('repo-auto-merge-result').textContent=merge.enabled||r.auto_merge_result?autoMergeSummary(r.auto_merge_result):'';
   $('repo-github-auth').value=r.config.github_auth||'none';$('repo-parallel').value=r.config.job_parallelism||1;$('repo-timeout').value=(r.config.timeout||7200)/60;$('repo-review-timeout').value=(r.config.review_timeout||3000)/60;$('repo-review-token-ceiling').value=r.config.review_token_ceiling??'';
   variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
   $('add-workflow').open=false;for(const id of ['add-path','add-name','add-yaml','add-file'])$(id).value='';$('add-workflow-result').textContent='';
@@ -528,6 +539,7 @@ function resourceChart(samples) {
 }
 async function loadExecution() {
   loadUpdate();
+  api('/auto-merge').then(data=>{$('auto-merge-interval').value=data.settings.interval_seconds;}).catch(e=>{$('auto-merge-saved').textContent=e.message;});
   const data=await api('/execution'),s=data.settings,c=data.capacity;
   $('max-runs').value=s.max_parallel_runs;$('max-retries').value=s.max_retries;$('run-cpus').value=s.cpus_per_run;$('run-memory').value=s.memory_gb_per_run;$('queue-paused').checked=s.paused;
   $('host-capacity').textContent=c.cpus?`${state.host||'Configured worker'}: ${c.cpus} logical CPUs · ${c.memory_gb} GiB RAM. The scheduler reserves up to 2 CPUs and 4 GiB for the host where capacity permits. CI and review share each run’s total limit. Parallel review reserves up to 2 CPUs / 4 GiB (at most one quarter of each limit); CI gets the rest.`:'Reading host capacity…';capacityPlan();
@@ -807,7 +819,7 @@ $('merge-confirm').addEventListener('click', async () => {
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
-$('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{const watch=$('repo-watch-only').checked,config={watch_only:watch,github_actions_pause:$('repo-hosted-pause').checked,enabled:!watch&&$('repo-enabled').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&!watch?pipeline.payload():{})};await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});$('settings').close();notice(watch?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds; nothing runs on this worker.`:'Settings saved. Existing runs keep their snapshot; Retry uses your latest configuration.');await refresh();}catch(e){notice(e.message);}});
+$('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{const watch=$('repo-watch-only').checked,config={watch_only:watch,github_actions_pause:$('repo-hosted-pause').checked,enabled:!watch&&$('repo-enabled').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,auto_merge:{enabled:$('repo-auto-merge').checked,label:$('repo-auto-merge-label').value.trim()||'execution-files',path_prefix:$('repo-auto-merge-prefix').value.trim(),method:$('repo-auto-merge-method').value,delete_branch:$('repo-auto-merge-delete-branch').checked},github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&!watch?pipeline.payload():{})};await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});$('settings').close();notice(watch?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds; nothing runs on this worker.`:'Settings saved. Existing runs keep their snapshot; Retry uses your latest configuration.');await refresh();}catch(e){notice(e.message);}});
 $('secret-choice').addEventListener('change',credentialHelp);$('workflow-options').addEventListener('change',credentialChoices);
 async function saveCredential(scope,name,valueInput) {
   const repo=selectedRepo;
@@ -914,6 +926,16 @@ $('execution-form').addEventListener('submit', async event => {
     $('execution-result').textContent = error.message;
   } finally {
     button.disabled = false;
+  }
+});
+$('auto-merge-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  try {
+    const saved = await api('/auto-merge', {method:'PUT', body:JSON.stringify({interval_seconds:Number($('auto-merge-interval').value)})});
+    $('auto-merge-interval').value = saved.settings.interval_seconds;
+    $('auto-merge-saved').textContent = `Saved. The worker checks every ${saved.settings.interval_seconds} seconds.`;
+  } catch (error) {
+    $('auto-merge-saved').textContent = error.message;
   }
 });
 $('analytics-days').addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));

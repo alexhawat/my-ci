@@ -21,6 +21,7 @@ from localci.agent_dashboard import register_agent_dashboard
 from localci.agent_mcp import build_mcp_app
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.agent_tokens import token_store_from_controller
+from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
 from localci.github import GitHubError, app_jwt
@@ -65,6 +66,8 @@ class RepoConfig(BaseModel):
     # With native review off, publish the mergeCraft review report a CI workflow uploaded
     # (artifact mergecraft-agents-sdk-review) as this run's review message.
     publish_workflow_review: bool = False
+    # Merge PRs carrying a label once they are green (localci.auto_merge). Off by default.
+    auto_merge: AutoMergeConfig = Field(default_factory=AutoMergeConfig)
 
     @field_validator("workflows")
     @classmethod
@@ -193,6 +196,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         for row in controller.store.rows("SELECT repo,name FROM secrets"):
             secret_labels.setdefault(row["repo"], []).append(row["name"])
         pr_execution = controller.store.dashboard_pr_execution()
+        auto_merge_results = controller.store.auto_merge_results()
         pr_data = {}
         for row in controller.store.rows("SELECT repo,data FROM prs"):
             pr_data.setdefault(row["repo"], []).append(json.loads(row["data"]))
@@ -207,6 +211,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 default_branch=data["default_branch"],
             )
             repo["secrets"] = secret_labels.get(repo["name"], [])
+            repo["auto_merge_result"] = auto_merge_results.get(repo["name"])
             repo["prs"] = [
                 {
                     "number": p["number"],
