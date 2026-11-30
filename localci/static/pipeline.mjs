@@ -7,7 +7,7 @@ export function placeSlot(chains, source, targetRow, position, slot) {
   return rows.filter(row => row.length);
 }
 
-export function pipelineEditor({get, escape}) {
+export function pipelineEditor({get, escape, onChange = () => {}}) {
   let rows = [], updates = new Map(), saved = new Set(), source = null;
   const dialog = get('slot-editor');
   function render() {
@@ -53,6 +53,8 @@ export function pipelineEditor({get, escape}) {
       const to = row + Number(button.dataset.move);
       [rows[row], rows[to]] = [rows[to], rows[row]];
       render();
+      get('pipeline-graph').querySelector(`[data-row="${to}"] [data-column="0"]`)?.focus();
+      onChange();
     } else open(row, button.hasAttribute('data-column') ? Number(button.dataset.column) : undefined);
   };
   get('slot-chain').onchange = () => positions();
@@ -60,6 +62,7 @@ export function pipelineEditor({get, escape}) {
     rows[source.row].splice(source.column, 1);
     rows = rows.filter(row => row.length);
     render();
+    onChange();
     dialog.close();
   };
   get('slot-form').onsubmit = event => {
@@ -82,6 +85,7 @@ export function pipelineEditor({get, escape}) {
     if (value) updates.set(slot.credential, value);
     rows = next;
     render();
+    onChange();
     dialog.close();
   };
   dialog.addEventListener('close', () => {get('slot-value').value = '';});

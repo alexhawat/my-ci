@@ -8,7 +8,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 
 - Polls open, non-draft, same-repository pull requests.
 - Shows the checks and statuses GitHub itself reports for every open PR (GitHub Actions and other integrations) next to the local result, including draft and fork PRs that do not run locally.
-- Watches a repository without running anything: **Just watch this repo** lists its PRs and their GitHub CI on the dashboard only.
+- Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
 - Optionally auto-merges labelled PRs per repository once every check, my-ci's own result and its review have passed (see [Auto-merge](#auto-merge)).
 - Runs selected Linux GitHub Actions workflows with pinned `act` compatibility fixes, from `.github/workflows/`, any other YAML file in the repository, or a file you upload or paste.
@@ -66,7 +66,7 @@ tailscale serve --bg --https=9443 http://127.0.0.1:8787
 
 Set `LOCALCI_URL` to the complete external origin, including `:9443`; write requests reject a mismatched `Origin`. An alternative ingress must strip every client-supplied `Tailscale-User-Login` header and insert the authenticated identity itself. The application cannot distinguish a forged header from a trusted proxy on a multi-user host.
 
-Open the configured dashboard URL, select **Repositories → Configure**, choose CI workflows, add any required variables and credentials, and explicitly enable the repository. Repositories start disabled. To see a repository's PRs and GitHub CI without running anything, tick **Just watch this repo** instead (see [Watching a repository](#watching-a-repository)). mergeCraft review appears in **Configure** once it is added under **Settings → Integrations**. The dashboard URL is included in public commit statuses and PR comments, so do not use a hostname you need to keep private.
+Open the configured dashboard URL, select **Repositories → Configure**, choose CI workflows, add any required variables and credentials, and explicitly enable the repository. Repositories start disabled. To see a repository's PRs and GitHub CI without running anything, choose **Watch** instead (see [Watching a repository](#watching-a-repository)). mergeCraft review appears in **Configure** once it is added under **Settings → Integrations**. The dashboard URL is included in public commit statuses and PR comments, so do not use a hostname you need to keep private.
 
 ## Logs
 
@@ -267,7 +267,7 @@ Auto-merge uses the GitHub login my-ci already reports with; it needs no new cre
 
 ### Watching a repository
 
-**Repositories → Configure → Just watch this repo** shows a repository's open and closed PRs and their GitHub CI on the **PRs** page without running anything locally: no runs are queued, nothing new is posted to GitHub, and it needs no workflow or credential. The repository stays disabled, so **Retry** and bulk reruns refuse it; **Merge** still works. Watching a repository that ran checks here cancels its active runs, as disabling does. Untick the box to run checks again; the earlier settings are kept.
+**Repositories → Configure → Watch** shows a repository's open and closed PRs and their GitHub CI on the **PRs** page without running anything locally: no runs are queued, nothing new is posted to GitHub, and it needs no workflow or credential. The repository stays disabled, so **Retry** and bulk reruns refuse it; **Merge** still works. Watching a repository that ran checks here cancels its active runs, as disabling does. Choose **Run local checks** to resume local execution; the earlier settings are kept.
 
 ## Review behavior
 

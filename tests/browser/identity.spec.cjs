@@ -4,7 +4,7 @@ test('changing attempts removes old actions and evidence before the next identit
   const fixture = makeFixture();
   const [first, second] = fixture.runs;
   let releaseRecord, releaseReport;
-  await openDashboard(page, {fixture, setup:async page => {
+  await openDashboard(page, {fixture, query:'?view=runs', setup:async page => {
     await page.route('**/api/runs/' + second.id, async route => {
       await new Promise(resolve => { releaseRecord = resolve; });
       await route.fulfill({json:second});
@@ -16,7 +16,6 @@ test('changing attempts removes old actions and evidence before the next identit
     await page.route('**/api/runs/' + second.id + '/artifacts', route =>
       route.fulfill({status:503, json:{detail:'Artifact store unavailable'}}));
   }});
-  await page.locator('#sidebar [data-view="runs"]').click();
   const history = page.locator('#all-runs');
   await history.locator('[data-run="' + first.id + '"]').first().click();
   const dialog = page.locator('#run-detail');
@@ -65,8 +64,7 @@ test('all native dialogs use their visible headings', async ({page}) => {
 });
 
 test('YAML editor leaves Tab and Shift+Tab available and restores the invoker', async ({page}) => {
-  await openDashboard(page);
-  await page.locator('#sidebar [data-view="repositories"]').click();
+  await openDashboard(page,{query:'?view=repositories'});
   await page.locator('#repo-list [data-repo="example/atlas"]').first().click();
   const editorTrigger = page.locator('[data-edit-workflow]').first();
   // Configuration may put workflow controls in a dedicated navigation section.

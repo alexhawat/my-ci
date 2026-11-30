@@ -79,3 +79,23 @@ export function prRows(prs, {query = '', repo = '', status = '', result = '', da
     })
     .map(({pr}) => pr);
 }
+
+export function externalEvidence(github) {
+  if (!github) return 'External GitHub checks unavailable';
+  const checks = github.checks || [];
+  let text;
+  if (github.state === 'none') {
+    text = github.truncated ? 'None found among the first 100 GitHub contexts' : 'No external GitHub checks reported';
+  } else {
+    const summary = github.summary || (github.state === 'success' && !checks.length ? 'No external checks listed' : github.state || 'Unknown');
+    text = (checks.length ? checks.length + ' external ' + (checks.length === 1 ? 'check' : 'checks') + ' · ' : '') + summary;
+    if (github.truncated) text += ' · first 100 GitHub contexts';
+  }
+  return text + (github.current === false ? ' · different head' : '');
+}
+
+export function localEvidence(pr) {
+  const run = pr.latest_run;
+  if (!run) return 'No local attempt';
+  return (run.state || 'Unknown') + (run.current ? ' · this revision' : ' · previous revision');
+}

@@ -1,3 +1,4 @@
+import {samplePeak} from './worker-ui.mjs';
 import {observedIntervals, runInspector, runObservation} from './investigator.mjs';
 import {prLink} from './pr-link.mjs';
 import {replaceHTML} from './render.mjs';
@@ -150,7 +151,7 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
   function resourceChart(samples) {
     const measured = samples.filter(s => Number.isFinite(s.cpu_percent) && Number.isFinite(s.timestamp));
     if (!measured.length) { show('run-resources','<p>Resource measurements are unavailable for this attempt.</p>'); return; }
-    const peak = Math.max(...measured.map(s => s.cpu_percent)), ceiling = Math.max(100,peak);
+    const {peak, scale:ceiling} = samplePeak(measured);
     const start = measured[0].timestamp, end = measured.at(-1).timestamp;
     const points = measured.map(s => `${20+(s.timestamp-start)/Math.max(1,end-start)*960},${105-s.cpu_percent/ceiling*90}`).join(' ');
     show('run-resources',`<p>Measured peak <strong>${esc(fixed(peak))}%</strong> · Chart maximum ${esc(fixed(ceiling))}% · ${measured.length} samples</p>
