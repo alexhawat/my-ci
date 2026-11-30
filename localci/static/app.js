@@ -1,13 +1,30 @@
 import {effectiveMode, modeFlags, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
+import {runInspector} from './investigator.mjs';
 import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
 import * as prLinks from './pr-link.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
-import {replaceHTML} from './render.mjs';
+import {controlSelector, replaceHTML} from './render.mjs';
 import {githubNotes, localResult, mergeMethods, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
+// Native dialogs restore their invoker while it remains connected. A polled list can
+// replace that node, so recover the matching control in the original context.
+for (const dialog of document.querySelectorAll('dialog')) {
+  let invoker, selector, root;
+  dialog.addEventListener('beforetoggle', event => {
+    if (event.newState !== 'open') return;
+    invoker = document.activeElement;
+    selector = controlSelector(invoker);
+    root = invoker?.closest('dialog, .view') || document;
+  });
+  dialog.addEventListener('close', () => {
+    if (dialog.open || invoker?.isConnected || !selector) return;
+    root?.querySelector(selector)?.focus({preventScroll:true});
+  });
+}
+
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
 let openPRs = [], prMode = 'open', prRequest = 0;
 const defaultRunSort = {key:'created', direction:'desc'};
@@ -598,32 +615,72 @@ function renderEditor(data) {
   $('editor-source').textContent=local?`Local-only workflow, version ${data.version} · ${data.source_ref}. It exists only on this worker; saving creates a new version for future runs.`:`${data.version?'Local version '+data.version:'GitHub import'} · source commit/ref ${data.source_ref}. Saving creates a new local version for future runs.`;
   $('workflow-reset').textContent=local?'Delete local workflow':'Use GitHub version again';$('workflow-reset').classList.toggle('danger',local);
 }
-async function openRun(id) {selectedRun=id;$('log-feedback').textContent='';$('run-detail').showModal();await refreshRun();}
+async function openRun(id) {
+  selectedRun = id;
+  await investigator.open(id);
+}
+$('run-detail').addEventListener('close', () => { if (!$('run-detail').open) selectedRun = null; });
 const meta=(name,value)=>`<div><dt>${esc(name)}</dt><dd>${value}</dd></div>`;
 function ciJobs(report) {
-  return (report.jobs||[]).map(j=>`<details><summary>${esc(j.name)} · ${esc(j.state)}</summary><p>Workflow-step exit statuses; optional subchecks may skip.</p><ul>${j.checks.map(c=>`<li>${esc(c.name)}: ${esc(c.state)} · ${esc(c.duration)}</li>`).join('')}</ul><pre>${esc(j.summaries.join('\n'))}</pre></details>`).join('');
+  return (report.jobs||[]).map(j=>`<details data-disclosure="job-${esc(j.name)}"><summary>${esc(j.name)} · ${esc(j.state)}</summary><p>Workflow-step exit statuses; optional subchecks may skip.</p><ul>${j.checks.map(c=>`<li>${esc(c.name)}: ${esc(c.state)} · ${esc(c.duration)}</li>`).join('')}</ul><pre>${esc(j.summaries.join('\n'))}</pre></details>`).join('');
 }
 function reviewProfile(p) {
   if(!p)return '';
-  return `<details><summary>Agent timing profile${p.complete?'':' · incomplete'}</summary><p>Agent: ${esc(p.agent_seconds)}s · MCP tools: ${esc(p.mcp_busy_seconds)}s · outside MCP: ${esc(p.outside_mcp_seconds)}s</p><p>${esc(p.outside_mcp_explanation)}</p><table><thead><tr><th>Tool</th><th>Calls</th><th>Seconds</th><th>Errors</th></tr></thead><tbody>${Object.entries(p.mcp).map(([name,v])=>`<tr><td>${esc(name)}</td><td>${esc(v.calls)}</td><td>${esc(v.seconds)}</td><td>${esc(v.errors)}</td></tr>`).join('')}</tbody></table></details>`;
+  return `<details><summary>Agent timing profile${p.complete?'':' · incomplete'}</summary><p>Agent: ${esc(p.agent_seconds)}s · MCP tools: ${esc(p.mcp_busy_seconds)}s · outside MCP: ${esc(p.outside_mcp_seconds)}s</p><p>${esc(p.outside_mcp_explanation)}</p><table><thead><tr><th>Tool</th><th>Calls</th><th>Seconds</th><th>Errors</th></tr></thead><tbody>${Object.entries(p.mcp||{}).map(([name,v])=>`<tr><td>${esc(name)}</td><td>${esc(v.calls)}</td><td>${esc(v.seconds)}</td><td>${esc(v.errors)}</td></tr>`).join('')}</tbody></table></details>`;
 }
 function reviewRecord(report) {
   const r=report.record||{}, fields=[['Failure threshold',report.failure_threshold],['CLI exit code',r.exit_code],['Findings source',report.findings_source],['Provider',r.provider],['Model',r.model],['Agent verdict (diagnostic)',r.verdict],['Blast radius',r.blast_radius],['Model attempts',r.attempts],['Tokens',r.tokens],['Cost',r.cost],['LLM timing',r.timing],['Container wall time',r.container_seconds?`${r.container_seconds}s`:null],['Tool calls',r.tool_calls],['Tool retries',r.tool_retries],['Review image',r.image]];
   return `<details><summary>Review run record and coverage</summary><dl>${fields.map(([name,value])=>meta(name,esc(value??'Not recorded'))).join('')}</dl><p>File reads do not prove complete hunk coverage.</p><h4>Changed files</h4><pre>${esc((r.files_changed||[]).join('\n')||'Not recorded')}</pre><h4>Files recorded as read</h4><pre>${esc((r.files_read||[]).join('\n')||'Not recorded')}</pre></details>`;
 }
-async function refreshRun() {
-  const id=selectedRun;const [r,files,log,events,samples,reports]=await Promise.all([api(`/runs/${id}`),api(`/runs/${id}/artifacts`),api(`/runs/${id}/log`),api(`/runs/${id}/events`),api(`/runs/${id}/resources`),api(`/runs/${id}/reports`)]);
-  if(selectedRun!==id)return;
-  $('run-title').innerHTML=prLinks.prLink(r.repo, r.pr);
-  replaceHTML($('run-summary'),`${badge(r.state)} &nbsp; ${esc(r.title)}<br>${esc(r.message||`Executing on ${state.host||'configured worker'}`)}${r.publish_error?'<br>GitHub reporting: '+esc(r.publish_error):''}`);
-  replaceHTML($('run-metadata'),meta('Run / attempt',`${esc(r.id)} / ${r.attempt}`)+meta('Retry budget',`${r.retries_remaining} left · ${r.max_attempts} total attempts per PR revision`)+meta('Branch / actor',`${esc(r.branch||'—')} / ${esc(r.actor||'—')}`)+meta('Event / runner',`pull_request / ${state.host||'configured worker'} · Docker`)+meta('Created',date(r.created))+meta('Started',date(r.started))+meta('Finished',date(r.finished))+meta('Queue / elapsed',`${r.started?elapsed(r.started-r.created):'Waiting'} / ${duration(r)}`)+meta('CPU / peak memory',`${r.usage?.samples?fixed(r.usage.cpu_seconds/60)+' core-min':'Not measured'} / ${memory(r.usage?.peak_memory_bytes)}`)+meta('Parallel jobs / resource limit',`${r.job_parallelism} / ${r.execution.cpus_per_run||'—'} CPUs · ${r.execution.memory_gb_per_run||'—'} GiB`)+meta('Review time limit',`${r.review_timeout/60} minutes`)+meta('GitHub authentication',r.github_auth==='gh'?'Host gh login (CI only)':'No token in CI')+meta('Repository reporting method',esc(r.reporting))+meta('Head commit',esc(r.head))+meta('Base commit',esc(r.base))+meta('Workflow definitions',(r.workflow_sources||[]).map(w=>`${esc(w.path)}<br>${w.version?'Local v'+w.version:'GitHub base'} · ${esc(w.source_ref.slice(0,12))}`).join('<br>')||'Review only'));
-  replaceHTML($('run-steps'),`<div class="table-wrap"><table><thead><tr><th>Check</th><th>Status</th><th>Started</th><th>Finished</th><th>Duration</th><th>Detail</th></tr></thead><tbody>${r.steps.map(s=>`<tr><td>${esc(s.name)}</td><td>${badge(s.state)}</td><td>${date(s.started)}</td><td>${date(s.finished)}</td><td>${s.started?elapsed((s.finished||Date.now()/1000)-s.started):'—'}</td><td>${esc(s.message)}</td></tr>`).join('')}</tbody></table></div>`+Object.entries(reports).map(([kind,report])=>`<section><h3>${kind==='ci'?'CI result':'mergeCraft review'} · ${esc(report.result_label||report.state)}</h3>${report.policy_adjustment?'<p>This legacy result was re-evaluated from retained evidence; CI was not rerun.</p>':''}${kind==='ci'?ciJobs(report):report.findings_source==='evidence'?'<p>Recovered entries from retained evidence; draft/final entries may overlap. Recovery does not establish review completion.</p>':report.findings_source==='unavailable'?'<p>Findings unavailable; missing evidence is not a clean review.</p>':report.findings_source==='primary'&&!report.findings.length?'<p>No change-scoped findings in the available primary report. This alone is not an approval.</p>':''}${report.findings.map(f=>`<article><h4>${esc(f.severity)} · ${esc(f.path)}:${esc(f.start_line)}</h4><p>${esc(f.message)}</p>${f.evidence.map(e=>`<p>${esc(e)}</p>`).join('')}${f.remediation?`<p><strong>Suggested fix:</strong> ${esc(f.remediation)}</p>`:''}</article>`).join('')}${kind==='review'?`${reviewRecord(report)}${reviewProfile(report.record?.profile)}<details><summary>Analyzer results</summary>${(report.analyzers||[]).map(a=>`<p>${esc(a.name)}: ${esc(a.status)}</p>`).join('')}</details><details><summary>Run health · ${(report.run_health||[]).length} advisories</summary>${(report.run_health||[]).map(f=>`<p><strong>${esc(f.severity)}</strong> · ${esc(f.path)}: ${esc(f.message)} ${esc(f.remediation)}</p>`).join('')}</details>${report.narrative?`<details open><summary>Agent review summary</summary><pre>${esc(report.narrative)}</pre></details>`:''}`:''}${report.diagnostics.length?`<details open><summary>Diagnostic details</summary><pre>${esc(report.diagnostics.join('\n'))}</pre></details>`:''}</section>`).join(''));
-  $('cancel').hidden=!['running','queued'].includes(r.state);$('retry').hidden=['running','queued'].includes(r.state);$('retry').disabled=!!(r.pr_paused||r.retry_limit_reached);$('retry').textContent=r.pr_paused?'PR paused':r.retry_limit_reached?'Retry limit reached':`↻ Retry latest PR (${r.retries_remaining} left)`;
-  replaceHTML($('run-artifacts'),files.length?'<h3>Artifacts</h3>'+files.map(f=>`<p><a class="text-button" href="/api/runs/${r.id}/artifact?path=${encodeURIComponent(f.path)}">↓ ${esc(f.path)} (${Math.ceil(f.bytes/1024)} KB)</a></p>`).join(''):'');
-  $('export-log').href=`/api/runs/${r.id}/download-log`;
-  const pre=$('run-log'),bottom=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-30;pre.textContent=log;if(bottom)pre.scrollTop=pre.scrollHeight;
-  logEvents=events;renderEvents();resourceChart(samples);
+function paintRun(r) {
+  $('run-title').textContent = r.title || r.repo + ' #' + r.pr;
+  replaceHTML($('run-summary'), prLinks.prLink(r.repo, r.pr) + ' · Attempt ' + esc(r.attempt || 1) +
+    ' · <code>' + esc(r.head?.slice(0,8) || 'Unrecorded commit') + '</code> ' + badge(r.state) +
+    (r.message ? '<p>' + esc(r.message) + '</p>' : '') +
+    (r.publish_error ? '<p>GitHub reporting: ' + esc(r.publish_error) + '</p>' : ''));
+  replaceHTML($('run-metadata'),meta('Run / attempt',`${esc(r.id)} / ${r.attempt}`)+meta('Retry budget',`${r.retries_remaining} left · ${r.max_attempts} total attempts per PR revision`)+meta('Branch / actor',`${esc(r.branch||'—')} / ${esc(r.actor||'—')}`)+meta('Event / runner',`pull_request / ${esc(state.host||'configured worker')} · Docker`)+meta('Created',date(r.created))+meta('Started',date(r.started))+meta('Finished',date(r.finished))+meta('Queue / elapsed',`${r.started?elapsed(r.started-r.created):'Waiting'} / ${duration(r)}`)+meta('CPU / peak memory',`${r.usage?.samples?fixed(r.usage.cpu_seconds/60)+' core-min':'Not measured'} / ${memory(r.usage?.peak_memory_bytes)}`)+meta('Parallel jobs / resource limit',`${r.job_parallelism} / ${r.execution?.cpus_per_run||'—'} CPUs · ${r.execution?.memory_gb_per_run||'—'} GiB`)+meta('Review time limit',`${(r.review_timeout || 0)/60} minutes`)+meta('GitHub authentication',r.github_auth==='gh'?'Host gh login (CI only)':'No token in CI')+meta('Repository reporting method',esc(r.reporting))+meta('Head commit',esc(r.head))+meta('Base commit',esc(r.base))+meta('Workflow definitions',(r.workflow_sources||[]).map(w=>`${esc(w.path)}<br>${w.version?'Local v'+w.version:'GitHub base'} · ${esc(w.source_ref.slice(0,12))}`).join('<br>')||'Review only'));
+  replaceHTML($('run-steps'),`<div class="table-wrap"><table><thead><tr><th>Check</th><th>Status</th><th>Started</th><th>Finished</th><th>Duration</th><th>Detail</th></tr></thead><tbody>${(r.steps||[]).map(s=>`<tr><td>${esc(s.name)}</td><td>${badge(s.state)}</td><td>${date(s.started)}</td><td>${date(s.finished)}</td><td>${s.started?elapsed((s.finished||Date.now()/1000)-s.started):'—'}</td><td>${esc(s.message)}</td></tr>`).join('')}</tbody></table></div>`);
 }
+function paintReports(reports) {
+  replaceHTML($('run-reports'),Object.entries(reports).map(([kind,report])=>`<section data-report="${esc(kind)}"><h3>${kind==='ci'?'CI result':'mergeCraft review'} · ${esc(report.result_label||report.state)}</h3>${report.policy_adjustment?'<p>This legacy result was re-evaluated from retained evidence; CI was not rerun.</p>':''}${kind==='ci'?ciJobs(report):report.findings_source==='evidence'?'<p>Recovered entries from retained evidence; draft/final entries may overlap. Recovery does not establish review completion.</p>':report.findings_source==='unavailable'?'<p>Findings unavailable; missing evidence is not a clean review.</p>':report.findings_source==='primary'&&!report.findings.length?'<p>No change-scoped findings in the available primary report. This alone is not an approval.</p>':''}${report.findings.map(f=>`<article><h4>${esc(f.severity)} · ${esc(f.path)}:${esc(f.start_line)}</h4><p>${esc(f.message)}</p>${f.evidence.map(e=>`<p>${esc(e)}</p>`).join('')}${f.remediation?`<p><strong>Suggested fix:</strong> ${esc(f.remediation)}</p>`:''}</article>`).join('')}${kind==='review'?`${reviewRecord(report)}${reviewProfile(report.record?.profile)}<details><summary>Analyzer results</summary>${(report.analyzers||[]).map(a=>`<p>${esc(a.name)}: ${esc(a.status)}</p>`).join('')}</details><details><summary>Run health · ${(report.run_health||[]).length} advisories</summary>${(report.run_health||[]).map(f=>`<p><strong>${esc(f.severity)}</strong> · ${esc(f.path)}: ${esc(f.message)} ${esc(f.remediation)}</p>`).join('')}</details>${report.narrative?`<details open><summary>Agent review summary</summary><pre>${esc(report.narrative)}</pre></details>`:''}`:''}${report.diagnostics.length?`<details open><summary>Diagnostic details</summary><pre>${esc(report.diagnostics.join('\n'))}</pre></details>`:''}</section>`).join(''));
+}
+function visibleRunPanels() {
+  const panels = ['reports'];
+  for (const name of ['artifacts','resources']) if ($('run-' + name + '-panel').open) panels.push(name);
+  if ($('run-output-panel').open) panels.push($('log-view').value === 'raw' ? 'log' : 'events');
+  return panels;
+}
+function resetRun(id) {
+  $('run-title').textContent = 'Run ' + id.slice(0,8);
+  for (const name of ['run-summary','run-metadata','run-steps','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) $(name).replaceChildren();
+  for (const panel of $('run-detail').querySelectorAll('details')) panel.open = false;
+  $('run-detail').scrollTop = 0;
+  $('log-view').value = 'structured';
+  $('log-filter').value = '';
+  logEvents = [];
+  renderEvents();
+}
+function updateRunOutput() {
+  renderEvents();
+  if ($('run-output-panel').open) investigator.panel($('log-view').value === 'raw' ? 'log' : 'events');
+}
+const investigator = runInspector({get:$, api, refreshDashboard:refresh, visiblePanels:visibleRunPanels, paint:{
+  reset:resetRun, record:paintRun, reports:paintReports, resources:resourceChart,
+  artifacts(files, r) {
+    replaceHTML($('run-artifacts'), files.map(f => `<p><a class="text-button" href="/api/runs/${encodeURIComponent(r.id)}/artifact?path=${encodeURIComponent(f.path)}">${esc(f.path)} (${Math.ceil(f.bytes/1024)} KB)</a></p>`).join('') || '<p>No retained artifacts.</p>');
+  },
+  events(rows) { logEvents = rows; renderEvents(); },
+  log(text) {
+    const pre = $('run-log'), bottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    if (pre.textContent !== text) pre.textContent = text;
+    if (bottom) pre.scrollTop = pre.scrollHeight;
+  },
+}});
+function refreshRun() { return investigator.refresh(); }
+for (const panel of $('run-detail').querySelectorAll('[data-panel]')) {
+  panel.addEventListener('toggle', () => { if (panel.open) investigator.panel(panel.dataset.panel); });
+}
+$('run-output-panel').addEventListener('toggle', updateRunOutput);
 function renderEvents() {
   const raw=$('log-view').value==='raw',q=$('log-filter').value.toLowerCase();$('run-log').hidden=!raw;$('run-events').hidden=raw;
   const rows=logEvents.filter(e=>[e.phase,e.job,e.level,e.message].join(' ').toLowerCase().includes(q));
@@ -948,9 +1005,7 @@ $('workflow-reset').addEventListener('click',async()=>{try{
   notice(local?`Deleted ${editor.path}.`:'Future runs use the GitHub base workflow again. Local revision history is retained.');
 }catch(e){$('editor-result').textContent=e.message;}});
 $('editor-version').addEventListener('change',async()=>{try{const v=$('editor-version').value;if(v==='current'){renderEditor(editor);return;}const data=await api(`/repos/${editor.repo}/workflow?path=${encodeURIComponent(editor.path)}&version=${v}`);renderEditor(data);}catch(e){$('editor-result').textContent=e.message;}});
-
-$('log-view').addEventListener('change',renderEvents);$('log-filter').addEventListener('input',renderEvents);
-$('copy-log').addEventListener('click',async()=>{try{const log=await api(`/runs/${selectedRun}/download-log`);await navigator.clipboard.writeText(log);$('log-feedback').textContent='Full retained log copied.';}catch(e){$('log-feedback').textContent='Copy failed: '+e.message+'. Use Export to download the log.';}});
+$('log-view').addEventListener('change',updateRunOutput);$('log-filter').addEventListener('input',renderEvents);
 $('sync').addEventListener('click',async()=>{try{await api('/sync',{method:'POST'});notice('Checking GitHub now: new repositories and pull requests appear within a few seconds. This happens on its own every 60 seconds for PRs and every 10 minutes for repositories.');}catch(e){notice(e.message);}});
 const pendingHistoryPRs = new Set();
 function renderHistoryActions() {
@@ -994,8 +1049,6 @@ $('all-runs').addEventListener('click', async event => {
     filterRuns();
   }
 });
-$('cancel').addEventListener('click',async()=>{try{await api(`/runs/${selectedRun}/cancel`,{method:'POST'});await refresh();}catch(e){notice(e.message);}});
-$('retry').addEventListener('click',async()=>{try{await api(`/runs/${selectedRun}/retry`,{method:'POST'});$('run-detail').close();await refresh();}catch(e){notice(e.message);}});
 $('execution-form').addEventListener('input',capacityPlan);
 $('update-now').addEventListener('click',async()=>{
   if(!confirm('Update my-ci to the latest upstream commit? New runs pause, active runs finish first, then the dashboard and worker rebuild and restart.')) return;
@@ -1112,4 +1165,4 @@ $('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];i
 $('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
-await refresh();const run=new URLSearchParams(location.search).get('run');if(run)await openRun(run);setInterval(refresh,5000);
+setInterval(refresh,5000);await refresh();const run=new URLSearchParams(location.search).get('run');if(run)await openRun(run);

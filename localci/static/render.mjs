@@ -30,8 +30,50 @@ export function restoreScroll(root, positions) {
   }
 }
 
+// Match controls by record and action, including after a row moves on refresh.
+export function controlSelector(node) {
+  if (!node?.getAttributeNames) return null;
+  if (node.id) return '#' + CSS.escape(node.id);
+  const attributes = node.getAttributeNames().filter(name => name.startsWith('data-'));
+  if (node.hasAttribute('href')) attributes.push('href');
+  if (attributes.length) return node.localName + attributes.map(name =>
+    '[' + name + '="' + CSS.escape(node.getAttribute(name)) + '"]').join('');
+  if (node.localName === 'summary' && node.parentElement.dataset.disclosure) {
+    return '[data-disclosure="' + CSS.escape(node.parentElement.dataset.disclosure) + '"] > summary';
+  }
+  return null;
+}
+
+function disclosureKey(node) {
+  const group = node.closest('[data-report]')?.dataset.report || '';
+  return group + '/' + (node.dataset.disclosure || node.dataset.checks || node.id ||
+    node.querySelector('summary')?.textContent);
+}
+
 export function replaceHTML(root, html) {
+  if (root.innerHTML === html) return;
+  const focused = root.ownerDocument?.activeElement;
+  const hadFocus = focused && focused !== root && root.contains(focused);
+  const selector = hadFocus ? controlSelector(focused) : null;
+  const disclosureState = new Map();
+  if (root.ownerDocument) {
+    for (const item of root.querySelectorAll('details')) disclosureState.set(disclosureKey(item), item.open);
+  }
   const positions = scrollPositions(root);
   root.innerHTML = html;
+  if (root.ownerDocument) {
+    for (const item of root.querySelectorAll('details')) {
+      const key = disclosureKey(item);
+      if (disclosureState.has(key)) item.open = disclosureState.get(key);
+    }
+    if (hadFocus) {
+      const replacement = selector && root.querySelector(selector);
+      if (replacement && !replacement.disabled) replacement.focus({preventScroll:true});
+      else {
+        if (!root.hasAttribute('tabindex')) root.tabIndex = -1;
+        root.focus({preventScroll:true});
+      }
+    }
+  }
   restoreScroll(root, positions);
 }

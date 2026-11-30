@@ -14,3 +14,6 @@ runtime
 backups
 .DS_Store
 ._*
+**/node_modules
+**/test-results
+**/playwright-report
