@@ -16,6 +16,8 @@ const test = base.extend({
 
 const origin = 'https://dashboard.example.com';
 const staticDir = path.resolve(__dirname, '../../localci/static');
+// Match the policy served by create_app so fixture rendering also exercises asset restrictions.
+const dashboardPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.svg': 'image/svg+xml' };
 
 function makeFixture() {
@@ -121,7 +123,7 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
       const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(8);
       if (file !== path.basename(file)) return route.fulfill({ status: 404 });
       const body = await readFile(path.join(staticDir, file)).catch(() => null);
-      return body ? route.fulfill({ contentType: types[path.extname(file)], body }) : route.fulfill({ status: 404 });
+      return body ? route.fulfill({ contentType: types[path.extname(file)], headers: { 'Content-Security-Policy': dashboardPolicy }, body }) : route.fulfill({ status: 404 });
     }
     const method = req.method();
     if (method !== 'GET') {
