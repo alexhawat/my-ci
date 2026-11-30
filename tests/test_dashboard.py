@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from localci.app import Controller, create_app
+from localci.dashboard import github_checks
 from localci.github import GitHub, GitHubError
 from localci.runner import Runner
 from localci.store import Store
@@ -555,9 +556,10 @@ def remote_pr(number=1, head="a" * 40, contexts=(), **extra):
             "nodes": [
                 {
                     "commit": {
+                        "oid": head,
                         "statusCheckRollup": {
                             "contexts": {"totalCount": len(contexts), "nodes": list(contexts)}
-                        }
+                        },
                     }
                 }
             ]
@@ -642,6 +644,34 @@ def test_open_prs_show_github_checks_without_the_local_ci_status(client):
     # Cached: the dashboard refreshes far more often than GitHub is asked.
     http.get("/api/prs")
     c.github.pull_request_checks.assert_awaited_once_with("o/r")
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (check_run("my-ci", status="IN_PROGRESS"), "pending"),
+        (check_run("my-ci", conclusion="FAILURE"), "failed"),
+        (check_run("optional", conclusion="SKIPPED"), "passed"),
+        (check_run("advisory", conclusion="NEUTRAL"), "passed"),
+        (check_run("unexpected", conclusion="STALE"), "failed"),
+    ],
+)
+def test_head_check_readiness_includes_local_contexts_and_requires_complete_results(extra, expected):
+    node = remote_pr(contexts=[check_run("unit"), extra], isDraft=False)
+    result = github_checks(node)
+    assert result["head_checks"] == expected
+    assert result["draft"] is False
+    if extra["name"] == "my-ci":
+        assert result["state"] == "success"
+    contexts = node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+    contexts["totalCount"] += 1
+    assert github_checks(node)["head_checks"] != "passed"
+    node["commits"]["nodes"][0]["commit"]["oid"] = "f" * 40
+    assert github_checks(node)["head_checks"] == "unverified"
+    assert (
+        github_checks(remote_pr(contexts=[check_run("optional", conclusion="SKIPPED")]))["head_checks"]
+        == "no_pass"
+    )
 
 
 def test_github_check_failure_is_reported_and_leaves_local_prs_visible(client):

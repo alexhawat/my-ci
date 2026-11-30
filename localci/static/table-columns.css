@@ -1,0 +1,70 @@
+column-picker {display:inline-block; position:relative; flex:none}
+.column-menu {margin:0}
+.column-menu > summary {
+  list-style:none; cursor:pointer; display:flex; align-items:center; gap:.45rem; padding:.45rem .7rem;
+  border:1px solid var(--button-border); border-radius:.4rem; color:var(--button-text);
+  background:var(--button-bg); font-size:.9rem; font-weight:600; white-space:nowrap;
+}
+.column-menu > summary::-webkit-details-marker {display:none}
+.column-menu > summary::after {content:'▾'; color:var(--muted)}
+.column-menu[open] > summary {border-color:var(--green)}
+.column-options {
+  position:absolute; z-index:12; top:calc(100% + .35rem); right:0;
+  width:min(21rem,calc(100vw - 2.5rem)); max-height:min(29rem,62vh); overflow:auto;
+  padding:1rem; border:1px solid var(--line); border-radius:.5rem; background:var(--panel); box-shadow:0 .6rem 1.5rem #0003;
+}
+.column-options fieldset {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.25rem; padding:0; border:0; margin:0;}
+.column-options legend {padding:0 0 .6rem; font-weight:650; color:var(--text)}
+.column-options label {display:flex; align-items:center; gap:.45rem; padding:.35rem 0; font-size:.88rem; color:var(--text); cursor:pointer}
+.column-options input {width:auto; margin:0; flex:none; accent-color:var(--green)}
+.column-options .button-row {margin-top:.8rem; padding-top:.7rem; border-top:1px solid var(--line)}
+.column-options button {color:var(--button-text); background:var(--button-bg); border:1px solid var(--button-border); border-radius:.35rem; padding:.35rem .65rem}
+.table-heading,.column-toolbar {display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin:.65rem 0}
+.table-heading :is(h3,p), #run-detail .table-heading h3 {margin:0}
+.column-toolbar {justify-content:flex-end}
+.work-heading column-picker {margin-left:auto}
+.ledger-controls column-picker .column-options, #repositories column-picker .column-options {left:0;right:auto}
+.column-scroll {max-width:100%; min-width:0; scrollbar-color:var(--button-border) var(--panel)}
+.data-table {width:100%; border-collapse:separate; border-spacing:0}
+.data-table thead th {white-space:nowrap}
+.data-table :is(th,td) {padding:.65rem .8rem; vertical-align:top; text-align:start}
+.data-table th[scope=row] {background:var(--panel); color:var(--text); font-weight:600; text-transform:none; letter-spacing:normal; font-size:inherit; overflow-wrap:anywhere}
+.data-table td {min-width:5.5rem; max-width:28rem; overflow-wrap:anywhere}
+.data-table small,.data-table code {display:block; margin-top:.2rem}
+.data-table [hidden] {display:none!important}
+.data-table tr.activity-row,.data-table tr.pr-row {display:table-row; position:static; box-shadow:none}
+.data-table tr.selected > * {background:var(--soft)}
+.data-table tr.selected > :first-child {box-shadow:inset 3px 0 var(--green)}
+.data-table :is(.activity-title,.pr-choice,.attempt-link) {display:inline-block; max-width:100%}
+.data-table .run-select {width:auto; margin:0 .45rem 0 0}
+.pr-readiness {display:table; margin-top:.4rem; color:var(--muted); font-size:.78rem; font-weight:600}
+.pr-readiness.ready {padding:.12rem .45rem; border:1px solid currentColor; border-radius:.4rem; color:var(--success-text)}
+.data-table [data-field=actions] {min-width:8rem}
+.data-table [data-field=message] {white-space:pre-wrap; min-width:16rem}
+.data-table [data-field=repository],.data-table [data-field=title] {min-width:12rem}
+.data-table [data-field=checks],.data-table [data-field=github],.data-table [data-field=workflow] {min-width:13rem}
+.data-table [data-field=commit],.data-table [data-field=head],.data-table [data-field=merge] {min-width:11rem}
+.data-table [data-field=remaining],.data-table [data-field=proposed] {min-width:8rem}
+.data-table .check-timeline {width:8rem;height:.6rem}
+.data-table [data-phase=review] .time-bar {fill:var(--running-text)}
+.data-table :is([data-state=failure],[data-state=error]) .time-bar {fill:var(--failure-text)}
+.data-table .ledger-group th {padding:.5rem .8rem;background:var(--table-head)}
+#analytics-content .panel,.connection-card,#agent-access-panel {min-width:0}
+#logs-event-table .column-scroll {max-height:52vh}
+@media(min-width:761px) {
+  .activity-layout,.pr-layout {grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}
+  .data-table:is([data-column-table=overview],[data-column-table=runs],[data-column-table=prs]) tr > [data-field]:first-child {position:sticky;left:0;z-index:1;max-width:17rem}
+}
+@media(max-width:760px) {
+  .column-options {width:min(18rem,calc(100vw - 3rem))}
+  .work-heading {flex-wrap:wrap}
+  .work-heading > #selection-mode {order:0}
+  .work-heading > column-picker {order:1;margin-left:0}
+  .work-heading:has(#selection-mode) > h2 {margin-right:auto}
+  #repositories .section-head {flex-wrap:wrap}
+  #repositories column-picker {margin-left:auto;order:0}
+  #repositories .section-head > input {width:100%;order:1}
+  #repositories column-picker .column-options,.ledger-controls column-picker .column-options {left:auto;right:0}
+  .ledger-controls column-picker {margin-left:auto}
+  .column-scroll .data-table th[scope=row] {max-width:13rem}
+}

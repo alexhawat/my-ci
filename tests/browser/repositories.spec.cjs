@@ -18,10 +18,8 @@ test('scoped removal requires confirmation and keeps the other scope', async ({p
     deletions.push(route.request().method());await route.fulfill({json:{ok:true}});
   });
   const remove = settings.getByRole('button',{name:'Remove CI credential FIXTURE_KEY'});
-  page.once('dialog',dialog=>dialog.dismiss());
-  await remove.click();expect(deletions).toHaveLength(0);
-  page.once('dialog',dialog=>dialog.accept());
-  await remove.click();
+  await remove.click();await page.locator('#confirmation-cancel').click();expect(deletions).toHaveLength(0);
+  await remove.click();await page.locator('#confirmation-accept').click();
   await expect(settings.locator('#ci-credential-result')).toContainText('Removed FIXTURE_KEY');
   expect(deletions).toEqual(['DELETE']);
   await expect(settings.locator('#review-secret-list code')).toHaveText('FIXTURE_KEY');
@@ -60,8 +58,8 @@ test('discarding a repo draft preserves independently saved credentials',async({
   await settings.locator('#secret-value').fill('fixture-only');
   await settings.getByRole('button',{name:'Save CI credential',exact:true}).click();
   await expect(settings.locator('#repo-draft')).toContainText('Saved separately');
-  page.once('dialog',dialog=>dialog.accept());
   await settings.getByRole('button',{name:'Close',exact:true}).last().click();
+  await page.locator('#confirmation-accept').click();
   await expect(settings).not.toBeVisible();
   await openRepo(page,'example/atlas');
   await expect(settings.locator('#secret-list code')).toHaveText('FIXTURE_KEY');

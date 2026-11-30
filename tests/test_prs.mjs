@@ -60,3 +60,23 @@ test('external evidence preserves missing, truncated, none and earlier revision'
   assert.equal(localEvidence({}), 'No local attempt');
   assert.match(localEvidence({latest_run:{state:'failure',current:false}}), /previous revision/i);
 });
+
+test('ready requires confirmed head checks, mergeability and the applicable local revision',async()=>{
+  const {mergeReadiness}=await import('../localci/static/prs.mjs');
+  const github={head_checks:'passed',current:true,base_current:true,mergeable:'MERGEABLE',merge_state:'CLEAN',draft:false};
+  const pr={...base,state:'open',draft:false,github,watch_only:true,latest_run:null,merge_methods:['squash']};
+  const label=p=>mergeReadiness(p)[0];
+  assert.equal(label(pr),'Ready to merge');
+  for (const change of [{head_checks:'pending'},{head_checks:'failed'},{head_checks:'no_pass'},{head_checks:'incomplete'},
+    {current:false},{truncated:true},{mergeable:'UNKNOWN'},{merge_state:'BLOCKED'},{merge_state:'BEHIND'},
+    {review_decision:'CHANGES_REQUESTED'},{review_decision:'REVIEW_REQUIRED'},{draft:true}]) {
+    assert.notEqual(label({...pr,github:{...github,...change}}),'Ready to merge',JSON.stringify(change));
+  }
+  for(const change of [{state:'closed'},{draft:true},{paused:true},{sync_error:'Offline'},{merge_methods:[]},{watch_only:false}])
+    assert.notEqual(label({...pr,...change}),'Ready to merge');
+  assert.notEqual(mergeReadiness(pr,true)[0],'Ready to merge');
+  const local={...pr,watch_only:false,latest_run:{current:true,state:'success'}};
+  assert.equal(label(local),'Ready to merge');
+  assert.notEqual(label({...local,github:{...github,base_current:false}}),'Ready to merge');
+  assert.notEqual(label({...local,latest_run:{current:false,state:'success'}}),'Ready to merge');
+});

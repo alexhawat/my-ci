@@ -23,12 +23,15 @@ query($owner: String!, $name: String!, $cursor: String) {
       nodes {
         number
         headRefOid
+        baseRefOid
+        isDraft
         mergeable
         mergeStateStatus
         reviewDecision
         commits(last: 1) {
           nodes {
             commit {
+              oid
               statusCheckRollup {
                 contexts(first: 100) {
                   totalCount
