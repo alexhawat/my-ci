@@ -43,3 +43,13 @@ test('run date filtering uses the local calendar and includes both selected days
   assert.deepEqual(ids({from:'2026-03-29',through:'2026-03-30'}),['next','end','start']);
   assert.deepEqual(ids({from:'2026-03-30',through:'2026-03-29'}),[]);
 });
+
+test('incomplete terminal timings stay unmeasured while live waits and runs advance',()=>{
+  const timed=fields=>historyValues(run('a',1,fields),format,500).sort;
+  assert.equal(timed({finished:null}).duration,null);
+  assert.equal(timed({started:90,finished:80}).queue,null);
+  assert.equal(timed({started:90,finished:80}).duration,null);
+  assert.equal(timed({started:null,finished:null}).queue,null);
+  assert.equal(timed({state:'queued',started:null,finished:null}).queue,400);
+  assert.equal(timed({state:'running',finished:null}).duration,390);
+});

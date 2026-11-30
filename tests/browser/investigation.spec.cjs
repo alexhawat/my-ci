@@ -53,8 +53,9 @@ test('History keeps identity, revision, and actions reachable across grouping an
   await attempt.click();
   await expect(page.locator('#run-title')).toHaveText(target.title);
   await page.locator('#run-detail [data-close]').click();
+  await expect(attempt).toBeFocused();
   await expect(page.locator('#run-search')).toHaveValue('Fix invoice');
-  await page.locator('#history-detail').check();
+  await expect(page.getByRole('columnheader',{name:'Sort by Commit',exact:true})).toBeVisible();
   await expect(page.locator('#all-runs')).toContainText('Base ' + 'e'.repeat(40));
   await page.locator('#run-search').fill('e'.repeat(40));
   await expect(page.locator('#all-runs [data-run]')).toHaveCount(1);

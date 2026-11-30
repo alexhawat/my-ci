@@ -1,3 +1,5 @@
+import {confirmAction} from './confirmation.mjs';
+import {dataTable, tableCells} from './table-columns.mjs';
 export function agentConnections({get,api,escape,formatDate}) {
   let active=false, session=0, infoRequest=0, listRequest=0, issuing=false;
   const live=key=>active && session===key;
@@ -37,11 +39,15 @@ export function agentConnections({get,api,escape,formatDate}) {
       const focused=list.contains(document.activeElement)?document.activeElement.dataset.revoke:null;
       const rows=tokens.map(t=>{
         const state=t.revoked?'Revoked':t.expired?'Expired':'Active';
-        return `<tr><th scope="row">${escape(t.name)}</th><td>${escape(t.scopes.join(', '))}</td><td>${formatDate(t.created)}</td>
-          <td>${t.expires_at?formatDate(t.expires_at):'No expiry'}</td><td>${t.last_used_at?formatDate(t.last_used_at):'Never'}</td>
-          <td>${state}</td><td>${!t.revoked?`<button type="button" class="button danger" data-revoke="${escape(t.id)}" aria-label="Revoke token ${escape(t.name)}">Revoke</button>`:''}</td></tr>`;
+        const cells = {
+          name:escape(t.name), scopes:escape(t.scopes.join(', ')), created:escape(formatDate(t.created)),
+          expires:t.expires_at ? escape(formatDate(t.expires_at)) : 'No expiry',
+          used:t.last_used_at ? escape(formatDate(t.last_used_at)) : 'Never', state, id:escape(t.id),
+          actions:t.revoked ? '' : `<button type="button" class="button danger" data-revoke="${escape(t.id)}" aria-label="Revoke token ${escape(t.name)}">Revoke</button>`,
+        };
+        return '<tr>' + tableCells('tokens',cells) + '</tr>';
       });
-      list.innerHTML=tokens.length?`<div class="table-wrap"><table><thead><tr>${['Token','Scopes','Created','Expires','Last used','State','Action'].map(s=>`<th scope="col">${s}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="muted">No agent tokens yet.</p>';
+      list.innerHTML = tokens.length ? dataTable('tokens','<tbody>' + rows.join('') + '</tbody>') : '<p class="muted">No agent tokens yet.</p>';
       get('agent-list-status').textContent='';
       if(focused)(list.querySelector(`[data-revoke="${CSS.escape(focused)}"]`)||get('refresh-agent')).focus();
     } catch(error) {
@@ -55,8 +61,8 @@ export function agentConnections({get,api,escape,formatDate}) {
     const button=event.target.closest('[data-revoke]');
     if(!button||button.disabled)return;
     const name=button.closest('tr').querySelector('th').textContent;
-    if(!confirm(`Revoke ${name}? Agents using this token will immediately lose access.`))return;
     const key=session;
+    if(!await confirmAction('Revoke token',`Agents using ${name} will immediately lose access with this token.`) || !live(key))return;
     button.disabled=true;
     try {
       await api('/agent-tokens/'+encodeURIComponent(button.dataset.revoke),{method:'DELETE'});

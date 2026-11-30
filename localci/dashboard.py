@@ -14,6 +14,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from localci import updater
+from localci.auto_merge import PASSING, check_outcomes
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.log_context import log_context
 from localci.log_timeline import SQLITE_MAX, parse_cursor, timeline
@@ -90,7 +91,8 @@ def github_checks(node: dict) -> dict:
     this service publishes itself (the my-ci column already shows it) and the
     ``local-ci`` result it published before the rename."""
     commits = (node.get("commits") or {}).get("nodes") or []
-    rollup = ((commits[0] or {}).get("commit") or {}).get("statusCheckRollup") if commits else None
+    commit = ((commits[0] or {}).get("commit") or {}) if commits else {}
+    rollup = commit.get("statusCheckRollup")
     contexts = (rollup or {}).get("contexts") or {}
     checks = []
     for item in contexts.get("nodes") or []:
@@ -113,7 +115,24 @@ def github_checks(node: dict) -> dict:
         checks.append({"name": label, "state": state, "url": url if url.startswith("https://") else ""})
     counts = {state: sum(c["state"] == state for c in checks) for state in CHECK_ORDER}
     checks.sort(key=lambda c: (CHECK_ORDER.index(c["state"]), c["name"].casefold()))
+    # Readiness includes the published my-ci context, even for a watched repository.
+    outcomes, complete = check_outcomes(node)
+    states = {outcome for _, outcome in outcomes}
+    if not commit.get("oid") or commit["oid"] != node.get("headRefOid"):
+        head_checks = "unverified"
+    elif states - PASSING - {"PENDING", "EXPECTED"}:
+        head_checks = "failed"
+    elif states & {"PENDING", "EXPECTED"}:
+        head_checks = "pending"
+    elif not complete or (states and not isinstance(contexts.get("totalCount"), int)):
+        head_checks = "incomplete"
+    elif "SUCCESS" in states:
+        head_checks = "passed"
+    else:
+        head_checks = "no_pass"
     return {
+        "head_checks": head_checks,
+        "draft": node.get("isDraft"),
         "head": node.get("headRefOid", ""),
         "state": next((s for s in CHECK_ORDER if counts[s]), "none"),
         "summary": " · ".join(f"{counts[s]} {CHECK_LABELS.get(s, s)}" for s in CHECK_ORDER if counts[s]),
@@ -414,6 +433,7 @@ def register_dashboard(app, controller, repo_name, get_run):
             if github:
                 # The local snapshot can trail GitHub by one poll.
                 github["current"] = github["head"] == pr["head"]["sha"]
+                github["base_current"] = node.get("baseRefOid") == pr["base"]["sha"]
             fork = (pr["head"].get("repo") or {}).get("full_name") != row["repo"]
             watch_only = not watched[row["repo"]]["enabled"]
             controls = execution.get((row["repo"], row["number"]), {})

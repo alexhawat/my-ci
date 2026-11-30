@@ -75,9 +75,5 @@
   .attempt-table:not(.detailed) tr:not(.ledger-group) {border-bottom: 1px solid var(--line); padding-block: .7rem;}
   .attempt-table:not(.detailed) td[data-column=created]::before,
   .attempt-table:not(.detailed) td[data-column=duration]::before {content: attr(data-label) " "; color: var(--muted);}
-  #logs-event-table table, #logs-event-table tbody, #logs-event-table tr {display: block;}
-  #logs-event-table thead {display:none;}
-  #logs-event-table tr {padding:.65rem .8rem; border-bottom:1px solid var(--line);}
-  #logs-event-table td {display:inline-block; min-width:0; padding:.2rem .35rem .2rem 0; border:0;}
-  #logs-event-table td.log-message {display:block; min-width:0;}
+
 }
