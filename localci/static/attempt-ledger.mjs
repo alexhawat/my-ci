@@ -1,4 +1,5 @@
 import {historyColumns, historyValues} from './history.mjs';
+import {routeHref} from './navigation.mjs';
 import {prLink} from './pr-link.mjs';
 
 export function attemptLedger(runs, actions, {sort, group, detailed, esc, badge, format}) {
@@ -16,7 +17,8 @@ export function attemptLedger(runs, actions, {sort, group, detailed, esc, badge,
     const cells = columns.map(([key,label]) => {
       let value;
       if (key === 'repository') {
-        value = `<button type="button" class="attempt-link" data-run="${id}" aria-label="Open attempt ${attempt} of ${esc(run.repo)} #${esc(run.pr)}">${esc(run.title || 'Untitled run')}</button>
+        const title = esc(run.title || 'Untitled run');
+        value = `<a class="attempt-link" href="${esc(routeHref('runs',run.id))}" data-run="${id}" aria-label="${title}, attempt ${attempt} of ${esc(run.repo)} #${esc(run.pr)}">${title}</a>
           <span class="ledger-pr">${prLink(run.repo, run.pr)} · Attempt ${attempt}</span><code>${esc(run.id.slice(0,8))}</code>`;
       } else if (key === 'result') {
         value = badge(run.state) + (run.publish_error ? '<small>Reporting needs attention</small>' : '') + (run.pr_paused ? '<small>PR paused</small>' : '');

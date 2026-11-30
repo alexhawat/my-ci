@@ -712,6 +712,7 @@ function renderEditor(data) {
 }
 async function openRun(id) {
   selectedRun = id;
+  $('run-back').textContent = 'Back to ' + destinations[currentView];
   await investigator.open(id);
 }
 $('run-detail').addEventListener('close', () => { if (!$('run-detail').open) selectedRun = null; });
@@ -867,8 +868,10 @@ async function loadTimeline({resetPage = false} = {}) {
     replaceHTML(table, `<table><thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Tags</th><th scope="col">PR</th><th scope="col">Run / merge</th><th scope="col">Message</th></tr></thead><tbody>${events.map(entry => {
       const tags = [entry.tag, entry.phase, entry.job].filter(Boolean);
       const pr = entry.pr && entry.repo ? prLinks.prLink(entry.repo, entry.pr) : esc(entry.repo || '—');
+      const attemptLabel = entry.attempt ? 'Attempt ' + esc(entry.attempt) : 'Run';
       const run = entry.run && logPaths('run',entry.run) ?
-        `<button type="button" class="attempt-link" data-run="${esc(entry.run)}" aria-label="Open ${entry.attempt ? 'attempt ' + esc(entry.attempt) : 'run'} ${esc(entry.run)}">${entry.attempt ? 'Attempt ' + esc(entry.attempt) : 'Run'} <code>${esc(entry.run.slice(0,8))}</code></button>` :
+        `<a class="attempt-link" data-run="${esc(entry.run)}" data-focus="event:${esc(entry.id ?? entry.timestamp)}:${esc(entry.run)}"
+          href="${esc(routeHref('logs',entry.run))}">${attemptLabel} <code>${esc(entry.run.slice(0,8))}</code></a>` :
         entry.tag === 'merge' && entry.pr ? `Merge #${esc(entry.pr)}${entry.merge ? ` <code title="${esc(entry.merge)}">${esc(entry.merge.slice(0,12))}</code>` : ''}` : '—';
       return `<tr><td>${esc(date(entry.timestamp))}</td><td><span class="badge ${esc(logLevelClasses[entry.level] || '')}">${esc(entry.level)}</span></td><td>${esc(logSourceLabels[entry.source] || entry.source)}</td><td>${tags.map(tag => `<span class="log-tag">${esc(tag)}</span>`).join(' ')}</td><td>${pr}</td><td>${run}</td><td class="log-message">${esc(entry.message)}</td></tr>`;
     }).join('')}</tbody></table>`);
@@ -1311,7 +1314,7 @@ $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-
 // Logical run and view navigation. Only investigation filters enter history state.
 const filterIds = {
   overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],
-  runs: ['run-search','run-repo','run-result','run-period','run-from','run-through'],
+  runs: ['run-search','run-repo','run-result','run-period','run-from','run-through','history-group','history-detail','history-order'],
   prs: ['pr-search','pr-repo','pr-status','pr-result','pr-period','pr-from','pr-through','pr-sort','pr-order'],
   repositories:['search'], analytics:['analytics-days'],
 };

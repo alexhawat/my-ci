@@ -4,6 +4,7 @@
   overscroll-behavior: contain;
 }
 #run-detail .dialog-head {align-items: flex-start; margin-block-end: 8px;}
+#run-detail .run-back {flex-shrink: 0; max-width: 40%; line-height: 1.3;}
 #run-detail .dialog-head h2 {font-size: clamp(1.4rem, 3vw, 2.2rem); line-height: 1.2;}
 #run-detail .attempt-identity {display: flex; gap: .7rem; align-items: center; flex-wrap: wrap; color: var(--secondary);}
 #run-detail :is(code, time), .attempt-table code {font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums;}
