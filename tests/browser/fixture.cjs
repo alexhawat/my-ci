@@ -1,0 +1,140 @@
+const { test: base, expect } = require('@playwright/test');
+const { readFile } = require('node:fs/promises');
+const path = require('node:path');
+
+const unexpectedWrites = new WeakMap();
+const test = base.extend({
+  auditDashboard: [async ({ page }, use) => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    unexpectedWrites.set(page, []);
+    await use();
+    expect(errors, 'Uncaught dashboard errors').toEqual([]);
+    expect(unexpectedWrites.get(page), 'Unhandled fixture mutations').toEqual([]);
+  }, { auto: true }],
+});
+
+const origin = 'https://dashboard.example.com';
+const staticDir = path.resolve(__dirname, '../../localci/static');
+const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.svg': 'image/svg+xml' };
+
+function makeFixture() {
+  const now = Math.floor(Date.now() / 1000);
+  const repo = 'example/atlas';
+  const titles = ['Fix invoice rounding', 'Raise the cache limit', 'Refresh parser fixtures', 'Update the lockfile', 'Normalize webhook events'];
+  const states = ['failure', 'running', 'queued', 'blocked', 'success'];
+  const runs = titles.map((title, index) => {
+    const state = states[index];
+    const started = ['queued', 'blocked'].includes(state) ? null : now - 130 * (index + 1);
+    const finished = ['queued', 'running'].includes(state) ? null : now - 30 - index * 130;
+    const checkStart = started && started + 3;
+    const message = state === 'failure' ? 'Billing unit tests failed' : state === 'blocked' ? 'Awaiting operator approval' : '';
+    return {
+      id: String(index + 1).repeat(32), repo, pr: 148 - index, title, state, attempt: index === 0 ? 2 : 1,
+      head: String(index + 1).repeat(40), base: 'a'.repeat(40), created: now - 135 * (index + 1),
+      started, finished, message, branch: ['fix/invoice', 'perf/cache', 'test/parser', 'deps/lockfile', 'fix/events'][index],
+      actor: 'contributor', event: 'pull_request', usage: started ? { samples: 4, cpu_seconds: 85, peak_memory_bytes: 2 ** 29 } : null,
+      checks_summary: ['CI failed · review passed', 'CI running', 'Waiting for worker', 'Awaiting operator approval', 'All checks passed'][index],
+      execution: { cpus_per_run: 2, memory_gb_per_run: 4 }, workflow_sources: [{ path: '.github/workflows/ci.yml', source_ref: 'a'.repeat(40) }],
+      job_parallelism: 2, reporting: 'Commit status', review_timeout: 1800,
+      max_attempts: 3, retries_remaining: 1, retry_limit_reached: false,
+      steps: started ? [
+        { name: 'Checkout', state: 'success', started, finished: checkStart },
+        { name: 'ci.yml', state, started: checkStart, finished, message },
+        { name: 'mergeCraft', state: 'success', started: checkStart, finished: started + 35 },
+      ] : [],
+    };
+  });
+  const prs = runs.map(r => ({
+    repo, number: r.pr, title: r.title, author: r.actor, head: r.head, branch: r.branch, base_branch: 'main',
+    state: 'open', draft: false, paused: false, merge_methods: ['squash', 'merge'], ci_eligibility: 'Local checks',
+    created: new Date(1000 * r.created).toISOString(), updated: new Date(now * 1000).toISOString(),
+    github: { state: 'none', current: true, checks: [], summary: '', mergeable: 'MERGEABLE', merge_state: 'CLEAN' },
+    latest_run: { ...r, current: true },
+  }));
+  const capacity = { cpus: 12, memory_gb: 24 };
+  const repos = [
+    { name: repo, enabled: true, private: true, description: 'Billing and fulfilment', config: { workflows: ['.github/workflows/ci.yml'] }, prs, secrets: [] },
+    { name: 'example/relay', enabled: false, private: false, description: 'Event processing', config: { watch_only: true }, prs: [], secrets: [] },
+  ];
+  const execution = { max_parallel_runs: 3, cpus_per_run: 2, memory_gb_per_run: 4, max_retries: 2, paused: false };
+  const state = { repos, runs, latest_runs: runs, host: 'build-01', login: 'example-operator', queue: { running: 1, queued: 1 },
+    worker: { online: true }, integrations: { mergecraft: true, agent_access: false }, disk_free: 80 * 2 ** 30,
+    retention_days: 14, last_poll: now, poll_seconds: 60, execution, capacity };
+  const events = [{ timestamp: now - 30, source: 'run', level: 'error', phase: 'ci', job: 'unit',
+    tag: 'workflow', repo, pr: 148, run: runs[0].id, attempt: 2, message: 'Expected invoice total 4.25, received 4.24.' }];
+  return { state, runs, prs, events, requests: [] };
+}
+
+function getResponse(fixture, url) {
+  const { state, runs, prs, events } = fixture;
+  const { pathname, searchParams } = url;
+  const now = state.last_poll;
+  switch (pathname) {
+    case '/api/state': return state;
+    case '/api/prs': return { prs: searchParams.get('state') === 'closed' ? [] : prs, errors: [], github_errors: [], last_poll: now };
+    case '/api/execution': return { settings: state.execution, capacity: state.capacity };
+    case '/api/auto-merge': return { settings: { interval_seconds: 60 }, results: {} };
+    case '/api/update': return { current: 'b'.repeat(40), update: {}, latest: { sha: 'b'.repeat(40), branch: 'main' } };
+    case '/api/analytics': {
+      const totals = { runs: 5, success: 1, failure: 2, minutes: 11, cpu_minutes: 7, peak_memory_bytes: 2 ** 29, measured_runs: 3 };
+      return { days: Number(searchParams.get('days')), totals, daily: [{ day: new Date(now * 1000).toISOString().slice(0, 10), ...totals }],
+        repositories: [{ repo: state.repos[0]?.name, ...totals }], measurement: 'Measured by Docker samples. Daily buckets use UTC.' };
+    }
+    case '/api/logs/events': return { events, next: null };
+    case '/api/logs/runs': return { runs, more: false };
+    case '/api/logs': return { text: 'Worker ready', truncated: false };
+    case '/api/agent-tokens': return [];
+    case '/api/agent-access': return { http_base: origin + '/api/agent/v1', mcp_url: origin + '/agent/mcp', mcp_config_cursor: {}, mcp_config_claude: {}, tailscale: { summary: 'Fixture connection' } };
+  }
+  if (pathname.endsWith('/workflows')) return [{ name: 'CI', path: '.github/workflows/ci.yml', pr: true, source: 'workflows', jobs: ['unit'], secrets: [], variables: [] }];
+  if (pathname.endsWith('/workflow')) return { path: '.github/workflows/ci.yml', version: 0, versions: [], content: 'name: CI\non: pull_request\n', source_ref: 'a'.repeat(40) };
+  const [, , kind, id, resource] = pathname.split('/');
+  if (kind !== 'runs') return undefined;
+  const run = runs.find(r => r.id === id);
+  if (!run) return undefined;
+  switch (resource) {
+    case undefined: return run;
+    case 'resources': return run.started ? [{ timestamp: run.started, cpu_percent: 30 }, { timestamp: run.started + 10, cpu_percent: 46 }] : [];
+    case 'artifacts': return [];
+    case 'events': return events.filter(event => event.run === id);
+    case 'log':
+    case 'download-log': return 'Output for ' + run.title;
+    case 'reports':
+      if (!run.started) return {};
+      return { ci: { state: run.state, findings: [], jobs: [{ name: 'billing', state: run.state, checks: [{ name: 'unit', state: run.state, duration: '20s' }], summaries: [] }],
+        diagnostics: run.state === 'failure' ? [events[0]?.message || 'Billing assertion failed'] : [] } };
+  }
+}
+
+async function openDashboard(page, { fixture = makeFixture(), query = '', setup } = {}) {
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === origin && url.pathname.startsWith('/api/')) {
+      fixture.requests.push({ method: request.method(), path: url.pathname, search: url.search, body: request.postData() });
+    }
+  });
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/' || url.pathname.startsWith('/static/')) {
+      const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(8);
+      if (file !== path.basename(file)) return route.fulfill({ status: 404 });
+      const body = await readFile(path.join(staticDir, file)).catch(() => null);
+      return body ? route.fulfill({ contentType: types[path.extname(file)], body }) : route.fulfill({ status: 404 });
+    }
+    const method = req.method();
+    if (method !== 'GET') {
+      unexpectedWrites.get(page)?.push(method + ' ' + url.pathname);
+      return route.fulfill({ status: 405, json: { detail: 'Unexpected fixture mutation' } });
+    }
+    const value = getResponse(fixture, url);
+    if (value === undefined) return route.fulfill({ status: 404, json: { detail: 'Resource unavailable' } });
+    return typeof value === 'string' ? route.fulfill({ contentType: 'text/plain', body: value }) : route.fulfill({ json: value });
+  });
+  if (setup) await setup(page);
+  await page.goto(origin + '/' + query);
+  return fixture;
+}
+
+module.exports = { test, expect, makeFixture, openDashboard };
