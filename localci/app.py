@@ -53,6 +53,8 @@ class RepoConfig(BaseModel):
     # Show the repository's PRs and GitHub's own checks without running anything locally.
     watch_only: bool = False
     workflows: list[str] = Field(default_factory=list, max_length=30)
+    require_previous_workflow_success: bool = False
+    ci_requires_review: bool = False
     review: bool = False
     review_failure_threshold: Literal["major", "minor", "trivial"] = "major"
     github_auth: Literal["none", "gh"] = "none"

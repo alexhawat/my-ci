@@ -490,6 +490,9 @@ class Store:
                     (row["name"], row["enabled"], json.loads(row["config"]))
                     for row in db.execute("SELECT name,enabled,config FROM repos ORDER BY name")
                 ]
+                gated = [name for name, _, config in repos if config.get("ci_requires_review")]
+                if gated:
+                    raise ValueError(f"Remove the mergeCraft CI prerequisite from {', '.join(gated)} first.")
                 review_only = [
                     name
                     for name, enabled, config in repos

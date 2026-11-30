@@ -221,6 +221,21 @@ def test_turning_review_off_in_the_last_repository_keeps_mergecraft(client):
     assert http.get("/api/state").json()["integrations"] == {"mergecraft": True, "agent_access": False}
 
 
+def test_repo_prerequisites_survive_older_clients_and_require_review(client):
+    http, c = client
+    http.put("/api/integrations", json={"mergecraft": True}).raise_for_status()
+    config = {"enabled": True, "review": True, "workflows": ["ci/a.yml"]}
+    gates = {"ci_requires_review": True, "require_previous_workflow_success": True}
+    http.put("/api/repos/o/r", json={**config, **gates}).raise_for_status()
+    http.put("/api/repos/o/r", json=config).raise_for_status()
+    saved = json.loads(c.store.repo("o/r")["config"])
+    assert all(saved[key] for key in gates)
+    assert http.put("/api/integrations", json={"mergecraft": False}).status_code == 409
+    assert http.put("/api/repos/o/r", json={**config, "review": False}).status_code == 400
+    http.put("/api/repos/o/r", json={**config, "ci_requires_review": False}).raise_for_status()
+    http.put("/api/integrations", json={"mergecraft": False}).raise_for_status()
+
+
 def test_removing_mergecraft_turns_review_off_but_never_empties_a_running_repository(client):
     http, c = client
     c.store.discover([repo("o/s"), repo("o/off")])

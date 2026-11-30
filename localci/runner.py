@@ -1063,10 +1063,9 @@ class Runner:
         config = json.loads(run["config"])
         pr = json.loads(run["snapshot"])
         review_enabled = bool(config.get("review"))
+        gated = bool(config.get("ci_requires_review"))
         skip_reason = (
-            "Dependabot PR: mergeCraft review is disabled; CI still runs"
-            if review_enabled and dependabot_pr(pr)
-            else ""
+            "Dependabot PR: mergeCraft review is disabled" if review_enabled and dependabot_pr(pr) else ""
         )
         run_review = review_enabled and not skip_reason
         use_lightweight_jobs = False
@@ -1140,12 +1139,13 @@ class Runner:
 
                 globs = take_review_skip_globs(review_config)
                 if globs and await self.review_paths_match(checkout, run["base"], run["head"], globs):
-                    skip_reason = "Review skipped by trusted base policy (review.skipWhenOnly); CI still runs"
+                    skip_reason = "Review skipped by trusted base policy (review.skipWhenOnly)"
                     run_review = False
                     use_lightweight_jobs = (
                         config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
                     )
             if skip_reason:
+                skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
                 await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
             review_secrets = self.secret_reader(run["repo"], "review") if run_review else {}
             self.sensitive.extend(redaction_values({}, review_secrets))
@@ -1155,6 +1155,7 @@ class Runner:
             workflow_secrets: dict[str, set[str]] = {}
             blockers = []
             files = workflow_files(config.get("workflows", []))
+            workflow_order = list(files.values())
             for path, filename in files.items():
                 override = config.get("workflow_overrides", {}).get(path)
                 if override:
@@ -1270,7 +1271,7 @@ class Runner:
             # Both container limits together stay within the configured run budget.
             total_cpus = resources.get("cpus_per_run", 8)
             total_memory = resources.get("memory_gb_per_run", 24)
-            parallel = bool(prepared and run_review and review_secrets)
+            parallel = not gated and bool(prepared and run_review and review_secrets)
             review_cpus = min(2, total_cpus / 4) if parallel else min(4, total_cpus)
             review_memory = min(4, total_memory / 4) if parallel else min(8, total_memory)
             ci_cpus = total_cpus - review_cpus if parallel else total_cpus
@@ -1424,7 +1425,18 @@ class Runner:
                             "docker load -i /runner-image.tar && rm /runner-image.tar",
                             max_seconds=600,
                         )
+                    # Count the passing prefix of the selected order. A blocked file may
+                    # be absent from prepared and must still hold back its successors.
+                    passed_workflows = 0
                     for index, filename in enumerate(prepared):
+                        if (
+                            config.get("require_previous_workflow_success")
+                            and filename != workflow_order[passed_workflows]
+                        ):
+                            reason = f"Requires {workflow_order[passed_workflows]} to pass"
+                            await asyncio.to_thread(self.step, filename, "skipped", reason)
+                            blockers.append(f"{filename}: {reason}")
+                            continue
                         # Workflows share the worker and its nested daemon; fail closed if a
                         # previous workflow's containers cannot be removed. Still least
                         # exposure only: a privileged job can escape the nested daemon into
@@ -1510,6 +1522,8 @@ class Runner:
                             state,
                             f"act exited {code}; {self.completed_jobs} jobs passed",
                         )
+                        if state == "success":
+                            passed_workflows += 1
                         if code:
                             final_state, message = "failure", "One or more CI workflows failed"
                     # CI-controlled artifacts cannot overwrite review evidence.
@@ -1612,7 +1626,11 @@ class Runner:
                                 if token_ceiling is not None
                                 else "token budget from trusted base config; "
                             )
-                            + "CI does not wait for review.\n",
+                            + (
+                                "CI requires a passing review.\n"
+                                if gated
+                                else "CI does not wait for review.\n"
+                            ),
                         )
                         await self.command(
                             "docker",
@@ -1787,6 +1805,7 @@ class Runner:
                         )
                         if state != "success":
                             final_state, message = state, detail
+                        return state
 
             async def guarded(lane, names, action):
                 nonlocal final_state, message
@@ -1794,7 +1813,7 @@ class Runner:
                 if names:
                     self.phase = names[0]
                 try:
-                    await action()
+                    return await action()
                 except Cancelled:
                     raise
                 except Exception as exc:
@@ -1809,10 +1828,20 @@ class Runner:
                 finally:
                     await self.cleanup(name if lane == "ci" else review_name)
 
-            tasks = [
-                asyncio.create_task(guarded("ci", prepared, ci_phase)),
-                asyncio.create_task(guarded("review", ["mergeCraft"] if run_review else [], review_phase)),
-            ]
+            review_task = asyncio.create_task(
+                guarded("review", ["mergeCraft"] if run_review else [], review_phase)
+            )
+
+            async def conditional_ci():
+                if gated and await review_task != "success":
+                    reason = "CI requires a passing mergeCraft review"
+                    blockers.append(reason)
+                    for filename in prepared:
+                        await asyncio.to_thread(self.step, filename, "skipped", reason)
+                    return
+                await guarded("ci", prepared, ci_phase)
+
+            tasks = [review_task, asyncio.create_task(conditional_ci())]
             try:
                 await asyncio.gather(*tasks)
             finally:

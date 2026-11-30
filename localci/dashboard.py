@@ -189,6 +189,9 @@ def enrich_run(run: dict, store, *, pr_execution: dict | None = None) -> dict:
     return result
 
 
+LogLevel = Literal["", "debug", "info", "success", "warning", "error"]
+
+
 def register_dashboard(app, controller, repo_name, get_run):
     store = controller.store
 
@@ -207,7 +210,8 @@ def register_dashboard(app, controller, repo_name, get_run):
         before: str = Query(default="", max_length=100),
         run: str = Query(default="", pattern=r"^(?:[0-9a-f]{32})?$"),
         q: str = Query(default="", max_length=200),
-        level: Literal["", "debug", "info", "success", "warning", "error"] = "",
+        level: list[LogLevel] = Query(default=[]),
+        exclude_level: list[LogLevel] = Query(default=[]),
         tag: str = Query(default="", max_length=100),
         repo: str = Query(default="", max_length=140),
         pr: int | None = Query(default=None, ge=1, le=SQLITE_MAX),
@@ -229,7 +233,8 @@ def register_dashboard(app, controller, repo_name, get_run):
             cursor=cursor,
             run_id=run,
             query=q.strip(),
-            severity=level,
+            levels=frozenset(v for v in level if v),
+            excluded_levels=frozenset(exclude_level),
             tag=tag.strip(),
             repo=repo.strip(),
             pr=pr,
