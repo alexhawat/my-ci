@@ -1,3 +1,4 @@
+import {allocation, usageDays, samplePeak} from './worker-ui.mjs';
 import {effectiveMode, modeFlags, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
 import {runInspector} from './investigator.mjs';
 import {logPaths} from './log-paths.mjs';
@@ -690,16 +691,27 @@ function renderEvents() {
 }
 function resourceChart(samples) {
   if(!samples.length){replaceHTML($('run-resources'),'<p class="muted">Resource sampling begins when a worker container starts. Older runs have no resource measurements.</p>');return;}
-  const max=Math.max(100,...samples.map(s=>s.cpu_percent)),start=samples[0].timestamp,end=samples.at(-1).timestamp;
+  const {peak,scale:max}=samplePeak(samples),start=samples[0].timestamp,end=samples.at(-1).timestamp;
   const points=samples.map(s=>`${20+(s.timestamp-start)/Math.max(1,end-start)*960},${105-s.cpu_percent/max*90}`).join(' ');
-  replaceHTML($('run-resources'),`<h3>CPU over time · ${samples.length} samples</h3><svg class="resource-chart" viewBox="0 0 1000 120" role="img" aria-label="Sampled CPU usage, peak ${fixed(max)} percent; 100 percent is one CPU core"><polyline points="${points}" fill="none" stroke="currentColor" stroke-width="2"/><line x1="20" x2="980" y1="105" y2="105" stroke="#344259"/></svg><p class="muted">${date(start)} → ${date(end)} · ${fixed(max)}% chart maximum (100% = 1 CPU core). Samples about every 5 seconds.</p>`);
+  replaceHTML($('run-resources'),`<h3>CPU over time · ${samples.length} samples</h3><svg class="resource-chart" viewBox="0 0 1000 120" role="img" aria-label="Sampled CPU usage, peak ${fixed(peak)} percent; 100 percent is one CPU core"><polyline points="${points}" fill="none" stroke="currentColor" stroke-width="2"/><line x1="20" x2="980" y1="105" y2="105" stroke="#344259"/></svg><p class="muted">${date(start)} → ${date(end)} · ${fixed(peak)}% sampled peak · ${fixed(max)}% chart maximum (100% = 1 CPU core). Samples about every 5 seconds.</p>`);
 }
+let executionRequest=0, executionCapacity=null, savedAllocation=null;
 async function loadExecution() {
+  const request=++executionRequest;
+  const live=()=>request===executionRequest && currentView==='execution';
   loadUpdate();
-  api('/auto-merge').then(data=>{$('auto-merge-interval').value=data.settings.interval_seconds;}).catch(e=>{$('auto-merge-saved').textContent=e.message;});
-  const data=await api('/execution'),s=data.settings,c=data.capacity;
-  $('max-runs').value=s.max_parallel_runs;$('max-retries').value=s.max_retries;$('run-cpus').value=s.cpus_per_run;$('run-memory').value=s.memory_gb_per_run;$('queue-paused').checked=s.paused;
-  $('host-capacity').textContent=c.cpus?`${state.host||'Configured worker'}: ${c.cpus} logical CPUs · ${c.memory_gb} GiB RAM. The scheduler reserves up to 2 CPUs and 4 GiB for the host where capacity permits. CI and review share each run’s total limit. Parallel review reserves up to 2 CPUs / 4 GiB (at most one quarter of each limit); CI gets the rest.`:'Reading host capacity…';capacityPlan();
+  api('/auto-merge').then(data=>{if(live())$('auto-merge-interval').value=data.settings.interval_seconds;}).catch(e=>{if(live())$('auto-merge-saved').textContent=e.message;});
+  try {
+    const {settings,capacity}=await api('/execution');
+    if (!live()) return;
+    executionCapacity=capacity;savedAllocation=settings;
+    for(const [id,key] of [['max-runs','max_parallel_runs'],['max-retries','max_retries'],['run-cpus','cpus_per_run'],['run-memory','memory_gb_per_run']]) $(id).value=settings[key];
+    $('queue-paused').checked=settings.paused;
+    $('host-capacity').textContent=allocation(capacity,settings)?`${state.host||'Worker'} · ${capacity.cpus} logical CPUs · ${capacity.memory_gb} GiB RAM`:'Waiting for a host capacity report.';
+    capacityPlan();
+  } catch(error) {
+    if(live()) {$('execution-result').textContent=error.message;executionCapacity=null;capacityPlan();}
+  }
 }
 let updateTimer=null;
 const shortSha = sha => sha ? sha.slice(0,7) : 'unknown';
@@ -742,15 +754,62 @@ function renderRunLimit() {
     pending && `unsaved limit: ${pendingRunLimit}`,
   ].filter(Boolean).join(' · ');
 }
-function capacityPlan() {$('capacity-plan').textContent=`At full concurrency: up to ${Number($('max-runs').value)*Number($('run-cpus').value)} CPU cores and ${Number($('max-runs').value)*Number($('run-memory').value)} GiB allocated across workers. These are limits, not measured usage.`;}
-async function loadAnalytics() {
-  const data=await api(`/analytics?days=${$('analytics-days').value}`),t=data.totals;
-  replaceHTML($('analytics-metrics'),[['Runs',t.runs,`${t.success} passed · ${t.failure} failed/blocked`],['Run minutes',fixed(t.minutes),'Elapsed time summed across runs'],['CPU core-minutes',fixed(t.cpu_minutes),`${t.measured_runs} runs measured`],['Peak memory',memory(t.peak_memory_bytes),'Largest sampled single-run usage']].map(([label,value,detail])=>`<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
-  $('analytics-note').textContent=data.measurement;
-  const max=Math.max(1,...data.daily.map(d=>d.minutes));
-  replaceHTML($('analytics-chart'),data.daily.length?data.daily.map(d=>`<div class="chart-row"><span>${d.day}</span><meter min="0" max="${max}" value="${d.minutes}" aria-label="${d.day}: ${fixed(d.minutes)} run minutes"></meter><span>${fixed(d.minutes)} min</span></div>`).join(''):'<p class="muted">Usage appears as new runs execute. Historical compute usage cannot be reconstructed.</p>');
-  replaceHTML($('analytics-repos'),`<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Runs</th><th>Passed</th><th>Failed / blocked</th><th>Run minutes</th><th>CPU core-minutes</th><th>Peak memory</th><th>Measured runs</th></tr></thead><tbody>${data.repositories.map(r=>`<tr><td>${esc(r.repo)}</td><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${fixed(r.cpu_minutes)}</td><td>${memory(r.peak_memory_bytes)}</td><td>${r.measured_runs}</td></tr>`).join('')}</tbody></table></div>`);
+function capacityPlan() {
+  const draft={max_parallel_runs:Number($('max-runs').value),cpus_per_run:Number($('run-cpus').value),memory_gb_per_run:Number($('run-memory').value)};
+  const proposed=allocation(executionCapacity,draft), saved=savedAllocation&&allocation(executionCapacity,savedAllocation);
+  const panel=$('capacity-plan');
+  if(!proposed || !saved) {panel.textContent='Available capacity is unknown until the worker reports.';return;}
+  const constraint=[];
+  const rows=[['cpu','CPU','cores'],['ram','Memory','GiB']].map(([key,label,unit])=>{
+    const {requested,available,reserved,remaining}=proposed[key];
+    if(remaining<0)constraint.push(label);
+    return `<section class="allocation-resource"><strong>${label} · ${requested} / ${available} ${unit}</strong>
+      <meter min="0" max="${available}" value="${Math.min(available,requested)}" aria-label="${label} requested allocation"></meter>
+      <p>Saved ${saved[key].requested} · Proposed ${requested} ${unit}</p>
+      <small class="${remaining<0?'budget-over':'muted'}">${remaining<0?Math.abs(remaining)+' '+unit+' over budget':remaining+' '+unit+' remaining'} · ${reserved} ${unit} reserved for the host</small></section>`;
+  });
+  panel.innerHTML=rows.join('')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`;
 }
+let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
+function usageTable(rows, first) {
+  if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
+  const tableRows=rows.map(r=>`<tr><th scope="row">${esc(r[first])}</th><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${r.runs&&!r.measured_runs?'Unmeasured':fixed(r.cpu_minutes)}</td><td>${r.measured_runs?memory(r.peak_memory_bytes):'—'}</td><td>${r.measured_runs} / ${r.runs}</td></tr>`);
+  return `<div class="table-wrap"><table><thead><tr>${[first==='day'?'UTC day':'Repository','Runs','Passed','Failed / blocked','Elapsed min','CPU core-min','Sampled peak RAM','Measured runs'].map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${tableRows.join('')}</tbody></table></div>`;
+}
+function renderDailyUsage() {
+  if(!analyticsData) return;
+  const metric=$('analytics-measure').value, cpu=metric==='cpu_minutes';
+  const days=usageDays(analyticsData.daily,analyticsData.days,analyticsLoadedAt),max=Math.max(1,...days.map(d=>d[metric]));
+  const bars=days.map((d,i)=>{
+    const unknown=cpu&&d.runs>0&&!d.measured_runs, height=!d.runs||unknown?3:Math.max(2,d[metric]/max*90);
+    const reading=!d.runs?'No retained runs':unknown?'Unmeasured CPU':fixed(d[metric])+(cpu?' core-min':' min');
+    return `<rect x="${i*10+1}" y="${95-height}" width="8" height="${height}" class="usage-${!d.runs?'empty':unknown?'missing':'measured'}"><title>${esc(d.day)} · ${reading} · ${d.measured_runs} of ${d.runs} runs measured</title></rect>`;
+  });
+  const unit=cpu?'CPU core-minutes':'elapsed minutes';
+  $('analytics-chart').innerHTML=`<svg class="usage-chart" role="img" aria-label="Daily ${unit} in UTC. Values are available in Daily measurements." viewBox="0 0 ${days.length*10} 96" preserveAspectRatio="none">${bars.join('')}</svg><div class="usage-axis"><span>${days[0].day}</span><span>${days.at(-1).day}</span></div><p class="muted">Peak daily scale · ${fixed(max)} ${unit}. Grey marks days with no retained runs.${cpu?' Amber marks runs without CPU samples.':''}</p>`;
+  replaceHTML($('analytics-daily'),usageTable(days,'day'));
+}
+async function loadAnalytics() {
+  const request=++analyticsRequest, days=Number($('analytics-days').value);
+  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days;
+  if(analyticsData?.days!==days){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
+  try {
+    const data=await api('/analytics?days='+days);
+    if(!live()||data.days!==days)return;
+    analyticsData=data;analyticsLoadedAt=Date.now();
+    const t=data.totals;
+    const cards=[['Runs',t.runs,`${t.success} passed · ${t.failure} failed / blocked`],['Run minutes',fixed(t.minutes),'Elapsed across runs'],['CPU core-minutes',t.runs&&!t.measured_runs?'Unmeasured':fixed(t.cpu_minutes),`${t.measured_runs} of ${t.runs} runs sampled`],['Peak memory',t.measured_runs?memory(t.peak_memory_bytes):'—','Largest sampled single-run usage']];
+    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
+    $('analytics-note').textContent=data.measurement;
+    renderDailyUsage();
+    replaceHTML($('analytics-repos'),usageTable(data.repositories,'repo'));
+    $('analytics-content').hidden=false;
+    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'} · UTC day buckets`;
+  } catch(error) {
+    if(live()) $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
+  }
+}
+$('analytics-measure').addEventListener('change',renderDailyUsage);
 let timelineRequest = 0, logCursors = [''], logNextPage = null;
 const logSourceLabels = {run:'Workflow', dashboard:'Dashboard', worker:'Worker', update:'Update'};
 const logLevelClasses = {debug:'', info:'running', success:'success', warning:'blocked', error:'error'};
@@ -1079,6 +1138,7 @@ $('execution-form').addEventListener('submit', async event => {
     const saved = await api('/execution', {method:'PUT', body:JSON.stringify(settings)});
     executionRevision++;
     state.execution = saved.settings;
+    savedAllocation=saved.settings;executionCapacity=saved.capacity||executionCapacity;capacityPlan();
     if (pendingRunLimit === saved.settings.max_parallel_runs) pendingRunLimit = null;
     renderRunLimit();
     $('execution-result').textContent = 'Saved. New containers start on demand within these limits.';

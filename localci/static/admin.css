@@ -20,3 +20,17 @@
 .policy-summary div {min-width:0}
 .policy-summary dt {font-size:.8rem; color:var(--muted)}
 .policy-summary dd {margin:.25rem 0; overflow-wrap:anywhere}
+.worker-grid {display:grid;grid-template-columns:1.1fr 1fr;gap:1rem}
+.worker-grid > .panel {margin:.5rem 0; min-width:0}
+.worker-budget h3 {margin-top:0}
+.allocation-resource {border-block-start:1px solid var(--line);padding:.8rem 0}
+.allocation-resource p {margin:.35rem 0}
+.allocation-resource meter {width:100%;height:1rem;accent-color:var(--green)}
+.budget-over {color:var(--failure-text)}
+.usage-chart {width:100%; height:8rem; border-bottom:1px solid var(--line); margin:1rem 0 .4rem}
+.usage-measured {fill:var(--green)}
+.usage-missing {fill:var(--warning-text)}
+.usage-empty {fill:var(--line)}
+.usage-axis {display:flex;justify-content:space-between;color:var(--muted);font-size:.8rem}
+#analytics-daily {max-height:22rem;overflow:auto}
+@media (max-width:800px) {.worker-grid {grid-template-columns:1fr}}
