@@ -28,3 +28,15 @@ test('system, light and dark appearance works across reloads', async ({ page }) 
   await page.emulateMedia({ colorScheme: 'dark' });
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
+
+test('history combines included results with exclusions and resets both', async ({page}) => {
+  await openDashboard(page);
+  await page.goto('https://dashboard.example.com/?view=runs');
+  const results=page.locator('#run-result');
+  await results.selectOption(['failure','running','!running']);
+  await expect(page.locator('#history-count')).toContainText('1 of 5');
+  await results.selectOption(['!success','!blocked']);
+  await expect(page.locator('#history-count')).toContainText('3 of 5');
+  await page.locator('#history-reset').click();
+  await expect(page.locator('#history-count')).toContainText('5 of 5');
+});

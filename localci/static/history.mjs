@@ -1,3 +1,4 @@
+import {categoryPredicate} from './category-filter.mjs';
 import {matchesPeriod} from './period.mjs';
 export const historyColumns = [
   ['repository','Repository / PR'], ['result','Result'], ['checks','Checks'],
@@ -32,7 +33,8 @@ export function historyValues(run, format, now=Date.now()/1000) {
 export function historyRows(runs, {query='',repo='',result='',days=0,from='',through='',sort='created',direction='desc',includeMerge=false}={}, format, now=Date.now()/1000) {
   const q=query.trim().toLocaleLowerCase();
   const inPeriod=matchesPeriod({days,from,through},now*1000);
-  const rows=runs.filter(r=>(!repo || r.repo===repo) && (!result || r.state===result) && inPeriod(r.created*1000))
+  const matchRepo=categoryPredicate(repo), matchResult=categoryPredicate(result);
+  const rows=runs.filter(r=>matchRepo(r.repo) && matchResult(r.state) && inPeriod(r.created*1000))
     .map(run=>({run,values:historyValues(run,format,now)}))
     .filter(({run,values})=>!q || [...Object.values(values.text), includeMerge && run.pr_merged ? 'Merged' : '']
       .join(' ').toLocaleLowerCase().includes(q));

@@ -255,7 +255,8 @@ def timeline(
     cursor: Cursor,
     run_id: str,
     query: str,
-    severity: str,
+    levels: frozenset[str],
+    excluded_levels: frozenset[str],
     tag: str,
     repo: str,
     pr: int | None,
@@ -291,7 +292,8 @@ def timeline(
             entry.key < cursor
             and (frontier is None or entry.key >= frontier)
             and (not run_id or entry.run == run_id)
-            and (not severity or entry.level == severity)
+            and (not levels or entry.level in levels)
+            and entry.level not in excluded_levels
             and (not tag or tag in " ".join([entry.tag, entry.phase, entry.job]).casefold())
             and (not repo or entry.repo.casefold() == repo)
             and (pr is None or entry.pr == pr)

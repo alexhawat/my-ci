@@ -238,14 +238,30 @@ function openMerge(key, method) {
   $('merge-result').textContent='';$('merge-confirm').disabled=false;
   $('merge-dialog').showModal();
 }
-function setFilterOptions(select, values, placeholder) {
-  const selected = select.value;
-  const options = `<option value="">${placeholder}</option>` + values.map(([key, label]) =>
-    `<option value="${esc(key)}">${esc(label)}</option>`).join('');
-  if (select.dataset.options === options) return;
-  select.innerHTML = options;
-  select.value = values.some(([key]) => key === selected) ? selected : '';
-  select.dataset.options = options;
+function categoryValues(select) {
+  return Array.from(select.selectedOptions, option => option.value);
+}
+function restoreCategory(select, selection) {
+  const values = new Set(Array.isArray(selection) ? selection : [selection]);
+  for (const option of select.options) option.selected = values.has(option.value);
+}
+function setFilterOptions(select, values) {
+  const signature = JSON.stringify(values);
+  if (select.dataset.options === signature) return;
+  const selected = categoryValues(select);
+  const groups = ['Include', 'Not'].map(label => {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    for (const [key, title] of values) group.append(new Option(title, label === 'Not' ? '!' + key : key));
+    return group;
+  });
+  select.replaceChildren(...groups);
+  restoreCategory(select, selected);
+  select.dataset.options = signature;
+}
+for (const select of document.querySelectorAll('select[multiple]')) {
+  setFilterOptions(select, Array.from(select.options).filter(option => option.value)
+    .map(option => [option.value, option.textContent]));
 }
 let selectedPRKey = '';
 const prKey = pr => pr.repo + '#' + pr.number;
@@ -321,11 +337,11 @@ function renderPullRequests(prs) {
 function filterPRs() {
   mergePopover.hidePopover();
   const repos = [...new Set(openPRs.map(p => p.repo))].sort();
-  setFilterOptions($('pr-repo'), repos.map(name => [name, name]), 'All repositories');
+  setFilterOptions($('pr-repo'), repos.map(name => [name, name]));
   const statuses = prMode === 'open' ? ['Open', 'Draft', 'Ready to merge'] : ['Closed', 'Merged'];
-  setFilterOptions($('pr-status'), statuses.map(status => [status.toLowerCase(), status]), 'All statuses');
-  const prs = prRows(openPRs, {query: $('pr-search').value, repo: $('pr-repo').value,
-    status: $('pr-status').value, refreshFailed:prRefreshFailed, result: $('pr-result').value, ...periodFilter('pr'),
+  setFilterOptions($('pr-status'), statuses.map(status => [status.toLowerCase(), status]));
+  const prs = prRows(openPRs, {query: $('pr-search').value, repo: categoryValues($('pr-repo')),
+    status: categoryValues($('pr-status')), refreshFailed:prRefreshFailed, result: categoryValues($('pr-result')), ...periodFilter('pr'),
     sort: prSort, direction: prDirection}, date);
   $('pr-summary').textContent = `${prs.length} of ${openPRs.length} ${prMode === 'closed' ? 'closed / merged' : 'open'} · ${prSynced ? 'synced ' + date(prSynced) : 'waiting for first sync'}`;
   renderPullRequests(prs);
@@ -517,15 +533,11 @@ function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false
   });
 }
 function updateRunRepositories(id,runs) {
-  const repo=$(id), selected=repo.value;
   const names=[...new Set(runs.map(r=>r.repo))].sort();
-  if(repo.dataset.names!==JSON.stringify(names)){
-    repo.innerHTML='<option value="">All repositories</option>'+names.map(name=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
-    repo.value=names.includes(selected)?selected:'';repo.dataset.names=JSON.stringify(names);
-  }
+  setFilterOptions($(id), names.map(name => [name, name]));
 }
 function filteredRuns(runs,prefix,sort) {
-  return historyRows(runs,{query:$(prefix+'-search').value,repo:$(prefix+'-repo').value,result:$(prefix+'-result').value,...periodFilter(prefix),sort:sort.key,direction:sort.direction,includeMerge:prefix==='overview'},{date,elapsed,fixed,memory});
+  return historyRows(runs,{query:$(prefix+'-search').value,repo:categoryValues($(prefix+'-repo')),result:categoryValues($(prefix+'-result')),...periodFilter(prefix),sort:sort.key,direction:sort.direction,includeMerge:prefix==='overview'},{date,elapsed,fixed,memory});
 }
 function filterRuns() {
   updateRunRepositories('run-repo',state.runs);
@@ -604,6 +616,8 @@ async function configure(name) {
   for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
   $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  $('repo-require-previous').checked=!!r.config.require_previous_workflow_success;
+  $('repo-ci-requires-review').checked=!!r.config.ci_requires_review;
   const merge=r.config.auto_merge||{};$('repo-auto-merge').checked=!!merge.enabled;$('repo-auto-merge-label').value=merge.label||'execution-files';$('repo-auto-merge-prefix').value=merge.path_prefix||'';$('repo-auto-merge-method').value=merge.method||'merge';$('repo-auto-merge-delete-branch').checked=merge.delete_branch??true;$('auto-merge-options').open=!!merge.enabled;$('repo-auto-merge-result').textContent=merge.enabled||r.auto_merge_result?autoMergeSummary(r.auto_merge_result):'';
   $('repo-github-auth').value=r.config.github_auth||'none';$('repo-parallel').value=r.config.job_parallelism||1;$('repo-timeout').value=(r.config.timeout||7200)/60;$('repo-review-timeout').value=(r.config.review_timeout||3000)/60;$('repo-review-token-ceiling').value=r.config.review_token_ceiling??'';
   variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
@@ -648,9 +662,9 @@ function readDraft() {
   return {
     Mode:repositoryMode(),
     Workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}).slice().sort(),
-    Limits:values(['repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs','repo-publish-workflow-review']),
+    Limits:values(['repo-require-previous','repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs']),
     Variables:[...$('variable-rows').querySelectorAll('input')].map(el=>el.value),
-    Review:[...values(['repo-review','repo-review-threshold','repo-review-token-ceiling','repo-review-timeout']),pipe.review_pipeline,Object.keys(pipe.review_key_updates)],
+    mergeCraft:[...values(['repo-publish-workflow-review','repo-ci-requires-review','repo-review','repo-review-threshold','repo-review-token-ceiling','repo-review-timeout']),pipe.review_pipeline,Object.keys(pipe.review_key_updates)],
     Automation:values(['repo-auto-merge','repo-auto-merge-label','repo-auto-merge-prefix','repo-auto-merge-method','repo-auto-merge-delete-branch','repo-hosted-pause']),
   };
 }
@@ -682,9 +696,11 @@ function showLocalSettings() {
   updateDraft();
 }
 function showIntegrations() {
-  $('repo-mergecraft').hidden=!mergecraft()||repositoryMode()!=='run';
+  $('repo-mergecraft').hidden=repositoryMode()!=='run';
+  $('native-review-settings').hidden=!mergecraft();
+  $('repo-ci-requires-review').disabled=!$('repo-review').checked;
   for (const button of $('settings').querySelectorAll('[data-section]')) button.hidden=$(button.dataset.section).hidden;
-  if($('repo-mergecraft').hidden && $('slot-editor').open)$('slot-editor').close();
+  if((!mergecraft() || $('repo-mergecraft').hidden) && $('slot-editor').open)$('slot-editor').close();
 }
 async function mayDiscardRepo() {
   return !savingRepo && (!changedGroups().length || await confirmAction('Discard repository changes','Discard the unsaved repository draft. Credentials and workflow revisions saved separately are already active.'));
@@ -945,7 +961,8 @@ async function loadTimeline({resetPage = false} = {}) {
     if (source === 'run' && run) params.set('run', run);
     if (logCursors.at(-1)) params.set('before', logCursors.at(-1));
     for (const [key,value] of new FormData($('logs-filters'))) {
-      if (value.trim()) params.set(key, value.trim());
+      if (key === 'level' && value.startsWith('!')) params.append('exclude_level', value.slice(1));
+      else if (value.trim()) params.append(key, value.trim());
     }
     const data = await api('/logs/events?' + params);
     if (request !== timelineRequest || $('logs-mode').value !== 'structured') return;
@@ -1190,6 +1207,8 @@ $('settings-form').addEventListener('submit',async event=>{
       github_actions_pause:$('repo-hosted-pause').checked,
       run_bot_prs:$('repo-run-bot-prs').checked,
       publish_workflow_review:$('repo-publish-workflow-review').checked,
+      require_previous_workflow_success:$('repo-require-previous').checked,
+      ci_requires_review:mergecraft()&&$('repo-review').checked&&$('repo-ci-requires-review').checked,
       review:mergecraft()&&$('repo-review').checked,
       review_failure_threshold:$('repo-review-threshold').value,
       auto_merge:{
@@ -1415,6 +1434,10 @@ $('settings').addEventListener('input',e=>{
   if(e.target.name==='repo-mode'||e.target.id.startsWith('repo-auto-merge'))showLocalSettings();
   else updateDraft();
 });
+$('repo-review').addEventListener('change',()=>{
+  if (!$('repo-review').checked) $('repo-ci-requires-review').checked=false;
+  showIntegrations();
+});
 $('settings').addEventListener('change',updateDraft);
 $('apply-vars').addEventListener('click',updateDraft);
 document.querySelectorAll('input[name=workflow-source]').forEach(el=>el.addEventListener('change',showWorkflowSource));
@@ -1433,7 +1456,7 @@ function snapshot(invoker = document.activeElement) {
   const filters = {};
   for (const id of filterIds[currentView] || []) {
     const control = $(id);
-    filters[id] = control.type === 'checkbox' ? control.checked : control.value;
+    filters[id] = control.multiple ? categoryValues(control) : control.type === 'checkbox' ? control.checked : control.value;
   }
   const focus = invoker?.dataset?.focus || '', run = invoker?.dataset?.run || '';
   return {filters, overviewScope, previewId, selectedPRKey, prMode, historySort:{...historySort}, overviewSort:{...overviewSort},
@@ -1452,7 +1475,8 @@ function restoreContext(saved) {
   for (const [id,value] of Object.entries(saved.filters || {})) {
     const control = $(id);
     if (!control) continue;
-    if (control.type === 'checkbox') control.checked = value;
+    if (control.multiple) restoreCategory(control,value);
+    else if (control.type === 'checkbox') control.checked = value;
     else control.value = value;
   }
   if (currentView === 'overview') {

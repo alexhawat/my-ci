@@ -114,3 +114,22 @@ test('discovery preserves an unlisted saved workflow until it is explicitly remo
   await expect(settings).toBeHidden();
   expect(writes[1]).toEqual(['.github/workflows/ci.yml']);
 });
+
+test('repository can require a passing mergeCraft review before CI', async ({page}) => {
+  let payload;
+  await openDashboard(page,{setup:async page=>{
+    await page.route('**/api/repos/example/atlas',route=>{
+      payload=route.request().postDataJSON();
+      return route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,'example/atlas');
+  await settings.getByRole('button',{name:'mergeCraft',exact:true}).click();
+  const section=settings.locator('#repo-mergecraft');
+  await section.locator('#repo-review').check();
+  await section.locator('#repo-ci-requires-review').check();
+  await expect(section.locator('#repo-publish-workflow-review')).toBeVisible();
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(payload).toMatchObject({review:true,ci_requires_review:true});
+});

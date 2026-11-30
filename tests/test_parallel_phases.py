@@ -243,3 +243,129 @@ def test_review_timeout_is_bounded_and_defaults_preserve_existing_runs():
     for invalid in (0, 3001):
         with pytest.raises(ValidationError):
             RepoConfig(review_timeout=invalid)
+
+
+@pytest.mark.parametrize(
+    ("review", "expected"),
+    [
+        ("pass", "success"),
+        ("failure", "failure"),
+        ("skipped", "blocked"),
+        ("credentials", "blocked"),
+        ("exception", "error"),
+    ],
+)
+async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expected):
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "review:test")
+    token = tmp_path / "token"
+    token.write_text("fixture-token")
+    store = Store(tmp_path / "data/db")
+    runner = Runner(
+        store,
+        GitHub(token),
+        tmp_path / "data",
+        lambda *_: {} if review == "credentials" else {"KEY": "fixture-value"},
+    )
+    ci_started = False
+
+    async def command(*args, **kwargs):
+        nonlocal ci_started
+        if args[:2] == ("git", "clone"):
+            Path(args[-1]).mkdir(parents=True)
+        if args[:2] == ("git", "show"):
+            if args[-1].endswith("ci.yml"):
+                return (
+                    0,
+                    "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]",
+                )
+            return 0, "{}"
+        if args[:3] == ("docker", "start", "-a"):
+            if review == "exception":
+                raise RuntimeError("Review failed to start")
+            code = 12 if review == "failure" else 0
+            for event in ("verdict", "run_finished"):
+                runner.log(
+                    json.dumps(
+                        dict(
+                            event=event,
+                            protocol_version="1",
+                            outcome="failed" if code else "passed",
+                            exit_code=code,
+                        )
+                    )
+                    + "\n"
+                )
+            return code, ""
+        if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
+            Path(args[3]).write_text('{"findings":[]}')
+        if args[:2] == ("docker", "run"):
+            ci_started = True
+            steps = json.loads(store.rows("SELECT steps FROM runs WHERE id=?", (rid,))[0]["steps"])
+            assert any(s["name"] == "mergeCraft" and s["state"] == "success" for s in steps)
+        if "act" in args:
+            runner.completed_jobs = 1
+        return 0, ""
+
+    runner.command = command
+    runner.cleanup = AsyncMock()
+    pull = pr()
+    if review == "skipped":
+        pull["user"]["login"] = "dependabot[bot]"
+    rid = store.enqueue(
+        "owner/repo",
+        pull,
+        {"workflows": [".github/workflows/ci.yml"], "review": True, "ci_requires_review": True},
+    )
+    await runner.execute(store.claim())
+    row = store.rows("SELECT state,steps FROM runs WHERE id=?", (rid,))[0]
+    assert row["state"] == expected
+    assert ci_started == (review == "pass")
+    ci_step = next(s for s in json.loads(row["steps"]) if s["name"] == "ci.yml")
+    assert ci_step["state"] == ("success" if ci_started else "skipped")
+
+
+@pytest.mark.parametrize(
+    ("first_outcome", "expected", "second_runs"),
+    [
+        ("success", "success", True),
+        ("failure", "failure", False),
+        ("missing", "blocked", False),
+        ("skipped", "blocked", False),
+    ],
+)
+async def test_workflow_requires_earlier_success(tmp_path, first_outcome, expected, second_runs):
+    token = tmp_path / "token"
+    token.write_text("fixture-token")
+    store = Store(tmp_path / "data/db")
+    runner = Runner(store, GitHub(token), tmp_path / "data", lambda *_: {})
+    invoked = []
+
+    async def command(*args, **kwargs):
+        if args[:2] == ("git", "clone"):
+            Path(args[-1]).mkdir(parents=True)
+        if args[:2] == ("git", "show"):
+            if first_outcome == "missing" and args[-1].endswith("first.yml"):
+                return 1, ""
+            return (
+                0,
+                "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]",
+            )
+        if "act" in args:
+            filename = Path(args[args.index("-W") + 1]).name
+            invoked.append(filename)
+            runner.completed_jobs = int(first_outcome != "skipped")
+            return int(first_outcome == "failure"), ""
+        return 0, ""
+
+    runner.command = command
+    runner.cleanup = AsyncMock()
+    workflows = [".github/workflows/first.yml", ".github/workflows/second.yml"]
+    rid = store.enqueue(
+        "owner/repo", pr(), {"workflows": workflows, "require_previous_workflow_success": True}
+    )
+    await runner.execute(store.claim())
+    row = store.rows("SELECT state,steps FROM runs WHERE id=?", (rid,))[0]
+    assert row["state"] == expected
+    assert ("second.yml" in invoked) == second_runs
+    second = next(s for s in json.loads(row["steps"]) if s["name"] == "second.yml")
+    assert second["state"] == ("success" if second_runs else "skipped")

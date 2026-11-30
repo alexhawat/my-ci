@@ -62,6 +62,8 @@ def test_combined_timeline_searches_legacy_services_runs_and_update(logs):
     assert client.get("/api/logs/events?before=invalid", headers=OWNER).status_code == 400
     events = query(client)["events"]
     assert [event["source"] for event in events] == ["run", "dashboard", "worker", "update", "update"]
+    filtered = query(client, level=["info", "error", "warning"], exclude_level=["info", "warning"])
+    assert [entry["level"] for entry in filtered["events"]] == ["error", "error"]
     assert events[2]["message"] == "Older service output\nTrace line"
     assert events[2]["level"] == "error" and events[2]["pr"] is None
     assert [event["source"] for event in query(client, q="owner/repo #8")["events"]] == ["run", "dashboard"]

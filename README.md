@@ -13,7 +13,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 - Optionally auto-merges labelled PRs per repository once every check, my-ci's own result and its review have passed (see [Auto-merge](#auto-merge)).
 - Runs selected Linux GitHub Actions workflows with pinned `act` compatibility fixes, from `.github/workflows/`, any other YAML file in the repository, or a file you upload or paste.
 - Supports matrices, parallel jobs, PostgreSQL services, browser tests, and artifacts.
-- Optionally adds mergeCraft AI review, run independently of CI and in parallel with it.
+- Runs optional mergeCraft AI review alongside CI. In Repositories → Configure → mergeCraft, enable **Run CI workflows only after mergeCraft passes** to gate new attempts. Under Workflows & limits, you can also require earlier selected workflows to pass before later workflows run.
 - Publishes commit statuses, bounded CI comments, and native review summaries.
 - Encrypts locally configured credentials and redacts known values (and, on a best-effort basis, their common encodings) from logs and PR comments; CI artifacts are not redacted.
 - Provides cancellation, bounded retries, history, logs, artifacts, analytics, and backups.

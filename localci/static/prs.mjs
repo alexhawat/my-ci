@@ -1,3 +1,4 @@
+import {categoryPredicate} from './category-filter.mjs';
 import {matchesPeriod} from './period.mjs';
 export const prColumns = [
   ['repository', 'Repository / PR'], ['title', 'Title'], ['state', 'Author / state'],
@@ -64,10 +65,10 @@ export function prRows(prs, {query = '', repo = '', status = '', refreshFailed =
   sort = 'updated', direction = 'desc'} = {}, date, now = Date.now()) {
   const inPeriod = matchesPeriod({days, from, through}, now);
   const search = query.trim().toLocaleLowerCase();
+  const matchRepo = categoryPredicate(repo), matchResult = categoryPredicate(result), matchStatus = categoryPredicate(status);
   return prs
-    .filter(pr => (!repo || repo === pr.repo) &&
-      (!status || (status === 'ready to merge' ? mergeReadiness(pr,refreshFailed)[0] === 'Ready to merge' : status === prState(pr).toLowerCase())) &&
-      (!result || result === localResult(pr)) &&
+    .filter(pr => matchRepo(pr.repo) && matchResult(localResult(pr)) &&
+      matchStatus(prState(pr).toLowerCase(), mergeReadiness(pr,refreshFailed)[0] === 'Ready to merge' ? 'ready to merge' : '') &&
       inPeriod(timestamp(pr.created)))
     .map(pr => ({pr, values: prValues(pr, date)}))
     .filter(({values}) => !search || Object.values(values.text).join(' ').toLocaleLowerCase().includes(search))
