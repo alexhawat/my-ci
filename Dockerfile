@@ -8,7 +8,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --no-install-project
 COPY localci ./localci
 COPY smoke.py smoke_parallel.py smoke_artifacts.py smoke_sysbox.py ./
 COPY backup.py ./backup.py
