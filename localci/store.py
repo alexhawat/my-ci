@@ -228,7 +228,6 @@ class Store:
                     CREATE TABLE IF NOT EXISTS auth_pending_signups (
                         email TEXT NOT NULL COLLATE NOCASE PRIMARY KEY,
                         token_hash TEXT NOT NULL UNIQUE,
-                        password_hash TEXT NOT NULL,
                         created REAL NOT NULL,
                         expires_at REAL NOT NULL,
                         used INTEGER NOT NULL DEFAULT 0

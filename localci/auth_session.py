@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 SESSION_COOKIE = "myci_session"
 CSRF_COOKIE = "myci_csrf"
+SIGNUP_CSRF_COOKIE = "myci_signup_csrf"
 CSRF_HEADER = "x-csrf-token"
 
 

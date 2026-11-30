@@ -136,7 +136,7 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_SMTP_USERNAME` / `MYCI_SMTP_PASSWORD` (optional): SMTP AUTH credentials.
 - `MYCI_SMTP_STARTTLS` (optional): default on for port 587, off for 465.
 
-Self-service signup is email-verified: `POST /auth/signup` queues a pending account and emails a one-time link; the account is created only after `GET /auth/signup/verify` succeeds.
+Self-service signup is email-verified: `POST /auth/signup` accepts only an email and emails a one-time link; opening the link shows a password form; the account is created only after `POST /auth/signup/verify` succeeds.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
 - `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
 

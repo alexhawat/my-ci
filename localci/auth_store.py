@@ -62,23 +62,6 @@ class AuthStore:
         self._after_auth_write()
         return AuthUser(user_id, normalized, None, "local")
 
-    def create_local_user_from_hash(self, email: str, password_hash: str) -> AuthUser:
-        normalized = email.strip().casefold()
-        if not normalized or "@" not in normalized or not password_hash:
-            raise ValueError("A valid email address is required")
-        user_id = uuid.uuid4().hex
-        created = time.time()
-        try:
-            self.store.execute(
-                "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) "
-                "VALUES(?,?,?,?,?,?)",
-                (user_id, normalized, password_hash, None, "local", created),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("That email is already registered") from exc
-        self._after_auth_write()
-        return AuthUser(user_id, normalized, None, "local")
-
     def upsert_github_user(self, login: str, email: str | None) -> AuthUser:
         login_key = login.strip()
         rows = self.store.rows("SELECT * FROM auth_users WHERE github_login=? COLLATE NOCASE", (login_key,))
@@ -163,27 +146,37 @@ class AuthStore:
     def delete_session(self, session_id: str) -> None:
         self.store.execute("DELETE FROM auth_sessions WHERE id=?", (session_id,))
 
-    def queue_signup_verification(self, email: str, password: str, *, ttl_seconds: int) -> str:
+    def queue_signup_verification(self, email: str, *, ttl_seconds: int) -> str:
         normalized = email.strip().casefold()
-        password_hash = _hasher.hash(password)
         raw_token = new_signup_token()
         token_hash = hash_signup_token(raw_token)
         now = time.time()
         self.store.execute("DELETE FROM auth_pending_signups WHERE email=?", (normalized,))
         self.store.execute(
-            "INSERT INTO auth_pending_signups(email,token_hash,password_hash,created,expires_at,used) "
-            "VALUES(?,?,?,?,?,0)",
-            (normalized, token_hash, password_hash, now, now + ttl_seconds),
+            "INSERT INTO auth_pending_signups(email,token_hash,created,expires_at,used) VALUES(?,?,?,?,0)",
+            (normalized, token_hash, now, now + ttl_seconds),
         )
         self._after_auth_write()
         return raw_token
 
-    def consume_pending_signup(self, token_hash: str) -> tuple[str, str] | None:
+    def peek_pending_signup(self, token_hash: str) -> str | None:
+        rows = self.store.rows(
+            "SELECT email,expires_at,used FROM auth_pending_signups WHERE token_hash=?",
+            (token_hash,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        if row["used"] or row["expires_at"] < time.time():
+            return None
+        return row["email"]
+
+    def consume_pending_signup(self, token_hash: str) -> str | None:
         now = time.time()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT email,password_hash,expires_at,used FROM auth_pending_signups WHERE token_hash=?",
+                "SELECT email,expires_at,used FROM auth_pending_signups WHERE token_hash=?",
                 (token_hash,),
             ).fetchone()
             if not row or row["used"] or row["expires_at"] < now:
@@ -193,7 +186,7 @@ class AuthStore:
                 (token_hash,),
             )
         self._after_auth_write()
-        return row["email"], row["password_hash"]
+        return row["email"]
 
     def prune_auth_data(self) -> None:
         from localci.auth_maintenance import prune_auth_tables

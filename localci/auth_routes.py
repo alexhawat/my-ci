@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import html
+import logging
+import secrets
+import smtplib
 from urllib.parse import quote
 
 import httpx
@@ -13,6 +18,7 @@ from localci.auth_mailer import SignupMailMessage
 from localci.auth_redirect import safe_redirect_path
 from localci.auth_service import AuthService
 from localci.auth_session import (
+    SIGNUP_CSRF_COOKIE,
     apply_session_cookies,
     clear_session_cookies,
     new_oauth_state,
@@ -25,6 +31,7 @@ INVALID_CREDENTIALS = "Invalid credentials"
 SIGNUP_ACK = "If this email can sign up, we sent a link."
 SIGNUP_VERIFY_FAIL = "This confirmation link is invalid or has expired."
 OAUTH_NEXT_COOKIE = "myci_oauth_next"
+_logger = logging.getLogger(__name__)
 
 
 def _local_lock_key(email: str) -> str:
@@ -125,13 +132,43 @@ def _signup_html(service: AuthService, *, notice: str = "", error: str = "") -> 
     {notice_block}
     <form method="post" action="/auth/signup" class="panel">
       <label>Email<input type="email" name="email" autocomplete="username" required></label>
-      <label style="display:block;margin-top:14px">Password
-        <input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+      <div class="actions">
+        <button type="submit" class="button primary">Email me a confirmation link</button>
+      </div>
+    </form>
+    <p class="muted"><a class="text-button" href="/auth/login">Back to sign in</a></p>
+  </main>
+</body>
+</html>"""
+
+
+def _signup_verify_form_html(*, token: str, csrf_token: str, email: str) -> str:
+    token_value = html.escape(token)
+    csrf_value = html.escape(csrf_token)
+    email_hint = html.escape(email)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Choose a password · my-ci</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/shell.css">
+</head>
+<body>
+  <main>
+    <h1>Choose a password</h1>
+    <p class="muted">Confirming signup for {email_hint}.</p>
+    <form method="post" action="/auth/signup/verify" class="panel">
+      <input type="hidden" name="token" value="{token_value}">
+      <input type="hidden" name="csrf_token" value="{csrf_value}">
+      <label>Password<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+      <label style="display:block;margin-top:14px">Confirm password
+        <input type="password" name="password_confirm" autocomplete="new-password" minlength="8" required></label>
       <div class="actions">
         <button type="submit" class="button primary">Create account</button>
       </div>
     </form>
-    <p class="muted"><a class="text-button" href="/auth/login">Back to sign in</a></p>
   </main>
 </body>
 </html>"""
@@ -184,7 +221,7 @@ def register_auth_routes(app, service: AuthService) -> None:
         return HTMLResponse(_signup_html(service, error=error.replace("+", " ")))
 
     @router.post("/auth/signup")
-    async def signup(request: Request, email: str = Form(...), password: str = Form(...)):
+    async def signup(request: Request, email: str = Form(...)):
         config = service.config
         if not (config.local_auth and config.signup_enabled):
             raise HTTPException(404)
@@ -201,7 +238,6 @@ def register_auth_routes(app, service: AuthService) -> None:
         eligible = (
             not throttled
             and signup_allowed(email, config.signup_allowlist)
-            and len(password) >= 8
             and service.store.user_by_email(email) is None
             and service.mailer is not None
         )
@@ -209,11 +245,14 @@ def register_auth_routes(app, service: AuthService) -> None:
         if eligible and mailer is not None:
             raw_token = service.store.queue_signup_verification(
                 email,
-                password,
                 ttl_seconds=config.signup_token_ttl_seconds,
             )
             verify_link = f"{config.public_base_url}/auth/signup/verify?token={quote(raw_token, safe='')}"
-            mailer.send_verification(SignupMailMessage(to=email.strip().casefold(), link=verify_link))
+            message = SignupMailMessage(to=email.strip().casefold(), link=verify_link)
+            try:
+                await asyncio.to_thread(mailer.send_verification, message)
+            except (OSError, smtplib.SMTPException):
+                _logger.warning("Signup verification email could not be sent")
             service.store.record_signup_global(
                 SIGNUP_GLOBAL_KEY,
                 window_seconds=config.signup_window_seconds,
@@ -222,27 +261,64 @@ def register_auth_routes(app, service: AuthService) -> None:
             service.store.record_login_failure(lock_key)
         return _signup_ack()
 
-    @router.get("/auth/signup/verify")
-    async def signup_verify(request: Request, token: str = ""):
+    @router.get("/auth/signup/verify", response_class=HTMLResponse)
+    async def signup_verify_form(request: Request, token: str = ""):
         config = service.config
         if not (config.local_auth and config.signup_enabled):
             raise HTTPException(404)
         if not token:
             return HTMLResponse(_signup_verify_fail_html(), status_code=400)
-        pending = service.store.consume_pending_signup(hash_signup_token(token))
-        if pending is None:
+        email = service.store.peek_pending_signup(hash_signup_token(token))
+        if email is None or service.store.user_by_email(email) is not None:
             return HTMLResponse(_signup_verify_fail_html(), status_code=400)
-        email, password_hash = pending
-        if service.store.user_by_email(email) is not None:
-            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
+        csrf_token = secrets.token_urlsafe(24)
+        body = _signup_verify_form_html(token=token, csrf_token=csrf_token, email=email)
+        response = HTMLResponse(body)
+        response.set_cookie(
+            SIGNUP_CSRF_COOKIE,
+            csrf_token,
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            max_age=min(config.signup_token_ttl_seconds, 3600),
+            path="/auth/signup",
+        )
+        return response
+
+    @router.post("/auth/signup/verify")
+    async def signup_verify_complete(
+        request: Request,
+        token: str = Form(""),
+        password: str = Form(""),
+        password_confirm: str = Form(""),
+        csrf_token: str = Form(""),
+    ):
+        config = service.config
+        fail = HTMLResponse(_signup_verify_fail_html(), status_code=400)
+        if not (config.local_auth and config.signup_enabled):
+            raise HTTPException(404)
+        cookie_csrf = request.cookies.get(SIGNUP_CSRF_COOKIE, "")
+        if (
+            not token
+            or not csrf_token
+            or not cookie_csrf
+            or not hmac.compare_digest(csrf_token, cookie_csrf)
+            or password != password_confirm
+            or len(password) < 8
+        ):
+            return fail
+        email = service.store.consume_pending_signup(hash_signup_token(token))
+        if email is None or service.store.user_by_email(email) is not None:
+            return fail
         try:
-            user = service.store.create_local_user_from_hash(email, password_hash)
+            user = service.store.create_local_user(email, password)
         except ValueError:
-            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
+            return fail
         service.store.clear_login_failures(signup_lock_key(email))
         session = service.store.create_session(user.id, ttl=config.session_max_age)
         response = RedirectResponse("/", status_code=303)
         apply_session_cookies(response, config, session)
+        response.delete_cookie(SIGNUP_CSRF_COOKIE, path="/auth/signup", secure=secure)
         return response
 
     @router.get("/auth/github")
