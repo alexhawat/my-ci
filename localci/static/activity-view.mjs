@@ -1,3 +1,4 @@
+import {observedIntervals} from './investigator.mjs';
 import {routeHref} from './navigation.mjs';
 import {emptyActivity, runNotes, stateLabel, worklistContext} from './worklist.mjs';
 import {prLink} from './pr-link.mjs';
@@ -38,12 +39,12 @@ export function renderActivity({state, rows, selected, selection, batching, pend
       '<button type="button" class="preview-button" data-preview="' + id + '" data-focus="preview:' + id + '" aria-label="Preview ' + esc(title(r)) + '" aria-pressed="' + chosen + '">Preview</button></div></article>';
   }).join(''));
   detail.hidden = false;
-  const r = preview, steps = r.steps || [], timed = steps.filter(s => s.started && (s.finished || s.state === 'running'));
-  const end = step => step.finished || Date.now()/1000;
-  const origin = Math.min(...timed.map(s => s.started)), span = Math.max(...timed.map(end)) - origin;
-  const timings = timed.map(s => {
-    const seconds = Math.max(0,end(s)-s.started);
-    return '<div class="timing-item"><span>' + esc(s.name) + '</span><svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true" class="timing-bar status-' + esc(s.state) + '"><rect x="' + (s.started-origin)/Math.max(1,span)*100 + '" y="0" height="6" width="' + Math.max(1,seconds/Math.max(1,span)*100) + '" fill="currentColor"/></svg><span class="timing-value">' + esc(elapsed(seconds)) + '</span></div>';
+  const r = preview, steps = r.steps || [];
+  const timings = observedIntervals(r).map(({step,start,end,offset,width,live}) => {
+    const bar = start === null ? '' : `<rect x="${offset * 100}" y="0" height="6" width="${width * 100}" fill="currentColor"/>`;
+    const reading = start === null ? 'Unmeasured' : elapsed(end - start) + (live ? ' · live' : '');
+    return `<div class="timing-item"><span>${esc(step.name)}</span><svg viewBox="0 0 100 6" preserveAspectRatio="none"
+      aria-hidden="true" class="timing-bar status-${esc(step.state)}">${bar}</svg><span class="timing-value">${esc(reading)}</span></div>`;
   }).join('');
   const problem = steps.find(s => ['failure','error','blocked'].includes(s.state));
   const evidence = problem || steps.find(s => s.state === 'running') || steps.at(-1);
@@ -52,7 +53,7 @@ export function renderActivity({state, rows, selected, selection, batching, pend
     '<h2>' + esc(title(r)) + '</h2><div class="evidence-identity"><span>' + prLink(r.repo,r.pr) + ' · Attempt ' + esc(r.attempt||1) + '</span></div>' +
     '<p class="evidence-meta">' + [r.branch,r.head?.slice(0,8)].filter(Boolean).map(esc).join(' · ') + '</p>' +
     (notes.length ? '<p class="evidence-note">' + notes.map(esc).join(' · ') + '</p>' : '') +
-    '<div class="evidence-block"><div class="evidence-top"><h3>Check timings</h3><span class="evidence-meta">' + esc(r.started ? duration(r) : 'Awaiting start') + '</span></div>' +
+    '<div class="evidence-block"><div class="evidence-top"><h3>Check timings</h3><span class="evidence-meta">' + esc(duration(r)) + '</span></div>' +
     (timings || '<p class="evidence-note">No check timings recorded yet.</p>') + '</div>' +
     '<div class="evidence-block"><div class="observation status-' + esc(evidence?.state || r.state) + '"><strong>' + esc(evidence?.name || 'Run status') +
     '</strong><p>' + esc(evidence?.message || r.message || r.checks_summary || stateLabel(r.state)) + '</p></div></div>' +

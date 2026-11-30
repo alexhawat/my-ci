@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {activitySource, runNotes} from '../localci/static/worklist.mjs';
+import {activitySource, emptyActivity, runNotes} from '../localci/static/worklist.mjs';
 import {routeFrom, routeHref} from '../localci/static/navigation.mjs';
 
 const run = (id, pr, state, extra = {}) => ({id, repo:'example/atlas', pr, state, head:'a', ...extra});
@@ -27,4 +27,15 @@ test('direct historical run links survive; navigation whitelists destinations', 
   assert.deepEqual(routeFrom('?view=constructor'), {view:'overview', run:null});
   assert.deepEqual(routeFrom('?view=logs'), {view:'logs', run:null});
   assert.equal(routeHref('prs', 'a b'), '?view=prs&run=a+b');
+});
+
+test('empty activity distinguishes disconnected, watch-only, unconfigured and filtered work', () => {
+  assert.equal(emptyActivity({repos:[]},false)[0], 'Loading activity');
+  const connected = {queue:{running:0,queued:0},repos:[],login:'operator'};
+  assert.equal(emptyActivity({...connected,login:''},false)[2],'preferences');
+  assert.equal(emptyActivity(connected,false)[2],'sync');
+  assert.equal(emptyActivity({...connected,repos:[{enabled:false}]},false)[2],'repositories');
+  assert.equal(emptyActivity({...connected,repos:[{enabled:false,config:{watch_only:true}}]},false)[0],'Watching pull requests');
+  assert.equal(emptyActivity({...connected,repos:[{enabled:true}]},false)[0],'Waiting for a first run');
+  assert.equal(emptyActivity(connected,true)[2],'clear');
 });

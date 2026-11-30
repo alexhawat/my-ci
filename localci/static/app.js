@@ -45,7 +45,11 @@ const date = t => t ? new Date(t*1000).toLocaleString(undefined, {dateStyle:'sho
 const fixed = n => Number(n || 0).toLocaleString(undefined,{maximumFractionDigits:1});
 const memory = n => n ? fixed(n / 2**30)+' GiB' : '—';
 function elapsed(seconds) { if(seconds == null) return '—'; const s=Math.max(0,Math.floor(seconds)); return `${Math.floor(s/60)}m ${s%60}s`; }
-function duration(r) {return r.started ? elapsed((r.finished||Date.now()/1000)-r.started) : '—';}
+function duration(run) {
+  if (!run.started) return run.state === 'queued' ? 'Awaiting start' : 'Unmeasured';
+  const end = run.finished || (run.state === 'running' ? Date.now()/1000 : null);
+  return end >= run.started ? elapsed(end - run.started) : 'Unmeasured';
+}
 let workerError='';
 let mergeTarget=null, mergeInFlight=false;
 let prSynced = 0, prSort = 'updated', prDirection = 'desc';

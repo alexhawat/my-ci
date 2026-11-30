@@ -104,3 +104,19 @@ test('pause preserves partial hosted sync and clears it after retry', async ({pa
   await expect(page.locator('#pr-inspector')).not.toContainText('synchronization pending');
   expect(requests).toBe(2);
 });
+
+test('run preview uses the same recorded intervals as the full investigator', async ({page}) => {
+  const fixture = makeFixture(), run = fixture.runs[0];
+  run.finished = null;
+  run.steps = [
+    {name:'Checkout',state:'success',started:100,finished:110},
+    {name:'Incomplete sample',state:'running',started:110},
+    {name:'Reversed sample',state:'failure',started:150,finished:120},
+  ];
+  await page.setViewportSize({width:1440,height:900});
+  await openDashboard(page,{fixture});
+  const detail = page.locator('#overview-inspector');
+  await expect(detail.locator('.timing-item rect')).toHaveCount(1);
+  await expect(detail.locator('.timing-value')).toHaveText(['0m 10s','Unmeasured','Unmeasured']);
+  await expect(detail.locator('.evidence-top').filter({hasText:'Check timings'})).toContainText('Unmeasured');
+});
