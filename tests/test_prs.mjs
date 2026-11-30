@@ -46,3 +46,17 @@ test('custom opening dates filter by PR creation, including the last local minut
   assert.deepEqual(prRows([older, matches, newer], {from: '2026-11-26'}, date), [matches]);
   assert.deepEqual(prRows([older, matches, newer], {from: '2026-11-26', through: '2026-11-27'}, date), [matches, newer]);
 });
+
+test('external evidence preserves missing, truncated, none and earlier revision', async () => {
+  const {externalEvidence, localEvidence} = await import('../localci/static/prs.mjs');
+  assert.equal(externalEvidence(null), 'External GitHub checks unavailable');
+  const none = {state:'none', current:true, checks:[], summary:''};
+  assert.equal(externalEvidence(none), 'No external GitHub checks reported');
+  assert.match(externalEvidence({...none,truncated:true}), /none.*first 100/i);
+  const passed = {...none, state:'success', checks:[{state:'success'}], summary:'1 passed'};
+  assert.match(externalEvidence(passed), /1 passed/);
+  assert.match(externalEvidence({...passed,current:false}), /different head/i);
+  assert.match(externalEvidence({...passed,state:'unknown',summary:''}), /unknown/i);
+  assert.equal(localEvidence({}), 'No local attempt');
+  assert.match(localEvidence({latest_run:{state:'failure',current:false}}), /previous revision/i);
+});

@@ -1,3 +1,7 @@
+import {activitySource} from './worklist.mjs';
+import {renderActivity, updatePanel} from './activity-view.mjs';
+import {destinations, routeFrom, routeHref} from './navigation.mjs';
+import {externalEvidence, localEvidence} from './prs.mjs';
 import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
@@ -24,7 +28,6 @@ function duration(r) {return r.started ? elapsed((r.finished||Date.now()/1000)-r
 let workerError='';
 let mergeTarget=null, mergeInFlight=false;
 let prSynced = 0, prSort = 'updated', prDirection = 'desc';
-const openChecks=new Set();
 const pipeline = pipelineEditor({get:$, escape:esc});
 function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').innerHTML=prLinks.linkPRReferences(message); $('notice').hidden=!message;}
 async function api(path, options={}) {
@@ -32,15 +35,36 @@ async function api(path, options={}) {
   if(!response.ok) {const body=await response.json().catch(()=>({})); throw new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`));}
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }
+function renderCurrentList() {
+  if (currentView === 'overview') {
+    renderOverviewRuns();
+    const repos = state.repos.filter(repo => repo.enabled || watchOnly(repo));
+    updatePanel($('enabled-repos'), repoCards(repos));
+  } else if (currentView === 'runs') filterRuns();
+  else if (currentView === 'repositories') filterRepos();
+}
+function titlePage() {
+  document.title = destinations[currentView] + ' · my-ci' + (state.host ? ' · ' + state.host : '');
+}
 async function view(name) {
-  pendingRunLimit=null;
+  pendingRunLimit = null;
   renderRunLimit();
-  currentView=name; document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!==name);
-  document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===name));
-  $('heading').textContent={overview:'Overview',repositories:'Repositories',prs:'PRs',runs:'Run history',analytics:'Usage & analytics',logs:'Logs',execution:'Execution settings',preferences:'Settings'}[name];
-  if(name==='preferences') renderPreferences();
-  if(name==='logs') await loadLogs({reloadRuns:true});
-  if(name==='prs') await loadPRs(); if(name==='execution') await loadExecution(); if(name==='analytics') await loadAnalytics();
+  currentView = name;
+  document.querySelectorAll('.view').forEach(el => el.hidden = el.id !== name);
+  document.querySelectorAll('#primary-nav a').forEach(el => {
+    if (el.dataset.view === name) el.setAttribute('aria-current','page');
+    else el.removeAttribute('aria-current');
+  });
+  $('admin-menu').classList.toggle('current', !!$('admin-menu').querySelector('[aria-current]'));
+  $('section-label').textContent = 'Workspace / ' + (name === 'overview' ? 'Overview' : destinations[name]);
+  $('heading').textContent = destinations[name];
+  titlePage();
+  renderCurrentList();
+  if (name === 'preferences') renderPreferences();
+  if (name === 'logs') await loadLogs({reloadRuns:true});
+  if (name === 'prs') await loadPRs();
+  if (name === 'execution') await loadExecution();
+  if (name === 'analytics') await loadAnalytics();
 }
 function runTable(runs, selectable=false, sortable=false) {
   const sort=selectable?overviewSort:historySort;
@@ -54,18 +78,11 @@ async function loadPRs() {
     const data=await api(`/prs?state=${mode}`);
     if(request!==prRequest || mode!==prMode || mergePopover.matches(':popover-open'))return;
     openPRs=data.prs;
-    if(mode==='open')$('pr-count').textContent=openPRs.length;
+    if (currentView !== 'prs') return;
     prSynced=data.last_poll;
     $('pr-errors').textContent=[...(data.errors||[]).map(r=>`${r.name}: sync failed; the list may be incomplete. ${r.error}`),...(data.github_errors||[]).map(r=>`${r.name}: GitHub checks unavailable. ${r.error}`)].join(' · ');
     filterPRs();
   } catch(e) {if(request===prRequest){$('pr-errors').textContent=e.message;$('pr-summary').textContent='Unable to load PRs';}}
-}
-function githubCell(p) {
-  const g=p.github;
-  if(p.state!=='open')return '—';
-  if(!g)return '<span class="muted">Unavailable</span>';
-  const list=g.checks.length?`<details class="check-list" data-checks="${esc(p.repo)}#${p.number}" ${openChecks.has(`${p.repo}#${p.number}`)?'open':''}><summary>${esc(g.summary)}${g.truncated?' (first 100)':''}</summary><ul>${g.checks.map(c=>`<li>${badge(c.state)} ${c.url?`<a class="text-button" href="${esc(c.url)}" target="_blank" rel="noopener noreferrer">${esc(c.name)} ↗</a>`:esc(c.name)}</li>`).join('')}</ul></details>`:'';
-  return `${g.state==='none'?'<span class="muted">No GitHub checks</span>':badge(g.state)}${g.current?'':'<small>Newer commit on GitHub</small>'}${list}${githubNotes(g).map(t=>`<small>${esc(t)}</small>`).join('')}`;
 }
 function mergeUnavailable(p) {
   if (p.draft) return 'Draft pull requests cannot be merged';
@@ -81,7 +98,7 @@ function pauseButton(pr) {
   const disabled = changingPRs.has(key) ? 'disabled' : '';
   const action = pr.paused ? 'Resume' : 'Pause';
   const title = pr.paused ? 'Allow checks to run again' : 'Stop active checks and pause future checks for this PR';
-  const control = (kind, label, hint) => `<button type="button" class="button" data-pr-action="${kind}" data-pr-key="${esc(key)}" aria-label="${label} for ${esc(pr.repo)} #${pr.number}" title="${hint}" ${disabled}>${label}</button>`;
+  const control = (kind, label, hint) => `<button type="button" class="button" data-focus="pause:${esc(key)}:${esc(label)}" data-pr-action="${kind}" data-pr-key="${esc(key)}" aria-label="${label} for ${esc(pr.repo)} #${pr.number}" title="${hint}" ${disabled}>${label}</button>`;
   return control(action.toLowerCase(), action+' PR', title) + (pr.github_actions_pending
     ? control(pr.paused ? 'pause' : 'resume', 'Retry GitHub sync', 'Apply the current pause setting to GitHub Actions again') : '');
 }
@@ -115,8 +132,7 @@ async function changePRPause(button) {
     for (const run of [...state.runs, ...(state.latest_runs || [])]) {
       if (run.repo === pr.repo && run.pr === pr.number) run.pr_paused = result.paused;
     }
-    renderOverviewRuns();
-    filterRuns();
+    renderCurrentList();
     notice(pauseMessage(pr, result));
   } catch (error) {
     notice(error.message);
@@ -129,7 +145,7 @@ async function changePRPause(button) {
 function mergeButton(p) {
   if (p.state !== 'open') return '';
   const reason = mergeUnavailable(p);
-  return `<button type="button" class="button primary merge-toggle" data-merge="${esc(p.repo)}#${p.number}" aria-controls="pr-merge-options" aria-expanded="false" ${reason ? `disabled title="${esc(reason)}"` : ''}>Merge <span aria-hidden="true">▾</span></button>`;
+  return `<button type="button" class="button primary merge-toggle" data-focus="merge:${esc(p.repo)}#${p.number}" data-merge="${esc(p.repo)}#${p.number}" aria-controls="pr-merge-options" aria-expanded="false" ${reason ? `disabled title="${esc(reason)}"` : ''}>Merge <span aria-hidden="true">▾</span></button>`;
 }
 const mergePopover = $('pr-merge-options');
 let mergeTrigger = null;
@@ -162,13 +178,15 @@ function openMerge(key, method) {
   const g = p.github;
   $('merge-title').innerHTML=prLinks.prLink(p.repo, p.number);
   $('merge-summary').innerHTML=`<strong>${esc(p.title)}</strong><br>${esc(p.branch)} → ${esc(p.base_branch)} · <code>${esc(p.head.slice(0,8))}</code>`;
-  const local=localResult(p);
-  const warnings=[];
-  if(local!=='success')warnings.push(`my-ci for this commit: ${local}.`);
-  if(!['success','none'].includes(g.state))warnings.push(`GitHub CI: ${g.summary||g.state}.`);
-  if(g.merge_state==='BLOCKED')warnings.push('GitHub reports this merge as blocked by branch rules; it will probably be refused.');
-  if(g.review_decision==='CHANGES_REQUESTED'||g.review_decision==='REVIEW_REQUIRED')warnings.push(g.review_decision==='REVIEW_REQUIRED'?'A required review is missing.':'Changes were requested.');
-  $('merge-warnings').innerHTML=warnings.length?warnings.map(w=>`<div>⚠ ${esc(w)}</div>`).join(''):'my-ci and GitHub checks are green.';
+  const fields = [
+    ['Method', mergeMethods[method].label],
+    ['Head commit', p.head],
+    ['Local result', localEvidence(p)],
+    ['External GitHub checks', externalEvidence(g)],
+    ['Branch rules and review', githubNotes(g).join(' · ') || 'No decision reported'],
+  ];
+  $('merge-warnings').innerHTML = '<dl class="merge-evidence">' + fields.map(([label,value]) =>
+    '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') + '</dl>';
   $('merge-confirm').textContent=mergeMethods[method].label;
   $('merge-result').textContent='';$('merge-confirm').disabled=false;
   $('merge-dialog').showModal();
@@ -182,8 +200,54 @@ function setFilterOptions(select, values, placeholder) {
   select.value = values.some(([key]) => key === selected) ? selected : '';
   select.dataset.options = options;
 }
-function prSortHeader([key, label], sort, direction) {
-  return `<th scope="col" aria-sort="${sort === key ? (direction === 'asc' ? 'ascending' : 'descending') : 'none'}"><button class="sort-column" data-sort="${key}" aria-label="Sort by ${label}">${label} ${sort === key ? (direction === 'asc' ? '↑' : '↓') : '↕'}</button></th>`;
+let selectedPRKey = '';
+const prKey = pr => pr.repo + '#' + pr.number;
+function renderPullRequests(prs) {
+  const selected = prs.find(pr => prKey(pr) === selectedPRKey) || prs[0];
+  const panel = $('pr-inspector');
+  panel.hidden = !selected;
+  if (!selected) {
+    const hint = openPRs.length ? 'Clear the filters to see more pull requests.' : 'Only repositories running local checks or in Watch mode appear here.';
+    updatePanel($('pr-list'), '<div class="empty"><strong>No matching ' + esc(prMode) + ' pull requests</strong>' + hint + '</div>');
+    selectedPRKey = '';
+    return;
+  }
+  selectedPRKey = prKey(selected);
+  updatePanel($('pr-list'), prs.map(pr => {
+    const key = esc(prKey(pr)), chosen = prKey(pr) === selectedPRKey;
+    const notes = [prState(pr), pr.fork && 'Fork', pr.paused && 'Paused', pr.watch_only && 'Watch only'].filter(Boolean);
+    return '<article class="pr-row' + (chosen ? ' selected' : '') + '"><button class="pr-choice" data-pull="' + key +
+      '" data-focus="pr:' + key + '" aria-pressed="' + chosen + '">' + esc(pr.title || 'Pull request #' + pr.number) + '</button>' +
+      '<div class="pr-meta">' + prLinks.prLink(pr.repo,pr.number) + ' · ' + notes.map(esc).join(' · ') + '</div>' +
+      '<div class="source-results"><span>Local · ' + esc(localEvidence(pr)) + '</span><span>' +
+      esc(pr.state === 'open' ? externalEvidence(pr.github) : 'External checks unavailable for closed PRs') + '</span></div></article>';
+  }).join(''));
+  const p = selected, r = p.latest_run, repo = state.repos.find(repo => repo.name === p.repo), config = repo?.config || {};
+  const key = esc(prKey(p)), localLink = r ? ' <a class="text-button" data-focus="run:' + esc(r.id) + '" href="' + esc(routeHref('prs',r.id)) + '" data-run="' + esc(r.id) + '">Inspect local attempt</a>' : '';
+  const fact = (name, html) => '<div><dt>' + esc(name) + '</dt><dd>' + html + '</dd></div>';
+  const status = [prState(p),p.fork && 'Fork',p.watch_only && 'Watch only',p.paused && 'Paused'].filter(Boolean).join(' · ');
+  const gb = p.github, remote = p.state === 'open' ? externalEvidence(gb) : 'Unavailable for closed pull requests';
+  const checks = p.state === 'open' && gb?.checks?.length ? '<details data-disclosure="checks:' + key + '"><summary>Reported checks (' +
+    gb.checks.length + ')</summary><ul>' + gb.checks.map(c => '<li>' + badge(c.state) + ' ' + (c.url ? '<a class="text-button" href="' + esc(c.url) +
+    '" target="_blank" rel="noopener noreferrer">' + esc(c.name) + '</a>' : esc(c.name)) + '</li>').join('') + '</ul></details>' : '';
+  const policy = config.auto_merge, lastPass = repo?.auto_merge_result;
+  const decision = lastPass?.decisions?.find(d => d.pr === p.number);
+  const auto = policy?.enabled ? fact('Auto-merge policy', 'Enabled for label ' + esc(policy.label) +
+    (policy.path_prefix ? ' · path ' + esc(policy.path_prefix) : '') +
+    '<br>Last recorded decision: ' + esc(decision ? (decision.merged ? 'Merged' : decision.reason) : 'No decision recorded for this PR') +
+    (decision && lastPass.checked ? ' · ' + esc(date(lastPass.checked)) : '')) : '';
+  updatePanel(panel, '<div class="evidence-top"><span class="evidence-kicker">Pull request evidence</span>' + prLinks.prLink(p.repo,p.number) + '</div>' +
+    '<h2 tabindex="-1" class="pr-evidence-title">' + esc(p.title || 'Pull request #' + p.number) + '</h2><p class="evidence-meta">' + esc(p.branch) + ' → ' + esc(p.base_branch) + ' · ' + esc(p.head?.slice(0,8)) + '</p>' +
+    '<dl>' + fact('State',esc(status)) + fact('Local checks',esc(localEvidence(p)) + (r?.checks_summary ? '<br>' + esc(r.checks_summary) : '') + localLink) +
+    fact('External GitHub checks',esc(remote) + checks) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
+    fact('Scheduling',esc(p.ci_eligibility)) + auto + '</dl>' +
+    '<details data-disclosure="revision:' + key + '"><summary>Revision and dates</summary><dl>' + fact('Head','<code>' + esc(p.head) + '</code>') +
+    fact('Author',esc(p.author || 'Unknown')) + fact('Opened',esc(date(Date.parse(p.created)/1000))) + fact('Updated',esc(date(Date.parse(p.updated)/1000))) + '</dl></details>' +
+    (p.sync_error ? '<p class="evidence-note">Repository sync issue: ' + esc(p.sync_error) + '</p>' : '') +
+    (p.state === 'open' || p.paused || p.github_actions_pending ? '<div class="evidence-block"><h3>Pull request controls</h3><p class="evidence-note">Pause stops active local checks and prevents future local CI and mergeCraft attempts for this PR.' +
+      (config.github_actions_pause ? ' GitHub Actions pause synchronization is enabled for this repository.' : ' Hosted GitHub Actions remain independent.') +
+      '</p>' + (p.github_actions_pending ? '<p class="evidence-note">Local state saved · GitHub synchronization pending.</p>' : '') +
+      '<div class="button-row">' + pauseButton(p) + mergeButton(p) + '</div></div>' : ''));
 }
 function filterPRs() {
   mergePopover.hidePopover();
@@ -195,15 +259,12 @@ function filterPRs() {
     status: $('pr-status').value, result: $('pr-result').value, ...periodFilter('pr'),
     sort: prSort, direction: prDirection}, date);
   $('pr-summary').textContent = `${prs.length} of ${openPRs.length} ${prMode === 'closed' ? 'closed / merged' : 'open'} · ${prSynced ? 'synced ' + date(prSynced) : 'waiting for first sync'}`;
-  const iso=t=>t?date(Date.parse(t)/1000):'—';
-  replaceHTML($('pr-list'),prs.length?`<div class="table-wrap"><table class="pr-table"><thead><tr>${prColumns.map(column => prSortHeader(column, prSort, prDirection)).join('')}<th scope="col">Actions</th></tr></thead><tbody>${prs.map(p=>{
-    const r=p.latest_run,current=r?.current,status=r?badge(localResult(p)):'<span class="muted">Not run</span>';
-    return `<tr><td>${prLinks.prLink(p.repo, p.number)}${p.paused?'<span class="badge paused">Paused</span>':''}</td><td><strong>${esc(p.title)}</strong></td><td>${esc(p.author)}<small>${prState(p)}${p.fork?' · Fork':''}</small></td><td>${esc(p.branch)} → ${esc(p.base_branch)}<small><code>${esc(p.head.slice(0,8))}</code></small></td><td>${status}<small>${esc(p.ci_eligibility)}</small>${p.sync_error?'<small>Sync needs attention</small>':''}</td><td>${r?`${current?'':'Previous revision: '}${esc(r.checks_summary||r.state)}`:'—'}</td><td>${githubCell(p)}</td><td>${iso(p.updated)}</td><td>${iso(p.created)}</td><td><div class="button-row">${r?`<button class="button" data-run="${esc(r.id)}">View run ↗</button>`:''}${pauseButton(p)}${mergeButton(p)}</div></td></tr>`;
-  }).join('')}</tbody></table></div>`:`<div class="empty"><strong>No matching ${prMode} pull requests.</strong>${openPRs.length ? '' : 'Only repositories that run checks here or that you watch appear here.'}</div>`);
+  renderPullRequests(prs);
 }
 function selectionRuns() {return [...new Map([...state.runs,...(state.latest_runs||[])].map(r=>[r.id,r])).values()].sort((a,b)=>b.created-a.created);}
+let overviewScope = 'all', previewId = null, batchMode = false;
 function overviewSource() {
-  return $('overview-latest').checked?(state.latest_runs||state.runs):state.runs;
+  return activitySource(state, overviewScope, $('overview-latest').checked);
 }
 function overviewRuns() {
   return filteredRuns(overviewSource(),'overview',overviewSort).slice(0,Number($('overview-limit').value));
@@ -214,8 +275,23 @@ function renderOverviewRuns() {
   const matching=filteredRuns(source,'overview',overviewSort);
   const rows=matching.slice(0,Number($('overview-limit').value)), visible=new Set(rows.map(r=>r.id));
   if(!selectionAction)for(const id of selectedRuns)if(!visible.has(id))selectedRuns.delete(id);
-  $('overview-count').textContent=`Showing ${rows.length} of ${matching.length} matching runs`;
-  replaceHTML($('recent-runs'),runTable(rows,true,true));updateRunSelection(rows);
+  const filterCount = ['overview-search','overview-repo','overview-result'].filter(id => !!$(id).value).length +
+    Number($('overview-period').value !== '0');
+  $('overview-filter-count').textContent = filterCount ? '(' + filterCount + ')' : '';
+  $('overview-sort').disabled = $('overview-order').disabled = !!selectionAction;
+  $('overview-latest').disabled = !!selectionAction || overviewScope !== 'all';
+  $('overview-count').textContent = rows.length + ' of ' + matching.length + ' matching · ' +
+    (overviewScope !== 'all' || $('overview-latest').checked ? 'Latest attempt per PR' : 'Recent attempts') + ' · up to 100 returned';
+  document.querySelectorAll('[data-scope]').forEach(b => {
+    b.setAttribute('aria-pressed', String(b.dataset.scope === overviewScope)); b.disabled = !!selectionAction;
+  });
+  $('selection-mode').setAttribute('aria-pressed', String(batchMode));
+  $('selection-mode').disabled = !!selectionAction;
+  $('selection-mode').textContent = batchMode ? 'Done selecting' : 'Select runs';
+  $('batch-controls').hidden = !batchMode;
+  previewId = renderActivity({state, rows, selected:previewId, selection:selectedRuns, batching:batchMode, pending:selectionAction,
+    filtered:Boolean(filterCount || overviewScope !== 'all'), esc, elapsed, duration});
+  updateRunSelection(rows);
 }
 function updateRunSelection(visible=overviewRuns()) {
   const runs=selectionRuns(),prs=selectedPRs(runs,selectedRuns),count=prs.length;
@@ -225,13 +301,14 @@ function updateRunSelection(visible=overviewRuns()) {
   retry.disabled=!!selectionAction||!prs.some(run=>!run.pr_paused);
   stop.disabled=!!selectionAction||!stoppable;
   for(const id of ['clear-selection','overview-limit','overview-latest','overview-search','overview-repo','overview-result','overview-period','overview-dates','overview-reset'])$(id).disabled=!!selectionAction;
+  $('overview-latest').disabled = !!selectionAction || overviewScope !== 'all';
   retry.textContent=selectionAction==='retry'?'Creating new runs…':`Run selected as new runs${count?' ('+count+')':''}`;
   stop.textContent=selectionAction==='stop'?'Stopping runs…':`Stop selected${stoppable?' ('+stoppable+')':''}`;
   $('selection-count').textContent=`${selectedRuns.size} selected · ${count} unique PR${count===1?'':'s'} · ${prs.filter(r=>ready.has(r.id)).length} ready to rerun`;
   const all=$('select-visible-runs');
   if(all){all.disabled=!!selectionAction||!visible.length;all.checked=!!visible.length&&visible.every(r=>selectedRuns.has(r.id));all.indeterminate=visible.some(r=>selectedRuns.has(r.id))&&!all.checked;}
 }
-$('recent-runs').addEventListener('change',e=>{
+$('overview').addEventListener('change',e=>{
   if(selectionAction)return;
   if(e.target.id==='select-visible-runs'){
     for(const r of overviewRuns()){if(e.target.checked)selectedRuns.add(r.id);else selectedRuns.delete(r.id);}
@@ -346,15 +423,21 @@ function filterRuns() {
 }
 function render() {
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
-  $('host-label').textContent=state.host||'local worker'; document.title=`my-ci · ${state.host||'local worker'}`;
-  $('repo-count').textContent=state.repos.length; $('enabled').textContent=enabled.length; $('discovered').textContent=`${state.repos.length} repositories available${watched.length?` · ${watched.length} watched`:''}`;
-  $('queue').textContent=`${state.queue.running} / ${state.queue.queued}`;
+  $('host-label').textContent=state.host || 'Worker'; titlePage();
+  const health = state.worker?.online;
+  $('worker-state').textContent = health == null ? 'Unknown' : health ? 'Online' : 'Offline';
+  $('worker-state').parentElement.dataset.state = health == null ? 'unknown' : health ? 'online' : 'offline';
+  $('enabled').textContent=enabled.length; $('discovered').textContent=`${state.repos.length} repositories available${watched.length?` · ${watched.length} watched`:''}`;
+  $('queue').textContent=`${state.queue.running} running · ${state.queue.queued} queued`;
   renderRunLimit();
   $('pass').textContent=done.length?Math.round(done.filter(r=>r.state==='success').length/done.length*100)+'%':'—';
-  $('disk').textContent=Math.floor((state.disk_free||0)/2**30)+' GB';
+  $('disk').textContent=state.disk_free == null ? '—' : Math.floor(state.disk_free/2**30)+' GiB';
+  $('pass-window').textContent='Across ' + done.length + ' passed, failed, errored or blocked records in the recent ' + state.runs.length + ' attempts.';
+  $('retention').textContent=state.retention_days == null ? '' : 'Run evidence retained ' + state.retention_days + ' days.';
   $('account').textContent=state.login?`● ${state.login} · GitHub connected`:'Waiting for GitHub login';
   $('updated').textContent=state.last_poll?'Synced '+date(state.last_poll):'Waiting for first sync';
-  renderOverviewRuns(); filterRuns(); replaceHTML($('enabled-repos'),repoCards([...enabled,...watched])); filterRepos();
+  if (state.last_poll && Date.now()/1000 - state.last_poll > 3 * (state.poll_seconds || 60)) $('updated').textContent += ' · sync overdue';
+  renderCurrentList();
   showIntegrations(); if(currentView==='preferences') renderPreferences();
   // The worker's own error is shown while it lasts and cleared when it ends, without
   // replacing a message from an action the operator has just taken in a dialog.
@@ -736,35 +819,35 @@ $('logs-copy').addEventListener('click', async () => {
   }
 });
 document.addEventListener('click',async e=>{const target=e.target.closest('button');if(!target)return;try{
-  if(target.dataset.view)await view(target.dataset.view);
+  if(target.dataset.view)await navigate(target.dataset.view);
   if(target.dataset.close)$(target.dataset.close).close();
   if(target.dataset.repo)await configure(target.dataset.repo);
-  if(target.dataset.run)await openRun(target.dataset.run);
+  if(target.dataset.run)await navigate(currentView,target.dataset.run,target);
   if(target.dataset.editWorkflow)await openEditor(target.dataset.editWorkflow);
   if(target.dataset.removeVariable)target.closest('.variable-row').remove();
   if(target.dataset.deleteSecret){const[scope,name]=target.dataset.deleteSecret.split(':');await api(`/repos/${selectedRepo.name}/secrets/${scope}/${name}`,{method:'DELETE'});selectedRepo.secrets=selectedRepo.secrets.filter(s=>s!==target.dataset.deleteSecret);renderSecrets();credentialChoices();}
 }catch(e){notice(e.message);}});
-function setMenu(open) {
-  $('sidebar').hidden=!open;document.body.classList.toggle('menu-closed',!open);
+$('menu-toggle').addEventListener('click', () => {
+  const open = $('primary-nav').classList.toggle('open');
   $('menu-toggle').setAttribute('aria-expanded',String(open));
-  $('menu-toggle').setAttribute('aria-label',open?'Hide sidebar':'Show sidebar');
-  $('menu-toggle').title=open?'Hide sidebar':'Show sidebar';
-  try{localStorage.setItem('localci-menu',open?'open':'closed');}catch{}
-}
-let menuOpen=true;try{menuOpen=localStorage.getItem('localci-menu')!=='closed';}catch{}
-setMenu(menuOpen);
-$('menu-toggle').addEventListener('click',()=>setMenu($('sidebar').hidden));
+});
 bindRunFilters('run','history-reset','all-runs',historySort,filterRuns);
 bindRunFilters('overview','overview-reset','recent-runs',overviewSort,renderOverviewRuns,()=>!!selectionAction);
 for(const mode of ['open','closed'])$('prs-'+mode).addEventListener('click',async()=>{
   if(prMode===mode)return;
   mergePopover.hidePopover();
   prMode=mode;openPRs=[];prSynced=0;
-  for(const value of ['open','closed']){$('prs-'+value).setAttribute('aria-pressed',String(value===mode));$('prs-'+value).classList.toggle('primary',value===mode);}
-  $('pr-title').textContent=mode==='open'?'Open pull requests':'Closed & merged pull requests';
-  $('pr-summary').textContent='Loading…';$('pr-errors').textContent='';$('pr-list').innerHTML='';
+  updatePRMode();
   await loadPRs();
 });
+function updatePRMode() {
+  for (const mode of ['open','closed']) $('prs-'+mode).setAttribute('aria-pressed',String(mode === prMode));
+  $('pr-title').textContent=prMode === 'open' ? 'Open pull requests' : 'Closed & merged pull requests';
+  $('pr-summary').textContent='Loading…';
+  $('pr-errors').textContent='';
+  updatePanel($('pr-list'),'');
+  $('pr-inspector').hidden=true;
+}
 for (const id of ['pr-repo', 'pr-status', 'pr-result']) $(id).addEventListener('change', filterPRs);
 bindPeriodFilter('pr', filterPRs);
 $('pr-reset').addEventListener('click', () => {
@@ -774,17 +857,17 @@ $('pr-reset').addEventListener('click', () => {
   prDirection = 'desc';
   filterPRs();
 });
-$('pr-list').addEventListener('click', e => {
-  const pause = e.target.closest('[data-pr-action]');
-  if (pause) { changePRPause(pause); return; }
-  const merge = e.target.closest('[data-merge]');
-  if (merge) showMergeMethods(merge);
-  const sort = e.target.closest('[data-sort]')?.dataset.sort;
-  if (!sort) return;
-  prDirection = prSort === sort && prDirection === 'asc' ? 'desc' : 'asc';
-  prSort = sort;
+$('pr-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-pull]');
+  if (!button) return;
+  selectedPRKey = button.dataset.pull;
   filterPRs();
-  $('pr-list').querySelector(`[data-sort="${sort}"]`)?.focus({preventScroll: true});
+  if (matchMedia('(max-width:760px)').matches) $('pr-inspector').querySelector('h2').focus();
+});
+$('pr-inspector').addEventListener('click', event => {
+  const pause = event.target.closest('[data-pr-action]'), merge = event.target.closest('[data-merge]');
+  if (pause) changePRPause(pause);
+  if (merge) showMergeMethods(merge);
 });
 mergePopover.addEventListener('toggle', () => {
   if (!mergePopover.matches(':popover-open')) mergeTrigger?.setAttribute('aria-expanded', 'false');
@@ -796,7 +879,6 @@ mergePopover.addEventListener('click', e => {
   mergeTrigger.focus();
   openMerge(mergeTrigger.dataset.merge, method);
 });
-$('pr-list').addEventListener('toggle',e=>{const key=e.target.dataset?.checks;if(key)openChecks[e.target.open?'add':'delete'](key);},true);
 $('merge-confirm').addEventListener('click', async () => {
   if (!mergeTarget || mergeInFlight) return;
   const {pr, method} = mergeTarget;
@@ -1000,4 +1082,143 @@ $('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];i
 $('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
-await refresh();const run=new URLSearchParams(location.search).get('run');if(run)await openRun(run);setInterval(refresh,5000);
+// Logical run and view navigation. Only investigation filters enter history state.
+const filterIds = {
+  overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],
+  runs: ['run-search','run-repo','run-result','run-period','run-from','run-through'],
+  prs: ['pr-search','pr-repo','pr-status','pr-result','pr-period','pr-from','pr-through','pr-sort','pr-order'],
+  repositories:['search'], analytics:['analytics-days'],
+};
+function snapshot(invoker = document.activeElement) {
+  const filters = {};
+  for (const id of filterIds[currentView] || []) {
+    const control = $(id);
+    filters[id] = control.type === 'checkbox' ? control.checked : control.value;
+  }
+  const focus = invoker?.dataset?.focus || '', run = invoker?.dataset?.run || '';
+  return {filters, overviewScope, previewId, selectedPRKey, prMode, historySort:{...historySort}, overviewSort:{...overviewSort},
+    prSort, prDirection, batchMode, selection:[...selectedRuns], focus, run, scroll:window.scrollY,
+    disclosure:!!document.querySelector('#' + currentView + ' .filter-panel[open]')};
+}
+function restoreContext(saved) {
+  if (!saved) return;
+  for (const [id,value] of Object.entries(saved.filters || {})) {
+    const control = $(id);
+    if (!control) continue;
+    if (control.type === 'checkbox') control.checked = value;
+    else control.value = value;
+  }
+  if (currentView === 'overview') {
+    overviewScope = saved.overviewScope || 'all'; previewId = saved.previewId;
+    batchMode = !!saved.batchMode;
+    selectedRuns.clear(); for (const id of saved.selection || []) selectedRuns.add(id);
+    Object.assign(overviewSort,saved.overviewSort); updatePeriodFields('overview'); renderOverviewRuns();
+  } else if (currentView === 'runs') {
+    Object.assign(historySort,saved.historySort); updatePeriodFields('run'); filterRuns();
+  } else if (currentView === 'prs') {
+    selectedPRKey = saved.selectedPRKey; prSort = saved.prSort; prDirection = saved.prDirection;
+    updatePeriodFields('pr'); filterPRs();
+  } else if (currentView === 'repositories') filterRepos();
+  const filters = document.querySelector('#' + currentView + ' .filter-panel');
+  if (filters) filters.open = !!saved.disclosure;
+  const container = $(currentView);
+  const target = saved.focus && container.querySelector('[data-focus="' + CSS.escape(saved.focus) + '"]') ||
+    saved.run && container.querySelector('[data-run="' + CSS.escape(saved.run) + '"]');
+  (target || $('heading')).focus({preventScroll:true});
+  window.scrollTo(0,saved.scroll || 0);
+}
+function closeMenus() {
+  $('admin-menu').open = false;
+  $('primary-nav').classList.remove('open');
+  $('menu-toggle').setAttribute('aria-expanded','false');
+}
+async function applyRoute({initial = false, restore = false} = {}) {
+  const {view:name,run} = routeFrom(location.search);
+  const saved = history.state?.dashboardContext;
+  closeMenus();
+  if (!run && $('run-detail').open) $('run-detail').close();
+  const change = currentView !== name || initial;
+  if (change) {
+    if (restore && name === 'prs' && saved?.prMode) {
+      prMode = saved.prMode; updatePRMode();
+    }
+    if (restore && name === 'analytics' && saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
+    await view(name);
+    if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
+  }
+  if (run) {
+    if (!$('run-detail').open || selectedRun !== run) await openRun(run);
+    return;
+  }
+  if (restore && saved) restoreContext(saved);
+  else if (!initial) { $('heading').focus({preventScroll:true}); window.scrollTo(0,0); }
+}
+async function navigate(name,run = null,invoker) {
+  if (!Object.hasOwn(destinations,name)) return;
+  const current = routeFrom(location.search);
+  if (current.view === name && current.run === run) { closeMenus(); return; }
+  history.replaceState({...history.state,dashboardContext:snapshot(invoker)},'');
+  history.pushState({dashboardRunEntry:!!run},'',routeHref(name,run));
+  await applyRoute();
+}
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[data-view],a[data-run]');
+  if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  navigate(link.dataset.view || currentView,link.dataset.run || null,link).catch(error => notice(error.message));
+});
+window.addEventListener('popstate', () => applyRoute({restore:true}).catch(error => notice(error.message)));
+$('run-detail').addEventListener('close', () => {
+  if ($('run-detail').open || !routeFrom(location.search).run) return;
+  if (history.state?.dashboardRunEntry) history.back();
+  else {
+    history.replaceState({},'',routeHref(currentView));
+    applyRoute().catch(error => notice(error.message));
+  }
+});
+$('primary-nav').addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  const mobile = $('primary-nav').classList.contains('open');
+  closeMenus();
+  (mobile ? $('menu-toggle') : $('admin-menu').querySelector('summary')).focus();
+});
+document.addEventListener('click', event => {
+  const disclosure = document.querySelector('.filter-panel[open]');
+  if (disclosure && !disclosure.contains(event.target)) disclosure.open = false;
+  if (!$('primary-nav').contains(event.target) && !$('menu-toggle').contains(event.target)) closeMenus();
+});
+function populateSort(id,columns,value) {
+  $(id).replaceChildren(...columns.map(([key,label]) => new Option(label,key)));
+  $(id).value = value;
+}
+populateSort('pr-sort',prColumns,prSort);
+populateSort('overview-sort',historyColumns,overviewSort.key);
+for (const id of ['pr-sort','pr-order']) $(id).addEventListener('change', () => {
+  prSort = $('pr-sort').value; prDirection = $('pr-order').value; filterPRs();
+});
+for (const id of ['overview-sort','overview-order']) $(id).addEventListener('change', () => {
+  Object.assign(overviewSort,{key:$('overview-sort').value,direction:$('overview-order').value}); renderOverviewRuns();
+});
+$('overview-reset').addEventListener('click', () => {
+  overviewScope='all'; $('overview-sort').value=defaultRunSort.key; $('overview-order').value=defaultRunSort.direction;
+  renderOverviewRuns();
+});
+$('pr-reset').addEventListener('click', () => { $('pr-sort').value=prSort; $('pr-order').value=prDirection; });
+$('selection-mode').addEventListener('click', () => {
+  batchMode=!batchMode; if (!batchMode) selectedRuns.clear(); renderOverviewRuns();
+});
+$('overview').addEventListener('click',event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.scope && !selectionAction) { overviewScope=button.dataset.scope; renderOverviewRuns(); }
+  if (button.dataset.preview) { previewId=button.dataset.preview; renderOverviewRuns(); }
+  if (button.dataset.emptyAction === 'clear') $('overview-reset').click();
+  if (button.dataset.emptyAction === 'sync') $('sync').click();
+});
+try {
+  // Fetch shell data once before applying destination-specific filters.
+  currentView = routeFrom(location.search).view;
+  await refresh();
+  await applyRoute({initial:true,restore:true});
+} catch (error) { notice(error.message); }
+setInterval(refresh,5000);
