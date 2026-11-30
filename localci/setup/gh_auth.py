@@ -64,13 +64,12 @@ def write_github_token(
 ) -> Path:
     """Refresh runtime/github-token with mode 0600; never log the token."""
     runtime = checkout_root / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
     token_path = runtime / "github-token"
     new_path = runtime / "github-token.new"
     if plan.dry_run:
         plan.run(["gh", "auth", "token", "--hostname", hostname])
-        plan.run(["chmod", "600", str(token_path)])
         return token_path
+    runtime.mkdir(parents=True, exist_ok=True)
 
     result = plan.run(["gh", "auth", "token", "--hostname", hostname], check=True)
     token = result.stdout.strip()

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from localci.setup import auth_gate, fly_experimental, gh_auth, preflight, webhooks
+from localci.setup.auth_gate import append_env_lines
 from localci.setup.config import (
     SetupConfig,
     ensure_webhook_secret,
@@ -18,6 +19,7 @@ from localci.setup.config import (
     validate_setup_config,
     write_env_file,
 )
+from localci.setup.env_file import write_private_env_file
 from localci.setup.redact import redact
 from localci.setup.runner import CommandPlan
 from localci.setup.targets.fly import FlyTarget
@@ -277,6 +279,44 @@ def test_validate_config_rejects_unknown_target():
 def test_validate_config_rejects_bad_tailscale_exposure():
     with pytest.raises(SystemExit):
         validate_setup_config(SetupConfig(target="tailscale", tailscale_exposure="public"))
+
+
+def test_env_file_written_mode_0600(tmp_path):
+    path = tmp_path / ".env"
+    write_private_env_file(path, "MYCI_SESSION_SECRET=fixture-secret\n")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_env_file_tightens_existing_permissions(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("LOCALCI_URL=http://localhost\n", encoding="utf-8")
+    path.chmod(0o644)
+    write_env_file(
+        tmp_path,
+        SetupConfig(public_url="https://ci.example.com", tailscale_login="u@example.com"),
+    )
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_append_env_lines_sets_mode_0600(tmp_path):
+    append_env_lines(tmp_path, {"MYCI_ADMIN_PASSWORD": "fixture-only-password"})
+    assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) == 0o600
+
+
+def test_funnel_auth_gate_dry_run_does_not_raise(tmp_path, monkeypatch):
+    config = SetupConfig(target="tailscale", tailscale_exposure="funnel")
+    monkeypatch.setenv("MYCI_ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("MYCI_ADMIN_PASSWORD", "fixture-only-password")
+    with patch.object(auth_gate, "dashboard_auth_supported", return_value=True):
+        auth_gate.gate_tailscale_exposure(
+            tmp_path, config, yes=True, accept_public_funnel=False, dry_run=True
+        )
+
+
+def test_write_github_token_dry_run_skips_runtime_dir(tmp_path):
+    plan = CommandPlan(dry_run=True)
+    gh_auth.write_github_token(plan, tmp_path)
+    assert not (tmp_path / "runtime").exists()
 
 
 def test_fly_requires_accept_experimental_with_yes():

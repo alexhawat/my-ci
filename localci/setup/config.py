@@ -8,6 +8,8 @@ import secrets
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from localci.setup.env_file import write_private_env_file
+
 SETUP_VERSION = 1
 WEBHOOK_PATH = "/api/github/webhook"
 VALID_TARGETS = frozenset({"local", "tailscale", "fly"})
@@ -158,7 +160,7 @@ def write_env_file(checkout_root: Path, config: SetupConfig, *, dry_run: bool = 
         if key not in order:
             order.append(key)
     lines = [f"{key}={values[key]}" for key in order]
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_private_env_file(env_path, "\n".join(lines) + "\n")
     return env_path
 
 

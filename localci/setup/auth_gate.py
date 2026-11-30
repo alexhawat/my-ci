@@ -7,6 +7,8 @@ import sys
 from importlib.util import find_spec
 from pathlib import Path
 
+from localci.setup.env_file import write_private_env_file
+
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 FUNNEL_PUBLIC_WARNING = (
@@ -65,7 +67,7 @@ def append_env_lines(checkout_root: Path, lines: dict[str, str], *, dry_run: boo
         if key not in ordered_keys:
             ordered_keys.append(key)
     rendered = "\n".join(f"{k}={updates[k]}" for k in ordered_keys) + "\n"
-    path.write_text(rendered, encoding="utf-8")
+    write_private_env_file(path, rendered)
 
 
 def offer_dashboard_login(
@@ -133,6 +135,8 @@ def offer_dashboard_login(
             updates["MYCI_ADMIN_EMAIL"] = prompt("Admin email", admin_email, yes=False)
             updates["MYCI_ADMIN_PASSWORD"] = prompt("Admin password", "", yes=False)
     append_env_lines(checkout_root, updates, dry_run=dry_run)
+    if dry_run:
+        return False
     ready = dashboard_auth_ready(checkout_root)
     if require and not ready:
         raise SystemExit("Dashboard login is still incomplete after setup.")
@@ -162,6 +166,8 @@ def gate_tailscale_exposure(
             offer_dashboard_login(
                 checkout_root, yes=yes, require=True, env_overrides=env_overrides, dry_run=dry_run
             )
+        if dry_run:
+            return
         if not dashboard_auth_ready(checkout_root):
             raise SystemExit(
                 "Tailscale Funnel requires MYCI_AUTH_ENABLED, MYCI_SESSION_SECRET, "
