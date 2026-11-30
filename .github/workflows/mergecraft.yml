@@ -1,8 +1,8 @@
 # mergeCraft PR review — hardened reference workflow.
 #
 # Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6.
-# Local changes: the Action pin, the reviewer model (Claude Sonnet 5.5 on
-# ANTHROPIC_API_KEY, pinned), CI_JOB_PREFIX, job-level skips for Dependabot,
+# Local changes: the Action pin, the primary Claude reviewer and OpenAI
+# Agents SDK fallback, CI_JOB_PREFIX, job-level skips for Dependabot,
 # and a gate that fails closed when a review produced no result.
 # Repository access rules are in docs/repository-security.md.
 #
@@ -18,13 +18,9 @@
 # review job to let those PRs through with a warning instead (see the comment
 # there).
 #
-# A review that started but could not finish — provider outage, rejected key or
-# model id, image pull failure, timeout, no approval posted — FAILS this job
-# too. The upstream template fails open there, because it expects the ruleset to
-# require the `mergecraft-approval` check. This repository requires this job
-# (`mergeCraft review`) instead, so a green job with no review would let the PR
-# merge unreviewed. Re-run the job once the cause is fixed; the owner bypass
-# covers a review that cannot be made to run.
+# A same-repository PR can use the OpenAI Agents SDK when Claude cannot run.
+# A completed Claude verdict stays authoritative. The required job fails if
+# neither reviewer can finish or if the effective reviewer reports blockers.
 #
 # ---------------------------------------------------------------------------
 # Trigger choice: pull_request_target vs pull_request
@@ -210,8 +206,10 @@ jobs:
           esac
           exit 0
 
-  review:
-    name: mergeCraft review
+  primary:
+    name: mergeCraft Claude review
+    outputs:
+      reviewer: ${{ steps.gate.outputs.reviewer || steps.skipped.outputs.reviewer || (github.event_name == 'workflow_dispatch' && 'manual') }}
     needs: wait-for-ci
     # `always()` keeps the required check reporting even if the (fail-open) wait
     # job errors out on a runner fault. GitHub accepts a skipped job for the
@@ -237,8 +235,9 @@ jobs:
       # Same-repo guard: fork PRs must never receive repository secrets under
       # pull_request_target.
       IS_SAME_REPO: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
-      # The review runs on one credential only: the Anthropic API key. The
-      # same-repo guard keeps the credential out of fork PR reviews.
+      # Only the primary reviewer receives the Anthropic secret. The SDK job
+      # has its own runner, checkout and credential.
+      HAS_SDK_AUTH: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && secrets.OPENAI_API_KEY != '' }}
       HAS_AUTH: ${{ secrets.ANTHROPIC_API_KEY != '' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
       # What this job concludes when HAS_AUTH is false and no review runs (fork
       # PR, or no provider credential). `fail` (default): the job fails, so a
@@ -294,16 +293,23 @@ jobs:
       # Every later step is gated on HAS_AUTH, so without this step a run that
       # reviewed nothing would conclude success. SKIPPED_REVIEW (job env above)
       # decides whether it fails or passes with a warning.
-      - name: Report review skipped
+      - name: Report primary review skipped
+        id: skipped
         if: env.HAS_AUTH != 'true'
         run: |
+          if [ "${HAS_SDK_AUTH}" = "true" ]; then
+            echo "::notice::Anthropic key unavailable. Using the OpenAI Agents SDK backup."
+            echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           if [ "${IS_SAME_REPO}" != "true" ]; then
             reason="Fork PR — secrets are withheld, so no review ran."
           else
-            reason="No provider credential is set, so no review ran. Set the ANTHROPIC_API_KEY Actions secret."
+            reason="No provider credential is set, so no review ran. Set ANTHROPIC_API_KEY for Claude or OPENAI_API_KEY for the PR backup."
           fi
           if [ "${SKIPPED_REVIEW:-fail}" = "pass" ]; then
             echo "::warning title=mergeCraft skipped::${reason} SKIPPED_REVIEW=pass, so this job passes without a review."
+            echo "reviewer=skipped" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           echo "::error title=mergeCraft skipped::${reason} Failing so a required check cannot pass unreviewed (set SKIPPED_REVIEW: pass on the review job to allow)."
@@ -372,17 +378,9 @@ jobs:
           # the only diagnostic is lost. 5 minutes of headroom lets it exit
           # cleanly and report failure instead.
           timeout: 25m
-          # #37 / W4 — a single `uses:` step walks the configured chain. The
-          # ``model:`` input is the chain head; the configured ``models:``
-          # list (in `.mergecraft/config.yaml`) is the tail. Uncredentialed
-          # providers are skipped with a warning; retryable failures advance.
-          # Set ``model_pin: enabled`` ONLY if you want to suppress the
-          # fallback (rare). See `examples/config.yaml` for the chain config.
-          # Claude Sonnet 5.5 through the Claude Code harness, billed to the
-          # Anthropic API key below. The id is not a curated mergeCraft alias,
-          # so it is passed through as a raw `provider/model` specifier.
+          # The backup uses the Agents SDK in a separate job. Keep the native
+          # action pinned to Claude so it cannot spend another provider first.
           model: anthropic/claude-sonnet-5-5
-          # Pinned: no fallback to another model or provider.
           model_pin: enabled
           push: disabled
           shell: disabled
@@ -410,18 +408,11 @@ jobs:
           # mismatch. Keep it equal to the `uses:` ref.
           MERGECRAFT_ACTION_SHA: 44bd67c55666303d5bd35efed5ef53868b27bb46
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Add a second provider's credentials here to extend the chain —
-          # the single ``uses:`` step above walks them in order. See the
-          # Custom OpenAI-compatible provider section in README.md and the
-          # multi-provider worked example for the env-var convention.
-          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          # CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
-          # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
       - name: mergeCraft review incomplete (non-fatal)
         if: env.HAS_AUTH == 'true' && steps.mergecraft.outcome != 'success'
         run: |
-          echo "::notice title=mergeCraft incomplete::Review step did not finish successfully (see its log). On a pull request the next step fails this job unless the review still produced an approving result."
+          echo "::notice title=mergeCraft incomplete::Claude did not finish successfully. The gate will check the recorded verdict and backup eligibility."
 
       # Gate on this run's own review verdict rather than on the review step's
       # exit code, so agent infrastructure failures do not read as "changes
@@ -448,12 +439,19 @@ jobs:
       # the case with neither a verdict nor a mergecraft-approval check at all
       # (upstream fails open there): this job is the required check in this
       # repository, so nothing else would block that merge.
-      - name: Fail when mergeCraft would not approve
+      - name: Check the Claude verdict or select the SDK backup
+        id: gate
         if: github.event_name == 'pull_request_target' && env.HAS_AUTH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NO_OUTPUT: ${{ steps.mergecraft.outputs.evidence_packet == '' && steps.mergecraft.outputs.result == '' }}
+          ACTION_OUTCOME: ${{ steps.mergecraft.outcome }}
+          FAILOVER_ELIGIBLE: ${{ steps.mergecraft.outputs.failover_eligible }}
+          DIAGNOSTIC: ${{ steps.mergecraft.outputs.verdict_diagnostic }}
+          # gha emits this envelope on failure. A successful result may be free text.
+          FAILURE_KIND: ${{ steps.mergecraft.outcome == 'failure' && startsWith(steps.mergecraft.outputs.result, '{"outcome"') && fromJSON(steps.mergecraft.outputs.result).outcome || '' }}
           # Only the verdict reaches the step, extracted before it starts: one
           # environment variable holds at most 128 KiB, and a large PR's whole
           # packet here stopped the gate from starting at all.
@@ -495,7 +493,7 @@ jobs:
             --arg head "${HEAD_SHA}" \
             --arg ext "${expected_external}" \
             --arg app "${EXPECTED_APP_ID:-}" '
-              [ .check_runs[]?
+              [ .check_runs[]
                 | select(.name == "mergecraft-approval")
                 | select(.head_sha == $head)
                 | select(.external_id == $ext)
@@ -505,8 +503,23 @@ jobs:
               | sort_by(.completed_at // .started_at)
               | last
               | "\(.conclusion // "")"
-            ' 2>/dev/null || true)"
+            ')"
 
+          # A blocking or approving packet/check is terminal even if the
+          # container exited nonzero. Only infrastructure can hand off a
+          # neutral result. An image/startup failure can leave no outputs.
+          if [[ "${HAS_SDK_AUTH}" == true && "${ACTION_OUTCOME}" == failure &&
+                -z "${REVIEW_SKIP_RECOGNIZER}" &&
+                ( -z "${DIAGNOSTIC}" || "${DIAGNOSTIC}" == provider_failure ) &&
+                ( -z "${verdict}" || "${verdict}" == neutral ) &&
+                ( -z "${check}" || "${check}" == neutral ) &&
+                ( "${FAILOVER_ELIGIBLE}" == true || "${DIAGNOSTIC}" == provider_failure ||
+                  "${FAILURE_KIND}" == infra_error || "${FAILURE_KIND}" == timed_out ||
+                  ( "${NO_OUTPUT}" == true && -z "${check}${DIAGNOSTIC}" ) ) ]]; then
+            echo "::notice::Claude could not complete the review. Using the OpenAI Agents SDK backup."
+            echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           if [ -z "${verdict}" ] && [ -z "${check}" ]; then
             echo "::error title=mergeCraft review did not run::No review verdict and no mergecraft-approval check on ${HEAD_SHA}: the review step failed before it produced a result (see its log). Failing closed so this required check cannot pass unreviewed; re-run this job once the cause is fixed."
             exit 1
@@ -536,10 +549,94 @@ jobs:
               echo ""
               echo "Nothing to review: ${files} on ${HEAD_SHA} are ignored by the review ignore paths (\`review.ignorePaths\`, the \`ignore_paths\` input and the built-in defaults, read from base configuration). No review ran; this check passes without one, and approval is left to a human."
             } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "reviewer=ignored" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           if [ "${verdict}" != "success" ]; then
             echo "::error title=mergeCraft requested changes::mergecraft review verdict is ${verdict} — address the review feedback on this PR."
             exit 1
           fi
+          echo "reviewer=claude" >> "${GITHUB_OUTPUT}"
           echo "mergeCraft approval: structural gate passed (no blockers in the typed Finding list)."
+
+  review:
+    name: mergeCraft review
+    needs: [primary, wait-for-ci]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.draft == false &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Enforce the primary result
+        env:
+          PRIMARY_RESULT: ${{ needs.primary.result }}
+          REVIEWER: ${{ needs.primary.outputs.reviewer }}
+        run: |
+          set -euo pipefail
+          test "${PRIMARY_RESULT}" = success
+          case "${REVIEWER}" in
+            claude|sdk|ignored|skipped|manual) echo "Review path: ${REVIEWER}" ;;
+            *) echo "::error::Missing primary review decision"; exit 1 ;;
+          esac
+
+      # In the ordinary Claude path this required job ends at the step above.
+      # A fresh runner ensures the SDK script and Python imports come only
+      # from the trusted workflow revision, regardless of Claude's checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.primary.outputs.reviewer == 'sdk'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare SDK and fetch the exact review commits
+        if: needs.primary.outputs.reviewer == 'sdk'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "${BASE_SHA}" "${HEAD_SHA}"
+          python3 -m venv "${RUNNER_TEMP}/review-sdk"
+          "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check 'mergecraft-action[agents]==0.1.0a7'
+
+      - name: Review with the OpenAI Agents SDK
+        id: sdk
+        if: >-
+          needs.primary.outputs.reviewer == 'sdk' &&
+          github.event_name == 'pull_request_target' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MERGECRAFT_AGENTS_SDK_MODEL: ${{ vars.MERGECRAFT_AGENTS_SDK_MODEL || 'openai/gpt-5.6-terra' }}
+          OPENAI_AGENTS_DISABLE_TRACING: '1'
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_STATE: ${{ needs.wait-for-ci.outputs.state }}
+          CI_FAILED_COUNT: ${{ needs.wait-for-ci.outputs.failed_count }}
+        run: '"${RUNNER_TEMP}/review-sdk/bin/python" -I .github/scripts/sdk_review.py'
+
+      - name: Publish the backup review and enforce its verdict
+        if: needs.primary.outputs.reviewer == 'sdk'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERDICT: ${{ steps.sdk.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          case "${VERDICT}" in success|failure) ;; *) echo "::error::Missing SDK verdict"; exit 1 ;; esac
+          report="${RUNNER_TEMP}/sdk-review.md"
+          cat "${report}" >> "${GITHUB_STEP_SUMMARY}"
+          published_head="$(gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+            -f event=COMMENT -f commit_id="${HEAD_SHA}" -F body=@"${report}" --jq '.commit_id')"
+          test "${published_head}" = "${HEAD_SHA}"
+          if [ "${VERDICT}" = failure ]; then
+            echo "::error::The SDK review reported blocking findings."
+            exit 1
+          fi
