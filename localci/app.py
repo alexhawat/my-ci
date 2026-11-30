@@ -141,7 +141,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         # The web process never starts, recovers, cancels, or publishes execution tasks.
         if auth is not None:
             await asyncio.to_thread(auth.seed_admin)
-            await asyncio.to_thread(auth.store.prune_oauth_states)
+            await asyncio.to_thread(auth.store.prune_auth_data)
         async with mcp_sessions.run():
             yield
         await asyncio.to_thread(controller.store.close)

@@ -17,7 +17,7 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 PR_PAUSED = "pr_paused"
 PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
@@ -222,6 +222,18 @@ class Store:
                         failures INTEGER NOT NULL,
                         locked_until REAL
                     );
+                """)
+            if version < 10:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS auth_pending_signups (
+                        email TEXT NOT NULL COLLATE NOCASE PRIMARY KEY,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        created REAL NOT NULL,
+                        expires_at REAL NOT NULL,
+                        used INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS auth_pending_token ON auth_pending_signups(token_hash);
                 """)
             if version == 5:
                 # Agent tokens issued before id-prefixed format use PBKDF2 over the full

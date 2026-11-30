@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from localci.auth_mailer import SignupMailMessage
 from localci.auth_redirect import safe_redirect_path
 from localci.auth_service import AuthService
 from localci.auth_session import (
@@ -18,9 +19,11 @@ from localci.auth_session import (
     session_from_request,
 )
 from localci.auth_signup import SIGNUP_GLOBAL_KEY, signup_allowed, signup_lock_key
+from localci.auth_tokens import hash_signup_token
 
 INVALID_CREDENTIALS = "Invalid credentials"
-SIGNUP_UNAVAILABLE = "Registration is not available for this email"
+SIGNUP_ACK = "If this email can sign up, we sent a link."
+SIGNUP_VERIFY_FAIL = "This confirmation link is invalid or has expired."
 OAUTH_NEXT_COOKIE = "myci_oauth_next"
 
 
@@ -96,8 +99,9 @@ def _login_html(
 </html>"""
 
 
-def _signup_html(service: AuthService, *, error: str = "") -> str:
-    error_block = f'<div id="notice">{html.escape(error)}</div>' if error else ""
+def _signup_html(service: AuthService, *, notice: str = "", error: str = "") -> str:
+    message = notice or error
+    notice_block = f'<div id="notice">{html.escape(message)}</div>' if message else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -118,7 +122,7 @@ def _signup_html(service: AuthService, *, error: str = "") -> str:
   <main>
     <div class="eyebrow">MY-CI</div>
     <h1>Create account</h1>
-    {error_block}
+    {notice_block}
     <form method="post" action="/auth/signup" class="panel">
       <label>Email<input type="email" name="email" autocomplete="username" required></label>
       <label style="display:block;margin-top:14px">Password
@@ -127,6 +131,24 @@ def _signup_html(service: AuthService, *, error: str = "") -> str:
         <button type="submit" class="button primary">Create account</button>
       </div>
     </form>
+    <p class="muted"><a class="text-button" href="/auth/login">Back to sign in</a></p>
+  </main>
+</body>
+</html>"""
+
+
+def _signup_verify_fail_html() -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Confirm signup · my-ci</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main>
+    <h1>Confirm signup</h1>
+    <p>{html.escape(SIGNUP_VERIFY_FAIL)}</p>
     <p class="muted"><a class="text-button" href="/auth/login">Back to sign in</a></p>
   </main>
 </body>
@@ -148,12 +170,17 @@ def register_auth_routes(app, service: AuthService) -> None:
         next_path = safe_redirect_path(next)
         return HTMLResponse(_login_html(service, error=error.replace("+", " "), next_path=next_path))
 
+    def _signup_ack() -> RedirectResponse:
+        return RedirectResponse("/auth/signup?notice=sent", status_code=303)
+
     @router.get("/auth/signup", response_class=HTMLResponse)
-    async def signup_page(request: Request, error: str = ""):
+    async def signup_page(request: Request, notice: str = "", error: str = ""):
         if not (service.config.local_auth and service.config.signup_enabled):
             raise HTTPException(404)
         if session_from_request(request, service.config, service.store):
             return RedirectResponse("/", status_code=302)
+        if notice == "sent":
+            return HTMLResponse(_signup_html(service, notice=SIGNUP_ACK))
         return HTMLResponse(_signup_html(service, error=error.replace("+", " ")))
 
     @router.post("/auth/signup")
@@ -162,37 +189,60 @@ def register_auth_routes(app, service: AuthService) -> None:
         if not (config.local_auth and config.signup_enabled):
             raise HTTPException(404)
         lock_key = signup_lock_key(email)
-        if service.store.is_locked(
+        throttled = service.store.is_locked(
             lock_key,
             max_failures=config.max_login_failures,
             lockout_seconds=config.login_lockout_seconds,
-        ):
-            return RedirectResponse("/auth/signup?error=Too+many+attempts", status_code=303)
-        if service.store.signup_global_capped(
+        ) or service.store.signup_global_capped(
             SIGNUP_GLOBAL_KEY,
             max_per_window=config.signup_max_per_window,
             window_seconds=config.signup_window_seconds,
-        ):
-            return RedirectResponse("/auth/signup?error=Too+many+attempts", status_code=303)
-        if not signup_allowed(email, config.signup_allowlist):
-            service.store.record_login_failure(lock_key)
-            return RedirectResponse(
-                "/auth/signup?error=" + quote(SIGNUP_UNAVAILABLE),
-                status_code=303,
+        )
+        eligible = (
+            not throttled
+            and signup_allowed(email, config.signup_allowlist)
+            and len(password) >= 8
+            and service.store.user_by_email(email) is None
+            and service.mailer is not None
+        )
+        mailer = service.mailer
+        if eligible and mailer is not None:
+            raw_token = service.store.queue_signup_verification(
+                email,
+                password,
+                ttl_seconds=config.signup_token_ttl_seconds,
             )
-        if len(password) < 8:
+            verify_link = f"{config.public_base_url}/auth/signup/verify?token={quote(raw_token, safe='')}"
+            mailer.send_verification(SignupMailMessage(to=email.strip().casefold(), link=verify_link))
+            service.store.record_signup_global(
+                SIGNUP_GLOBAL_KEY,
+                window_seconds=config.signup_window_seconds,
+            )
+        elif not throttled:
             service.store.record_login_failure(lock_key)
-            return RedirectResponse("/auth/signup?error=Password+too+short", status_code=303)
+        return _signup_ack()
+
+    @router.get("/auth/signup/verify")
+    async def signup_verify(request: Request, token: str = ""):
+        config = service.config
+        if not (config.local_auth and config.signup_enabled):
+            raise HTTPException(404)
+        if not token:
+            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
+        pending = service.store.consume_pending_signup(hash_signup_token(token))
+        if pending is None:
+            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
+        email, password_hash = pending
+        if service.store.user_by_email(email) is not None:
+            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
         try:
-            user = service.store.create_local_user(email, password)
+            user = service.store.create_local_user_from_hash(email, password_hash)
         except ValueError:
-            service.store.record_login_failure(lock_key)
-            return RedirectResponse("/auth/signup?error=Email+already+registered", status_code=303)
-        service.store.clear_login_failures(lock_key)
-        service.store.record_signup_global(SIGNUP_GLOBAL_KEY, window_seconds=config.signup_window_seconds)
+            return HTMLResponse(_signup_verify_fail_html(), status_code=400)
+        service.store.clear_login_failures(signup_lock_key(email))
         session = service.store.create_session(user.id, ttl=config.session_max_age)
         response = RedirectResponse("/", status_code=303)
-        apply_session_cookies(response, service.config, session)
+        apply_session_cookies(response, config, session)
         return response
 
     @router.get("/auth/github")

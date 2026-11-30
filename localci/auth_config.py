@@ -32,6 +32,14 @@ class AuthConfig:
     signup_allowlist: tuple[str, ...]
     signup_max_per_window: int
     signup_window_seconds: int
+    signup_token_ttl_seconds: int
+    public_base_url: str
+    smtp_host: str
+    smtp_port: int
+    smtp_username: str
+    smtp_password: str
+    smtp_from: str
+    smtp_starttls: bool
     admin_email: str
     admin_password: str
     max_login_failures: int
@@ -66,6 +74,22 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
         raise RuntimeError("MYCI_LOCAL_AUTH_ENABLED is required when MYCI_SIGNUP_ENABLED is set")
     if signup_enabled and not signup_allowlist:
         raise RuntimeError("MYCI_SIGNUP_ALLOWLIST is required when MYCI_SIGNUP_ENABLED is set")
+    public_base_url = os.environ.get("MYCI_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    smtp_host = os.environ.get("MYCI_SMTP_HOST", "").strip()
+    smtp_from = os.environ.get("MYCI_SMTP_FROM", "").strip()
+    if signup_enabled:
+        if not public_base_url:
+            raise RuntimeError("MYCI_PUBLIC_BASE_URL is required when MYCI_SIGNUP_ENABLED is set")
+        if not smtp_host or not smtp_from:
+            raise RuntimeError(
+                "MYCI_SMTP_HOST and MYCI_SMTP_FROM are required when MYCI_SIGNUP_ENABLED is set"
+            )
+    smtp_port = int(os.environ.get("MYCI_SMTP_PORT", "587"))
+    smtp_starttls = (
+        _truthy("MYCI_SMTP_STARTTLS")
+        if os.environ.get("MYCI_SMTP_STARTTLS", "").strip()
+        else smtp_port != 465
+    )
     return AuthConfig(
         enabled=True,
         session_secret=secret.encode(),
@@ -79,6 +103,14 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
         signup_allowlist=signup_allowlist,
         signup_max_per_window=int(os.environ.get("MYCI_SIGNUP_MAX_PER_WINDOW", "5")),
         signup_window_seconds=int(os.environ.get("MYCI_SIGNUP_WINDOW_SECONDS", "3600")),
+        signup_token_ttl_seconds=int(os.environ.get("MYCI_SIGNUP_TOKEN_TTL_SECONDS", "1800")),
+        public_base_url=public_base_url,
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        smtp_username=os.environ.get("MYCI_SMTP_USERNAME", "").strip(),
+        smtp_password=os.environ.get("MYCI_SMTP_PASSWORD", ""),
+        smtp_from=smtp_from,
+        smtp_starttls=smtp_starttls,
         admin_email=os.environ.get("MYCI_ADMIN_EMAIL", "").strip().casefold(),
         admin_password=os.environ.get("MYCI_ADMIN_PASSWORD", ""),
         max_login_failures=int(os.environ.get("MYCI_LOGIN_MAX_FAILURES", "5")),

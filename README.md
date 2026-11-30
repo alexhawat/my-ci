@@ -129,6 +129,14 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_SIGNUP_ALLOWLIST` (required when signup is on): comma-separated email addresses and/or `@domain` suffixes allowed to register.
 - `MYCI_SIGNUP_MAX_PER_WINDOW` (optional): max successful sign-ups per rolling window across all accounts, default `5`.
 - `MYCI_SIGNUP_WINDOW_SECONDS` (optional): rolling window for the global signup cap, default `3600`.
+- `MYCI_SIGNUP_TOKEN_TTL_SECONDS` (optional): lifetime of emailed signup confirmation links, default `1800`.
+- `MYCI_PUBLIC_BASE_URL` (required when signup is on): external dashboard origin used in signup emails (not derived from request `Host`).
+- `MYCI_SMTP_HOST` and `MYCI_SMTP_FROM` (required when signup is on): outbound SMTP for signup confirmation messages.
+- `MYCI_SMTP_PORT` (optional): default `587` (STARTTLS). Port `465` uses implicit TLS unless `MYCI_SMTP_STARTTLS` is set.
+- `MYCI_SMTP_USERNAME` / `MYCI_SMTP_PASSWORD` (optional): SMTP AUTH credentials.
+- `MYCI_SMTP_STARTTLS` (optional): default on for port 587, off for 465.
+
+Self-service signup is email-verified: `POST /auth/signup` queues a pending account and emails a one-time link; the account is created only after `GET /auth/signup/verify` succeeds.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
 - `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
 

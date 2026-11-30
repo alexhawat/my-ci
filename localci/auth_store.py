@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
+from localci.auth_maintenance import maybe_prune_auth
+from localci.auth_tokens import hash_signup_token, new_signup_token
+
 _hasher = PasswordHasher()
 # Mitigate login timing differences when the email is unknown.
 _TIMING_STUB_HASH = _hasher.hash("localci-auth-unknown-email-stub")
@@ -36,6 +39,9 @@ class AuthStore:
     def __init__(self, store):
         self.store = store
 
+    def _after_auth_write(self) -> None:
+        maybe_prune_auth(self.store)
+
     def create_local_user(self, email: str, password: str) -> AuthUser:
         normalized = email.strip().casefold()
         if not normalized or "@" not in normalized:
@@ -53,6 +59,24 @@ class AuthStore:
             )
         except sqlite3.IntegrityError as exc:
             raise ValueError("That email is already registered") from exc
+        self._after_auth_write()
+        return AuthUser(user_id, normalized, None, "local")
+
+    def create_local_user_from_hash(self, email: str, password_hash: str) -> AuthUser:
+        normalized = email.strip().casefold()
+        if not normalized or "@" not in normalized or not password_hash:
+            raise ValueError("A valid email address is required")
+        user_id = uuid.uuid4().hex
+        created = time.time()
+        try:
+            self.store.execute(
+                "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) "
+                "VALUES(?,?,?,?,?,?)",
+                (user_id, normalized, password_hash, None, "local", created),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("That email is already registered") from exc
+        self._after_auth_write()
         return AuthUser(user_id, normalized, None, "local")
 
     def upsert_github_user(self, login: str, email: str | None) -> AuthUser:
@@ -139,8 +163,46 @@ class AuthStore:
     def delete_session(self, session_id: str) -> None:
         self.store.execute("DELETE FROM auth_sessions WHERE id=?", (session_id,))
 
+    def queue_signup_verification(self, email: str, password: str, *, ttl_seconds: int) -> str:
+        normalized = email.strip().casefold()
+        password_hash = _hasher.hash(password)
+        raw_token = new_signup_token()
+        token_hash = hash_signup_token(raw_token)
+        now = time.time()
+        self.store.execute("DELETE FROM auth_pending_signups WHERE email=?", (normalized,))
+        self.store.execute(
+            "INSERT INTO auth_pending_signups(email,token_hash,password_hash,created,expires_at,used) "
+            "VALUES(?,?,?,?,?,0)",
+            (normalized, token_hash, password_hash, now, now + ttl_seconds),
+        )
+        self._after_auth_write()
+        return raw_token
+
+    def consume_pending_signup(self, token_hash: str) -> tuple[str, str] | None:
+        now = time.time()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT email,password_hash,expires_at,used FROM auth_pending_signups WHERE token_hash=?",
+                (token_hash,),
+            ).fetchone()
+            if not row or row["used"] or row["expires_at"] < now:
+                return None
+            db.execute(
+                "UPDATE auth_pending_signups SET used=1 WHERE token_hash=?",
+                (token_hash,),
+            )
+        self._after_auth_write()
+        return row["email"], row["password_hash"]
+
+    def prune_auth_data(self) -> None:
+        from localci.auth_maintenance import prune_auth_tables
+
+        prune_auth_tables(self.store)
+
     def save_oauth_state(self, state: str) -> None:
         self.store.execute("INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", (state, time.time()))
+        self._after_auth_write()
 
     def consume_oauth_state(self, state: str, *, max_age: int = 600) -> bool:
         rows = self.store.rows("SELECT created FROM auth_oauth_states WHERE state=?", (state,))
@@ -149,9 +211,6 @@ class AuthStore:
         self.store.execute("DELETE FROM auth_oauth_states WHERE state=?", (state,))
         return time.time() - rows[0]["created"] <= max_age
 
-    def prune_oauth_states(self) -> None:
-        self.store.execute("DELETE FROM auth_oauth_states WHERE created < ?", (time.time() - 3600,))
-
     def record_login_failure(self, key: str) -> int:
         rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
         if not rows:
@@ -159,6 +218,7 @@ class AuthStore:
                 "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
                 (key, 1, None),
             )
+            self._after_auth_write()
             return 1
         failures = rows[0]["failures"] + 1
         locked_until = rows[0]["locked_until"]
@@ -166,6 +226,7 @@ class AuthStore:
             "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
             (failures, locked_until, key),
         )
+        self._after_auth_write()
         return failures
 
     def clear_login_failures(self, key: str) -> None:
@@ -223,3 +284,4 @@ class AuthStore:
             "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
             (failures, until, key),
         )
+        self._after_auth_write()

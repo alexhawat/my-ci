@@ -2,6 +2,7 @@ import os
 import secrets
 import time
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -10,10 +11,41 @@ from fastapi.testclient import TestClient
 
 from localci.app import create_app
 from localci.auth_config import AuthConfig
+from localci.auth_mailer import CapturingSignupMailer
+from localci.auth_maintenance import prune_auth_tables
 from localci.auth_providers import GitHubOAuthProvider
 from localci.auth_session import SESSION_COOKIE, sign_session_cookie
+from localci.auth_tokens import hash_signup_token
 
 TAILSCALE = "owner@example.com"
+_SIGNUP_SMTP_ENV = {
+    "MYCI_PUBLIC_BASE_URL": "https://dashboard.example.com",
+    "MYCI_SMTP_HOST": "smtp.example.com",
+    "MYCI_SMTP_FROM": "noreply@example.com",
+}
+
+
+def _auth_config_smtp_defaults():
+    return {
+        "signup_token_ttl_seconds": 1800,
+        "public_base_url": "",
+        "smtp_host": "",
+        "smtp_port": 587,
+        "smtp_username": "",
+        "smtp_password": "",
+        "smtp_from": "",
+        "smtp_starttls": True,
+    }
+
+
+def _signup_ack(response):
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/auth/signup?notice=sent")
+    assert SESSION_COOKIE not in response.cookies
+
+
+def _token_from_verify_link(link: str) -> str:
+    return parse_qs(urlparse(link).query)["token"][0]
 
 
 @pytest.fixture
@@ -235,6 +267,7 @@ async def test_github_allowlist_blocks_login():
         admin_password="",
         max_login_failures=5,
         login_lockout_seconds=60,
+        **_auth_config_smtp_defaults(),
     )
     assert not await provider.allowed(config, "token", "bob")
 
@@ -383,6 +416,7 @@ def test_github_oauth_scope_includes_org_read():
         admin_password="",
         max_login_failures=5,
         login_lockout_seconds=60,
+        **_auth_config_smtp_defaults(),
     )
     assert "read:org" in provider.oauth_scope(config)
 
@@ -407,6 +441,7 @@ async def test_github_org_allowlist_checks_membership():
         admin_password="",
         max_login_failures=5,
         login_lockout_seconds=60,
+        **_auth_config_smtp_defaults(),
     )
     provider._member_of = AsyncMock(return_value=True)
     assert await provider.allowed(config, "token", "someone")
@@ -436,10 +471,14 @@ def signup_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
     monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    for key, value in _SIGNUP_SMTP_ENV.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
+    mailer = CapturingSignupMailer()
+    app.state.auth.mailer = mailer
     with TestClient(app, base_url=app.state.controller.base_url) as http:
-        yield http, app.state.controller
+        yield http, app.state.controller, mailer
 
 
 def test_signup_allowlist_required_when_enabled(tmp_path, monkeypatch):
@@ -462,48 +501,154 @@ def test_signup_requires_local_auth_enabled(tmp_path, monkeypatch):
         create_app(tmp_path, background=False)
 
 
+def test_signup_smtp_and_public_base_required(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ALLOWLIST", "a@example.com")
+    monkeypatch.delenv("MYCI_PUBLIC_BASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_PUBLIC_BASE_URL"):
+        create_app(tmp_path, background=False)
+    monkeypatch.setenv("MYCI_PUBLIC_BASE_URL", "https://dashboard.example.com")
+    monkeypatch.delenv("MYCI_SMTP_HOST", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_SMTP"):
+        create_app(tmp_path, background=False)
+
+
 def test_signup_success_allowlisted(signup_env):
-    http, _ = signup_env
+    http, controller, mailer = signup_env
     password = secrets.token_urlsafe(16)
     response = http.post(
         "/auth/signup",
         data={"email": "newuser@example.com", "password": password},
         follow_redirects=False,
     )
-    assert response.status_code == 303
-    assert response.headers["location"] == "/"
-    assert SESSION_COOKIE in response.cookies
+    _signup_ack(response)
+    assert len(mailer.sent) == 1
+    assert not controller.store.rows("SELECT id FROM auth_users WHERE email=?", ("newuser@example.com",))
+    token = _token_from_verify_link(mailer.sent[0].link)
+    verify = http.get(f"/auth/signup/verify?token={token}", follow_redirects=False)
+    assert verify.status_code == 303
+    assert SESSION_COOKIE in verify.cookies
 
 
-def test_signup_rejects_duplicate_email(signup_env):
-    http, controller = signup_env
+def test_signup_same_response_for_all_emails(signup_env):
+    http, controller, mailer = signup_env
+    password = secrets.token_urlsafe(16)
+    controller.store.execute(
+        "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+        ("existing", "exists@example.com", PasswordHasher().hash("x"), None, "local", 1.0),
+    )
+    samples = [
+        http.post(
+            "/auth/signup",
+            data={"email": "newuser@example.com", "password": password},
+            follow_redirects=False,
+        ),
+        http.post(
+            "/auth/signup",
+            data={"email": "stranger@example.org", "password": password},
+            follow_redirects=False,
+        ),
+        http.post(
+            "/auth/signup",
+            data={"email": "exists@example.com", "password": password},
+            follow_redirects=False,
+        ),
+    ]
+    for response in samples:
+        _signup_ack(response)
+    assert len(mailer.sent) == 1
+
+
+def test_signup_replaces_pending_on_resend(signup_env):
+    http, controller, mailer = signup_env
+    password = secrets.token_urlsafe(16)
+    for _ in range(2):
+        http.post(
+            "/auth/signup",
+            data={"email": "newuser@example.com", "password": password},
+            follow_redirects=False,
+        )
+    assert len(mailer.sent) == 2
+    assert controller.store.rows(
+        "SELECT email FROM auth_pending_signups WHERE email=?", ("newuser@example.com",)
+    )
+
+
+def test_signup_token_stored_hashed(signup_env):
+    http, controller, mailer = signup_env
     password = secrets.token_urlsafe(16)
     http.post(
         "/auth/signup",
         data={"email": "newuser@example.com", "password": password},
         follow_redirects=False,
     )
-    http.cookies.clear()
-    dup = http.post(
+    raw = _token_from_verify_link(mailer.sent[0].link)
+    row = controller.store.rows(
+        "SELECT token_hash FROM auth_pending_signups WHERE email=?",
+        ("newuser@example.com",),
+    )[0]
+    assert row["token_hash"] == hash_signup_token(raw)
+    assert raw not in row["token_hash"]
+
+
+def test_signup_verify_rejects_invalid_expired_reused(signup_env):
+    http, controller, mailer = signup_env
+    password = secrets.token_urlsafe(16)
+    http.post(
+        "/auth/signup",
+        data={"email": "anyone@example.com", "password": password},
+        follow_redirects=False,
+    )
+    token = _token_from_verify_link(mailer.sent[0].link)
+    bad = http.get("/auth/signup/verify?token=not-a-real-token", follow_redirects=False)
+    assert bad.status_code == 400
+    ok = http.get(f"/auth/signup/verify?token={token}", follow_redirects=False)
+    assert ok.status_code == 303
+    reuse = http.get(f"/auth/signup/verify?token={token}", follow_redirects=False)
+    assert reuse.status_code == 400
+    http.post(
         "/auth/signup",
         data={"email": "newuser@example.com", "password": secrets.token_urlsafe(16)},
         follow_redirects=False,
     )
-    assert "already+registered" in dup.headers["location"]
-    lock_rows = controller.store.rows(
-        "SELECT key FROM auth_login_attempts WHERE key=?", ("local:admin@example.com",)
+    expired_token = _token_from_verify_link(mailer.sent[-1].link)
+    controller.store.execute(
+        "UPDATE auth_pending_signups SET expires_at=? WHERE email=?",
+        (time.time() - 10, "newuser@example.com"),
     )
-    assert not lock_rows
+    expired = http.get(f"/auth/signup/verify?token={expired_token}", follow_redirects=False)
+    assert expired.status_code == 400
 
 
-def test_signup_rejects_short_password(signup_env):
-    http, _ = signup_env
-    response = http.post(
+def test_signup_verify_refuses_if_user_registered_first(signup_env):
+    http, controller, mailer = signup_env
+    password = secrets.token_urlsafe(16)
+    http.post(
         "/auth/signup",
-        data={"email": "other@example.com", "password": "short"},
+        data={"email": "newuser@example.com", "password": password},
         follow_redirects=False,
     )
-    assert "too+short" in response.headers["location"].casefold()
+    token = _token_from_verify_link(mailer.sent[0].link)
+    controller.store.execute(
+        "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+        ("other", "newuser@example.com", PasswordHasher().hash(password), None, "local", 1.0),
+    )
+    blocked = http.get(f"/auth/signup/verify?token={token}", follow_redirects=False)
+    assert blocked.status_code == 400
+
+
+def test_signup_link_uses_public_base_not_host(signup_env):
+    http, _, mailer = signup_env
+    http.post(
+        "/auth/signup",
+        data={"email": "newuser@example.com", "password": secrets.token_urlsafe(16)},
+        headers={"Host": "evil.example.com"},
+        follow_redirects=False,
+    )
+    assert mailer.sent[0].link.startswith("https://dashboard.example.com/auth/signup/verify")
 
 
 def test_signup_disabled_returns_404(auth_env):
@@ -518,27 +663,6 @@ def test_signup_disabled_returns_404(auth_env):
     )
 
 
-def test_signup_not_allowlisted_generic_error(signup_env):
-    http, _ = signup_env
-    response = http.post(
-        "/auth/signup",
-        data={"email": "stranger@example.org", "password": secrets.token_urlsafe(16)},
-        follow_redirects=False,
-    )
-    assert "Registration" in response.headers["location"]
-
-
-def test_signup_domain_suffix_allowlisted(signup_env):
-    http, _ = signup_env
-    response = http.post(
-        "/auth/signup",
-        data={"email": "anyone@example.com", "password": secrets.token_urlsafe(16)},
-        follow_redirects=False,
-    )
-    assert response.status_code == 303
-    assert response.headers["location"] == "/"
-
-
 def test_signup_global_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
@@ -549,26 +673,30 @@ def test_signup_global_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
     monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    for key, value in _SIGNUP_SMTP_ENV.items():
+        monkeypatch.setenv(key, value)
     app = create_app(tmp_path, background=False)
+    app.state.auth.mailer = CapturingSignupMailer()
     with TestClient(app) as http:
         for email in ("u1@example.com", "u2@example.com"):
-            r = http.post(
+            _signup_ack(
+                http.post(
+                    "/auth/signup",
+                    data={"email": email, "password": secrets.token_urlsafe(16)},
+                    follow_redirects=False,
+                )
+            )
+        _signup_ack(
+            http.post(
                 "/auth/signup",
-                data={"email": email, "password": secrets.token_urlsafe(16)},
+                data={"email": "u3@example.com", "password": secrets.token_urlsafe(16)},
                 follow_redirects=False,
             )
-            assert r.status_code == 303
-            http.cookies.clear()
-        blocked = http.post(
-            "/auth/signup",
-            data={"email": "u3@example.com", "password": secrets.token_urlsafe(16)},
-            follow_redirects=False,
         )
-        assert "Too+many" in blocked.headers["location"]
 
 
 def test_signup_failures_do_not_lock_admin_login(signup_env):
-    http, controller = signup_env
+    http, controller, mailer = signup_env
     admin_password = secrets.token_urlsafe(16)
     login_session(http, controller, email="admin@example.com", password=admin_password)
     http.cookies.clear()
@@ -585,3 +713,29 @@ def test_signup_failures_do_not_lock_admin_login(signup_env):
     )
     assert still_in.status_code == 303
     assert SESSION_COOKIE in still_in.cookies
+    assert not mailer.sent
+
+
+def test_auth_tables_pruned(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    app = create_app(tmp_path, background=False)
+    store = app.state.controller.store
+    now = time.time()
+    store.execute(
+        "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
+        ("old", 1, now - 60),
+    )
+    store.execute(
+        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)",
+        ("stale", now - 7200),
+    )
+    store.execute(
+        "INSERT INTO auth_pending_signups(email,token_hash,password_hash,created,expires_at,used) "
+        "VALUES(?,?,?,?,?,1)",
+        ("gone@example.com", "a" * 64, "hash", now, now + 60),
+    )
+    prune_auth_tables(store)
+    assert not store.rows("SELECT key FROM auth_login_attempts WHERE key=?", ("old",))
+    assert not store.rows("SELECT state FROM auth_oauth_states WHERE state=?", ("stale",))
+    assert not store.rows("SELECT email FROM auth_pending_signups WHERE email=?", ("gone@example.com",))

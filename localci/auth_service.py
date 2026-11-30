@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from localci.auth_config import AuthConfig, load_auth_config
+from localci.auth_mailer import SignupMailer, SmtpSignupMailer
 from localci.auth_providers import GitHubOAuthProvider
 from localci.auth_store import AuthStore
 
 
 class AuthService:
-    def __init__(self, controller, config: AuthConfig):
+    def __init__(self, controller, config: AuthConfig, mailer: SignupMailer | None = None):
         self.controller = controller
         self.config = config
         self.store = AuthStore(controller.store)
         self.github = GitHubOAuthProvider()
+        self.mailer: SignupMailer | None = mailer
+        if config.signup_enabled and self.mailer is None:
+            self.mailer = SmtpSignupMailer.from_config(config)
 
     @classmethod
     def from_controller(cls, controller) -> AuthService | None:
