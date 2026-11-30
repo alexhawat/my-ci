@@ -15,6 +15,7 @@ from localci.setup.config import (
     ensure_webhook_secret,
     load_setup_config,
     save_setup_config,
+    validate_setup_config,
     write_env_file,
 )
 from localci.setup.redact import redact
@@ -140,11 +141,13 @@ def test_tailscale_target_funnel_vs_serve():
     plan = CommandPlan(dry_run=True)
     config = SetupConfig(tailscale_exposure="funnel", build_review_image=False)
     TailscaleTarget().deploy(plan, Path("."), config)
-    assert any("funnel" in c for c in plan.commands)
+    funnel_cmd = next(c for c in plan.commands if "funnel" in c)
+    assert "--https=443" in funnel_cmd
     plan2 = CommandPlan(dry_run=True)
     config.tailscale_exposure = "serve"
     TailscaleTarget().deploy(plan2, Path("."), config)
-    assert any("serve" in c and "funnel" not in c for c in plan2.commands)
+    serve_cmd = next(c for c in plan2.commands if "serve" in c and "funnel" not in c)
+    assert "--https=9443" in serve_cmd
 
 
 def test_fly_target_dry_run_plan(tmp_path):
@@ -195,7 +198,7 @@ def test_run_setup_non_interactive_dry_run(tmp_path, monkeypatch):
                         target="local",
                     )
     assert plan.dry_run
-    assert load_setup_config(tmp_path) is not None
+    assert load_setup_config(tmp_path) is None
 
 
 def test_gh_auth_missing_triggers_login_command():
@@ -222,6 +225,58 @@ def test_write_env_preserves_example_keys(tmp_path):
     text = (tmp_path / ".env").read_text()
     assert "LOCALCI_URL=https://new.example.com" in text
     assert "LOCALCI_NESTED_DNS=" in text
+
+
+def test_write_env_merge_keeps_auth_keys(tmp_path):
+    (tmp_path / ".env").write_text(
+        "LOCALCI_URL=https://old.example.com\n"
+        "MYCI_AUTH_ENABLED=true\n"
+        "MYCI_SESSION_SECRET=fixture-session-secret\n"
+        "MYCI_GITHUB_CLIENT_ID=fixture-client\n",
+        encoding="utf-8",
+    )
+    config = SetupConfig(public_url="https://new.example.com", tailscale_login="u@example.com")
+    write_env_file(tmp_path, config)
+    text = (tmp_path / ".env").read_text()
+    assert "LOCALCI_URL=https://new.example.com" in text
+    assert "MYCI_SESSION_SECRET=fixture-session-secret" in text
+    assert "MYCI_GITHUB_CLIENT_ID=fixture-client" in text
+
+
+def test_dry_run_skips_env_and_runtime_writes(tmp_path, monkeypatch):
+    (tmp_path / ".env.example").write_text(
+        "LOCALCI_URL=x\nLOCALCI_HOST_LABEL=y\nLOCALCI_TAILSCALE_LOGIN=z\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    monkeypatch.setenv("MYCI_SETUP_TARGET", "local")
+    monkeypatch.setenv("MYCI_SETUP_URL", "https://ci.example.com")
+    monkeypatch.setenv("MYCI_TAILSCALE_LOGIN", "operator@example.com")
+    monkeypatch.setenv("MYCI_BUILD_REVIEW", "0")
+    monkeypatch.chdir(tmp_path)
+
+    def which(name):
+        return f"/bin/{name}" if name in {"git", "gh", "docker"} else None
+
+    with patch("localci.setup.preflight.shutil.which", side_effect=which):
+        with patch("localci.setup.wizard.gh_auth.gh_auth_status", return_value=True):
+            with patch("localci.setup.wizard.gh_auth.write_github_token") as write_token:
+                write_token.return_value = tmp_path / "runtime" / "github-token"
+                with patch("localci.setup.wizard.target_for_name") as target_factory:
+                    target_factory.return_value.deploy = lambda *a, **k: ["ok"]
+                    run_setup(tmp_path, yes=True, dry_run=True, target="local")
+    assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "runtime" / "myci-setup.json").exists()
+
+
+def test_validate_config_rejects_unknown_target():
+    with pytest.raises(SystemExit):
+        validate_setup_config(SetupConfig(target="kubernetes"))
+
+
+def test_validate_config_rejects_bad_tailscale_exposure():
+    with pytest.raises(SystemExit):
+        validate_setup_config(SetupConfig(target="tailscale", tailscale_exposure="public"))
 
 
 def test_fly_requires_accept_experimental_with_yes():

@@ -13,7 +13,7 @@ class TailscaleTarget(DeployTarget):
 
     def deploy(self, plan: CommandPlan, checkout_root: Path, config: SetupConfig) -> list[str]:
         lines = LocalTarget().deploy(plan, checkout_root, config)
-        port = config.tailscale_serve_port
+        port = config.tailscale_https_port()
         if config.tailscale_exposure == "funnel":
             plan.run(
                 ["tailscale", "funnel", "--bg", f"--https={port}", "http://127.0.0.1:8787"],

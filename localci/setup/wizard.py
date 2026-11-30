@@ -14,6 +14,7 @@ from localci.setup.config import (
     load_setup_config,
     parse_watch_repos,
     save_setup_config,
+    validate_setup_config,
     write_env_file,
 )
 from localci.setup.fly_experimental import gate_fly_deploy
@@ -24,16 +25,10 @@ from localci.setup.targets import target_for_name
 # When dashboard_auth_supported() is false, MYCI_AUTH hooks in auth_gate apply instead.
 
 
-def _maybe_install_packages(plan: CommandPlan, missing: list[str], *, yes: bool) -> None:
-    if not missing:
-        return
+def _fail_preflight(missing: list[str], hints: dict[str, str]) -> None:
     for tool in missing:
-        hint = preflight.INSTALL_HINTS.get(tool, "")
-        print(f"Missing {tool}. {hint}", file=sys.stderr)
-    if not confirm(
-        "Try to install missing packages with your system package manager?", default_yes=False, yes=yes
-    ):
-        raise SystemExit("Preflight failed; install prerequisites and re-run myci setup.")
+        print(f"Missing {tool}. {hints.get(tool, preflight.INSTALL_HINTS.get(tool, ''))}", file=sys.stderr)
+    raise SystemExit("Preflight failed; install prerequisites and re-run myci setup.")
 
 
 def collect_config(
@@ -79,8 +74,7 @@ def collect_config(
         exposure = env.get("MYCI_TAILSCALE_EXPOSURE") or prompt(
             "Tailscale exposure: 'serve' (tailnet) or 'funnel' (public)", config.tailscale_exposure, yes=yes
         )
-        if exposure in {"serve", "funnel"}:
-            config.tailscale_exposure = exposure
+        config.tailscale_exposure = exposure
 
     build = env.get("MYCI_BUILD_REVIEW", "")
     if build:
@@ -101,6 +95,7 @@ def collect_config(
             yes=yes,
         )
 
+    validate_setup_config(config)
     return config
 
 
@@ -120,12 +115,8 @@ def run_setup(
 
     check = preflight.run_preflight(plan, target=config.target)
     if not check.ok:
-        _maybe_install_packages(plan, check.missing, yes=yes)
-        check = preflight.run_preflight(plan, target=config.target)
-    if not check.ok:
-        for tool in check.missing:
-            print(f"Still missing {tool}: {check.hints.get(tool, '')}", file=sys.stderr)
-        raise SystemExit(1)
+        _fail_preflight(check.missing, check.hints)
+
     for note in check.notes:
         print(note)
 
@@ -135,20 +126,22 @@ def run_setup(
         gh_auth.gh_auth_login_interactive(plan)
     gh_auth.write_github_token(plan, checkout_root)
 
-    ensure_webhook_secret(checkout_root, config)
-    write_env_file(checkout_root, config)
-    save_setup_config(checkout_root, config)
-
-    if config.configure_webhooks and config.watch_repos:
-        webhooks.configure_webhooks(plan, config, checkout_root)
-        save_setup_config(checkout_root, config)
-
     gate_tailscale_exposure(
         checkout_root,
         config,
         yes=yes,
         accept_public_funnel=accept_public_funnel,
+        dry_run=dry_run,
     )
+
+    if not dry_run:
+        ensure_webhook_secret(checkout_root, config)
+        write_env_file(checkout_root, config)
+        save_setup_config(checkout_root, config)
+
+        if config.configure_webhooks and config.watch_repos:
+            webhooks.configure_webhooks(plan, config, checkout_root)
+            save_setup_config(checkout_root, config)
 
     if not skip_deploy:
         if config.target == "fly":

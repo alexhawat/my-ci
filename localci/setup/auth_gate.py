@@ -49,7 +49,9 @@ def dashboard_auth_ready(checkout_root: Path) -> bool:
     return bool(github_oauth or (local_on and local_admin))
 
 
-def append_env_lines(checkout_root: Path, lines: dict[str, str]) -> None:
+def append_env_lines(checkout_root: Path, lines: dict[str, str], *, dry_run: bool = False) -> None:
+    if dry_run:
+        return
     path = checkout_root / ".env"
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
     updates = {**_env_values(path), **lines}
@@ -72,6 +74,7 @@ def offer_dashboard_login(
     yes: bool,
     require: bool,
     env_overrides: dict[str, str] | None = None,
+    dry_run: bool = False,
 ) -> bool:
     """Enable MYCI_AUTH_ENABLED and write a session secret when supported. Returns configured."""
     if not dashboard_auth_supported():
@@ -129,7 +132,7 @@ def offer_dashboard_login(
             updates["MYCI_LOCAL_AUTH_ENABLED"] = "true"
             updates["MYCI_ADMIN_EMAIL"] = prompt("Admin email", admin_email, yes=False)
             updates["MYCI_ADMIN_PASSWORD"] = prompt("Admin password", "", yes=False)
-    append_env_lines(checkout_root, updates)
+    append_env_lines(checkout_root, updates, dry_run=dry_run)
     ready = dashboard_auth_ready(checkout_root)
     if require and not ready:
         raise SystemExit("Dashboard login is still incomplete after setup.")
@@ -143,17 +146,22 @@ def gate_tailscale_exposure(
     yes: bool,
     accept_public_funnel: bool,
     env_overrides: dict[str, str] | None = None,
+    dry_run: bool = False,
 ) -> None:
     if config.target != "tailscale":
         return
     if config.tailscale_exposure == "serve":
         if dashboard_auth_supported():
-            offer_dashboard_login(checkout_root, yes=yes, require=False, env_overrides=env_overrides)
+            offer_dashboard_login(
+                checkout_root, yes=yes, require=False, env_overrides=env_overrides, dry_run=dry_run
+            )
         return
 
     if dashboard_auth_supported():
         if not dashboard_auth_ready(checkout_root):
-            offer_dashboard_login(checkout_root, yes=yes, require=True, env_overrides=env_overrides)
+            offer_dashboard_login(
+                checkout_root, yes=yes, require=True, env_overrides=env_overrides, dry_run=dry_run
+            )
         if not dashboard_auth_ready(checkout_root):
             raise SystemExit(
                 "Tailscale Funnel requires MYCI_AUTH_ENABLED, MYCI_SESSION_SECRET, "

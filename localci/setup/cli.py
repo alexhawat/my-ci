@@ -8,7 +8,13 @@ from pathlib import Path
 
 
 def _checkout_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    for directory in (Path.cwd(), *Path.cwd().parents):
+        if (directory / "compose.yaml").is_file() and (directory / "pyproject.toml").is_file():
+            return directory
+    fallback = Path(__file__).resolve().parents[2]
+    if (fallback / "compose.yaml").is_file():
+        return fallback
+    return Path.cwd()
 
 
 def main(argv: list[str] | None = None) -> int:
