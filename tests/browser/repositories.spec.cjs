@@ -1,0 +1,118 @@
+const {navigate}=require('./manage-navigation.cjs');
+const {test, expect, openDashboard, makeFixture} = require('./fixture.cjs');
+
+async function openRepo(page, name) {
+  await navigate(page,'repositories');
+  await page.getByRole('button',{name:'Configure '+name,exact:true}).click();
+  return page.locator('#settings');
+}
+
+test('scoped removal requires confirmation and keeps the other scope', async ({page}) => {
+  const fixture = makeFixture();
+  fixture.state.repos[0].secrets = ['ci:FIXTURE_KEY','review:FIXTURE_KEY'];
+  await openDashboard(page,{fixture});
+  const settings = await openRepo(page,'example/atlas');
+  await settings.locator('#secret-list code').click();
+  const deletions=[];
+  await page.route('**/secrets/ci/FIXTURE_KEY',async route=>{
+    deletions.push(route.request().method());await route.fulfill({json:{ok:true}});
+  });
+  const remove = settings.getByRole('button',{name:'Remove CI credential FIXTURE_KEY'});
+  page.once('dialog',dialog=>dialog.dismiss());
+  await remove.click();expect(deletions).toHaveLength(0);
+  page.once('dialog',dialog=>dialog.accept());
+  await remove.click();
+  await expect(settings.locator('#ci-credential-result')).toContainText('Removed FIXTURE_KEY');
+  expect(deletions).toEqual(['DELETE']);
+  await expect(settings.locator('#review-secret-list code')).toHaveText('FIXTURE_KEY');
+  await expect(settings.locator('#secret-choice')).toBeFocused();
+});
+
+test('watched repository preserves workflow selection through discovery failure and draft changes', async ({page})=>{
+  const fixture=makeFixture(), repo=fixture.state.repos[1];
+  repo.config.workflows=['.github/workflows/ci.yml'];
+  let payload;
+  await openDashboard(page,{fixture, setup:async page=>{
+    await page.route('**/repos/example/relay/workflows',route=>route.fulfill({status:503,json:{detail:'Discovery pending'}}));
+    await page.route('**/repos/example/relay',async route=>{payload=route.request().postDataJSON();await route.fulfill({json:{ok:true}});});
+  }});
+  const settings=await openRepo(page,'example/relay');
+  await expect(settings.getByRole('radio',{name:'Watch',exact:true})).toBeChecked();
+  await settings.getByRole('radio',{name:'Run local checks'}).check();
+  await settings.getByRole('radio',{name:'Off',exact:true}).check();
+  await settings.getByRole('radio',{name:'Run local checks'}).check();
+  await expect(settings.locator('#repo-draft')).toContainText('Mode');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).not.toBeVisible();
+  expect(payload).toMatchObject({enabled:true,watch_only:false,workflows:repo.config.workflows});
+});
+
+test('discarding a repo draft preserves independently saved credentials',async({page})=>{
+  const fixture=makeFixture(), repo=fixture.state.repos[0];
+  await openDashboard(page,{fixture,setup:async page=>{
+    await page.route('**/repos/example/atlas/secrets',async route=>{
+      repo.secrets=['ci:FIXTURE_KEY'];await route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,'example/atlas');
+  await settings.locator('#repo-timeout').fill('4');
+  await settings.locator('#secret-name').fill('FIXTURE_KEY');
+  await settings.locator('#secret-value').fill('fixture-only');
+  await settings.getByRole('button',{name:'Save CI credential',exact:true}).click();
+  await expect(settings.locator('#repo-draft')).toContainText('Saved separately');
+  page.once('dialog',dialog=>dialog.accept());
+  await settings.getByRole('button',{name:'Close',exact:true}).last().click();
+  await expect(settings).not.toBeVisible();
+  await openRepo(page,'example/atlas');
+  await expect(settings.locator('#secret-list code')).toHaveText('FIXTURE_KEY');
+  await expect(settings.locator('#repo-timeout')).toHaveValue('120');
+});
+
+test('repeated saves issue one request while the repository change is pending',async({page})=>{
+  let release, saves=0;
+  await openDashboard(page,{setup:async page=>{
+    await page.route('**/repos/example/relay',async route=>{
+      saves++;
+      await new Promise(resolve=>{release=resolve;});
+      await route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,'example/relay');
+  await settings.locator('#settings-form').evaluate(form=>{
+    form.requestSubmit();form.requestSubmit();form.requestSubmit();
+  });
+  await expect.poll(()=>typeof release).toBe('function');
+  await expect(settings.locator('#repo-save')).toBeDisabled();
+  release();
+  await expect(settings).not.toBeVisible();
+  expect(saves).toBe(1);
+});
+
+test('discovery preserves an unlisted saved workflow until it is explicitly removed', async ({page}) => {
+  const fixture = makeFixture(), repo = fixture.state.repos[0];
+  const missing = '.github/workflows/legacy.yml';
+  repo.config.workflows = ['.github/workflows/ci.yml',missing];
+  const writes = [];
+  await openDashboard(page,{fixture,setup:async page => {
+    await page.route('**/api/repos/example/atlas',route => {
+      const body = route.request().postDataJSON();
+      writes.push(body.workflows);
+      repo.config.workflows = body.workflows;
+      return route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings = await openRepo(page,'example/atlas');
+  const preserved = settings.getByRole('checkbox',{name:new RegExp('legacy[.]yml')});
+  await expect(preserved).toBeChecked();
+  await settings.locator('#repo-timeout').fill('5');
+  await expect(settings.locator('#repo-draft')).not.toContainText('Workflows');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).toBeHidden();
+  expect(writes[0]).toEqual(['.github/workflows/ci.yml',missing]);
+  await openRepo(page,'example/atlas');
+  await preserved.uncheck();
+  await expect(settings.locator('#repo-draft')).toContainText('Workflows');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).toBeHidden();
+  expect(writes[1]).toEqual(['.github/workflows/ci.yml']);
+});

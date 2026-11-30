@@ -1,6 +1,6 @@
 # Agent access (HTTP API + MCP)
 
-Programmatic access lets automation and LLM clients read my-ci state and perform a small set of operator actions. Both surfaces are **off by default** until you enable **Settings → Integrations → Agent access (API + MCP)**.
+Programmatic access lets automation and LLM clients read my-ci state and perform a small set of operator actions. Both surfaces are **off by default** until you enable **Manage → Settings → Agent access**.
 
 ## Threat model
 
@@ -18,7 +18,7 @@ Assume anyone who can reach the dashboard origin on your tailnet can attempt aut
 
 1. Deploy my-ci with `LOCALCI_URL` set to your **tailnet HTTPS origin** (including port), e.g. `https://YOUR_TAILNET_HOST:9443`.
 2. On the worker: `tailscale serve --bg --https=9443 http://127.0.0.1:8787` (match your compose port).
-3. Enable **Agent access** under Settings → Integrations.
+3. Open **Manage → Settings** and enable **Agent access**.
 4. Open **Connect an agent**, create a token with required scopes, copy it once.
 5. On the agent machine: join the same tailnet, then call the API or configure MCP.
 

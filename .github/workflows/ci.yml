@@ -93,7 +93,7 @@ jobs:
         id: detect
         run: |
           shopt -s nullglob
-          scripts=(localci/static/*.js)
+          scripts=(localci/static/*.js localci/static/*.mjs)
           tests=(tests/*.mjs)
           if [ "${#scripts[@]}" -gt 0 ] || [ "${#tests[@]}" -gt 0 ]; then
             echo "present=true" >> "${GITHUB_OUTPUT}"
@@ -108,7 +108,7 @@ jobs:
         if: steps.detect.outputs.present == 'true'
         run: |
           shopt -s nullglob
-          for file in localci/static/*.js; do
+          for file in localci/static/*.js localci/static/*.mjs; do
             node --check "${file}"
           done
       - name: Test
@@ -119,6 +119,14 @@ jobs:
           if [ "${#tests[@]}" -gt 0 ]; then
             node --test "${tests[@]}"
           fi
+
+      - name: Test dashboard in Chromium
+        if: steps.detect.outputs.present == 'true'
+        working-directory: tests/browser
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium
+          npm test
 
   secrets:
     name: CI (secret scan)

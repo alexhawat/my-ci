@@ -20,7 +20,7 @@ export function historyValues(run, format, now=Date.now()/1000) {
     trigger:`${run.event || ''} Attempt ${run.attempt || 1}`, workflow,
     created:format.date(run.created), started:format.date(run.started), finished:format.date(run.finished),
     queue:format.elapsed(queue), duration:format.elapsed(duration),
-    cpu:cpu == null ? '—' : format.fixed(cpu), memory:format.memory(memory), commit:run.head || '',
+    cpu:cpu == null ? '—' : format.fixed(cpu), memory:format.memory(memory), commit:[run.head,run.base].filter(Boolean).join(' '),
   };
   return {text, sort:{...text, repository:`${run.repo} #${run.pr}`, trigger:run.attempt || 1,
     created:run.created || null, started:run.started || null, finished:run.finished || null,
