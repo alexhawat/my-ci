@@ -43,9 +43,9 @@ def dashboard_auth_ready(checkout_root: Path) -> bool:
         return False
     if not env.get("MYCI_SESSION_SECRET", "").strip():
         return False
-    github_oauth = (
-        env.get("MYCI_GITHUB_CLIENT_ID", "").strip() and env.get("MYCI_GITHUB_CLIENT_SECRET", "").strip()
-    )
+    github_id = env.get("MYCI_GITHUB_CLIENT_ID", "").strip()
+    github_secret = env.get("MYCI_GITHUB_CLIENT_SECRET", "").strip()
+    github_oauth = bool(github_id and github_secret and env.get("MYCI_GITHUB_ALLOWLIST", "").strip())
     local_on = env.get("MYCI_LOCAL_AUTH_ENABLED", "").strip().lower() in TRUTHY
     local_admin = env.get("MYCI_ADMIN_EMAIL", "").strip() and env.get("MYCI_ADMIN_PASSWORD", "").strip()
     return bool(github_oauth or (local_on and local_admin))
@@ -111,9 +111,12 @@ def offer_dashboard_login(
     github_secret = env_overrides.get("MYCI_GITHUB_CLIENT_SECRET", "")
     admin_email = env_overrides.get("MYCI_ADMIN_EMAIL", "")
     admin_password = env_overrides.get("MYCI_ADMIN_PASSWORD", "")
+    allowlist = env_overrides.get("MYCI_GITHUB_ALLOWLIST", "").strip()
     if github_id and github_secret:
         updates["MYCI_GITHUB_CLIENT_ID"] = github_id
         updates["MYCI_GITHUB_CLIENT_SECRET"] = github_secret
+        if allowlist:
+            updates["MYCI_GITHUB_ALLOWLIST"] = allowlist
     elif admin_email and admin_password:
         updates["MYCI_LOCAL_AUTH_ENABLED"] = "true"
         updates["MYCI_ADMIN_EMAIL"] = admin_email
@@ -121,7 +124,7 @@ def offer_dashboard_login(
     elif yes:
         if require:
             raise SystemExit(
-                "Dashboard login for Funnel requires MYCI_GITHUB_CLIENT_ID/SECRET or "
+                "Dashboard login for Funnel requires MYCI_GITHUB_CLIENT_ID/SECRET/ALLOWLIST or "
                 "MYCI_ADMIN_EMAIL/MYCI_ADMIN_PASSWORD in the environment with --yes."
             )
         return False
@@ -130,6 +133,11 @@ def offer_dashboard_login(
         if choice == "github":
             updates["MYCI_GITHUB_CLIENT_ID"] = prompt("GitHub OAuth client ID", github_id, yes=False)
             updates["MYCI_GITHUB_CLIENT_SECRET"] = prompt("GitHub OAuth client secret", "", yes=False)
+            updates["MYCI_GITHUB_ALLOWLIST"] = prompt(
+                "GitHub allowlist (comma-separated logins or org:NAME)",
+                allowlist,
+                yes=False,
+            )
         else:
             updates["MYCI_LOCAL_AUTH_ENABLED"] = "true"
             updates["MYCI_ADMIN_EMAIL"] = prompt("Admin email", admin_email, yes=False)

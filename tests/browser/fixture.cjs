@@ -62,7 +62,8 @@ function makeFixture() {
   const execution = { max_parallel_runs: 3, cpus_per_run: 2, memory_gb_per_run: 4, max_retries: 2, paused: false };
   const state = { repos, runs, latest_runs: runs, host: 'build-01', login: 'example-operator', queue: { running: 1, queued: 1 },
     worker: { online: true }, integrations: { mergecraft: true, agent_access: false }, disk_free: 80 * 2 ** 30,
-    retention_days: 14, last_poll: now, poll_seconds: 60, execution, capacity };
+    retention_days: 14, last_poll: now, poll_seconds: 60, execution, capacity,
+    dashboard_auth: { enabled: false, session: false } };
   const events = [{ timestamp: now - 30, source: 'run', level: 'error', phase: 'ci', job: 'unit',
     tag: 'workflow', repo, pr: 148, run: runs[0].id, attempt: 2, message: 'Expected invoice total 4.25, received 4.24.' }];
   return { state, runs, prs, events, requests: [] };

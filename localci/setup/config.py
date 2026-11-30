@@ -178,6 +178,7 @@ def config_from_env() -> dict[str, str]:
         "MYCI_ADMIN_PASSWORD",
         "MYCI_GITHUB_CLIENT_ID",
         "MYCI_GITHUB_CLIENT_SECRET",
+        "MYCI_GITHUB_ALLOWLIST",
     )
     return {k: os.environ.get(k, "").strip() for k in keys if os.environ.get(k, "").strip()}
 
