@@ -798,7 +798,7 @@ let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
 function usageTable(rows, first) {
   if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
   const tableRows=rows.map(r=>`<tr><th scope="row">${esc(r[first])}</th><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${r.runs&&!r.measured_runs?'Unmeasured':fixed(r.cpu_minutes)}</td><td>${r.measured_runs?memory(r.peak_memory_bytes):'—'}</td><td>${r.measured_runs} / ${r.runs}</td></tr>`);
-  return `<div class="table-wrap"><table><thead><tr>${[first==='day'?'UTC day':'Repository','Runs','Passed','Failed / blocked','Elapsed min','CPU core-min','Sampled peak RAM','Measured runs'].map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${tableRows.join('')}</tbody></table></div>`;
+  return `<div class="table-wrap" role="region" aria-label="${first==='day'?'Daily measurements':'Repository measurements'}" tabindex="0"><table><thead><tr>${[first==='day'?'UTC day':'Repository','Runs','Passed','Failed / blocked','Elapsed min','CPU core-min','Sampled peak RAM','Measured runs'].map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${tableRows.join('')}</tbody></table></div>`;
 }
 function renderDailyUsage() {
   if(!analyticsData) return;

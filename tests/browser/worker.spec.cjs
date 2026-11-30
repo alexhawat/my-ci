@@ -31,7 +31,10 @@ test('late analytics responses cannot overwrite newer usage or its period',async
   await page.locator('#analytics-measure').selectOption('cpu_minutes');
   await expect(page.locator('#analytics-chart svg')).toHaveAccessibleName(/CPU core-minutes/);
   await expect(page.locator('#analytics-metrics')).toContainText('3 of 5 runs sampled');
-  await expect(page.locator('#analytics-repos')).toContainText('example/atlas');
+  const measurements=page.getByRole('region',{name:'Repository measurements'});
+  await expect(measurements).toContainText('example/atlas');
+  await measurements.focus();
+  await expect(measurements).toBeFocused();
 });
 
 test('update polling announces draining, restart, disconnection and recovery',async({page})=>{
