@@ -17,7 +17,7 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 PR_PAUSED = "pr_paused"
 PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
@@ -194,6 +194,34 @@ class Store:
                         detail TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS agent_token_audit_token ON agent_token_audit(token_id, id);
+                """)
+            if version < 9:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS auth_users (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                        password_hash TEXT NOT NULL DEFAULT '',
+                        github_login TEXT UNIQUE,
+                        provider TEXT NOT NULL,
+                        created REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS auth_sessions (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        csrf_token TEXT NOT NULL,
+                        created REAL NOT NULL,
+                        expires_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id);
+                    CREATE TABLE IF NOT EXISTS auth_oauth_states (
+                        state TEXT PRIMARY KEY,
+                        created REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS auth_login_attempts (
+                        key TEXT PRIMARY KEY,
+                        failures INTEGER NOT NULL,
+                        locked_until REAL
+                    );
                 """)
             if version == 5:
                 # Agent tokens issued before id-prefixed format use PBKDF2 over the full

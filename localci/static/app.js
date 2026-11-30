@@ -57,8 +57,12 @@ let mergeTarget=null, mergeInFlight=false;
 let prSynced = 0, prSort = 'updated', prDirection = 'desc';
 const pipeline = pipelineEditor({get:$, escape:esc, onChange:updateDraft});
 function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').innerHTML=prLinks.linkPRReferences(message); $('notice').hidden=!message;}
+function csrfToken(){const match=document.cookie.match(/(?:^|; )myci_csrf=([^;]+)/);return match?decodeURIComponent(match[1]):'';}
 async function api(path, options={}) {
-  const response=await fetch('/api'+path,{...options,headers:{'Content-Type':'application/json',...options.headers}});
+  const headers={'Content-Type':'application/json',...options.headers};
+  const method=(options.method||'GET').toUpperCase();
+  if(method!=='GET'&&method!=='HEAD'){const token=csrfToken();if(token)headers['X-CSRF-Token']=token;}
+  const response=await fetch('/api'+path,{credentials:'same-origin',...options,headers});
   if(!response.ok) {const body=await response.json().catch(()=>({})); throw new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`));}
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }

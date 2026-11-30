@@ -1,0 +1,208 @@
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
+
+from localci.app import create_app
+from localci.auth_config import AuthConfig
+from localci.auth_providers import GitHubOAuthProvider
+from localci.auth_session import SESSION_COOKIE, sign_session_cookie
+from localci.webhooks import verify_github_signature
+
+
+@pytest.fixture
+def auth_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", "test-session-secret-value")
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", "fixture-secret")
+    monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
+    app = create_app(tmp_path, background=False)
+    controller = app.state.controller
+    with TestClient(app, base_url=controller.base_url) as http:
+        yield http, controller
+
+
+def login_session(http, controller, email="admin@example.com", password="fixture-pass-123"):
+    controller.store.execute(
+        "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+        ("u1", email, PasswordHasher().hash(password), None, "local", 1.0),
+    )
+    response = http.post(
+        "/auth/login",
+        data={"email": email, "password": password, "next": "/"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert SESSION_COOKIE in response.cookies
+    return http
+
+
+def auth_headers(http):
+    return {"X-CSRF-Token": http.cookies.get("myci_csrf")}
+
+
+def test_auth_disabled_leaves_tailscale_behavior(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", "owner@example.com")
+    monkeypatch.delenv("MYCI_AUTH_ENABLED", raising=False)
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as http:
+        assert http.get("/healthz").status_code == 200
+        assert http.get("/api/state").status_code == 403
+        assert (
+            http.get("/api/state", headers={"Tailscale-User-Login": "owner@example.com"}).status_code == 200
+        )
+
+
+def test_auth_enabled_protects_api(auth_env):
+    http, _ = auth_env
+    assert http.get("/healthz").status_code == 200
+    assert http.get("/api/state").status_code == 401
+    assert http.get("/auth/login").status_code == 200
+
+
+def test_login_success_and_failure_and_hash(auth_env):
+    http, controller = auth_env
+    login_session(http, controller)
+    assert http.get("/api/state", headers=auth_headers(http)).status_code == 200
+    rows = controller.store.rows("SELECT password_hash FROM auth_users WHERE email=?", ("admin@example.com",))
+    assert rows[0]["password_hash"].startswith("$argon2")
+    http.cookies.clear()
+    bad = http.post(
+        "/auth/login",
+        data={"email": "admin@example.com", "password": "wrong", "next": "/"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303
+    assert "Invalid" in bad.headers["location"]
+
+
+def test_logout_clears_session(auth_env):
+    http, controller = auth_env
+    login_session(http, controller)
+    headers = auth_headers(http)
+    assert http.get("/api/state", headers=headers).status_code == 200
+    assert http.post("/auth/logout", headers=headers, follow_redirects=False).status_code == 303
+    assert http.get("/api/state", headers=headers).status_code == 401
+
+
+def test_github_callback_rejects_bad_state(auth_env, monkeypatch):
+    http, _ = auth_env
+    monkeypatch.setattr(
+        "localci.auth_routes.GitHubOAuthProvider.exchange",
+        AsyncMock(side_effect=AssertionError("no exchange")),
+    )
+    response = http.get("/auth/github/callback?code=abc&state=missing", follow_redirects=False)
+    assert response.status_code == 302
+    assert "invalid+oauth+state" in response.headers["location"]
+
+
+@pytest.mark.asyncio
+async def test_github_allowlist_blocks_login():
+    provider = GitHubOAuthProvider()
+    config = AuthConfig(
+        enabled=True,
+        session_secret=b"x",
+        secure_cookies=False,
+        session_max_age=3600,
+        github_client_id="id",
+        github_client_secret="secret",
+        github_allowlist=("alice",),
+        local_auth=False,
+        signup_enabled=False,
+        admin_email="",
+        admin_password="",
+        webhook_secret="",
+        max_login_failures=5,
+        login_lockout_seconds=60,
+    )
+    assert not await provider.allowed(config, "token", "bob")
+
+
+def test_webhook_without_session(auth_env, monkeypatch):
+    import hashlib
+    import hmac
+
+    http, _ = auth_env
+    secret = "webhook-fixture-secret"
+    monkeypatch.setenv("MYCI_WEBHOOK_SECRET", secret)
+    body = b'{"zen":"fixture"}'
+    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    assert (
+        http.post("/webhooks/github", content=body, headers={"X-Hub-Signature-256": signature}).status_code
+        == 204
+    )
+    assert http.post("/webhooks/github", content=body).status_code == 401
+    assert verify_github_signature(secret, body, signature)
+
+
+def test_agent_bearer_without_dashboard_session(auth_env):
+    http, controller = auth_env
+    from localci.agent_tokens import token_store_from_controller
+
+    token_store = token_store_from_controller(controller)
+    controller.store.save_integrations({"agent_access": True})
+    raw, _ = token_store.create("automation", ["read"])
+    response = http.get("/api/agent/v1/repos", headers={"Authorization": f"Bearer {raw}"})
+    assert response.status_code == 200
+
+
+def test_session_secret_required(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.delenv("MYCI_SESSION_SECRET", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_SESSION_SECRET"):
+        create_app(tmp_path, background=False)
+
+
+def test_seed_admin_from_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", "seed-secret")
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_ADMIN_EMAIL", "seed@example.com")
+    monkeypatch.setenv("MYCI_ADMIN_PASSWORD", "seed-pass-12345")
+    app = create_app(tmp_path, background=False)
+    controller = app.state.controller
+    with TestClient(app):
+        rows = controller.store.rows("SELECT email FROM auth_users WHERE email=?", ("seed@example.com",))
+        assert rows
+
+
+def test_github_oauth_flow_mocked(auth_env, monkeypatch):
+    http, controller = auth_env
+    controller.store.execute(
+        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", ("state-1", time.time())
+    )
+    from localci.auth_providers import OAuthIdentity
+
+    provider = http.app.state.auth.github
+    monkeypatch.setattr(provider, "exchange", AsyncMock(return_value="access"))
+    monkeypatch.setattr(
+        provider,
+        "identity",
+        AsyncMock(return_value=OAuthIdentity(login="octocat", email="octocat@users.noreply.github.com")),
+    )
+    monkeypatch.setattr(provider, "allowed", AsyncMock(return_value=True))
+    response = http.get("/auth/github/callback?code=good&state=state-1", follow_redirects=False)
+    assert response.status_code in {302, 303}
+    assert SESSION_COOKIE in response.cookies
+    assert http.get("/api/state", headers=auth_headers(http)).status_code == 200
+
+
+def test_signed_session_tamper(auth_env):
+    http, controller = auth_env
+    login_session(http, controller)
+    session_id = controller.store.rows("SELECT id FROM auth_sessions")[0]["id"]
+    bad = sign_session_cookie(b"wrong-secret", session_id)
+    http.cookies.clear()
+    http.cookies[SESSION_COOKIE] = bad
+    assert http.get("/api/state").status_code == 401
+
+
+def test_html_redirect_to_login(auth_env):
+    http, _ = auth_env
+    response = http.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("/auth/login")
