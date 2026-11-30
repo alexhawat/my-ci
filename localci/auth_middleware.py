@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -19,10 +20,6 @@ _TAILSCALE_MESSAGE = "Open this dashboard through its private Tailscale HTTPS UR
 
 def _agent_path(path: str) -> bool:
     return path.startswith("/api/agent/") or path.startswith("/agent/mcp")
-
-
-def _public_auth_path(path: str) -> bool:
-    return path == "/healthz" or path.startswith("/static/") or path.startswith("/auth/")
 
 
 def _wants_html(request: Request) -> bool:
@@ -51,7 +48,9 @@ async def enforce_dashboard_access(
     addon_enabled,
 ) -> Response | None:
     path = request.url.path
-    if _public_auth_path(path):
+    if path == "/healthz":
+        return None
+    if auth is not None and (path.startswith("/static/") or path.startswith("/auth/")):
         return None
 
     if _agent_path(path):
@@ -83,7 +82,10 @@ async def enforce_dashboard_access(
             target = request.url.path
             if request.url.query:
                 target += "?" + request.url.query
-            return RedirectResponse(f"/auth/login?next={target}", status_code=302)
+            return RedirectResponse(
+                f"/auth/login?next={quote(target, safe='')}",
+                status_code=302,
+            )
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
 
     denied = tailscale_denied(request)

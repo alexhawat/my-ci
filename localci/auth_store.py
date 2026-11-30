@@ -12,6 +12,8 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
 _hasher = PasswordHasher()
+# Mitigate login timing differences when the email is unknown.
+_TIMING_STUB_HASH = _hasher.hash("localci-auth-unknown-email-stub")
 
 
 @dataclass(frozen=True)
@@ -62,10 +64,13 @@ class AuthStore:
         user_id = uuid.uuid4().hex
         normalized = (email or f"{login_key}@users.noreply.github.com").strip().casefold()
         created = time.time()
-        self.store.execute(
-            "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
-            (user_id, normalized, "", login_key, "github", created),
-        )
+        try:
+            self.store.execute(
+                "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+                (user_id, normalized, "", login_key, "github", created),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("That GitHub identity conflicts with an existing account") from exc
         return AuthUser(user_id, normalized, login_key, "github")
 
     def user_by_email(self, email: str) -> AuthUser | None:
@@ -91,6 +96,10 @@ class AuthStore:
             (email.strip().casefold(),),
         )
         if not rows:
+            try:
+                _hasher.verify(_TIMING_STUB_HASH, password)
+            except VerifyMismatchError:
+                pass
             return None
         row = rows[0]
         try:

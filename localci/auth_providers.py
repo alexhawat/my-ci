@@ -36,11 +36,17 @@ class GitHubOAuthProvider(AuthProvider):
     def available(self, config: AuthConfig) -> bool:
         return bool(config.github_client_id and config.github_client_secret)
 
+    def oauth_scope(self, config: AuthConfig) -> str:
+        scope = "read:user user:email"
+        if any(entry.startswith("org:") and entry[4:].strip() for entry in config.github_allowlist):
+            scope += " read:org"
+        return scope
+
     def authorize_url_for(self, config: AuthConfig, state: str, redirect_uri: str) -> str:
         params = {
             "client_id": config.github_client_id,
             "redirect_uri": redirect_uri,
-            "scope": "read:user user:email",
+            "scope": self.oauth_scope(config),
             "state": state,
         }
         return f"{self.authorize_url}?{urlencode(params)}"

@@ -59,6 +59,12 @@ def test_auth_disabled_leaves_tailscale_behavior(tmp_path, monkeypatch):
         assert http.get("/healthz").status_code == 200
         assert http.get("/api/state").status_code == 403
         assert http.get("/api/state", headers={"Tailscale-User-Login": TAILSCALE}).status_code == 200
+        assert http.get("/static/app.js").status_code == 403
+
+
+def test_auth_enabled_allows_static_without_session(auth_env):
+    http, _ = auth_env
+    assert http.get("/static/app.js").status_code == 200
 
 
 def test_auth_enabled_protects_api(auth_env):
@@ -209,3 +215,104 @@ def test_html_redirect_to_login(auth_env):
     response = http.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
     assert response.status_code == 302
     assert response.headers["location"].startswith("/auth/login")
+    assert "next=%2F" in response.headers["location"]
+
+
+def test_login_rejects_open_redirect(auth_env):
+    http, controller = auth_env
+    password = secrets.token_urlsafe(16)
+    controller.store.execute(
+        "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+        ("u2", "other@example.com", PasswordHasher().hash(password), None, "local", 1.0),
+    )
+    response = http.post(
+        "/auth/login",
+        data={"email": "other@example.com", "password": password, "next": "//evil.example"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+
+
+def test_login_lockout_keys_on_email(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_LOGIN_MAX_FAILURES", "2")
+    monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
+    app = create_app(tmp_path, background=False)
+    with TestClient(app, base_url=app.state.controller.base_url) as http:
+        controller = app.state.controller
+        login_session(http, controller, email="lock@example.com")
+        http.cookies.clear()
+        for _ in range(2):
+            http.post(
+                "/auth/login",
+                data={"email": "lock@example.com", "password": "wrong", "next": "/"},
+                follow_redirects=False,
+            )
+        blocked = http.post(
+            "/auth/login",
+            data={"email": "lock@example.com", "password": "wrong", "next": "/"},
+            headers={"X-Forwarded-For": "203.0.113.9"},
+            follow_redirects=False,
+        )
+        assert "Too+many" in blocked.headers["location"]
+
+
+def test_github_oauth_scope_includes_org_read():
+    provider = GitHubOAuthProvider()
+    config = AuthConfig(
+        enabled=True,
+        session_secret=b"x",
+        secure_cookies=False,
+        session_max_age=3600,
+        github_client_id="id",
+        github_client_secret="secret",
+        github_allowlist=("org:acme",),
+        local_auth=False,
+        signup_enabled=False,
+        admin_email="",
+        admin_password="",
+        max_login_failures=5,
+        login_lockout_seconds=60,
+    )
+    assert "read:org" in provider.oauth_scope(config)
+
+
+@pytest.mark.asyncio
+async def test_github_org_allowlist_checks_membership():
+    provider = GitHubOAuthProvider()
+    config = AuthConfig(
+        enabled=True,
+        session_secret=b"x",
+        secure_cookies=False,
+        session_max_age=3600,
+        github_client_id="id",
+        github_client_secret="secret",
+        github_allowlist=("org:acme",),
+        local_auth=False,
+        signup_enabled=False,
+        admin_email="",
+        admin_password="",
+        max_login_failures=5,
+        login_lockout_seconds=60,
+    )
+    provider._member_of = AsyncMock(return_value=True)
+    assert await provider.allowed(config, "token", "someone")
+
+
+def test_github_upsert_email_conflict(auth_env):
+    http, controller = auth_env
+    controller.store.execute(
+        "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
+        ("u3", "taken@example.com", PasswordHasher().hash("x"), None, "local", 1.0),
+    )
+    store = controller.store
+    from localci.auth_store import AuthStore
+
+    auth_store = AuthStore(store)
+    with pytest.raises(ValueError, match="conflicts"):
+        auth_store.upsert_github_user("octocat", "taken@example.com")
