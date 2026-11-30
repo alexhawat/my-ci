@@ -87,3 +87,32 @@ test('repeated saves issue one request while the repository change is pending',a
   await expect(settings).not.toBeVisible();
   expect(saves).toBe(1);
 });
+
+test('discovery preserves an unlisted saved workflow until it is explicitly removed', async ({page}) => {
+  const fixture = makeFixture(), repo = fixture.state.repos[0];
+  const missing = '.github/workflows/legacy.yml';
+  repo.config.workflows = ['.github/workflows/ci.yml',missing];
+  const writes = [];
+  await openDashboard(page,{fixture,setup:async page => {
+    await page.route('**/api/repos/example/atlas',route => {
+      const body = route.request().postDataJSON();
+      writes.push(body.workflows);
+      repo.config.workflows = body.workflows;
+      return route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings = await openRepo(page,'example/atlas');
+  const preserved = settings.getByRole('checkbox',{name:new RegExp('legacy[.]yml')});
+  await expect(preserved).toBeChecked();
+  await settings.locator('#repo-timeout').fill('5');
+  await expect(settings.locator('#repo-draft')).not.toContainText('Workflows');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).toBeHidden();
+  expect(writes[0]).toEqual(['.github/workflows/ci.yml',missing]);
+  await openRepo(page,'example/atlas');
+  await preserved.uncheck();
+  await expect(settings.locator('#repo-draft')).toContainText('Workflows');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).toBeHidden();
+  expect(writes[1]).toEqual(['.github/workflows/ci.yml']);
+});

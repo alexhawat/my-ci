@@ -74,3 +74,26 @@ test('GitHub App fallback and removing mergeCraft describe local consequences',a
   await expect(page.locator('#integration-result')).toContainText('Review turned off in example/atlas');
   expect(updates).toEqual([{mergecraft:false}]);
 });
+
+test('a refused App connection keeps the chosen file for retry and a successful connection clears it', async ({page}) => {
+  let attempts = 0;
+  await openDashboard(page,{query:'?view=preferences',setup:async page => {
+    await page.route('**/api/github-app',route => {
+      attempts++;
+      return attempts === 1
+        ? route.fulfill({status:503,json:{detail:'Validation unavailable'}})
+        : route.fulfill({json:{name:'Fixture App'}});
+    });
+  }});
+  await page.locator('#reporting-setup summary').click();
+  const picker = page.locator('#app-key');
+  await page.locator('#app-id').fill('123');
+  await picker.setInputFiles({name:'test.pem',mimeType:'text/plain',buffer:Buffer.from('fixture-only sample file')});
+  await page.locator('#app-connect').click();
+  await expect(page.locator('#app-result')).toHaveText('Validation unavailable');
+  expect(await picker.evaluate(input => input.files[0]?.name)).toBe('test.pem');
+  await page.locator('#app-connect').click();
+  await expect(page.locator('#app-result')).toContainText('Connected Fixture App');
+  await expect(picker).toHaveValue('');
+  expect(attempts).toBe(2);
+});

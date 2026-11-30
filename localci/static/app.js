@@ -556,12 +556,25 @@ const addedPaths=new Set();
 const sourceLabel={workflows:'GITHUB BASE → LOCAL DOCKER',repository:'REPOSITORY FILE · BASE → LOCAL DOCKER',local:'LOCAL ONLY'};
 async function loadWorkflowChoices(selected) {
   const session=repoSession, request=++workflowRequest, name=selectedRepo.name, include=[...addedPaths].map(p=>'include='+encodeURIComponent(p)).join('&');
-  try {const choices=await api(`/repos/${name}/workflows${include?'?'+include:''}`);if(session!==repoSession||request!==workflowRequest)return;workflowChoices=choices.filter(w=>!w.review);workflowsLoaded=true;
-    replaceHTML($('workflow-options'),workflowChoices.length?workflowChoices.map(w=>{
-      const off=!w.pr||!!w.error, why=w.error?` · ${w.error}`:!w.pr?' · not a PR workflow':'';
+  try {
+    const choices=await api(`/repos/${name}/workflows${include?'?'+include:''}`);
+    if(session!==repoSession||request!==workflowRequest)return;
+    workflowChoices=choices.filter(w=>!w.review);
+    workflowsLoaded=true;
+    const saved = new Set(selectedRepo.config.workflows || []);
+    const listed = new Set(workflowChoices.map(w => w.path));
+    const rows = workflowChoices.map(w=>{
+      const off=!!w.error || (!w.pr && !saved.has(w.path));
+      const why=w.error?` · ${w.error}`:!w.pr?' · not a PR workflow':'';
       const version=w.local_version?`${w.source==='local'?'LOCAL ONLY':'LOCAL'} v${w.local_version}`:sourceLabel[w.source]||sourceLabel.workflows;
       return `<div class="workflow-row"><label class="workflow ${off?'workflow-disabled':''}"><input type="checkbox" name="workflow" value="${esc(w.path)}" ${off?'disabled':''} ${selected.includes(w.path)&&!off?'checked':''}><span>${esc(w.name)}<small>${esc(w.path)} · ${version}${esc(why)}</small><small>${esc((w.jobs||[]).join(' · '))}</small></span></label>${w.error?'':`<button type="button" class="button" data-edit-workflow="${esc(w.path)}">Edit local copy</button>`}</div>`;
-    }).join(''):'<p class="muted">No CI workflows found. Add one from a YAML file below.</p>');
+    });
+    for (const path of saved) {
+      if (listed.has(path)) continue;
+      rows.push(`<div class="workflow-row"><label class="workflow"><input type="checkbox" name="workflow" value="${esc(path)}" ${selected.includes(path)?'checked':''}>
+        <span>${esc(path)}<small>Saved workflow missing from discovery. Uncheck to remove it.</small></span></label></div>`);
+    }
+    replaceHTML($('workflow-options'),rows.join('') || '<p class="muted">No CI workflows found. Add one from a YAML file below.</p>');
     $('variable-names').innerHTML=[...new Set(choices.flatMap(w=>w.variables||[]))].map(v=>`<option value="${esc(v)}"></option>`).join('');credentialChoices();
   }catch(e){if(session===repoSession && request===workflowRequest) $('workflow-options').textContent=e.message;}
 }
@@ -1268,14 +1281,17 @@ $('app-form').addEventListener('submit',async event=>{
   const button=$('app-connect');if(button.disabled)return;
   const picker=$('app-key');button.disabled=true;
   try {
-    const file=picker.files[0];
+    const file=picker.files[0], appId=$('app-id').value;
     if(!file||file.size>20000)throw new Error('Choose a PEM key under 20 KB.');
-    const result=await api('/github-app',{method:'PUT',body:JSON.stringify({app_id:$('app-id').value,private_key:await file.text()})});
-    $('app-id').value='';$('app-result').textContent=`Connected ${result.name}. New results publish as Check Runs where installed.`;
+    const result=await api('/github-app',{method:'PUT',body:JSON.stringify({app_id:appId,private_key:await file.text()})});
+    if(picker.files[0]===file)picker.value='';
+    if($('app-id').value===appId)$('app-id').value='';
+    $('app-result').textContent=`Connected ${result.name}. New results publish as Check Runs where installed.`;
     await refresh();
   } catch(error){$('app-result').textContent=error.message;}
-  finally{picker.value='';button.disabled=false;}
+  finally{button.disabled=false;}
 });
+window.addEventListener('pagehide',()=>{$('app-key').value='';});
 $('app-disconnect').addEventListener('click',async event=>{
   const button=event.currentTarget;
   if(button.disabled||!confirm('Disconnect the GitHub App? New results use commit statuses with the worker’s GitHub login. Published Check Runs stay on GitHub.'))return;
