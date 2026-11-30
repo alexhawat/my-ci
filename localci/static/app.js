@@ -121,13 +121,14 @@ function mergeUnavailable(p) {
   return p.merge_methods.length ? '' : 'No merge method available';
 }
 const changingPRs = new Set();
-function pauseButton(pr) {
+let prPauseRevision = 0;
+function pauseButton(pr, runId) {
   if (pr.state !== 'open' && !pr.paused && !pr.github_actions_pending) return '';
   const key = `${pr.repo}#${pr.number}`;
-  const disabled = changingPRs.has(key) ? 'disabled' : '';
+  const disabled = changingPRs.has(key) || (runId && selectionAction) ? 'disabled' : '';
   const action = pr.paused ? 'Resume' : 'Pause';
-  const title = pr.paused ? 'Allow checks to run again' : 'Stop active checks and pause future checks for this PR';
-  const control = (kind, label, hint) => `<button type="button" class="button" data-focus="pause:${esc(key)}:${esc(label)}" data-pr-action="${kind}" data-pr-key="${esc(key)}" aria-label="${label} for ${esc(pr.repo)} #${pr.number}" title="${hint}" ${disabled}>${label}</button>`;
+  const title = pr.paused ? 'Allow checks to run again on the current PR revision' : 'Stop active checks and pause future checks for this PR until resumed';
+  const control = (kind, label, hint) => `<button type="button" class="button" data-focus="pause:${esc(runId || key)}:${esc(label)}" data-pr-action="${kind}" data-pr-repo="${esc(pr.repo)}" data-pr-number="${esc(pr.number)}" aria-label="${label} for ${esc(pr.repo)} #${esc(pr.number)}" title="${hint}" ${disabled}>${label}</button>`;
   return control(action.toLowerCase(), action+' PR', title) + (pr.github_actions_pending
     ? control(pr.paused ? 'pause' : 'resume', 'Retry GitHub sync', 'Apply the current pause setting to GitHub Actions again') : '');
 }
@@ -145,30 +146,38 @@ function pauseMessage(pr, result) {
   return text.join(' ');
 }
 async function changePRPause(button) {
-  const key = button.dataset.prKey, action = button.dataset.prAction;
-  const pr = openPRs.find(row => `${row.repo}#${row.number}` === key);
-  if (!pr || changingPRs.has(key)) return;
+  const pr = {repo:button.dataset.prRepo, number:Number(button.dataset.prNumber)};
+  const key = prKey(pr), action = button.dataset.prAction;
+  if (button.disabled || changingPRs.has(key)) return;
   changingPRs.add(key);
-  button.disabled = true;
+  if (currentView === 'prs') filterPRs();
+  else renderOverviewRuns();
   try {
     const result = await api(`/repos/${pr.repo}/prs/${pr.number}/${action}`, {method:'POST'});
     ++prRequest; // Ignore a PR list fetched before the action completed.
+    ++prPauseRevision;
     const current = openPRs.find(row => row.repo === pr.repo && row.number === pr.number);
     if (current) {
       current.paused = result.paused;
       current.github_actions_pending = result.github_actions_pending;
     }
+    const open = state.repos.find(repo => repo.name === pr.repo)?.prs?.find(row => row.number === pr.number);
+    if (open) open.paused = result.paused;
     for (const run of [...state.runs, ...(state.latest_runs || [])]) {
-      if (run.repo === pr.repo && run.pr === pr.number) run.pr_paused = result.paused;
+      if (run.repo === pr.repo && run.pr === pr.number) {
+        run.pr_paused = result.paused;
+        run.pr_github_actions_pending = result.github_actions_pending;
+      }
     }
-    renderCurrentList();
     notice(pauseMessage(pr, result));
   } catch (error) {
     notice(error.message);
   } finally {
     changingPRs.delete(key);
-    filterPRs();
-    await loadPRs();
+    if (currentView === 'prs') {
+      filterPRs();
+      await loadPRs();
+    } else renderCurrentList();
   }
 }
 function mergeButton(p) {
@@ -319,7 +328,7 @@ function renderOverviewRuns() {
   $('selection-mode').textContent = batchMode ? 'Done selecting' : 'Select runs';
   $('batch-controls').hidden = !batchMode;
   previewId = renderActivity({state, rows, selected:previewId, selection:selectedRuns, batching:batchMode, pending:selectionAction,
-    filtered:Boolean(filterCount || overviewScope !== 'all'), esc, elapsed, duration});
+    filtered:Boolean(filterCount || overviewScope !== 'all'), esc, elapsed, duration, pauseButton});
   updateRunSelection(rows);
 }
 function updateRunSelection(visible=overviewRuns()) {
@@ -507,8 +516,10 @@ async function refresh({shellOnly = false} = {}) {
   if (loading) return;
   loading = true;
   try {
-    const revision = executionRevision, connectionsAtStart = connectionsRevision;
+    const revision = executionRevision, connectionsAtStart = connectionsRevision, pauseAtStart = prPauseRevision;
     const next = await api('/state');
+    // A snapshot taken before Pause or Resume could offer the previous action again.
+    if (pauseAtStart !== prPauseRevision) return;
     // A poll started before a successful save can carry the previous limit.
     if (revision !== executionRevision) next.execution = state.execution;
     if (connectionsAtStart !== connectionsRevision) next.integrations = state.integrations;
@@ -1473,6 +1484,7 @@ $('selection-mode').addEventListener('click', () => {
 $('overview').addEventListener('click',event => {
   const button = event.target.closest('button');
   if (!button) return;
+  if (button.dataset.prAction) changePRPause(button);
   if (button.dataset.scope && !selectionAction) { overviewScope=button.dataset.scope; renderOverviewRuns(); }
   if (button.dataset.preview) { previewId=button.dataset.preview; renderOverviewRuns(); }
   if (button.dataset.emptyAction === 'clear') $('overview-reset').click();
