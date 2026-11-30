@@ -6,3 +6,5 @@
 # Fixture-only values in the log redaction tests.
 b0cf2ed891dfcfbf2440197ec640a8ef4d958adb:tests/test_runner_regressions.py:generic-api-key:959
 b0cf2ed891dfcfbf2440197ec640a8ef4d958adb:tests/test_runner_regressions.py:generic-api-key:1024
+# Documentation placeholder `Authorization: Bearer YOUR_TOKEN` in the agent-access guide.
+76303ad33cc9b989800f9510190aba82d91b2217:docs/agent-access.md:curl-auth-header:34
