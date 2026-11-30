@@ -1,3 +1,4 @@
+import secrets
 import time
 from unittest.mock import AsyncMock
 
@@ -9,16 +10,17 @@ from localci.app import create_app
 from localci.auth_config import AuthConfig
 from localci.auth_providers import GitHubOAuthProvider
 from localci.auth_session import SESSION_COOKIE, sign_session_cookie
-from localci.webhooks import verify_github_signature
+
+TAILSCALE = "owner@example.com"
 
 
 @pytest.fixture
 def auth_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
-    monkeypatch.setenv("MYCI_SESSION_SECRET", "test-session-secret-value")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
-    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", "fixture-secret")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
     controller = app.state.controller
@@ -26,7 +28,8 @@ def auth_env(tmp_path, monkeypatch):
         yield http, controller
 
 
-def login_session(http, controller, email="admin@example.com", password="fixture-pass-123"):
+def login_session(http, controller, email="admin@example.com", password=None):
+    password = password or secrets.token_urlsafe(16)
     controller.store.execute(
         "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
         ("u1", email, PasswordHasher().hash(password), None, "local", 1.0),
@@ -38,23 +41,24 @@ def login_session(http, controller, email="admin@example.com", password="fixture
     )
     assert response.status_code == 303
     assert SESSION_COOKIE in response.cookies
-    return http
+    return http, password
 
 
-def auth_headers(http):
-    return {"X-CSRF-Token": http.cookies.get("myci_csrf")}
+def auth_headers(http, tailscale: str | None = None):
+    headers = {"X-CSRF-Token": http.cookies.get("myci_csrf")}
+    if tailscale:
+        headers["Tailscale-User-Login"] = tailscale
+    return headers
 
 
 def test_auth_disabled_leaves_tailscale_behavior(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", "owner@example.com")
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
     monkeypatch.delenv("MYCI_AUTH_ENABLED", raising=False)
     app = create_app(tmp_path, background=False)
     with TestClient(app) as http:
         assert http.get("/healthz").status_code == 200
         assert http.get("/api/state").status_code == 403
-        assert (
-            http.get("/api/state", headers={"Tailscale-User-Login": "owner@example.com"}).status_code == 200
-        )
+        assert http.get("/api/state", headers={"Tailscale-User-Login": TAILSCALE}).status_code == 200
 
 
 def test_auth_enabled_protects_api(auth_env):
@@ -62,6 +66,23 @@ def test_auth_enabled_protects_api(auth_env):
     assert http.get("/healthz").status_code == 200
     assert http.get("/api/state").status_code == 401
     assert http.get("/auth/login").status_code == 200
+
+
+def test_tailscale_and_session_both_required(auth_env, monkeypatch):
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
+    http, controller = auth_env
+    login_session(http, controller)
+    assert http.get("/api/state", headers=auth_headers(http)).status_code == 403
+    assert http.get("/api/state", headers=auth_headers(http, TAILSCALE)).status_code == 200
+    body = http.get("/api/state", headers=auth_headers(http, TAILSCALE)).json()
+    assert body["dashboard_auth"] == {"enabled": True, "session": True}
+
+
+def test_tailscale_rejects_session_with_wrong_identity(auth_env, monkeypatch):
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
+    http, controller = auth_env
+    login_session(http, controller)
+    assert http.get("/api/state", headers=auth_headers(http, "other@example.com")).status_code == 403
 
 
 def test_login_success_and_failure_and_hash(auth_env):
@@ -92,7 +113,7 @@ def test_logout_clears_session(auth_env):
 def test_github_callback_rejects_bad_state(auth_env, monkeypatch):
     http, _ = auth_env
     monkeypatch.setattr(
-        "localci.auth_routes.GitHubOAuthProvider.exchange",
+        "localci.auth_providers.GitHubOAuthProvider.exchange",
         AsyncMock(side_effect=AssertionError("no exchange")),
     )
     response = http.get("/auth/github/callback?code=abc&state=missing", follow_redirects=False)
@@ -115,28 +136,10 @@ async def test_github_allowlist_blocks_login():
         signup_enabled=False,
         admin_email="",
         admin_password="",
-        webhook_secret="",
         max_login_failures=5,
         login_lockout_seconds=60,
     )
     assert not await provider.allowed(config, "token", "bob")
-
-
-def test_webhook_without_session(auth_env, monkeypatch):
-    import hashlib
-    import hmac
-
-    http, _ = auth_env
-    secret = "webhook-fixture-secret"
-    monkeypatch.setenv("MYCI_WEBHOOK_SECRET", secret)
-    body = b'{"zen":"fixture"}'
-    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    assert (
-        http.post("/webhooks/github", content=body, headers={"X-Hub-Signature-256": signature}).status_code
-        == 204
-    )
-    assert http.post("/webhooks/github", content=body).status_code == 401
-    assert verify_github_signature(secret, body, signature)
 
 
 def test_agent_bearer_without_dashboard_session(auth_env):
@@ -159,10 +162,10 @@ def test_session_secret_required(tmp_path, monkeypatch):
 
 def test_seed_admin_from_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
-    monkeypatch.setenv("MYCI_SESSION_SECRET", "seed-secret")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_ADMIN_EMAIL", "seed@example.com")
-    monkeypatch.setenv("MYCI_ADMIN_PASSWORD", "seed-pass-12345")
+    monkeypatch.setenv("MYCI_ADMIN_PASSWORD", secrets.token_urlsafe(16))
     app = create_app(tmp_path, background=False)
     controller = app.state.controller
     with TestClient(app):
@@ -195,7 +198,7 @@ def test_signed_session_tamper(auth_env):
     http, controller = auth_env
     login_session(http, controller)
     session_id = controller.store.rows("SELECT id FROM auth_sessions")[0]["id"]
-    bad = sign_session_cookie(b"wrong-secret", session_id)
+    bad = sign_session_cookie(secrets.token_bytes(16), session_id)
     http.cookies.clear()
     http.cookies[SESSION_COOKIE] = bad
     assert http.get("/api/state").status_code == 401

@@ -14,23 +14,33 @@ from localci.auth_session import csrf_valid, session_from_request
 if TYPE_CHECKING:
     from localci.auth_service import AuthService
 
+_TAILSCALE_MESSAGE = "Open this dashboard through its private Tailscale HTTPS URL"
+
 
 def _agent_path(path: str) -> bool:
     return path.startswith("/api/agent/") or path.startswith("/agent/mcp")
 
 
 def _public_auth_path(path: str) -> bool:
-    return (
-        path == "/healthz"
-        or path.startswith("/static/")
-        or path.startswith("/auth/")
-        or path.startswith("/webhooks/")
-    )
+    return path == "/healthz" or path.startswith("/static/") or path.startswith("/auth/")
 
 
 def _wants_html(request: Request) -> bool:
     accept = request.headers.get("accept", "")
     return "text/html" in accept and "application/json" not in accept
+
+
+def tailscale_login_required() -> str:
+    return os.environ.get("LOCALCI_TAILSCALE_LOGIN", "").strip()
+
+
+def tailscale_denied(request: Request) -> JSONResponse | None:
+    expected = tailscale_login_required()
+    if not expected:
+        return None
+    if request.headers.get("tailscale-user-login", "").casefold() != expected.casefold():
+        return JSONResponse({"detail": _TAILSCALE_MESSAGE}, status_code=403)
+    return None
 
 
 async def enforce_dashboard_access(
@@ -59,12 +69,9 @@ async def enforce_dashboard_access(
             return None
 
     if auth is None:
-        expected = os.environ.get("LOCALCI_TAILSCALE_LOGIN", "")
-        if not expected or request.headers.get("tailscale-user-login", "").casefold() != expected.casefold():
-            return JSONResponse(
-                {"detail": "Open this dashboard through its private Tailscale HTTPS URL"},
-                status_code=403,
-            )
+        denied = tailscale_denied(request)
+        if denied is not None:
+            return denied
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             if request.headers.get("origin", "").rstrip("/") != controller.base_url:
                 return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
@@ -79,11 +86,11 @@ async def enforce_dashboard_access(
             return RedirectResponse(f"/auth/login?next={target}", status_code=302)
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
 
-    if (
-        request.method not in {"GET", "HEAD", "OPTIONS"}
-        and not _agent_path(path)
-        and not path.startswith("/webhooks/")
-    ):
+    denied = tailscale_denied(request)
+    if denied is not None:
+        return denied
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and not _agent_path(path):
         if not csrf_valid(request, session):
             return JSONResponse({"detail": "Invalid CSRF token"}, status_code=403)
         origin = request.headers.get("origin", "").rstrip("/")

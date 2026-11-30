@@ -551,6 +551,7 @@ function render() {
   $('pass-window').textContent='Across ' + done.length + ' passed, failed, errored or blocked records in the recent ' + state.runs.length + ' attempts.';
   $('retention').textContent=state.retention_days == null ? '' : 'Run evidence retained ' + state.retention_days + ' days.';
   $('account').textContent=state.login?`● ${state.login} · GitHub connected`:'Waiting for GitHub login';
+  if ($('logout-dashboard')) $('logout-dashboard').hidden = !state.dashboard_auth?.session;
   $('updated').textContent=state.last_poll?'Synced '+date(state.last_poll):'Waiting for first sync';
   if (state.last_poll && Date.now()/1000 - state.last_poll > 3 * (state.poll_seconds || 60)) $('updated').textContent += ' · sync overdue';
   renderCurrentList();
@@ -1568,6 +1569,13 @@ $('overview').addEventListener('click',event => {
   if (button.dataset.preview) { previewId=button.dataset.preview; renderOverviewRuns(); }
   if (button.dataset.emptyAction === 'clear') $('overview-reset').click();
   if (button.dataset.emptyAction === 'sync') $('sync').click();
+});
+$('logout-dashboard')?.addEventListener('click', async () => {
+  const headers = {};
+  const token = csrfToken();
+  if (token) headers['X-CSRF-Token'] = token;
+  await fetch('/auth/logout', {method: 'POST', credentials: 'same-origin', headers});
+  location.href = '/auth/login';
 });
 setInterval(refresh,5000);
 try {

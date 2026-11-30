@@ -24,6 +24,7 @@ from localci.agent_tokens import token_store_from_controller
 from localci.auth_middleware import enforce_dashboard_access
 from localci.auth_routes import register_auth_routes
 from localci.auth_service import AuthService
+from localci.auth_session import session_from_request
 from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
@@ -40,7 +41,6 @@ from localci.policy import (
 )
 from localci.review_pipeline import ReviewChain, validate_pipeline
 from localci.store import DASHBOARD_LATEST_RUNS
-from localci.webhooks import register_webhooks
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         return {"app_id": credentials.get("app_id", ""), **(json.loads(rows[0]["value"]) if rows else {})}
 
     @app.get("/api/state")
-    def state():
+    def state(request: Request):
         # Fetch shared dashboard metadata once instead of reopening SQLite for every repo.
         secret_labels = {}
         for row in controller.store.rows("SELECT repo,name FROM secrets"):
@@ -244,6 +244,12 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "SELECT state, COUNT(*) AS count FROM runs WHERE state IN ('queued','running') GROUP BY state"
         ):
             queue[row["state"]] = row["count"]
+        dashboard_auth = {"enabled": False, "session": False}
+        if auth is not None:
+            session = getattr(request.state, "auth_session", None)
+            if session is None:
+                session = session_from_request(request, auth.config, auth.store)
+            dashboard_auth = {"enabled": True, "session": session is not None}
         return {
             "login": worker["login"],
             "repos": repos,
@@ -261,6 +267,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "execution": controller.store.settings(worker["capacity"]),
             "capacity": worker["capacity"],
             "worker": worker,
+            "dashboard_auth": dashboard_auth,
         }
 
     def repo_name(owner: str, repo: str):
@@ -492,7 +499,6 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
     if auth is not None:
         app.state.auth = auth
         register_auth_routes(app, auth)
-    register_webhooks(app)
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")

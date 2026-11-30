@@ -95,7 +95,7 @@ These are read from `.env`. The following are internal container paths and image
 
 ### Optional dashboard login
 
-Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require a signed session cookie instead of the `Tailscale-User-Login` header. `/healthz`, `/static/*`, `/auth/*`, and `/webhooks/*` stay open without a session; inbound webhooks keep `X-Hub-Signature-256` verification when `MYCI_WEBHOOK_SECRET` is set. Agent HTTP/MCP access still uses Bearer tokens.
+Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require a signed session cookie. If `LOCALCI_TAILSCALE_LOGIN` is also set, both a valid session and the matching `Tailscale-User-Login` header are required (defense in depth). `/healthz`, `/static/*`, and `/auth/*` stay open without a session. Agent HTTP/MCP access still uses Bearer tokens.
 
 - `MYCI_AUTH_ENABLED`: turn dashboard login on.
 - `MYCI_SESSION_SECRET`: required when auth is on; signs session cookies.
@@ -106,7 +106,6 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_LOCAL_AUTH_ENABLED`: enable the email/password form.
 - `MYCI_SIGNUP_ENABLED` (optional): allow public self-registration, default off.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
-- `MYCI_WEBHOOK_SECRET` (optional): HMAC secret for `POST /webhooks/github`.
 - `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
 
 Create additional local users with `docker compose exec app python -m localci.auth_cli create-user --email you@example.com`.

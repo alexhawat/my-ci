@@ -31,7 +31,6 @@ class AuthConfig:
     signup_enabled: bool
     admin_email: str
     admin_password: str
-    webhook_secret: str
     max_login_failures: int
     login_lockout_seconds: int
 
@@ -66,7 +65,6 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
         signup_enabled=_truthy("MYCI_SIGNUP_ENABLED"),
         admin_email=os.environ.get("MYCI_ADMIN_EMAIL", "").strip().casefold(),
         admin_password=os.environ.get("MYCI_ADMIN_PASSWORD", ""),
-        webhook_secret=os.environ.get("MYCI_WEBHOOK_SECRET", "").strip(),
         max_login_failures=int(os.environ.get("MYCI_LOGIN_MAX_FAILURES", "5")),
         login_lockout_seconds=int(os.environ.get("MYCI_LOGIN_LOCKOUT_SECONDS", "900")),
     )
