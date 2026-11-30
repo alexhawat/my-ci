@@ -88,6 +88,38 @@ test('merge confirmation captures method and head, names absent checks and keeps
   expect(JSON.parse(posts[0].body)).toEqual({sha:pr.head,method:'squash'});
 });
 
+test('Overview pauses the PR from an earlier attempt and resumes it on a fresh visit', async ({page}) => {
+  const fixture = makeFixture(), run = fixture.runs[1], pr = fixture.prs[1];
+  const earlier = {...run, id:'9'.repeat(32), state:'cancelled', head:'e'.repeat(40), created:run.created-900};
+  fixture.state.latest_runs = [...fixture.runs];
+  fixture.runs.push(earlier);
+  fixture.state.repos[0].prs = fixture.prs.filter(p => p.number !== fixture.prs[0].number);
+  await openDashboard(page,{fixture});
+  const action = (name, target = pr) => page.locator('#recent-runs').getByRole('button',{
+    name:`${name} for ${target.repo} #${target.number}`, exact:true,
+  });
+  const row = attempt => page.locator('.activity-row').filter({has:page.locator(`[data-run="${attempt.id}"]`)});
+  await expect(action('Pause PR', fixture.prs[0])).toHaveCount(0);
+  await page.locator('#overview-filters summary').click();
+  await page.locator('#overview-latest').uncheck();
+  await page.locator('#overview-filters summary').click();
+  const path = `/api/repos/${pr.repo}/prs/${pr.number}`;
+  await page.route('**' + path + '/*', async route => {
+    const paused = route.request().url().endsWith('/pause');
+    pr.paused = run.pr_paused = earlier.pr_paused = paused;
+    await route.fulfill({json:{paused, github_actions_pending:false, github_actions:null}});
+  });
+  await row(earlier).getByRole('button',{name:/^Pause PR/}).click();
+  await expect(action('Resume PR')).toHaveCount(2);
+  await expect(action('Pause PR',fixture.prs[2])).toBeEnabled();
+  await page.goto(new URL('?view=overview', page.url()).href);
+  await expect(row(run)).toContainText('PR paused');
+  await row(run).getByRole('button',{name:/^Resume PR/}).click();
+  await expect(row(run).getByRole('button',{name:/^Pause PR/})).toBeEnabled();
+  expect(fixture.requests.filter(r=>r.method==='POST').map(r=>r.path)).toEqual([path+'/pause',path+'/resume']);
+  expect(fixture.requests.filter(r=>r.path==='/api/prs')).toHaveLength(0);
+});
+
 test('pause preserves partial hosted sync and clears it after retry', async ({page}) => {
   const fixture=makeFixture(), pr=fixture.prs[0];
   fixture.state.repos[0].config.github_actions_pause=true;

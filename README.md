@@ -234,7 +234,7 @@ Base images are pinned by digest. The job image installs Chrome from Google's si
 
 ## GitHub CI and merging
 
-Use **Pause PR** on the PRs tab to stop that PR’s queued and running work and suspend local CI and mergeCraft across new commits and worker restarts. **Resume PR** lets the worker evaluate the current revision again. Repositories can also [opt in to pausing GitHub Actions](docs/github-actions-pause.md).
+Choose **Pause PR** on a run’s **Overview** row or on the **Pull requests** tab to stop that PR’s queued and running work. Local CI and mergeCraft stay paused across new commits, activity on other PRs, and worker restarts. Choose **Resume PR** to let the worker evaluate the current revision again. Repositories can also [opt in to pausing GitHub Actions](docs/github-actions-pause.md).
 
 PR references in the dashboard open the pull request on GitHub in a new tab. In Overview and Run history, choose **Created → Custom period** for a calendar day or inclusive range in your browser’s timezone. The PRs tab offers the same option under **Opened**.
 

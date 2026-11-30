@@ -21,6 +21,14 @@ export function worklistContext(state) {
   return {heads, latest:new Map(latestRuns(state).map(run => [key(run), run.id]))};
 }
 
+export function pullRequestForRun(run, context) {
+  return {
+    repo:run.repo, number:run.pr,
+    state:!run.pr_merged && context.heads.has(key(run)) ? 'open' : 'closed',
+    paused:run.pr_paused, github_actions_pending:run.pr_github_actions_pending,
+  };
+}
+
 export function runNotes(run, state, context = worklistContext(state)) {
   const result = [], latest = context.latest.get(key(run)), head = context.heads.get(key(run));
   if (latest && latest !== run.id) result.push('Earlier attempt');

@@ -3,7 +3,7 @@ import {historyColumns} from './history.mjs';
 import {dataTable, tableCells} from './table-columns.mjs';
 import {observedIntervals} from './investigator.mjs';
 import {routeHref} from './navigation.mjs';
-import {emptyActivity, runNotes, stateLabel, worklistContext} from './worklist.mjs';
+import {emptyActivity, pullRequestForRun, runNotes, stateLabel, worklistContext} from './worklist.mjs';
 import {prLink} from './pr-link.mjs';
 import {replaceHTML} from './render.mjs';
 
@@ -14,7 +14,7 @@ export function updatePanel(panel, html) {
   panel._lastMarkup = html;
 }
 
-export function renderActivity({state, rows, selected, selection, batching, pending, filtered, esc, elapsed, duration, format, sort}) {
+export function renderActivity({state, rows, selected, selection, batching, pending, filtered, esc, elapsed, duration, format, sort, pauseButton}) {
   const panel = document.getElementById('recent-runs'), detail = document.getElementById('overview-inspector');
   if (!rows.length) {
     const [title, body, action] = emptyActivity(state, filtered);
@@ -39,7 +39,7 @@ export function renderActivity({state, rows, selected, selection, batching, pend
       ' · Attempt ' + esc(r.attempt || 1) + '</div>' + (notes.length ? '<small>' + notes.map(esc).join(' · ') + '</small>' : '');
     values.result = '<span class="state-label status-' + esc(r.state) + '">' + esc(stateLabel(r.state)) + '</span>';
     values.repository += `<button type="button" class="preview-button" data-preview="${id}" data-focus="preview:${id}" aria-label="Preview ${esc(title(r))}" aria-pressed="${chosen}">Preview</button>`;
-    values.actions = link(r,'Open run','text-button','open');
+    values.actions = link(r,'Open run','text-button','open') + ' ' + pauseButton(pullRequestForRun(r, byPR), r.id);
     return '<tr class="activity-row' + (chosen ? ' selected' : '') + '">' + tableCells('overview',values) + '</tr>';
   }).join('');
   updatePanel(panel,dataTable('overview','<tbody>' + body + '</tbody>',{sort,sortable:historyColumns,busy:pending}));
