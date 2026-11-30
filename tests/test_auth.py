@@ -760,6 +760,71 @@ def test_signup_failures_do_not_lock_admin_login(signup_env):
     assert not mailer.sent
 
 
+def test_ineligible_signup_writes_only_global_counter(signup_env):
+    http, controller, _ = signup_env
+    _signup_post(http, "stranger@example.org")
+    keys = [row["key"] for row in controller.store.rows("SELECT key FROM auth_login_attempts")]
+    assert keys == [SIGNUP_GLOBAL_KEY]
+
+
+def test_signup_flood_does_not_clear_admin_login_lock(signup_env, monkeypatch):
+    monkeypatch.setattr("localci.auth_maintenance.LOGIN_ATTEMPTS_ROW_CAP", 8)
+    http, controller, _ = signup_env
+    admin_password = secrets.token_urlsafe(16)
+    login_session(http, controller, email="admin@example.com", password=admin_password)
+    http.cookies.clear()
+    for _ in range(5):
+        http.post(
+            "/auth/login",
+            data={"email": "admin@example.com", "password": "wrong", "next": "/"},
+            follow_redirects=False,
+        )
+    locked = http.post(
+        "/auth/login",
+        data={"email": "admin@example.com", "password": "wrong", "next": "/"},
+        follow_redirects=False,
+    )
+    assert "Too+many" in locked.headers["location"]
+    for index in range(40):
+        _signup_post(http, f"noise{index}@example.org")
+    assert controller.store.rows(
+        "SELECT key FROM auth_login_attempts WHERE key=?", ("local:admin@example.com",)
+    )
+    still = http.post(
+        "/auth/login",
+        data={"email": "admin@example.com", "password": "wrong", "next": "/"},
+        follow_redirects=False,
+    )
+    assert "Too+many" in still.headers["location"]
+
+
+def test_eviction_keeps_signup_global_and_locked_login_rows(signup_env, monkeypatch):
+    monkeypatch.setattr("localci.auth_maintenance.LOGIN_ATTEMPTS_ROW_CAP", 3)
+    controller = signup_env[1]
+    store = controller.store
+    now = time.time()
+    store.execute(
+        "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
+        (SIGNUP_GLOBAL_KEY, 2, now + 3600),
+    )
+    store.execute(
+        "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
+        ("local:admin@example.com", 5, now + 900),
+    )
+    for index in range(6):
+        store.execute(
+            "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
+            (f"stale:signup:{index}", 1, None),
+        )
+    prune_auth_tables(store)
+    keys = {row["key"] for row in store.rows("SELECT key FROM auth_login_attempts")}
+    stale = [key for key in keys if key.startswith("stale:signup:")]
+    assert SIGNUP_GLOBAL_KEY in keys
+    assert "local:admin@example.com" in keys
+    assert len(keys) == 3
+    assert len(stale) == 1
+
+
 def test_auth_tables_pruned(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))

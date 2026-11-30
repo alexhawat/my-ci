@@ -258,7 +258,10 @@ def register_auth_routes(app, service: AuthService) -> None:
                 window_seconds=config.signup_window_seconds,
             )
         elif not throttled:
-            service.store.record_login_failure(lock_key)
+            service.store.record_signup_global(
+                SIGNUP_GLOBAL_KEY,
+                window_seconds=config.signup_window_seconds,
+            )
         return _signup_ack()
 
     @router.get("/auth/signup/verify", response_class=HTMLResponse)
