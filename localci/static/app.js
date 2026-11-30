@@ -1,9 +1,11 @@
+import {helpButton} from './context-help.mjs';
+import {confirmAction} from './confirmation.mjs';
+import {dataTable, tableCells} from './table-columns.mjs';
 import {attemptLedger} from './attempt-ledger.mjs';
 import {investigationView} from './investigator-view.mjs';
 import {activitySource} from './worklist.mjs';
 import {renderActivity, updatePanel} from './activity-view.mjs';
 import {destinations, routeFrom, routeHref} from './navigation.mjs';
-import {externalEvidence, localEvidence} from './prs.mjs';
 import {agentConnections} from './connections.mjs';
 import {allocation, usageDays} from './worker-ui.mjs';
 import {effectiveMode, modeFlags, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
@@ -14,7 +16,7 @@ import * as prLinks from './pr-link.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
-import {githubNotes, localResult, mergeMethods, prColumns, prRows, prState} from './prs.mjs';
+import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
 // Native dialogs restore their invoker while it remains connected. A polled list can
 // replace that node, so recover the matching control in the original context.
@@ -100,6 +102,7 @@ async function view(name) {
   if (name === 'execution') await loadExecution();
   if (name === 'analytics') await loadAnalytics();
 }
+let prRefreshFailed = false;
 async function loadPRs() {
   if (mergePopover.matches(':popover-open')) return;
   const mode=prMode, request=++prRequest;
@@ -107,11 +110,12 @@ async function loadPRs() {
     const data=await api(`/prs?state=${mode}`);
     if(request!==prRequest || mode!==prMode || mergePopover.matches(':popover-open'))return;
     openPRs=data.prs;
+    prRefreshFailed = false;
     if (currentView !== 'prs') return;
     prSynced=data.last_poll;
     $('pr-errors').textContent=[...(data.errors||[]).map(r=>`${r.name}: sync failed; the list may be incomplete. ${r.error}`),...(data.github_errors||[]).map(r=>`${r.name}: GitHub checks unavailable. ${r.error}`)].join(' · ');
     filterPRs();
-  } catch(e) {if(request===prRequest){$('pr-errors').textContent=e.message;$('pr-summary').textContent='Unable to load PRs';}}
+  } catch(e) {if(request===prRequest && mode===prMode){prRefreshFailed=true;filterPRs();$('pr-errors').textContent=e.message;$('pr-summary').textContent='Unable to load PRs';}}
 }
 function mergeUnavailable(p) {
   if (p.draft) return 'Draft pull requests cannot be merged';
@@ -202,6 +206,7 @@ function showMergeMethods(button) {
     const {label, description} = mergeMethods[method];
     return `<button type="button" data-method="${method}" ${enabled ? '' : 'disabled'}><strong>${label}</strong><small>${enabled ? description : 'Disabled in repository settings.'}</small></button>`;
   }).join('');
+  mergePopover.append(helpButton());
   mergePopover.showPopover({source: button});
   button.setAttribute('aria-expanded', 'true');
   const {width, height} = mergePopover.getBoundingClientRect();
@@ -240,34 +245,56 @@ function setFilterOptions(select, values, placeholder) {
 }
 let selectedPRKey = '';
 const prKey = pr => pr.repo + '#' + pr.number;
+function reportedChecks(pr) {
+  const checks = pr.github?.checks;
+  if (pr.state !== 'open' || !checks?.length) return '';
+  return '<details data-disclosure="checks:' + esc(prKey(pr)) + '"><summary>Reported checks (' + checks.length +
+    ')</summary><ul>' + checks.map(check => '<li>' + badge(check.state) + ' ' + (check.url ?
+      '<a class="text-button" href="' + esc(check.url) + '" target="_blank" rel="noopener noreferrer">' + esc(check.name) + '</a>' :
+      esc(check.name)) + '</li>').join('') + '</ul></details>';
+}
+function readinessBadge(pr) {
+  const [label, reason] = mergeReadiness(pr,prRefreshFailed);
+  const ready = label === 'Ready to merge';
+  return `<span class="pr-readiness${ready ? ' ready' : ''}" data-focus="readiness:${esc(prKey(pr))}" data-help-title="${esc(label)}" data-help-detail="${esc(reason)}" tabindex="0">${ready ? '<b aria-hidden="true">✓</b> ' : ''}${esc(label)}</span>`;
+}
+
 function renderPullRequests(prs) {
   const selected = prs.find(pr => prKey(pr) === selectedPRKey) || prs[0];
   const panel = $('pr-inspector');
   panel.hidden = !selected;
   if (!selected) {
+    updatePanel(panel,'');
     const hint = openPRs.length ? 'Clear the filters to see more pull requests.' : 'Only repositories running local checks or in Watch mode appear here.';
     updatePanel($('pr-list'), '<div class="empty"><strong>No matching ' + esc(prMode) + ' pull requests</strong>' + hint + '</div>');
     selectedPRKey = '';
     return;
   }
   selectedPRKey = prKey(selected);
-  updatePanel($('pr-list'), prs.map(pr => {
-    const key = esc(prKey(pr)), chosen = prKey(pr) === selectedPRKey;
+  const body = prs.map(pr => {
+    const key = esc(prKey(pr)), chosen = prKey(pr) === selectedPRKey, run = pr.latest_run;
     const notes = [prState(pr), pr.fork && 'Fork', pr.paused && 'Paused', pr.watch_only && 'Watch only'].filter(Boolean);
-    return '<article class="pr-row' + (chosen ? ' selected' : '') + '"><button class="pr-choice" data-pull="' + key +
-      '" data-focus="pr:' + key + '" aria-pressed="' + chosen + '">' + esc(pr.title || 'Pull request #' + pr.number) + '</button>' +
-      '<div class="pr-meta">' + prLinks.prLink(pr.repo,pr.number) + ' · ' + notes.map(esc).join(' · ') + '</div>' +
-      '<div class="source-results"><span>Local · ' + esc(localEvidence(pr)) + '</span><span>' +
-      esc(pr.state === 'open' ? externalEvidence(pr.github) : 'External checks unavailable for closed PRs') + '</span></div></article>';
-  }).join(''));
+    const checks = run ? (run.current ? '' : 'Previous revision: ') + (run.checks_summary || run.state) : '—';
+    const github = pr.state === 'open' ? externalEvidence(pr.github) : 'External checks unavailable for closed PRs';
+    const cells = {
+      title:`<button type="button" class="pr-choice" data-pull="${key}" data-focus="pr:${key}" aria-pressed="${chosen}">${esc(pr.title || 'Pull request #' + pr.number)}</button>${readinessBadge(pr)}`,
+      repository:prLinks.prLink(pr.repo,pr.number), state:esc(pr.author || '—') + '<small>' + notes.map(esc).join(' · ') + '</small>',
+      branch:esc(pr.branch || '—') + ' → ' + esc(pr.base_branch || '—') + '<small>' + esc(pr.head?.slice(0,8)) + '</small>',
+      local:esc(localEvidence(pr)) + '<small>' + esc(pr.ci_eligibility || '') + '</small>' + (pr.sync_error ? '<small>Sync needs attention</small>' : ''),
+      checks:esc(checks), github:esc(github) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
+      updated:esc(date(Date.parse(pr.updated)/1000)), created:esc(date(Date.parse(pr.created)/1000)),
+      head:esc(pr.head || '—'), review:esc(pr.github?.review_decision || '—'),
+      actions:`<button type="button" class="text-button" data-pull="${key}" data-focus="details:${key}" data-inspect-pr>View details</button>` +
+        (run ? ` <a class="text-button" href="${esc(routeHref('prs',run.id))}" data-run="${esc(run.id)}">Open run</a>` : '') + ' ' + pauseButton(pr) + ' ' + mergeButton(pr),
+    };
+    return '<tr class="pr-row' + (chosen ? ' selected' : '') + '">' + tableCells('prs',cells) + '</tr>';
+  }).join('');
+  updatePanel($('pr-list'),dataTable('prs','<tbody>' + body + '</tbody>',{sort:{key:prSort,direction:prDirection},sortable:prColumns}));
   const p = selected, r = p.latest_run, repo = state.repos.find(repo => repo.name === p.repo), config = repo?.config || {};
   const key = esc(prKey(p)), localLink = r ? ' <a class="text-button" data-focus="run:' + esc(r.id) + '" href="' + esc(routeHref('prs',r.id)) + '" data-run="' + esc(r.id) + '">Inspect local attempt</a>' : '';
   const fact = (name, html) => '<div><dt>' + esc(name) + '</dt><dd>' + html + '</dd></div>';
   const status = [prState(p),p.fork && 'Fork',p.watch_only && 'Watch only',p.paused && 'Paused'].filter(Boolean).join(' · ');
   const gb = p.github, remote = p.state === 'open' ? externalEvidence(gb) : 'Unavailable for closed pull requests';
-  const checks = p.state === 'open' && gb?.checks?.length ? '<details data-disclosure="checks:' + key + '"><summary>Reported checks (' +
-    gb.checks.length + ')</summary><ul>' + gb.checks.map(c => '<li>' + badge(c.state) + ' ' + (c.url ? '<a class="text-button" href="' + esc(c.url) +
-    '" target="_blank" rel="noopener noreferrer">' + esc(c.name) + '</a>' : esc(c.name)) + '</li>').join('') + '</ul></details>' : '';
   const policy = config.auto_merge, lastPass = repo?.auto_merge_result;
   const decision = lastPass?.decisions?.find(d => d.pr === p.number);
   const auto = policy?.enabled ? fact('Auto-merge policy', 'Enabled for label ' + esc(policy.label) +
@@ -276,8 +303,8 @@ function renderPullRequests(prs) {
     (decision && lastPass.checked ? ' · ' + esc(date(lastPass.checked)) : '')) : '';
   updatePanel(panel, '<div class="evidence-top"><span class="evidence-kicker">Pull request evidence</span>' + prLinks.prLink(p.repo,p.number) + '</div>' +
     '<h2 tabindex="-1" class="pr-evidence-title">' + esc(p.title || 'Pull request #' + p.number) + '</h2><p class="evidence-meta">' + esc(p.branch) + ' → ' + esc(p.base_branch) + ' · ' + esc(p.head?.slice(0,8)) + '</p>' +
-    '<dl>' + fact('State',esc(status)) + fact('Local checks',esc(localEvidence(p)) + (r?.checks_summary ? '<br>' + esc(r.checks_summary) : '') + localLink) +
-    fact('External GitHub checks',esc(remote) + checks) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
+    '<dl>' + fact('State',esc(status)) + (p.state === 'open' ? fact('Merge readiness',readinessBadge(p)) : '') + fact('Local checks',esc(localEvidence(p)) + (r?.checks_summary ? '<br>' + esc(r.checks_summary) : '') + localLink) +
+    fact('External GitHub checks',esc(remote) + reportedChecks(p)) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
     fact('Scheduling',esc(p.ci_eligibility)) + auto + '</dl>' +
     '<details data-disclosure="revision:' + key + '"><summary>Revision and dates</summary><dl>' + fact('Head','<code>' + esc(p.head) + '</code>') +
     fact('Author',esc(p.author || 'Unknown')) + fact('Opened',esc(date(Date.parse(p.created)/1000))) + fact('Updated',esc(date(Date.parse(p.updated)/1000))) + '</dl></details>' +
@@ -291,10 +318,10 @@ function filterPRs() {
   mergePopover.hidePopover();
   const repos = [...new Set(openPRs.map(p => p.repo))].sort();
   setFilterOptions($('pr-repo'), repos.map(name => [name, name]), 'All repositories');
-  const statuses = prMode === 'open' ? ['Open', 'Draft'] : ['Closed', 'Merged'];
+  const statuses = prMode === 'open' ? ['Open', 'Draft', 'Ready to merge'] : ['Closed', 'Merged'];
   setFilterOptions($('pr-status'), statuses.map(status => [status.toLowerCase(), status]), 'All statuses');
   const prs = prRows(openPRs, {query: $('pr-search').value, repo: $('pr-repo').value,
-    status: $('pr-status').value, result: $('pr-result').value, ...periodFilter('pr'),
+    status: $('pr-status').value, refreshFailed:prRefreshFailed, result: $('pr-result').value, ...periodFilter('pr'),
     sort: prSort, direction: prDirection}, date);
   $('pr-summary').textContent = `${prs.length} of ${openPRs.length} ${prMode === 'closed' ? 'closed / merged' : 'open'} · ${prSynced ? 'synced ' + date(prSynced) : 'waiting for first sync'}`;
   renderPullRequests(prs);
@@ -316,6 +343,8 @@ function renderOverviewRuns() {
   const filterCount = ['overview-search','overview-repo','overview-result'].filter(id => !!$(id).value).length +
     Number($('overview-period').value !== '0');
   $('overview-filter-count').textContent = filterCount ? '(' + filterCount + ')' : '';
+  $('overview-sort').value = overviewSort.key;
+  $('overview-order').value = overviewSort.direction;
   $('overview-sort').disabled = $('overview-order').disabled = !!selectionAction;
   $('overview-latest').disabled = !!selectionAction || overviewScope !== 'all';
   $('overview-count').textContent = rows.length + ' of ' + matching.length + ' matching · ' +
@@ -328,7 +357,7 @@ function renderOverviewRuns() {
   $('selection-mode').textContent = batchMode ? 'Done selecting' : 'Select runs';
   $('batch-controls').hidden = !batchMode;
   previewId = renderActivity({state, rows, selected:previewId, selection:selectedRuns, batching:batchMode, pending:selectionAction,
-    filtered:Boolean(filterCount || overviewScope !== 'all'), esc, elapsed, duration, pauseButton});
+    filtered:Boolean(filterCount || overviewScope !== 'all'), esc, elapsed, duration, format:{date,elapsed,fixed,memory}, sort:overviewSort, pauseButton});
   updateRunSelection(rows);
 }
 function updateRunSelection(visible=overviewRuns()) {
@@ -405,6 +434,22 @@ function repoCards(repos) {
       ${r.error?`<p>${esc(r.error)}</p>`:''}</article>`;
   }).join('')}</div>`;
 }
+function repoTable(repos) {
+  const rows = repos.map(repo => {
+    const mode = effectiveMode(repo);
+    const auto = automationState(mode,repo.config.auto_merge?.enabled);
+    const cells = {
+      name:esc(repo.name) + (repo.error ? '<small>' + esc(repo.error) + '</small>' : ''), mode:esc(modeLabels[mode]),
+      visibility:repo.private ? 'Private' : 'Public', description:esc(repo.description || '—'),
+      auto:esc(auto) + (auto !== 'Off' ? '<small>' + esc(autoMergeSummary(repo.auto_merge_result)) + '</small>' : ''),
+      actions:`<button class="button" data-repo="${esc(repo.name)}" aria-label="Configure ${esc(repo.name)}">Configure</button>`,
+      branch:esc(repo.default_branch || '—'), prs:esc(repo.prs?.length ?? '—'),
+      workflows:esc(repo.config.workflows?.join(', ') || '—'), review:repo.config.review ? 'Enabled' : 'Off',
+    };
+    return '<tr>' + tableCells('repos',cells) + '</tr>';
+  });
+  return dataTable('repos','<tbody>' + rows.join('') + '</tbody>');
+}
 let repoListHTML;
 function filterRepos() {
   const query = $('search').value.trim().toLowerCase();
@@ -418,7 +463,7 @@ function filterRepos() {
   else if (!state.login) empty = '<strong>Connect the worker to GitHub</strong><p>Run <code>./login.sh</code> on the worker host, then check GitHub.</p>';
   else if (!state.last_poll) empty = '<strong>Waiting for repository discovery</strong><p>The first sync will populate this list.</p>';
   else empty = '<strong>No repositories discovered</strong><p>Check which repositories the worker’s GitHub login can access.</p>';
-  const html = matches.length ? repoCards(matches) : `<div class="empty">${empty}${query?'':'<button class="button" data-discover>Check GitHub now</button>'}</div>`;
+  const html = matches.length ? repoTable(matches) : `<div class="empty">${empty}${query?'':'<button class="button" data-discover>Check GitHub now</button>'}</div>`;
   if (repoListHTML !== html) {repoListHTML=html;replaceHTML($('repo-list'), html);}
 }
 const watchOnly = r => effectiveMode(r) === 'watch';
@@ -484,7 +529,7 @@ function filterRuns() {
   $('history-count').textContent=`${runs.length} of ${state.runs.length} recent runs (latest 100)`;
   const actions = historyRunActions(selectionRuns(), state.repos, pendingHistoryPRs);
   replaceHTML($('all-runs'),attemptLedger(runs,actions,{sort:historySort,group:$('history-group').checked,
-    detailed:$('history-detail').checked,esc,badge,format:{date,elapsed,fixed,memory}}));
+    esc,badge,format:{date,elapsed,fixed,memory}}));
   $('history-order').value = historySort.key;
   $('history-direction').textContent = historySort.direction === 'desc' ? 'Descending ↓' : 'Ascending ↑';
 }
@@ -636,8 +681,8 @@ function showIntegrations() {
   for (const button of $('settings').querySelectorAll('[data-section]')) button.hidden=$(button.dataset.section).hidden;
   if($('repo-mergecraft').hidden && $('slot-editor').open)$('slot-editor').close();
 }
-function mayDiscardRepo() {
-  return !savingRepo && (!changedGroups().length || confirm('Discard unsaved repository settings? Credentials and workflow revisions saved separately will remain.'));
+async function mayDiscardRepo() {
+  return !savingRepo && (!changedGroups().length || await confirmAction('Discard repository changes','Discard the unsaved repository draft. Credentials and workflow revisions saved separately are already active.'));
 }
 function workflowSource() {return document.querySelector('input[name=workflow-source]:checked').value;}
 function showWorkflowSource() {
@@ -684,7 +729,7 @@ function selectedWorkflows(){return [...document.querySelectorAll('input[name=wo
 async function removeCredential(button) {
   const [scope,name]=button.dataset.deleteSecret.split(':');
   const repo=selectedRepo, session=repoSession, status=$(scope+'-credential-result');
-  if (button.disabled || !confirm(`Remove ${scope.toUpperCase()} credential ${name} from ${repo.name}? This takes effect immediately.`)) return;
+  if (button.disabled || !await confirmAction('Remove credential',`Remove ${scope.toUpperCase()} credential ${name} from ${repo.name}. This takes effect immediately.`) || session!==repoSession) return;
   button.disabled=true;
   try {
     await api(`/repos/${repo.name}/secrets/${scope}/${encodeURIComponent(name)}`,{method:'DELETE'});
@@ -815,18 +860,32 @@ function capacityPlan() {
   const rows=[['cpu','CPU','cores'],['ram','Memory','GiB']].map(([key,label,unit])=>{
     const {requested,available,reserved,remaining}=proposed[key];
     if(remaining<0)constraint.push(label);
-    return `<section class="allocation-resource"><strong>${label} · ${requested} / ${available} ${unit}</strong>
-      <meter min="0" max="${available}" value="${Math.min(available,requested)}" aria-label="${label} requested allocation"></meter>
-      <p>Saved ${saved[key].requested} · Proposed ${requested} ${unit}</p>
-      <small class="${remaining<0?'budget-over':'muted'}">${remaining<0?Math.abs(remaining)+' '+unit+' over budget':remaining+' '+unit+' remaining'} · ${reserved} ${unit} reserved for the host</small></section>`;
+    const amount = n => esc(n) + ' ' + unit;
+    const balance = remaining < 0 ? amount(-remaining) + ' over budget' : amount(remaining) + ' remaining';
+    const cells = {
+      resource:label, budget:amount(available), saved:amount(saved[key].requested),
+      proposed:amount(requested) + `<meter min="0" max="${available}" value="${Math.min(available,requested)}" aria-label="${label} requested allocation"></meter>`,
+      remaining:`<span class="${remaining<0?'budget-over':'muted'}">${balance}</span>`,
+      total:amount(proposed[key].total), reserve:amount(reserved),
+    };
+    return '<tr>' + tableCells('capacity',cells) + '</tr>';
   });
-  panel.innerHTML=rows.join('')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`;
+  replaceHTML(panel,dataTable('capacity','<tbody>' + rows.join('') + '</tbody>')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`);
 }
 let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
 function usageTable(rows, first) {
   if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
-  const tableRows=rows.map(r=>`<tr><th scope="row">${esc(r[first])}</th><td>${r.runs}</td><td>${r.success}</td><td>${r.failure}</td><td>${fixed(r.minutes)}</td><td>${r.runs&&!r.measured_runs?'Unmeasured':fixed(r.cpu_minutes)}</td><td>${r.measured_runs?memory(r.peak_memory_bytes):'—'}</td><td>${r.measured_runs} / ${r.runs}</td></tr>`);
-  return `<div class="table-wrap" role="region" aria-label="${first==='day'?'Daily measurements':'Repository measurements'}" tabindex="0"><table><thead><tr>${[first==='day'?'UTC day':'Repository','Runs','Passed','Failed / blocked','Elapsed min','CPU core-min','Sampled peak RAM','Measured runs'].map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${tableRows.join('')}</tbody></table></div>`;
+  const id = first === 'day' ? 'daily' : 'usage';
+  const body = rows.map(r => {
+    const cells = {
+      [first]:esc(r[first]), runs:esc(r.runs), success:esc(r.success), failure:esc(r.failure),
+      minutes:fixed(r.minutes), cpu:r.runs && !r.measured_runs ? 'Unmeasured' : fixed(r.cpu_minutes),
+      peak:r.measured_runs ? memory(r.peak_memory_bytes) : '—', coverage:esc(r.measured_runs) + ' / ' + esc(r.runs),
+      unmeasured:esc(r.runs - r.measured_runs), average:r.runs ? fixed(r.minutes / r.runs) : '—',
+    };
+    return '<tr>' + tableCells(id,cells) + '</tr>';
+  }).join('');
+  return dataTable(id,'<tbody>' + body + '</tbody>');
 }
 function renderDailyUsage() {
   if(!analyticsData) return;
@@ -893,7 +952,7 @@ async function loadTimeline({resetPage = false} = {}) {
     status.textContent = events.length ? `${events.length} log event${events.length === 1 ? '' : 's'}` :
       next ? 'No matches in this range. Search older events to continue.' : 'No matching log events.';
     if (!events.length) return;
-    replaceHTML(table, `<table><thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Tags</th><th scope="col">PR</th><th scope="col">Run / merge</th><th scope="col">Message</th></tr></thead><tbody>${events.map(entry => {
+    const body = events.map(entry => {
       const tags = [entry.tag, entry.phase, entry.job].filter(Boolean);
       const pr = entry.pr && entry.repo ? prLinks.prLink(entry.repo, entry.pr) : esc(entry.repo || '—');
       const attemptLabel = entry.attempt ? 'Attempt ' + esc(entry.attempt) : 'Run';
@@ -901,8 +960,15 @@ async function loadTimeline({resetPage = false} = {}) {
         `<a class="attempt-link" data-run="${esc(entry.run)}" data-focus="event:${esc(entry.id ?? entry.timestamp)}:${esc(entry.run)}"
           href="${esc(routeHref('logs',entry.run))}">${attemptLabel} <code>${esc(entry.run.slice(0,8))}</code></a>` :
         entry.tag === 'merge' && entry.pr ? `Merge #${esc(entry.pr)}${entry.merge ? ` <code title="${esc(entry.merge)}">${esc(entry.merge.slice(0,12))}</code>` : ''}` : '—';
-      return `<tr><td>${esc(date(entry.timestamp))}</td><td><span class="badge ${esc(logLevelClasses[entry.level] || '')}">${esc(entry.level)}</span></td><td>${esc(logSourceLabels[entry.source] || entry.source)}</td><td>${tags.map(tag => `<span class="log-tag">${esc(tag)}</span>`).join(' ')}</td><td>${pr}</td><td>${run}</td><td class="log-message">${esc(entry.message)}</td></tr>`;
-    }).join('')}</tbody></table>`);
+      const cells = {
+        time:esc(date(entry.timestamp)), level:`<span class="badge ${esc(logLevelClasses[entry.level] || '')}">${esc(entry.level)}</span>`, source:esc(logSourceLabels[entry.source] || entry.source),
+        tags:tags.map(tag => `<span class="log-tag">${esc(tag)}</span>`).join(' '), pr, run, message:esc(entry.message),
+        repo:esc(entry.repo || '—'), phase:esc(entry.phase || '—'), job:esc(entry.job || '—'),
+        merge:esc(entry.merge || '—'), attempt:esc(entry.attempt ?? '—'),
+      };
+      return '<tr>' + tableCells('logs',cells) + '</tr>';
+    }).join('');
+    replaceHTML(table,dataTable('logs','<tbody>' + body + '</tbody>'));
     table.hidden = false;
   } catch (error) {
     if (request === timelineRequest) status.textContent = `Unable to load log events. ${error.message}`;
@@ -1011,7 +1077,8 @@ $('logs-copy').addEventListener('click', async () => {
 });
 document.addEventListener('click',async e=>{const target=e.target.closest('button');if(!target)return;try{
   if(target.dataset.view)await navigate(target.dataset.view);
-  if(target.dataset.close && (target.dataset.close!=='settings'||mayDiscardRepo()))$(target.dataset.close).close();
+  if(target.dataset.close === 'run-detail' && history.state?.dashboardRunEntry) history.back();
+  else if(target.dataset.close && (target.dataset.close!=='settings'||await mayDiscardRepo()))$(target.dataset.close).close();
   if(target.dataset.repo){
     if(target.dataset.openReview)await navigate('repositories');
     const loaded=configure(target.dataset.repo);
@@ -1057,13 +1124,20 @@ $('pr-reset').addEventListener('click', () => {
   filterPRs();
 });
 $('pr-list').addEventListener('click', event => {
+  const header = event.target.closest('[data-sort]');
+  if (header) {
+    prDirection = prSort === header.dataset.sort && prDirection === 'asc' ? 'desc' : 'asc';
+    prSort = header.dataset.sort;
+    $('pr-sort').value = prSort; $('pr-order').value = prDirection;
+    filterPRs(); return;
+  }
   const button = event.target.closest('[data-pull]');
   if (!button) return;
   selectedPRKey = button.dataset.pull;
   filterPRs();
-  if (matchMedia('(max-width:760px)').matches) $('pr-inspector').querySelector('h2').focus();
+  if (button.hasAttribute('data-inspect-pr') || matchMedia('(max-width:760px)').matches) $('pr-inspector').querySelector('h2').focus();
 });
-$('pr-inspector').addEventListener('click', event => {
+$('prs').addEventListener('click', event => {
   const pause = event.target.closest('[data-pr-action]'), merge = event.target.closest('[data-merge]');
   if (pause) changePRPause(pause);
   if (merge) showMergeMethods(merge);
@@ -1151,7 +1225,7 @@ async function saveCredential(scope,name,valueInput) {
 }
 $('secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=repoSession;try{await saveCredential('ci',$('secret-choice').value==='custom'?$('secret-name').value:$('secret-choice').value,$('secret-value'));}catch(err){if(session===repoSession)$('ci-credential-result').textContent=err.message;}});
 $('base-secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=repoSession;try{await saveCredential('review',$('base-secret-name').value,$('base-secret-value'));}catch(err){if(session===repoSession)$('review-credential-result').textContent=err.message;}});
-$('settings').addEventListener('cancel', e=>{if(!mayDiscardRepo()) e.preventDefault();});
+$('settings').addEventListener('cancel', async e=>{e.preventDefault();if(await mayDiscardRepo()) $('settings').close();});
 $('settings').addEventListener('close',()=>{repoSession++;draftBase=null;pipeline.reset();$('secret-value').value='';$('base-secret-value').value='';$('base-secret-name').value='';});
 $('workflow-editor').addEventListener('close',()=>{editorRequest++;editor=null;$('workflow-yaml').value='';});
 $('workflow-save').addEventListener('click',async()=>{const active=editor;if(!active)return;$('workflow-save').disabled=true;try{const result=await api(`/repos/${editor.repo}/workflow`,{method:'PUT',body:JSON.stringify({path:editor.path,content:$('workflow-yaml').value,source_ref:editor.source_ref,expected_version:editor.expected_version})});if(editor!==active)return;immediateActions.add('workflow revision');updateDraft();editor.expected_version=result.version;editor.version=result.version;editor.content=$('workflow-yaml').value;renderEditor(editor);$('editor-version').options[0].textContent='Active local v'+result.version;$('editor-version').value='current';$('editor-result').textContent=`Saved local v${result.version}. GitHub is unchanged. New runs will use this version when the workflow is selected.`;await loadWorkflowChoices(selectedWorkflows());}catch(e){if(editor===active)$('editor-result').textContent=e.message;}finally{if(editor===active)$('workflow-save').disabled=false;}});
@@ -1159,7 +1233,8 @@ $('workflow-reset').addEventListener('click',async()=>{
   const active=editor, session=repoSession;
   if(!active)return;
   const local=active.path.startsWith('local:');
-  if(local&&!confirm(`Delete ${active.path}? Its saved selection is removed. Existing runs keep their copy.`))return;
+  if(local && !await confirmAction('Delete local workflow',`Delete ${active.path} and remove its saved selection. Existing runs keep their copy.`))return;
+  if(editor!==active || session!==repoSession)return;
   $('workflow-reset').disabled=true;
   try {
     await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}`,{method:'DELETE'});
@@ -1189,7 +1264,7 @@ $('history-direction').addEventListener('click', () => {
   historySort.direction = historySort.direction === 'desc' ? 'asc' : 'desc';
   filterRuns();
 });
-for (const control of [$('history-group'), $('history-detail')]) control.addEventListener('change', filterRuns);
+$('history-group').addEventListener('change',filterRuns);
 $('all-runs').addEventListener('click', async event => {
   const button = event.target.closest('[data-history-action]');
   if (!button || button.disabled) return;
@@ -1213,7 +1288,7 @@ $('all-runs').addEventListener('click', async event => {
 });
 $('execution-form').addEventListener('input',capacityPlan);
 $('update-now').addEventListener('click',async()=>{
-  if(!confirm('Update my-ci to the latest upstream commit? New runs pause, active runs finish first, then the dashboard and worker rebuild and restart.')) return;
+  if(!await confirmAction('Update my-ci','New runs pause and active runs finish before the dashboard and worker rebuild and restart at the latest upstream commit.')) return;
   try {await api('/update',{method:'POST'}); notice('');} catch(error) {notice(error.message);}
   await loadUpdate();
 });
@@ -1305,7 +1380,7 @@ $('app-form').addEventListener('submit',async event=>{
 window.addEventListener('pagehide',()=>{$('app-key').value='';});
 $('app-disconnect').addEventListener('click',async event=>{
   const button=event.currentTarget;
-  if(button.disabled||!confirm('Disconnect the GitHub App? New results use commit statuses with the worker’s GitHub login. Published Check Runs stay on GitHub.'))return;
+  if(button.disabled||!await confirmAction('Disconnect GitHub App','New results use commit statuses with the worker’s GitHub login. Published Check Runs stay on GitHub.'))return;
   button.disabled=true;
   try{await api('/github-app',{method:'DELETE'});$('app-result').textContent='Disconnected. New results use commit statuses.';await refresh();}
   catch(error){$('app-result').textContent=error.message;}
@@ -1313,7 +1388,7 @@ $('app-disconnect').addEventListener('click',async event=>{
 });
 async function changeIntegration(button,key,resultId) {
   const enabled=button.checked, using=state.repos.filter(r=>r.config?.review).map(r=>r.name);
-  if(key==='mergecraft'&&!enabled&&using.length&&!confirm(`Remove mergeCraft? This turns review off in ${using.join(', ')}. Queued runs keep their settings.`)){button.checked=true;return;}
+  if(key==='mergecraft'&&!enabled&&using.length&&!await confirmAction('Remove mergeCraft',`This turns review off in ${using.join(', ')}. Queued runs keep their settings.`)){button.checked=true;return;}
   button.disabled=true;
   try {
     const result=await api('/integrations',{method:'PUT',body:JSON.stringify({[key]:enabled})});
@@ -1345,7 +1420,7 @@ $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-
 // Logical run and view navigation. Only investigation filters enter history state.
 const filterIds = {
   overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],
-  runs: ['run-search','run-repo','run-result','run-period','run-from','run-through','history-group','history-detail','history-order'],
+  runs: ['run-search','run-repo','run-result','run-period','run-from','run-through','history-group','history-order'],
   prs: ['pr-search','pr-repo','pr-status','pr-result','pr-period','pr-from','pr-through','pr-sort','pr-order'],
   repositories:['search'], analytics:['analytics-days'],
 };

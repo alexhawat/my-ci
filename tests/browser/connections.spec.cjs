@@ -46,8 +46,8 @@ test('partial agent connection and scoped revoke keep the token table usable',as
   await navigate(page,'preferences');
   await expect(page.locator('#agent-access-status')).toContainText('Tailnet unavailable');
   const button=page.getByRole('button',{name:'Revoke token Runner fixture'});
-  page.once('dialog',dialog=>dialog.dismiss());await button.click();expect(revocations).toBe(0);
-  page.once('dialog',dialog=>dialog.accept());await button.click();
+  await button.click();await page.locator('#confirmation-cancel').click();expect(revocations).toBe(0);
+  await button.click();await page.locator('#confirmation-accept').click();
   await expect(page.locator('#agent-token-list')).toContainText('Revoked');
   expect(revocations).toBe(1);
   await expect(page.locator('#refresh-agent')).toBeFocused();
@@ -66,11 +66,12 @@ test('GitHub App fallback and removing mergeCraft describe local consequences',a
   await navigate(page,'preferences');
   await expect(page.locator('#reporting-status')).toContainText('Example app');
   await expect(page.locator('#reporting-status')).toContainText('example-operator');
-  page.once('dialog',async dialog=>{expect(dialog.message()).toContain('example/atlas');await dialog.dismiss();});
   await page.locator('#integration-mergecraft').click();
+  await expect(page.locator('#confirmation-message')).toContainText('example/atlas');
+  await page.locator('#confirmation-cancel').click();
   await expect(page.locator('#integration-mergecraft')).toBeChecked();
   expect(updates).toEqual([]);
-  page.once('dialog',dialog=>dialog.accept());await page.locator('#integration-mergecraft').click();
+  await page.locator('#integration-mergecraft').click();await page.locator('#confirmation-accept').click();
   await expect(page.locator('#integration-result')).toContainText('Review turned off in example/atlas');
   expect(updates).toEqual([{mergecraft:false}]);
 });

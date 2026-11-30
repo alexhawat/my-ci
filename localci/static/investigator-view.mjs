@@ -1,3 +1,4 @@
+import {dataTable, tableCells} from './table-columns.mjs';
 import {samplePeak} from './worker-ui.mjs';
 import {observedIntervals, runInspector, runObservation} from './investigator.mjs';
 import {prLink} from './pr-link.mjs';
@@ -47,12 +48,15 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
         step.state === 'skipped' ? 'Skipped' : 'Duration not recorded') : elapsed(end - start);
       const bar = start === null ? '' : `<rect class="time-bar" x="${offset * 1000}" y="1" width="${width * 1000}" height="6" rx="2"/>`;
       const phase = step.name === 'Checkout' ? 'checkout' : step.name === 'mergeCraft' ? 'review' : 'ci';
-      return `<li data-phase="${phase}" data-state="${esc(step.state)}">
-        <span class="interval-name">${esc(step.name)}</span><span class="interval-length">${esc(duration)}${live ? ' · live' : ''}</span>
-        <svg aria-hidden="true" viewBox="0 0 1000 8" preserveAspectRatio="none"><rect class="time-track" width="1000" height="8" rx="2"/>${bar}</svg>
-        <small>${esc(step.state)} · ${start === null ? 'Start / finish unmeasured' : esc(date(start)) + ' → ' + (live ? 'now' : esc(date(end)))}${step.message ? ' · ' + esc(step.message) : ''}</small></li>`;
+      const cells = {
+        name:esc(step.name), state:esc(step.state), start:start === null ? 'Unmeasured' : esc(date(start)),
+        finish:live ? 'Live' : end === null ? 'Unmeasured' : esc(date(end)), duration:esc(duration) + (live ? ' · live' : ''),
+        detail:esc(step.message || '—'), phase:esc(phase),
+        timeline:`<svg class="check-timeline" aria-hidden="true" viewBox="0 0 1000 8" preserveAspectRatio="none"><rect class="time-track" width="1000" height="8" rx="2"/>${bar}</svg>`,
+      };
+      return `<tr data-phase="${phase}" data-state="${esc(step.state)}">${tableCells('steps',cells)}</tr>`;
     }).join('');
-    show('run-steps', '<ol class="interval-list" aria-label="Recorded check intervals on one time axis">' + list + '</ol>');
+    show('run-steps',dataTable('steps','<tbody>' + list + '</tbody>'));
   }
 
   function paintRecord(run) {
@@ -101,8 +105,8 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     const p = r.profile;
     const profile = p ? `<details data-disclosure="profile"><summary>Agent timing profile${p.complete ? '' : ' · incomplete'}</summary>
       <p>Agent: ${esc(p.agent_seconds)}s · MCP tools: ${esc(p.mcp_busy_seconds)}s · outside MCP: ${esc(p.outside_mcp_seconds)}s</p><p>${esc(p.outside_mcp_explanation)}</p>
-      <table><thead><tr><th>Tool</th><th>Calls</th><th>Seconds</th><th>Errors</th></tr></thead><tbody>${Object.entries(p.mcp || {}).map(([name,v]) =>
-      '<tr><td>' + esc(name) + '</td><td>' + esc(v.calls) + '</td><td>' + esc(v.seconds) + '</td><td>' + esc(v.errors) + '</td></tr>').join('')}</tbody></table></details>` : '';
+      <div class="column-toolbar"><column-picker for="profile"></column-picker></div>${dataTable('profile','<tbody>' + Object.entries(p.mcp || {}).map(([name,v]) =>
+        '<tr>' + tableCells('profile',{name:esc(name),calls:esc(v.calls),seconds:esc(v.seconds),errors:esc(v.errors)}) + '</tr>').join('') + '</tbody>')}</details>` : '';
     return `<details><summary>Review run record and coverage</summary><dl>${fields(pairs)}</dl><p>File reads do not prove complete hunk coverage.</p>
       <h4>Changed files</h4><pre>${esc(lines(r.files_changed) || 'Not recorded')}</pre><h4>Files recorded as read</h4><pre>${esc(lines(r.files_read) || 'Not recorded')}</pre></details>
       ${profile}<details><summary>Analyzer results</summary>${(report.analyzers || []).map(a => '<p>' + esc(a.name) + ' · ' + esc(a.status) + '</p>').join('')}</details>
@@ -141,9 +145,14 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     filter.closest('label').hidden = raw;
     const panel = get('run-events');
     panel.hidden = raw;
+    get('event-columns').hidden = raw;
     if (raw || !events) return;
     const rows = events.filter(e => [e.phase,e.job,e.level,e.message].join(' ').toLowerCase().includes(needle));
-    show('run-events',rows.length ? `<ol class="event-stream">${rows.map(e => `<li><div><time>${esc(date(e.timestamp))}</time> ${badge(e.level)} ${esc([e.phase,e.job].filter(Boolean).join(' / '))}</div><pre>${esc(e.message)}</pre></li>`).join('')}</ol>` :
+    const body = rows.map(e => '<tr>' + tableCells('events',{
+      time:esc(date(e.timestamp)), phase:esc(e.phase || '—'), job:esc(e.job || '—'),
+      level:badge(e.level), message:esc(e.message),
+    }) + '</tr>').join('');
+    show('run-events',rows.length ? dataTable('events','<tbody>' + body + '</tbody>') :
       '<p>' + (events.length ? 'No structured events match this filter.' : 'No structured events retained. Check Raw output for older runs.') + '</p>');
     if (get('follow-output').checked) panel.scrollTop = panel.scrollHeight;
   }

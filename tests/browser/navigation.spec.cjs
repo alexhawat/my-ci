@@ -132,7 +132,7 @@ test('pause preserves partial hosted sync and clears it after retry', async ({pa
   });
   await page.locator('#pr-inspector').getByRole('button',{name:/^Pause PR/}).click();
   await expect(page.locator('#pr-inspector')).toContainText('GitHub synchronization pending');
-  await page.getByRole('button',{name:/^Retry GitHub sync/}).click();
+  await page.locator('#pr-inspector').getByRole('button',{name:/^Retry GitHub sync/}).click();
   await expect(page.locator('#pr-inspector')).not.toContainText('synchronization pending');
   expect(requests).toBe(2);
 });
