@@ -67,3 +67,23 @@ test('discarding a repo draft preserves independently saved credentials',async({
   await expect(settings.locator('#secret-list code')).toHaveText('FIXTURE_KEY');
   await expect(settings.locator('#repo-timeout')).toHaveValue('120');
 });
+
+test('repeated saves issue one request while the repository change is pending',async({page})=>{
+  let release, saves=0;
+  await openDashboard(page,{setup:async page=>{
+    await page.route('**/repos/example/relay',async route=>{
+      saves++;
+      await new Promise(resolve=>{release=resolve;});
+      await route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,'example/relay');
+  await settings.locator('#settings-form').evaluate(form=>{
+    form.requestSubmit();form.requestSubmit();form.requestSubmit();
+  });
+  await expect.poll(()=>typeof release).toBe('function');
+  await expect(settings.locator('#repo-save')).toBeDisabled();
+  release();
+  await expect(settings).not.toBeVisible();
+  expect(saves).toBe(1);
+});

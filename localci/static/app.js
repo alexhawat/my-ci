@@ -1046,7 +1046,45 @@ $('merge-confirm').addEventListener('click', async () => {
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
-$('settings-form').addEventListener('submit',async e=>{e.preventDefault();try{if(savingRepo)return; const mode=repositoryMode(), flags=modeFlags(mode), config={...flags,github_actions_pause:$('repo-hosted-pause').checked,run_bot_prs:$('repo-run-bot-prs').checked,publish_workflow_review:$('repo-publish-workflow-review').checked,review:mergecraft()&&$('repo-review').checked,review_failure_threshold:$('repo-review-threshold').value,auto_merge:{enabled:$('repo-auto-merge').checked,label:$('repo-auto-merge-label').value.trim()||'execution-files',path_prefix:$('repo-auto-merge-prefix').value.trim(),method:$('repo-auto-merge-method').value,delete_branch:$('repo-auto-merge-delete-branch').checked},github_auth:$('repo-github-auth').value,workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),variables:variables(),timeout:Number($('repo-timeout').value)*60,review_timeout:Number($('repo-review-timeout').value)*60,review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),job_parallelism:Number($('repo-parallel').value),...(mergecraft()&&mode==='run'?pipeline.payload():{})};savingRepo=true;await api(`/repos/${selectedRepo.name}`,{method:'PUT',body:JSON.stringify(config)});draftBase=null;$('settings').close();notice(mode==='watch'?`Watching ${selectedRepo.name}. Its PRs and GitHub CI appear on the PRs page after the next sync, within a few seconds. Local checks are off.`:mode==='off'?'Repository is off. Queued and active local runs receive a cancellation request.':'Settings saved. New attempts use this configuration.');await refresh();}catch(e){notice(e.message);}finally{savingRepo=false;}});
+$('settings-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(savingRepo)return;
+  const mode=repositoryMode(), repo=selectedRepo, button=$('repo-save');
+  savingRepo=true;button.disabled=true;
+  try {
+    const config={
+      ...modeFlags(mode),
+      github_actions_pause:$('repo-hosted-pause').checked,
+      run_bot_prs:$('repo-run-bot-prs').checked,
+      publish_workflow_review:$('repo-publish-workflow-review').checked,
+      review:mergecraft()&&$('repo-review').checked,
+      review_failure_threshold:$('repo-review-threshold').value,
+      auto_merge:{
+        enabled:$('repo-auto-merge').checked,
+        label:$('repo-auto-merge-label').value.trim()||'execution-files',
+        path_prefix:$('repo-auto-merge-prefix').value.trim(),
+        method:$('repo-auto-merge-method').value,
+        delete_branch:$('repo-auto-merge-delete-branch').checked,
+      },
+      github_auth:$('repo-github-auth').value,
+      workflows:workflowsToSave({saved:repo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),
+      variables:variables(), timeout:Number($('repo-timeout').value)*60,
+      review_timeout:Number($('repo-review-timeout').value)*60,
+      review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),
+      job_parallelism:Number($('repo-parallel').value),
+      ...(mergecraft()&&mode==='run'?pipeline.payload():{}),
+    };
+    await api(`/repos/${repo.name}`,{method:'PUT',body:JSON.stringify(config)});
+    draftBase=null;$('settings').close();
+    const result={
+      watch:`Watching ${repo.name}. PRs and GitHub CI appear after the next sync. Local checks are off.`,
+      off:'Repository is off. Queued and active local runs receive a cancellation request.',
+      run:'Settings saved. New attempts use this configuration.',
+    };
+    notice(result[mode]);await refresh();
+  } catch(error){notice(error.message);}
+  finally {savingRepo=false;button.disabled=false;}
+});
 $('secret-choice').addEventListener('change',credentialHelp);$('workflow-options').addEventListener('change',credentialChoices);
 async function saveCredential(scope,name,valueInput) {
   const repo=selectedRepo, session=repoSession;
@@ -1063,15 +1101,32 @@ $('settings').addEventListener('cancel', e=>{if(!mayDiscardRepo()) e.preventDefa
 $('settings').addEventListener('close',()=>{repoSession++;draftBase=null;pipeline.reset();$('secret-value').value='';$('base-secret-value').value='';$('base-secret-name').value='';});
 $('workflow-editor').addEventListener('close',()=>{editorRequest++;editor=null;$('workflow-yaml').value='';});
 $('workflow-save').addEventListener('click',async()=>{const active=editor;if(!active)return;$('workflow-save').disabled=true;try{const result=await api(`/repos/${editor.repo}/workflow`,{method:'PUT',body:JSON.stringify({path:editor.path,content:$('workflow-yaml').value,source_ref:editor.source_ref,expected_version:editor.expected_version})});if(editor!==active)return;immediateActions.add('workflow revision');updateDraft();editor.expected_version=result.version;editor.version=result.version;editor.content=$('workflow-yaml').value;renderEditor(editor);$('editor-version').options[0].textContent='Active local v'+result.version;$('editor-version').value='current';$('editor-result').textContent=`Saved local v${result.version}. GitHub is unchanged. New runs will use this version when the workflow is selected.`;await loadWorkflowChoices(selectedWorkflows());}catch(e){if(editor===active)$('editor-result').textContent=e.message;}finally{if(editor===active)$('workflow-save').disabled=false;}});
-$('workflow-reset').addEventListener('click',async()=>{try{
-  const local=editor.path.startsWith('local:');
-  if(local&&!confirm(`Delete ${editor.path}? It is unselected in this repository's saved settings. Runs that already used it keep their copy.`))return;
-  await api(`/repos/${editor.repo}/workflow?path=${encodeURIComponent(editor.path)}`,{method:'DELETE'});$('workflow-editor').close();
-  if(local&&selectedRepo)selectedRepo.config.workflows=(selectedRepo.config.workflows||[]).filter(p=>p!==editor.path);
-  await loadWorkflowChoices(selectedWorkflows().filter(p=>p!==editor.path));
-  notice(local?`Deleted ${editor.path}.`:'Future runs use the GitHub base workflow again. Local revision history is retained.');
-}catch(e){$('editor-result').textContent=e.message;}});
-$('editor-version').addEventListener('change',async()=>{try{const v=$('editor-version').value;if(v==='current'){renderEditor(editor);return;}const data=await api(`/repos/${editor.repo}/workflow?path=${encodeURIComponent(editor.path)}&version=${v}`);renderEditor(data);}catch(e){$('editor-result').textContent=e.message;}});
+$('workflow-reset').addEventListener('click',async()=>{
+  const active=editor, session=repoSession;
+  if(!active)return;
+  const local=active.path.startsWith('local:');
+  if(local&&!confirm(`Delete ${active.path}? Its saved selection is removed. Existing runs keep their copy.`))return;
+  $('workflow-reset').disabled=true;
+  try {
+    await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}`,{method:'DELETE'});
+    if(editor!==active || session!==repoSession)return;
+    if(local)selectedRepo.config.workflows=(selectedRepo.config.workflows||[]).filter(path=>path!==active.path);
+    const selected=selectedWorkflows().filter(path=>path!==active.path);
+    $('workflow-editor').close();
+    immediateActions.add('workflow revision');await loadWorkflowChoices(selected);
+    if(session===repoSession){updateDraft();notice(local?`Deleted ${active.path}.`:'Future runs use the GitHub base workflow. Local revision history is retained.');}
+  } catch(error){if(editor===active)$('editor-result').textContent=error.message;}
+  finally{if(editor===active)$('workflow-reset').disabled=false;}
+});
+$('editor-version').addEventListener('change',async()=>{
+  const active=editor, version=$('editor-version').value, request=++editorRequest;
+  if(!active)return;
+  if(version==='current'){renderEditor(active);return;}
+  try {
+    const data=await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}&version=${encodeURIComponent(version)}`);
+    if(editor===active && request===editorRequest)renderEditor(data);
+  } catch(error){if(editor===active && request===editorRequest)$('editor-result').textContent=error.message;}
+});
 $('log-view').addEventListener('change',updateRunOutput);$('log-filter').addEventListener('input',renderEvents);
 $('sync').addEventListener('click',async()=>{try{await api('/sync',{method:'POST'});notice('Checking GitHub now: new repositories and pull requests appear within a few seconds. This happens on its own every 60 seconds for PRs and every 10 minutes for repositories.');}catch(e){notice(e.message);}});
 const pendingHistoryPRs = new Set();
