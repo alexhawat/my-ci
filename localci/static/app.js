@@ -1,3 +1,4 @@
+import {agentConnections} from './connections.mjs';
 import {allocation, usageDays, samplePeak} from './worker-ui.mjs';
 import {effectiveMode, modeFlags, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
 import {runInspector} from './investigator.mjs';
@@ -54,6 +55,7 @@ async function api(path, options={}) {
 async function view(name) {
   pendingRunLimit=null;
   renderRunLimit();
+  if(currentView==='preferences' && name!=='preferences') {connections.setActive(false);$('app-key').value='';}
   currentView=name; document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!==name);
   document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===name));
   $('heading').textContent={overview:'Overview',repositories:'Repositories',prs:'PRs',runs:'Run history',analytics:'Usage & analytics',logs:'Logs',execution:'Execution settings',preferences:'Settings'}[name];
@@ -411,10 +413,11 @@ async function refresh() {
   if (loading) return;
   loading = true;
   try {
-    const revision = executionRevision;
+    const revision = executionRevision, connectionsAtStart = connectionsRevision;
     const next = await api('/state');
     // A poll started before a successful save can carry the previous limit.
     if (revision !== executionRevision) next.execution = state.execution;
+    if (connectionsAtStart !== connectionsRevision) next.integrations = state.integrations;
     state = next;
     render();
     if (selectedRun && $('run-detail').open) await refreshRun();
@@ -954,7 +957,12 @@ $('logs-copy').addEventListener('click', async () => {
 document.addEventListener('click',async e=>{const target=e.target.closest('button');if(!target)return;try{
   if(target.dataset.view)await view(target.dataset.view);
   if(target.dataset.close && (target.dataset.close!=='settings'||mayDiscardRepo()))$(target.dataset.close).close();
-  if(target.dataset.repo)await configure(target.dataset.repo);
+  if(target.dataset.repo){
+    if(target.dataset.openReview)await view('repositories');
+    const loaded=configure(target.dataset.repo);
+    if(target.dataset.openReview && !$('repo-mergecraft').hidden){$('repo-mergecraft').tabIndex=-1;$('repo-mergecraft').focus();}
+    await loaded;
+  }
   if(target.dataset.run)await openRun(target.dataset.run);
   if(target.dataset.editWorkflow)await openEditor(target.dataset.editWorkflow);
   if(target.dataset.removeVariable){target.closest('.variable-row').remove();updateDraft();}
@@ -1159,61 +1167,72 @@ $('auto-merge-form').addEventListener('submit', async event => {
   }
 });
 $('analytics-days').addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
-$('app-form').addEventListener('submit',async e=>{e.preventDefault();try{const file=$('app-key').files[0];if(!file||file.size>20000)throw new Error('Choose a PEM key under 20 KB');const result=await api('/github-app',{method:'PUT',body:JSON.stringify({app_id:$('app-id').value,private_key:await file.text()})});$('app-key').value='';$('app-id').value='';$('app-result').textContent=`Connected ${result.name}. New results are published as Check Runs.`;await refresh();}catch(e){$('app-result').textContent=e.message;}});
+const connections=agentConnections({get:$,api,escape:esc,formatDate:date});
+let connectionsRevision=0, repoLinksHTML='';
 function renderPreferences() {
-  const app=state.github_app;
-  $('reporting-status').innerHTML=app?`<strong>Check Runs via GitHub App ${esc(app.name||'')}</strong> (App ID ${esc(app.app_id)}). Repositories the App is not installed on get a commit status from ${esc(state.login||'the worker\u2019s GitHub login')} instead.`:`<strong>Commit statuses via ${esc(state.login||'the worker\u2019s GitHub login')}.</strong> Each PR gets a <code>my-ci</code> status. No GitHub App is connected, and none is required.`;
-  $('app-heading').textContent=app?'Replace or disconnect the GitHub App':'Optional: publish Check Runs with a GitHub App';
-  $('app-connect').textContent=app?'Validate & replace App':'Validate & connect App';$('app-disconnect').hidden=!app;
-  if(document.activeElement!==$('integration-mergecraft'))$('integration-mergecraft').checked=mergecraft();
-  if(document.activeElement!==$('integration-agent-access'))$('integration-agent-access').checked=agentAccess();
+  const app=state.github_app, login=state.login;
+  const method=app?`<strong>Check Runs via ${esc(app.name||'GitHub App')}</strong> · App ID ${esc(app.app_id)}`:login?`<strong>Commit statuses via ${esc(login)}</strong>`:'<strong>Waiting for the worker’s GitHub login</strong>';
+  const fallback=login?`Repositories without the App installation receive a commit status from ${esc(login)}.`:'A worker GitHub login supplies commit-status fallback when available.';
+  $('reporting-status').innerHTML=method+'<p>'+(app?fallback:login?'New local results publish the my-ci commit status. A GitHub App is optional.':'Authenticate on the worker with ./login.sh to publish commit statuses.')+'</p>';
+  $('app-heading').textContent=app?'Replace or disconnect the GitHub App':'Publish Check Runs with a GitHub App';
+  $('app-connect').textContent=app?'Validate & replace App':'Validate & connect App';
+  $('app-disconnect').hidden=!app;
+  const flags=[['integration-mergecraft',mergecraft()],['integration-agent-access',agentAccess()]];
+  for(const [id,enabled] of flags)if(!$(id).disabled)$(id).checked=enabled;
+  const using=state.repos.filter(r=>r.config?.review);
+  const html=using.map(r=>`<button type="button" class="button" data-repo="${esc(r.name)}" data-open-review="true">Configure ${esc(r.name)} review</button>`).join('');
+  if(html!==repoLinksHTML){repoLinksHTML=html;$('integration-repos').innerHTML=html;}
   $('agent-access-panel').hidden=!agentAccess();
-  if(agentAccess())renderAgentAccess();
+  $('preferences-sync-state').textContent=state.last_poll?'Last successful sync · '+date(state.last_poll):'Waiting for the first successful sync.';
+  connections.setActive(currentView==='preferences'&&agentAccess());
 }
-async function renderAgentAccess(){
-  try{
-    const info=await api('/agent-access');
-    $('agent-access-status').innerHTML=`<strong>HTTP API:</strong> <code>${esc(info.http_base)}</code><br><strong>MCP URL:</strong> <code>${esc(info.mcp_url)}</code><br><span class="muted">${esc(info.tailscale?.summary||'')}</span>`;
-    $('agent-mcp-cursor').textContent=JSON.stringify(info.mcp_config_cursor,null,2);
-    $('agent-mcp-claude').textContent=JSON.stringify(info.mcp_config_claude,null,2);
-    const tokens=await api('/agent-tokens');
-    $('agent-token-list').innerHTML=tokens.length?`<table><thead><tr><th>Name</th><th>Scopes</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${tokens.map(t=>`<tr><td>${esc(t.name)}</td><td>${esc((t.scopes||[]).join(', '))}</td><td>${date(t.created)}</td><td>${t.last_used_at?date(t.last_used_at):'—'}</td><td>${t.revoked?'revoked':`<button type="button" class="button danger agent-revoke" data-id="${esc(t.id)}">Revoke</button>`}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">No tokens yet.</p>';
-    document.querySelectorAll('.agent-revoke').forEach(b=>b.addEventListener('click',async()=>{if(!confirm('Revoke this token? Agents using it get 401 immediately.'))return;await api('/agent-tokens/'+b.dataset.id,{method:'DELETE'});await renderAgentAccess();}));
-  }catch(e){$('agent-access-status').textContent=e.message;}
+$('preferences-sync').addEventListener('click',async event=>{
+  const button=event.currentTarget;button.disabled=true;
+  try {await api('/sync',{method:'POST'});$('preferences-sync-result').textContent='Sync requested. Repositories and PRs update after discovery.';}
+  catch(error){$('preferences-sync-result').textContent=error.message;}
+  finally{button.disabled=false;}
+});
+$('app-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=$('app-connect');if(button.disabled)return;
+  const picker=$('app-key');button.disabled=true;
+  try {
+    const file=picker.files[0];
+    if(!file||file.size>20000)throw new Error('Choose a PEM key under 20 KB.');
+    const result=await api('/github-app',{method:'PUT',body:JSON.stringify({app_id:$('app-id').value,private_key:await file.text()})});
+    $('app-id').value='';$('app-result').textContent=`Connected ${result.name}. New results publish as Check Runs where installed.`;
+    await refresh();
+  } catch(error){$('app-result').textContent=error.message;}
+  finally{picker.value='';button.disabled=false;}
+});
+$('app-disconnect').addEventListener('click',async event=>{
+  const button=event.currentTarget;
+  if(button.disabled||!confirm('Disconnect the GitHub App? New results use commit statuses with the worker’s GitHub login. Published Check Runs stay on GitHub.'))return;
+  button.disabled=true;
+  try{await api('/github-app',{method:'DELETE'});$('app-result').textContent='Disconnected. New results use commit statuses.';await refresh();}
+  catch(error){$('app-result').textContent=error.message;}
+  finally{button.disabled=false;}
+});
+async function changeIntegration(button,key,resultId) {
+  const enabled=button.checked, using=state.repos.filter(r=>r.config?.review).map(r=>r.name);
+  if(key==='mergecraft'&&!enabled&&using.length&&!confirm(`Remove mergeCraft? This turns review off in ${using.join(', ')}. Queued runs keep their settings.`)){button.checked=true;return;}
+  button.disabled=true;
+  try {
+    const result=await api('/integrations',{method:'PUT',body:JSON.stringify({[key]:enabled})});
+    connectionsRevision++;
+    state.integrations={...state.integrations,[key]:result.integrations?.[key]??enabled};
+    if(key==='mergecraft'){
+      const removed=result.review_turned_off||[];
+      for(const repo of state.repos)if(removed.includes(repo.name))repo.config.review=false;
+      $(resultId).textContent=enabled?'mergeCraft enabled. Choose a repository to configure its review.':`mergeCraft disabled.${removed.length?' Review turned off in '+removed.join(', ')+'.':''}`;
+    } else $(resultId).textContent=enabled?'Agent access enabled. Use a scoped token over the tailnet.':'Agent access disabled. Agent API and MCP requests return 404.';
+    if(currentView==='preferences')renderPreferences();
+    await refresh();
+  } catch(error){button.checked=!enabled;$(resultId).textContent=error.message;}
+  finally{button.disabled=false;if(currentView==='preferences')renderPreferences();}
 }
-$('integration-agent-access').addEventListener('change',async e=>{
-  const on=e.target.checked;e.target.disabled=true;
-  try{await api('/integrations',{method:'PUT',body:JSON.stringify({agent_access:on})});
-    $('integration-agent-result').textContent=on?'Agent access enabled. Create a token and share the MCP URL only over your tailnet.':'Agent access disabled. API and MCP return 404 for agents.';await refresh();renderPreferences();}
-  catch(err){e.target.checked=!on;$('integration-agent-result').textContent=err.message;}
-  finally{e.target.disabled=false;}
-});
-$('agent-token-form').addEventListener('submit',async e=>{
-  e.preventDefault();
-  const scopes=[...document.querySelectorAll('input[name=agent-scope]:checked')].map(el=>el.value);
-  const expires=$('agent-token-expiry').value;
-  try{
-    const result=await api('/agent-tokens',{method:'POST',body:JSON.stringify({name:$('agent-token-name').value,scopes,expires_days:expires===''?null:Number(expires)})});
-    $('agent-token-once').hidden=false;
-    $('agent-token-once').innerHTML=`<strong>Copy this token now.</strong> It will not be shown again.<pre>${esc(result.token)}</pre>`;
-    $('agent-token-result').textContent='Token created.';
-    $('agent-token-name').value='';$('agent-token-expiry').value='';
-    await renderAgentAccess();
-  }catch(err){$('agent-token-result').textContent=err.message;}
-});
-$('app-disconnect').addEventListener('click',async()=>{
-  if(!confirm('Disconnect the GitHub App? New results are posted as commit statuses with the worker\u2019s GitHub login. Check Runs already published stay on GitHub.'))return;
-  try{await api('/github-app',{method:'DELETE'});$('app-result').textContent='Disconnected. New results are posted as commit statuses.';await refresh();}catch(e){$('app-result').textContent=e.message;}
-});
-$('integration-mergecraft').addEventListener('change',async e=>{
-  const on=e.target.checked,using=state.repos.filter(r=>r.config?.review).map(r=>r.name);
-  if(!on&&using.length&&!confirm(`Remove mergeCraft? Review is turned off in ${using.join(', ')}. Runs already queued keep their settings.`)){e.target.checked=true;return;}
-  e.target.disabled=true;
-  try{const result=await api('/integrations',{method:'PUT',body:JSON.stringify({mergecraft:on})});
-    $('integration-result').textContent=on?'mergeCraft added. Turn review on per repository in Repositories → Configure.':`mergeCraft removed.${result.review_turned_off.length?' Review turned off in '+result.review_turned_off.join(', ')+'.':''}`;await refresh();}
-  catch(err){e.target.checked=!on;$('integration-result').textContent=err.message;}
-  finally{e.target.disabled=false;}
-});
+$('integration-agent-access').addEventListener('change',event=>changeIntegration(event.target,'agent_access','integration-agent-result'));
+$('integration-mergecraft').addEventListener('change',event=>changeIntegration(event.target,'mergecraft','integration-result'));
 $('settings').addEventListener('input',e=>{
   if(e.target.name==='repo-mode'||e.target.id.startsWith('repo-auto-merge'))showLocalSettings();
   else updateDraft();

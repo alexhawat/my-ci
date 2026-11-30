@@ -1,7 +1,8 @@
+const {navigate}=require('./manage-navigation.cjs');
 const {test, expect, openDashboard, makeFixture} = require('./fixture.cjs');
 
 async function openRepo(page, name) {
-  await page.locator('.nav[data-view="repositories"]').click();
+  await navigate(page,'repositories');
   await page.getByRole('button',{name:'Configure '+name,exact:true}).click();
   return page.locator('#settings');
 }

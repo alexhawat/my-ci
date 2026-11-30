@@ -34,3 +34,11 @@
 .usage-axis {display:flex;justify-content:space-between;color:var(--muted);font-size:.8rem}
 #analytics-daily {max-height:22rem;overflow:auto}
 @media (max-width:800px) {.worker-grid {grid-template-columns:1fr}}
+.connection-grid {display:grid;grid-template-columns:1fr 1fr;gap:1rem;align-items:start}
+.connection-grid .panel {margin:.5rem 0;min-width:0}
+.connection-card h2 {margin-top:0}
+.connection-card hr {border:0;border-top:1px solid var(--line);margin:1.2rem 0}
+#integration-repos {display:flex;flex-wrap:wrap;gap:.5rem}
+#agent-token-once pre {white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.connection-card details {margin-top:1rem}
+@media(max-width:800px){.connection-grid {grid-template-columns:1fr}}
