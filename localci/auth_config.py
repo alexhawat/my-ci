@@ -29,6 +29,9 @@ class AuthConfig:
     github_allowlist: tuple[str, ...]
     local_auth: bool
     signup_enabled: bool
+    signup_allowlist: tuple[str, ...]
+    signup_max_per_window: int
+    signup_window_seconds: int
     admin_email: str
     admin_password: str
     max_login_failures: int
@@ -56,6 +59,13 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
     allowlist = _split_csv("MYCI_GITHUB_ALLOWLIST")
     if client_id and client_secret and not allowlist:
         raise RuntimeError("MYCI_GITHUB_ALLOWLIST is required when GitHub OAuth credentials are set")
+    local_auth = _truthy("MYCI_LOCAL_AUTH_ENABLED")
+    signup_enabled = _truthy("MYCI_SIGNUP_ENABLED")
+    signup_allowlist = _split_csv("MYCI_SIGNUP_ALLOWLIST")
+    if signup_enabled and not local_auth:
+        raise RuntimeError("MYCI_LOCAL_AUTH_ENABLED is required when MYCI_SIGNUP_ENABLED is set")
+    if signup_enabled and not signup_allowlist:
+        raise RuntimeError("MYCI_SIGNUP_ALLOWLIST is required when MYCI_SIGNUP_ENABLED is set")
     return AuthConfig(
         enabled=True,
         session_secret=secret.encode(),
@@ -64,8 +74,11 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
         github_client_id=client_id,
         github_client_secret=client_secret,
         github_allowlist=allowlist,
-        local_auth=_truthy("MYCI_LOCAL_AUTH_ENABLED"),
-        signup_enabled=_truthy("MYCI_SIGNUP_ENABLED"),
+        local_auth=local_auth,
+        signup_enabled=signup_enabled,
+        signup_allowlist=signup_allowlist,
+        signup_max_per_window=int(os.environ.get("MYCI_SIGNUP_MAX_PER_WINDOW", "5")),
+        signup_window_seconds=int(os.environ.get("MYCI_SIGNUP_WINDOW_SECONDS", "3600")),
         admin_email=os.environ.get("MYCI_ADMIN_EMAIL", "").strip().casefold(),
         admin_password=os.environ.get("MYCI_ADMIN_PASSWORD", ""),
         max_login_failures=int(os.environ.get("MYCI_LOGIN_MAX_FAILURES", "5")),

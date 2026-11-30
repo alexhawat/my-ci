@@ -189,3 +189,37 @@ class AuthStore:
             self.store.execute("UPDATE auth_login_attempts SET locked_until=? WHERE key=?", (until, key))
             return True
         return False
+
+    def signup_global_capped(self, key: str, *, max_per_window: int, window_seconds: int) -> bool:
+        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
+        if not rows:
+            return False
+        now = time.time()
+        locked_until = rows[0]["locked_until"]
+        if locked_until and locked_until <= now:
+            self.store.execute("DELETE FROM auth_login_attempts WHERE key=?", (key,))
+            return False
+        return rows[0]["failures"] >= max_per_window
+
+    def record_signup_global(self, key: str, *, window_seconds: int) -> None:
+        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
+        now = time.time()
+        if not rows:
+            self.store.execute(
+                "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
+                (key, 1, now + window_seconds),
+            )
+            return
+        locked_until = rows[0]["locked_until"]
+        if locked_until and locked_until <= now:
+            self.store.execute(
+                "UPDATE auth_login_attempts SET failures=1, locked_until=? WHERE key=?",
+                (now + window_seconds, key),
+            )
+            return
+        failures = rows[0]["failures"] + 1
+        until = locked_until if locked_until else now + window_seconds
+        self.store.execute(
+            "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
+            (failures, until, key),
+        )

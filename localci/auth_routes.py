@@ -17,8 +17,10 @@ from localci.auth_session import (
     new_oauth_state,
     session_from_request,
 )
+from localci.auth_signup import SIGNUP_GLOBAL_KEY, signup_allowed, signup_lock_key
 
 INVALID_CREDENTIALS = "Invalid credentials"
+SIGNUP_UNAVAILABLE = "Registration is not available for this email"
 OAUTH_NEXT_COOKIE = "myci_oauth_next"
 
 
@@ -59,7 +61,7 @@ def _login_html(
           </div>
         </form>"""
     signup_block = ""
-    if config.signup_enabled and not signup:
+    if config.local_auth and config.signup_enabled and not signup:
         signup_block = (
             '<p class="muted">Need an account? <a class="text-button" href="/auth/signup">Create one</a></p>'
         )
@@ -148,7 +150,7 @@ def register_auth_routes(app, service: AuthService) -> None:
 
     @router.get("/auth/signup", response_class=HTMLResponse)
     async def signup_page(request: Request, error: str = ""):
-        if not service.config.signup_enabled:
+        if not (service.config.local_auth and service.config.signup_enabled):
             raise HTTPException(404)
         if session_from_request(request, service.config, service.store):
             return RedirectResponse("/", status_code=302)
@@ -156,15 +158,28 @@ def register_auth_routes(app, service: AuthService) -> None:
 
     @router.post("/auth/signup")
     async def signup(request: Request, email: str = Form(...), password: str = Form(...)):
-        if not service.config.signup_enabled:
+        config = service.config
+        if not (config.local_auth and config.signup_enabled):
             raise HTTPException(404)
-        lock_key = _local_lock_key(email)
+        lock_key = signup_lock_key(email)
         if service.store.is_locked(
             lock_key,
-            max_failures=service.config.max_login_failures,
-            lockout_seconds=service.config.login_lockout_seconds,
+            max_failures=config.max_login_failures,
+            lockout_seconds=config.login_lockout_seconds,
         ):
             return RedirectResponse("/auth/signup?error=Too+many+attempts", status_code=303)
+        if service.store.signup_global_capped(
+            SIGNUP_GLOBAL_KEY,
+            max_per_window=config.signup_max_per_window,
+            window_seconds=config.signup_window_seconds,
+        ):
+            return RedirectResponse("/auth/signup?error=Too+many+attempts", status_code=303)
+        if not signup_allowed(email, config.signup_allowlist):
+            service.store.record_login_failure(lock_key)
+            return RedirectResponse(
+                "/auth/signup?error=" + quote(SIGNUP_UNAVAILABLE),
+                status_code=303,
+            )
         if len(password) < 8:
             service.store.record_login_failure(lock_key)
             return RedirectResponse("/auth/signup?error=Password+too+short", status_code=303)
@@ -174,7 +189,8 @@ def register_auth_routes(app, service: AuthService) -> None:
             service.store.record_login_failure(lock_key)
             return RedirectResponse("/auth/signup?error=Email+already+registered", status_code=303)
         service.store.clear_login_failures(lock_key)
-        session = service.store.create_session(user.id, ttl=service.config.session_max_age)
+        service.store.record_signup_global(SIGNUP_GLOBAL_KEY, window_seconds=config.signup_window_seconds)
+        session = service.store.create_session(user.id, ttl=config.session_max_age)
         response = RedirectResponse("/", status_code=303)
         apply_session_cookies(response, service.config, session)
         return response

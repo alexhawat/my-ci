@@ -125,7 +125,10 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_GITHUB_CLIENT_ID` and `MYCI_GITHUB_CLIENT_SECRET`: GitHub OAuth app credentials for “Sign in with GitHub”. Set the callback URL to `{LOCALCI_URL}/auth/github/callback`.
 - `MYCI_GITHUB_ALLOWLIST` (required when GitHub OAuth credentials are set): comma-separated allowed GitHub logins or `org:ORG_NAME` entries.
 - `MYCI_LOCAL_AUTH_ENABLED`: enable the email/password form.
-- `MYCI_SIGNUP_ENABLED` (optional): allow public self-registration, default off.
+- `MYCI_SIGNUP_ENABLED` (optional): allow self-registration when `MYCI_LOCAL_AUTH_ENABLED` is also on, default off.
+- `MYCI_SIGNUP_ALLOWLIST` (required when signup is on): comma-separated email addresses and/or `@domain` suffixes allowed to register.
+- `MYCI_SIGNUP_MAX_PER_WINDOW` (optional): max successful sign-ups per rolling window across all accounts, default `5`.
+- `MYCI_SIGNUP_WINDOW_SECONDS` (optional): rolling window for the global signup cap, default `3600`.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
 - `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
 

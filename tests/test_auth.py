@@ -1,3 +1,4 @@
+import os
 import secrets
 import time
 from unittest.mock import AsyncMock
@@ -30,15 +31,22 @@ def auth_env(tmp_path, monkeypatch):
         yield http, controller
 
 
-def login_session(http, controller, email="admin@example.com", password=None):
+def login_session(http, controller, email="admin@example.com", password=None, tailscale=None):
     password = password or secrets.token_urlsafe(16)
     controller.store.execute(
         "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
         ("u1", email, PasswordHasher().hash(password), None, "local", 1.0),
     )
+    headers = {}
+    ts = tailscale
+    if ts is None:
+        ts = os.environ.get("LOCALCI_TAILSCALE_LOGIN", "").strip() or None
+    if ts:
+        headers["Tailscale-User-Login"] = ts
     response = http.post(
         "/auth/login",
         data={"email": email, "password": password, "next": "/"},
+        headers=headers,
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -86,10 +94,22 @@ def test_auth_enabled_protects_api(auth_env):
     assert http.get("/auth/login").status_code == 200
 
 
+def test_tailscale_protects_auth_and_static_when_configured(auth_env, monkeypatch):
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
+    http, _ = auth_env
+    tail_headers = {"Tailscale-User-Login": TAILSCALE}
+    assert http.get("/healthz").status_code == 200
+    assert http.get("/auth/login").status_code == 403
+    assert http.get("/auth/github?next=/").status_code == 403
+    assert http.get("/static/app.js").status_code == 403
+    assert http.get("/auth/login", headers=tail_headers).status_code == 200
+    assert http.get("/static/app.js", headers=tail_headers).status_code == 200
+
+
 def test_tailscale_and_session_both_required(auth_env, monkeypatch):
     monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
     http, controller = auth_env
-    login_session(http, controller)
+    login_session(http, controller, tailscale=TAILSCALE)
     assert http.get("/api/state", headers=auth_headers(http)).status_code == 403
     assert http.get("/api/state", headers=auth_headers(http, TAILSCALE)).status_code == 200
     body = http.get("/api/state", headers=auth_headers(http, TAILSCALE)).json()
@@ -99,7 +119,7 @@ def test_tailscale_and_session_both_required(auth_env, monkeypatch):
 def test_tailscale_rejects_session_with_wrong_identity(auth_env, monkeypatch):
     monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", TAILSCALE)
     http, controller = auth_env
-    login_session(http, controller)
+    login_session(http, controller, tailscale=TAILSCALE)
     assert http.get("/api/state", headers=auth_headers(http, "other@example.com")).status_code == 403
 
 
@@ -208,6 +228,9 @@ async def test_github_allowlist_blocks_login():
         github_allowlist=("alice",),
         local_auth=False,
         signup_enabled=False,
+        signup_allowlist=(),
+        signup_max_per_window=5,
+        signup_window_seconds=3600,
         admin_email="",
         admin_password="",
         max_login_failures=5,
@@ -353,6 +376,9 @@ def test_github_oauth_scope_includes_org_read():
         github_allowlist=("org:acme",),
         local_auth=False,
         signup_enabled=False,
+        signup_allowlist=(),
+        signup_max_per_window=5,
+        signup_window_seconds=3600,
         admin_email="",
         admin_password="",
         max_login_failures=5,
@@ -374,6 +400,9 @@ async def test_github_org_allowlist_checks_membership():
         github_allowlist=("org:acme",),
         local_auth=False,
         signup_enabled=False,
+        signup_allowlist=(),
+        signup_max_per_window=5,
+        signup_window_seconds=3600,
         admin_email="",
         admin_password="",
         max_login_failures=5,
@@ -395,3 +424,164 @@ def test_github_upsert_email_conflict(auth_env):
     auth_store = AuthStore(store)
     with pytest.raises(ValueError, match="conflicts"):
         auth_store.upsert_github_user("octocat", "taken@example.com")
+
+
+@pytest.fixture
+def signup_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ALLOWLIST", "newuser@example.com,@example.com,admin@example.com")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
+    app = create_app(tmp_path, background=False)
+    with TestClient(app, base_url=app.state.controller.base_url) as http:
+        yield http, app.state.controller
+
+
+def test_signup_allowlist_required_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ENABLED", "1")
+    monkeypatch.delenv("MYCI_SIGNUP_ALLOWLIST", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_SIGNUP_ALLOWLIST"):
+        create_app(tmp_path, background=False)
+
+
+def test_signup_requires_local_auth_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_SIGNUP_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ALLOWLIST", "a@example.com")
+    monkeypatch.delenv("MYCI_LOCAL_AUTH_ENABLED", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_LOCAL_AUTH_ENABLED"):
+        create_app(tmp_path, background=False)
+
+
+def test_signup_success_allowlisted(signup_env):
+    http, _ = signup_env
+    password = secrets.token_urlsafe(16)
+    response = http.post(
+        "/auth/signup",
+        data={"email": "newuser@example.com", "password": password},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    assert SESSION_COOKIE in response.cookies
+
+
+def test_signup_rejects_duplicate_email(signup_env):
+    http, controller = signup_env
+    password = secrets.token_urlsafe(16)
+    http.post(
+        "/auth/signup",
+        data={"email": "newuser@example.com", "password": password},
+        follow_redirects=False,
+    )
+    http.cookies.clear()
+    dup = http.post(
+        "/auth/signup",
+        data={"email": "newuser@example.com", "password": secrets.token_urlsafe(16)},
+        follow_redirects=False,
+    )
+    assert "already+registered" in dup.headers["location"]
+    lock_rows = controller.store.rows(
+        "SELECT key FROM auth_login_attempts WHERE key=?", ("local:admin@example.com",)
+    )
+    assert not lock_rows
+
+
+def test_signup_rejects_short_password(signup_env):
+    http, _ = signup_env
+    response = http.post(
+        "/auth/signup",
+        data={"email": "other@example.com", "password": "short"},
+        follow_redirects=False,
+    )
+    assert "too+short" in response.headers["location"].casefold()
+
+
+def test_signup_disabled_returns_404(auth_env):
+    http, _ = auth_env
+    assert http.get("/auth/signup").status_code == 404
+    assert (
+        http.post(
+            "/auth/signup",
+            data={"email": "nobody@example.com", "password": "longenough1"},
+        ).status_code
+        == 404
+    )
+
+
+def test_signup_not_allowlisted_generic_error(signup_env):
+    http, _ = signup_env
+    response = http.post(
+        "/auth/signup",
+        data={"email": "stranger@example.org", "password": secrets.token_urlsafe(16)},
+        follow_redirects=False,
+    )
+    assert "Registration" in response.headers["location"]
+
+
+def test_signup_domain_suffix_allowlisted(signup_env):
+    http, _ = signup_env
+    response = http.post(
+        "/auth/signup",
+        data={"email": "anyone@example.com", "password": secrets.token_urlsafe(16)},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+
+
+def test_signup_global_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SIGNUP_ALLOWLIST", "u1@example.com,u2@example.com,u3@example.com")
+    monkeypatch.setenv("MYCI_SIGNUP_MAX_PER_WINDOW", "2")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as http:
+        for email in ("u1@example.com", "u2@example.com"):
+            r = http.post(
+                "/auth/signup",
+                data={"email": email, "password": secrets.token_urlsafe(16)},
+                follow_redirects=False,
+            )
+            assert r.status_code == 303
+            http.cookies.clear()
+        blocked = http.post(
+            "/auth/signup",
+            data={"email": "u3@example.com", "password": secrets.token_urlsafe(16)},
+            follow_redirects=False,
+        )
+        assert "Too+many" in blocked.headers["location"]
+
+
+def test_signup_failures_do_not_lock_admin_login(signup_env):
+    http, controller = signup_env
+    admin_password = secrets.token_urlsafe(16)
+    login_session(http, controller, email="admin@example.com", password=admin_password)
+    http.cookies.clear()
+    for _ in range(6):
+        http.post(
+            "/auth/signup",
+            data={"email": "admin@example.com", "password": "short"},
+            follow_redirects=False,
+        )
+    still_in = http.post(
+        "/auth/login",
+        data={"email": "admin@example.com", "password": admin_password, "next": "/"},
+        follow_redirects=False,
+    )
+    assert still_in.status_code == 303
+    assert SESSION_COOKIE in still_in.cookies

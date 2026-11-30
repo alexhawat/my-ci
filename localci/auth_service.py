@@ -29,9 +29,3 @@ class AuthService:
         if self.store.user_by_email(email):
             return
         self.store.create_local_user(email, password)
-
-    def client_ip(self, request) -> str:
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
-        return request.client.host if request.client else "unknown"
