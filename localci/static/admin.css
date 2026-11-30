@@ -1,0 +1,22 @@
+#settings {width:min(880px, 96vw); padding:0; scroll-padding:1rem 1rem 7rem}
+#settings > :not(.repo-dialog-actions) {margin-inline:clamp(1rem,4vw,2.4rem)}
+#settings .dialog-head {margin-top:1.5rem}
+#settings h3 {margin-top:1.75rem}
+#settings :is(input,select,button,textarea) {scroll-margin-block:1.5rem 7rem}
+.repo-sections,.mode-options {display:flex; flex-wrap:wrap; gap:.5rem}
+.repo-sections {padding-block:.75rem; border-block:1px solid var(--line)}
+.repo-sections button {border:0; background:none; color:var(--active-text); padding:.4rem .5rem}
+.mode-options {border:0; padding:0; margin:.75rem 0}
+.mode-options legend {font-weight:700; margin-bottom:.5rem}
+.mode-options label {display:flex; align-items:center; gap:.5rem; margin:0; border:1px solid var(--line); border-radius:.5rem; padding:.65rem 1rem; cursor:pointer}
+.mode-options label:has(:checked) {background:var(--active-bg); border-color:var(--green); color:var(--active-text)}
+.mode-options input {width:auto; margin:0}
+.repo-dialog-actions {position:sticky; bottom:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; padding:.8rem clamp(1rem,4vw,2.4rem); border-top:1px solid var(--line); background:var(--dialog-bg)}
+.repo-dialog-actions small {flex:1 1 12rem; color:var(--muted)}
+.credential-row {display:flex; align-items:center; gap:.65rem; border-block-end:1px solid var(--line); padding:.5rem 0}
+.credential-row code {overflow-wrap:anywhere}
+.credential-row button {margin-inline-start:auto}
+.policy-summary {display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:.8rem; margin:.75rem 0}
+.policy-summary div {min-width:0}
+.policy-summary dt {font-size:.8rem; color:var(--muted)}
+.policy-summary dd {margin:.25rem 0; overflow-wrap:anywhere}
