@@ -38,9 +38,30 @@ Bot-authored PRs (GitHub user type `Bot` or a login ending in `[bot]`, such as D
 - Tailscale Serve, or an equivalently strict authenticated local ingress.
 - Internet access for source, packages, images, and configured model providers.
 
-## Quick start
+## Getting started
 
-Clone the repository into the directory you will run it from. The commands below run from the checkout root; Compose reads `.env` and `runtime/` there.
+Clone the repository into the directory you will run it from. The fastest path is the setup wizard; it runs preflight checks, GitHub login (same token flow as `login.sh`), writes `.env`, and starts Compose (or Tailscale / Fly when you choose those targets). See [docs/setup.md](docs/setup.md) for scopes, non-interactive flags, and per-target notes.
+
+```sh
+git clone https://github.com/alexhawat/my-ci.git
+cd my-ci
+./setup.sh
+```
+
+Dry-run the plan without touching Docker or GitHub:
+
+```sh
+MYCI_SETUP_TARGET=local MYCI_SETUP_URL=https://ci.example.com MYCI_TAILSCALE_LOGIN=you@example.com \
+  ./setup.sh --yes --dry-run
+```
+
+The **`fly`** target is **EXPERIMENTAL** (no host Docker socket on Fly Machines). **`--accept-experimental`** is required with `--yes`. Optional GitHub webhooks stay off by default; polling remains authoritative.
+
+`myci doctor` re-runs preflight and health checks after you deploy.
+
+## Quick start (manual)
+
+The commands below run from the checkout root; Compose reads `.env` and `runtime/` there.
 
 ```sh
 git clone https://github.com/alexhawat/my-ci.git

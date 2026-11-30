@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "localci"
 version = "0.1.0"
@@ -12,6 +16,9 @@ dependencies = [
     "cryptography>=44",
     "mcp>=2,<3",
 ]
+
+[project.scripts]
+myci = "localci.setup.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=1", "ruff>=0.12", "pyright>=1.1"]
