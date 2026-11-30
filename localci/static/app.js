@@ -55,15 +55,20 @@ async function api(path, options={}) {
 function renderCurrentList() {
   if (currentView === 'overview') {
     renderOverviewRuns();
-    const repos = state.repos.filter(repo => repo.enabled || watchOnly(repo));
-    updatePanel($('enabled-repos'), repoCards(repos));
+    renderWorkspaceSummary();
   } else if (currentView === 'runs') filterRuns();
   else if (currentView === 'repositories') filterRepos();
 }
+function renderWorkspaceSummary() {
+  if (!document.querySelector('.system-summary').open) return;
+  const repos = state.repos.filter(repo => repo.enabled || watchOnly(repo));
+  updatePanel($('enabled-repos'), repoCards(repos));
+}
+document.querySelector('.system-summary').addEventListener('toggle',renderWorkspaceSummary);
 function titlePage() {
   document.title = destinations[currentView] + ' · my-ci' + (state.host ? ' · ' + state.host : '');
 }
-async function view(name) {
+function prepareView(name) {
   pendingRunLimit = null;
   renderRunLimit();
   currentView = name;
@@ -76,6 +81,9 @@ async function view(name) {
   $('section-label').textContent = 'Workspace / ' + (name === 'overview' ? 'Overview' : destinations[name]);
   $('heading').textContent = destinations[name];
   titlePage();
+}
+async function view(name) {
+  prepareView(name);
   renderCurrentList();
   if (name === 'preferences') renderPreferences();
   if (name === 'logs') await loadLogs({reloadRuns:true});
@@ -462,7 +470,7 @@ function render() {
   else if(workerError){if($('notice').textContent===workerError)$('notice').hidden=true;workerError='';}
   $('worker-notice').hidden=!state.worker || state.worker.online;
 }
-async function refresh() {
+async function refresh({shellOnly = false} = {}) {
   if (loading) return;
   loading = true;
   try {
@@ -472,6 +480,7 @@ async function refresh() {
     if (revision !== executionRevision) next.execution = state.execution;
     state = next;
     render();
+    if (shellOnly) return;
     if (selectedRun && $('run-detail').open) await refreshRun();
     if (currentView === 'analytics') await loadAnalytics();
     if (currentView === 'prs' && prMode === 'open') await loadPRs();
@@ -1153,6 +1162,13 @@ function snapshot(invoker = document.activeElement) {
     prSort, prDirection, batchMode, selection:[...selectedRuns], focus, run, scroll:window.scrollY,
     disclosure:!!document.querySelector('#' + currentView + ' .filter-panel[open]')};
 }
+function saveFilterContext(event) {
+  if (routeFrom(location.search).run || !$(currentView).contains(event.target)) return;
+  if (!filterIds[currentView]?.includes(event.target.id) &&
+      !event.target.closest('[data-scope], [data-preview], [data-pull], [data-sort], .filter-panel, [data-select-run], #batch-controls, #selection-mode')) return;
+  history.replaceState({...history.state,dashboardContext:snapshot()},'');
+}
+for (const event of ['input','change','click']) document.addEventListener(event,saveFilterContext);
 function restoreContext(saved) {
   if (!saved) return;
   for (const [id,value] of Object.entries(saved.filters || {})) {
@@ -1209,7 +1225,7 @@ async function applyRoute({initial = false, restore = false} = {}) {
 async function navigate(name,run = null,invoker) {
   if (!Object.hasOwn(destinations,name)) return;
   const current = routeFrom(location.search);
-  if (current.view === name && current.run === run) { closeMenus(); return; }
+  if (current.view === name && current.run === run) { closeMenus(); if (!run) $('heading').focus(); return; }
   history.replaceState({...history.state,dashboardContext:snapshot(invoker)},'');
   history.pushState({dashboardRunEntry:!!run},'',routeHref(name,run));
   await applyRoute();
@@ -1234,6 +1250,13 @@ $('primary-nav').addEventListener('keydown', event => {
   const mobile = $('primary-nav').classList.contains('open');
   closeMenus();
   (mobile ? $('menu-toggle') : $('admin-menu').querySelector('summary')).focus();
+});
+document.addEventListener('keydown', event => {
+  const disclosure = event.target.closest('.filter-panel[open]');
+  if (event.key === 'Escape' && disclosure) {
+    disclosure.open = false;
+    disclosure.querySelector('summary').focus();
+  }
 });
 document.addEventListener('click', event => {
   const disclosure = document.querySelector('.filter-panel[open]');
@@ -1271,7 +1294,7 @@ $('overview').addEventListener('click',event => {
 setInterval(refresh,5000);
 try {
   // Fetch shell data once before applying destination-specific filters.
-  currentView = routeFrom(location.search).view;
-  await refresh();
+  prepareView(routeFrom(location.search).view);
+  await refresh({shellOnly:true});
   await applyRoute({initial:true,restore:true});
 } catch (error) { notice(error.message); }

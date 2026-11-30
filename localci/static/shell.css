@@ -103,3 +103,5 @@ h1{font-size:clamp(29px,3.5vw,49px);line-height:1.06;letter-spacing:-.045em;marg
   #run-detail{margin:0;width:100%;max-width:100%;height:100dvh;max-height:100dvh;border:0;border-radius:0}
 }
 svg.timing-bar{display:block;width:100%}
+.merge-evidence{margin:0}.merge-evidence>div{padding:6px 0;display:grid;grid-template-columns:minmax(95px,.4fr) minmax(0,1fr);gap:9px}.merge-evidence dt{font-weight:600}.merge-evidence dd{margin:0;overflow-wrap:anywhere}
+#overview .work-tools #overview-search{order:0;width:auto;min-width:0}
