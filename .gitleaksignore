@@ -8,3 +8,5 @@ b0cf2ed891dfcfbf2440197ec640a8ef4d958adb:tests/test_runner_regressions.py:generi
 b0cf2ed891dfcfbf2440197ec640a8ef4d958adb:tests/test_runner_regressions.py:generic-api-key:1024
 # Documentation placeholder `Authorization: Bearer YOUR_TOKEN` in the agent-access guide.
 76303ad33cc9b989800f9510190aba82d91b2217:docs/agent-access.md:curl-auth-header:34
+# Auth test fixture password default removed in d5715e2; retained in PR history only.
+0b4cd61388e1c47b9069fa8cdbb5098554022932:tests/test_auth.py:generic-api-key:29

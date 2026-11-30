@@ -99,7 +99,7 @@ The **Timeline** combines system events and workflow runs. Filter by level, tag,
 
 - `LOCALCI_URL`: exact external dashboard origin, without a trailing slash.
 - `LOCALCI_HOST_LABEL`: generic display name for the worker.
-- `LOCALCI_TAILSCALE_LOGIN`: exact identity allowed by the dashboard.
+- `LOCALCI_TAILSCALE_LOGIN`: exact identity allowed by the dashboard when optional login is off (`MYCI_AUTH_ENABLED` unset or false).
 - `LOCALCI_NESTED_DNS` (optional): comma-separated DNS server IP addresses, passed as the nested Docker daemon's `--dns`, so they apply to every container that daemon starts, including all CI job steps. When it is unset, steps of jobs without `services:` use the worker's own resolver; containers on the nested daemon's user-defined networks (jobs that declare `services:`, `docker compose`, `docker network create`) resolve through its embedded resolver, which forwards to the worker's resolver; only containers on its default bridge (plain `docker run`, `docker build`) fall back to public DNS. Set it if such containers must resolve internal names or public DNS is unreachable.
 
 - `LOCALCI_NESTED_BIP` and `LOCALCI_NESTED_ADDRESS_POOL` (optional): the nested Docker daemon's `--bip` (an IPv4 address with prefix) and `--default-address-pool` base (an IPv4 network of /24 or larger, split into /24 networks). When unset, the nested daemon uses Docker's default bridge range. Set both to ranges unused on the host and its networks when the host's Docker daemon sends container DNS to a resolver on the host's own `docker0` (its `daemon.json` `"dns"` set to the `docker0` address): the nested `docker0` otherwise takes that same address, the worker's lookups reach its own bridge, and every image pull inside CI fails with `lookup … on 127.0.0.11:53: server misbehaving`.
@@ -113,6 +113,34 @@ These are read from `.env`. The following are internal container paths and image
 - `LOCALCI_REVIEW_IMAGE`: review image. Compose sets `localci-review:1`; outside Compose it is required when review is enabled.
 
 `LOCALCI_SMOKE_GH_AUTH=1` is required to run `smoke.py` and `smoke_artifacts.py`; see [TESTING.md](TESTING.md).
+
+### Optional dashboard login
+
+Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require a signed session cookie. If `LOCALCI_TAILSCALE_LOGIN` is also set, both a valid session and the matching `Tailscale-User-Login` header are required (defense in depth). `/healthz`, `/static/*`, and `/auth/*` stay open without a session. Agent HTTP/MCP access still uses Bearer tokens.
+
+- `MYCI_AUTH_ENABLED`: turn dashboard login on.
+- `MYCI_SESSION_SECRET`: required when auth is on; signs session cookies.
+- `MYCI_SESSION_MAX_AGE` (optional): session lifetime in seconds, default `604800` (seven days).
+- `MYCI_SECURE_COOKIES` (optional): force `Secure` cookies; defaults to on when `LOCALCI_URL` uses HTTPS.
+- `MYCI_GITHUB_CLIENT_ID` and `MYCI_GITHUB_CLIENT_SECRET`: GitHub OAuth app credentials for “Sign in with GitHub”. Set the callback URL to `{LOCALCI_URL}/auth/github/callback`.
+- `MYCI_GITHUB_ALLOWLIST` (required when GitHub OAuth credentials are set): comma-separated allowed GitHub logins or `org:ORG_NAME` entries.
+- `MYCI_LOCAL_AUTH_ENABLED`: enable the email/password form.
+- `MYCI_SIGNUP_ENABLED` (optional): allow self-registration when `MYCI_LOCAL_AUTH_ENABLED` is also on, default off.
+- `MYCI_SIGNUP_ALLOWLIST` (required when signup is on): comma-separated email addresses and/or `@domain` suffixes allowed to register.
+- `MYCI_SIGNUP_MAX_PER_WINDOW` (optional): max successful sign-ups per rolling window across all accounts, default `5`.
+- `MYCI_SIGNUP_WINDOW_SECONDS` (optional): rolling window for the global signup cap, default `3600`.
+- `MYCI_SIGNUP_TOKEN_TTL_SECONDS` (optional): lifetime of emailed signup confirmation links, default `1800`.
+- `MYCI_PUBLIC_BASE_URL` (required when signup is on): external dashboard origin used in signup emails (not derived from request `Host`).
+- `MYCI_SMTP_HOST` and `MYCI_SMTP_FROM` (required when signup is on): outbound SMTP for signup confirmation messages.
+- `MYCI_SMTP_PORT` (optional): default `587` (STARTTLS). Port `465` uses implicit TLS unless `MYCI_SMTP_STARTTLS` is set.
+- `MYCI_SMTP_USERNAME` / `MYCI_SMTP_PASSWORD` (optional): SMTP AUTH credentials.
+- `MYCI_SMTP_STARTTLS` (optional): default on for port 587, off for 465.
+
+Self-service signup is email-verified: `POST /auth/signup` accepts only an email and emails a one-time link; opening the link shows a password form; the account is created only after `POST /auth/signup/verify` succeeds.
+- `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
+- `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
+
+Create additional local users with `docker compose exec app python -m localci.auth_cli create-user --email you@example.com`.
 
 Do not place credentials in `.env.example`, Compose, workflow YAML, or documentation. `login.sh` copies the current GitHub CLI token into the ignored, mode-0600 `runtime/github-token` file without printing it or placing it in command arguments.
 

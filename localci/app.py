@@ -21,6 +21,10 @@ from localci.agent_dashboard import register_agent_dashboard
 from localci.agent_mcp import build_mcp_app
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.agent_tokens import token_store_from_controller
+from localci.auth_middleware import enforce_dashboard_access
+from localci.auth_routes import register_auth_routes
+from localci.auth_service import AuthService
+from localci.auth_session import session_from_request
 from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
@@ -130,10 +134,14 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         return bool(controller.store.integrations().get("agent_access", False))
 
     mcp_asgi, mcp_sessions = build_mcp_app(controller, token_store, addon_enabled)
+    auth = AuthService.from_controller(controller)
 
     @asynccontextmanager
     async def lifespan(app):
         # The web process never starts, recovers, cancels, or publishes execution tasks.
+        if auth is not None:
+            await asyncio.to_thread(auth.seed_admin)
+            await asyncio.to_thread(auth.store.prune_auth_data)
         async with mcp_sessions.run():
             yield
         await asyncio.to_thread(controller.store.close)
@@ -151,24 +159,13 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
 
     @app.middleware("http")
     async def access(request: Request, call_next):
-        expected = os.environ.get("LOCALCI_TAILSCALE_LOGIN", "")
-        if request.url.path != "/healthz":
-            agent = _agent_path(request.url.path)
-            if agent and not addon_enabled():
-                return JSONResponse({"detail": "Agent access is disabled"}, status_code=404)
-            if not agent:
-                if (
-                    not expected
-                    or request.headers.get("tailscale-user-login", "").casefold() != expected.casefold()
-                ):
-                    return JSONResponse(
-                        {"detail": "Open this dashboard through its private Tailscale HTTPS URL"},
-                        status_code=403,
-                    )
-                if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                    if request.headers.get("origin", "").rstrip("/") != controller.base_url:
-                        return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
-        response = await call_next(request)
+        denied = await enforce_dashboard_access(
+            request,
+            controller=controller,
+            auth=auth,
+            addon_enabled=addon_enabled,
+        )
+        response = denied if denied is not None else await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -190,7 +187,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         return {"app_id": credentials.get("app_id", ""), **(json.loads(rows[0]["value"]) if rows else {})}
 
     @app.get("/api/state")
-    def state():
+    def state(request: Request):
         # Fetch shared dashboard metadata once instead of reopening SQLite for every repo.
         secret_labels = {}
         for row in controller.store.rows("SELECT repo,name FROM secrets"):
@@ -247,6 +244,12 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "SELECT state, COUNT(*) AS count FROM runs WHERE state IN ('queued','running') GROUP BY state"
         ):
             queue[row["state"]] = row["count"]
+        dashboard_auth = {"enabled": False, "session": False}
+        if auth is not None:
+            session = getattr(request.state, "auth_session", None)
+            if session is None:
+                session = session_from_request(request, auth.config, auth.store)
+            dashboard_auth = {"enabled": True, "session": session is not None}
         return {
             "login": worker["login"],
             "repos": repos,
@@ -264,6 +267,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "execution": controller.store.settings(worker["capacity"]),
             "capacity": worker["capacity"],
             "worker": worker,
+            "dashboard_auth": dashboard_auth,
         }
 
     def repo_name(owner: str, repo: str):
@@ -492,6 +496,9 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
     register_agent_dashboard(app, controller)
     register_agent_api(app, controller, token_store, addon_enabled=addon_enabled)
     app.mount("/agent/mcp", mcp_asgi)
+    if auth is not None:
+        app.state.auth = auth
+        register_auth_routes(app, auth)
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")
