@@ -6,12 +6,8 @@ import {replaceHTML} from './render.mjs';
 // Preserve the identity of a focused control when an updated row moves.
 export function updatePanel(panel, html) {
   if (panel._lastMarkup === html) return;
-  const focusKey = panel.contains(document.activeElement) && document.activeElement.closest('[data-focus]')?.dataset.focus;
-  const disclosures = new Set(Array.from(panel.querySelectorAll('details[data-disclosure][open]'), d => d.dataset.disclosure));
   replaceHTML(panel, html);
   panel._lastMarkup = html;
-  for (const d of panel.querySelectorAll('details[data-disclosure]')) d.open = disclosures.has(d.dataset.disclosure);
-  if (focusKey) panel.querySelector('[data-focus="' + CSS.escape(focusKey) + '"]')?.focus({preventScroll:true});
 }
 
 export function renderActivity({state, rows, selected, selection, batching, pending, filtered, esc, elapsed, duration}) {

@@ -16,6 +16,18 @@ node --test tests/test_history.mjs tests/test_selection.mjs tests/test_render.mj
 
 Privacy release tests reject personal paths, non-public commit identities, common credential formats, concrete private IPv4/IPv6 and Tailscale addresses and hostnames (documented IPv6 ranges with an empty host part, such as `fd00::/8`, are allowed), the former private registry namespace, non-placeholder email addresses, and non-synthetic workflow fixtures without embedding a denylist of private names. Files and commit message bodies are both checked for personal paths, private network names and email addresses; the only allowed addresses are at example.com, example.org or example.net (and their subdomains), `users.noreply.github.com` addresses, `git@github.com`, and the `noreply@anthropic.com` co-author trailer. They also verify generic deployment defaults and configurable host labels.
 
+## Dashboard browser tests
+
+Run the production static dashboard against synthetic API responses in Chromium at desktop and phone sizes. The fixture serves local assets, blocks external requests and requires explicit handlers for mutations.
+
+```sh
+npm ci --prefix tests/browser
+npm exec --prefix tests/browser -- playwright install chromium
+npm --prefix tests/browser test
+```
+
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to test an existing local Chromium or Chrome binary. Each browser project can run independently with `npm --prefix tests/browser test -- --project=phone` or `--project=desktop`.
+
 ## Docker validation
 
 `smoke.py`, `smoke_parallel.py`, and `smoke_artifacts.py` use local fixture repositories to exercise execution, parallelism, intentional failures, and artifacts. Run them inside the execution worker service, which has the Docker socket, on a disposable CI host. `smoke.py` and `smoke_artifacts.py` require `LOCALCI_SMOKE_GH_AUTH=1` and the host token file (`LOCALCI_TOKEN_FILE`, default `/run/secrets/github-token`). They pass that real token to jobs that run third-party actions, so use a dedicated low-privilege account. `smoke_parallel.py` uses a fixture token. No paid model credentials are required. The authenticated smoke tests size their run using the Docker daemon's available CPUs and memory, just as the worker scheduler does.
