@@ -567,7 +567,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event.pull_request.draft == false &&
         github.event.pull_request.user.login != 'dependabot[bot]'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
       contents: read
@@ -601,8 +601,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git fetch --no-tags origin "${BASE_SHA}" "${HEAD_SHA}"
-          python3 -m venv "${RUNNER_TEMP}/review-sdk"
-          "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check 'mergecraft-action[agents]==0.1.0a7'
+          python3.12 -m venv "${RUNNER_TEMP}/review-sdk"
+          "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r .github/requirements/review-sdk.txt
 
       - name: Review with the OpenAI Agents SDK
         id: sdk

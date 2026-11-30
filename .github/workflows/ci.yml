@@ -81,6 +81,13 @@ jobs:
         if: steps.detect.outputs.present == 'true'
         run: uv run pytest -q
 
+      - name: Test the hosted SDK reviewer
+        run: |
+          uv venv --seed --python 3.12 "${RUNNER_TEMP}/review-sdk"
+          "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r .github/requirements/review-sdk.txt
+          "${RUNNER_TEMP}/review-sdk/bin/python" -I -m unittest discover -s .github/scripts
+
   javascript:
     name: CI (javascript)
     runs-on: ubuntu-latest
