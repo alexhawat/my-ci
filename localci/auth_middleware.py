@@ -68,6 +68,8 @@ async def enforce_dashboard_access(
             return None
 
     if auth is None:
+        if not tailscale_login_required():
+            return JSONResponse({"detail": _TAILSCALE_MESSAGE}, status_code=403)
         denied = tailscale_denied(request)
         if denied is not None:
             return denied

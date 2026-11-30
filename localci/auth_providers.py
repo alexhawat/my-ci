@@ -77,20 +77,32 @@ class GitHubOAuthProvider(AuthProvider):
             "X-GitHub-Api-Version": "2022-11-28",
         }
         async with httpx.AsyncClient(timeout=30) as client:
-            user = (await client.get(self.user_url, headers=headers)).json()
-            email = user.get("email")
-            if not email:
-                emails = (await client.get("https://api.github.com/user/emails", headers=headers)).json()
-                primary = next((item["email"] for item in emails if item.get("primary")), None)
-                email = primary
+            user_response = await client.get(self.user_url, headers=headers)
+            user_response.raise_for_status()
+            user = user_response.json()
+            emails_response = await client.get("https://api.github.com/user/emails", headers=headers)
+            emails_response.raise_for_status()
+            emails = emails_response.json()
+            if not isinstance(emails, list):
+                raise RuntimeError("GitHub emails response was not a list")
+            email = self._verified_email(emails)
         login = user.get("login")
         if not isinstance(login, str) or not login:
             raise RuntimeError("GitHub user response missing login")
-        return OAuthIdentity(login=login, email=email if isinstance(email, str) else None)
+        return OAuthIdentity(login=login, email=email)
+
+    def _verified_email(self, emails: list) -> str | None:
+        verified = [item for item in emails if item.get("verified") is True and item.get("email")]
+        primary = next((item["email"] for item in verified if item.get("primary")), None)
+        if primary:
+            return primary
+        if verified:
+            return verified[0]["email"]
+        return None
 
     async def allowed(self, config: AuthConfig, access_token: str, login: str) -> bool:
         if not config.github_allowlist:
-            return True
+            return False
         login_cf = login.casefold()
         for entry in config.github_allowlist:
             if entry.startswith("org:"):

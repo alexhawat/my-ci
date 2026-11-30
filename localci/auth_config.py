@@ -53,6 +53,9 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
     client_secret = os.environ.get("MYCI_GITHUB_CLIENT_SECRET", "").strip()
     if bool(client_id) ^ bool(client_secret):
         raise RuntimeError("Set both MYCI_GITHUB_CLIENT_ID and MYCI_GITHUB_CLIENT_SECRET or neither")
+    allowlist = _split_csv("MYCI_GITHUB_ALLOWLIST")
+    if client_id and client_secret and not allowlist:
+        raise RuntimeError("MYCI_GITHUB_ALLOWLIST is required when GitHub OAuth credentials are set")
     return AuthConfig(
         enabled=True,
         session_secret=secret.encode(),
@@ -60,7 +63,7 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
         session_max_age=max_age,
         github_client_id=client_id,
         github_client_secret=client_secret,
-        github_allowlist=_split_csv("MYCI_GITHUB_ALLOWLIST"),
+        github_allowlist=allowlist,
         local_auth=_truthy("MYCI_LOCAL_AUTH_ENABLED"),
         signup_enabled=_truthy("MYCI_SIGNUP_ENABLED"),
         admin_email=os.environ.get("MYCI_ADMIN_EMAIL", "").strip().casefold(),

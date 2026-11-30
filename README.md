@@ -102,7 +102,7 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_SESSION_MAX_AGE` (optional): session lifetime in seconds, default `604800` (seven days).
 - `MYCI_SECURE_COOKIES` (optional): force `Secure` cookies; defaults to on when `LOCALCI_URL` uses HTTPS.
 - `MYCI_GITHUB_CLIENT_ID` and `MYCI_GITHUB_CLIENT_SECRET`: GitHub OAuth app credentials for “Sign in with GitHub”. Set the callback URL to `{LOCALCI_URL}/auth/github/callback`.
-- `MYCI_GITHUB_ALLOWLIST` (optional): comma-separated allowed GitHub logins or `org:ORG_NAME` entries.
+- `MYCI_GITHUB_ALLOWLIST` (required when GitHub OAuth credentials are set): comma-separated allowed GitHub logins or `org:ORG_NAME` entries.
 - `MYCI_LOCAL_AUTH_ENABLED`: enable the email/password form.
 - `MYCI_SIGNUP_ENABLED` (optional): allow public self-registration, default off.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.

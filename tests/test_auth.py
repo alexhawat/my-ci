@@ -2,6 +2,7 @@ import secrets
 import time
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
@@ -21,6 +22,7 @@ def auth_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat,fixture-user")
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
     controller = app.state.controller
@@ -49,6 +51,16 @@ def auth_headers(http, tailscale: str | None = None):
     if tailscale:
         headers["Tailscale-User-Login"] = tailscale
     return headers
+
+
+def test_auth_disabled_denies_dashboard_without_tailscale_login(tmp_path, monkeypatch):
+    monkeypatch.delenv("MYCI_AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as http:
+        assert http.get("/healthz").status_code == 200
+        assert http.get("/api/state").status_code == 403
+        assert http.get("/", headers={"Accept": "text/html"}).status_code == 403
 
 
 def test_auth_disabled_leaves_tailscale_behavior(tmp_path, monkeypatch):
@@ -128,6 +140,62 @@ def test_github_callback_rejects_bad_state(auth_env, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_github_identity_requires_verified_email(monkeypatch):
+    provider = GitHubOAuthProvider()
+    user_response = type(
+        "R",
+        (),
+        {"raise_for_status": lambda self: None, "json": lambda self: {"login": "octocat"}},
+    )()
+    emails_response = type(
+        "R",
+        (),
+        {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: [
+                {"email": "unverified@example.com", "primary": True, "verified": False},
+                {"email": "good@example.com", "primary": False, "verified": True},
+            ],
+        },
+    )()
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            if url.endswith("/user"):
+                return user_response
+            return emails_response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: FakeClient())
+    identity = await provider.identity("token")
+    assert identity.login == "octocat"
+    assert identity.email == "good@example.com"
+
+
+@pytest.mark.asyncio
+async def test_github_identity_http_error_maps_to_sign_in_failure(auth_env, monkeypatch):
+    http, controller = auth_env
+    controller.store.execute(
+        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", ("state-2", time.time())
+    )
+    provider = http.app.state.auth.github
+    monkeypatch.setattr(provider, "exchange", AsyncMock(return_value="access"))
+    monkeypatch.setattr(
+        provider,
+        "identity",
+        AsyncMock(side_effect=httpx.HTTPStatusError("403", request=None, response=None)),
+    )
+    response = http.get("/auth/github/callback?code=good&state=state-2", follow_redirects=False)
+    assert response.status_code == 302
+    assert "GitHub+sign-in+failed" in response.headers["location"]
+
+
+@pytest.mark.asyncio
 async def test_github_allowlist_blocks_login():
     provider = GitHubOAuthProvider()
     config = AuthConfig(
@@ -157,6 +225,16 @@ def test_agent_bearer_without_dashboard_session(auth_env):
     raw, _ = token_store.create("automation", ["read"])
     response = http.get("/api/agent/v1/repos", headers={"Authorization": f"Bearer {raw}"})
     assert response.status_code == 200
+
+
+def test_github_allowlist_required_when_oauth_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.delenv("MYCI_GITHUB_ALLOWLIST", raising=False)
+    with pytest.raises(RuntimeError, match="MYCI_GITHUB_ALLOWLIST"):
+        create_app(tmp_path, background=False)
 
 
 def test_session_secret_required(tmp_path, monkeypatch):
@@ -240,6 +318,7 @@ def test_login_lockout_keys_on_email(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
     monkeypatch.setenv("MYCI_LOGIN_MAX_FAILURES", "2")
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
