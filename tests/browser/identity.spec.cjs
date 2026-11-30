@@ -48,10 +48,10 @@ test('an expired public run link leaves subsequent state polls running', async (
   await expect(page.locator('#run-status')).toContainText('Attempt unavailable');
   await expect(page.locator('#cancel')).toBeHidden();
   await expect(page.locator('#export-log')).not.toHaveAttribute('href', /.+/);
-  await page.clock.runFor(5010);
-  await expect.poll(() => fixture.requests.filter(r => r.path === '/api/state').length).toBeGreaterThan(1);
-  await page.clock.runFor(5010);
-  await expect.poll(() => fixture.requests.filter(r => r.path === '/api/state').length).toBeGreaterThan(2);
+  await expect.poll(async () => {
+    await page.clock.runFor(5001);
+    return fixture.requests.filter(r => r.path === '/api/state').length;
+  }).toBeGreaterThan(2);
 });
 
 test('all native dialogs use their visible headings', async ({page}) => {

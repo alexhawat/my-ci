@@ -15,10 +15,11 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
     get('export-log').removeAttribute('href');
   }
   function showActions(visit) {
-    hideActions();
-    if (!visit.confirmed) return;
+    if (!visit.confirmed) { hideActions(); return; }
     const run = visit.record;
     const running = ['queued', 'running'].includes(run.state);
+    const other = get(running ? 'retry' : 'cancel');
+    other.hidden = other.disabled = true;
     const action = get(running ? 'cancel' : 'retry');
     action.hidden = false;
     action.disabled = pendingActions.has(run.id) || (running ? !!run.cancel : !!(run.pr_paused || run.retry_limit_reached));
@@ -68,6 +69,7 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
       const run = await api(visit.path);
       if (!active(visit)) return;
       if (run.id !== visit.id) throw new Error('The server returned a different attempt.');
+      const previous = visit.record;
       visit.record = run;
       visit.confirmed = true;
       visit.checkedAt = new Date();
@@ -76,7 +78,13 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
       status('');
       get('run-reload').hidden = false;
       for (const name of visiblePanels()) {
-        void loadPanel(visit, name, force || ['queued','running'].includes(run.state));
+        const wasActive = previous && ['queued','running'].includes(previous.state);
+        const changedSteps = previous && (run.state !== previous.state ||
+          JSON.stringify(run.steps) !== JSON.stringify(previous.steps));
+        // Reports also feed the headline. Re-read them when their evidence can
+        // change or the reader explicitly opens them.
+        const liveRefresh = wasActive && (name !== 'reports' || changedSteps || get('run-reports-panel').open);
+        void loadPanel(visit, name, force || liveRefresh);
       }
     } catch (error) {
       if (!active(visit)) return;
@@ -142,5 +150,63 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
       if (active(visit)) get('log-feedback').textContent = 'Copy failed. Use Download full run log. ' + error.message;
     }
   });
-  return {open, refresh, panel(name) { if (current) void loadPanel(current, name); }};
+  return {open, refresh, panel(name, force = false) { if (current) void loadPanel(current, name, force); }};
+}
+
+const failures = new Set(['failure','error','blocked']);
+export function runObservation(run, reports = {}) {
+  const {ci, review} = reports;
+  const steps = run.steps || [];
+  const qualification = {
+    evidence:'Recovered review evidence can overlap and does not establish that review completed.',
+    unavailable:'Review findings are unavailable. Coverage is unconfirmed.',
+  }[review?.findings_source] || '';
+  const step = steps.find(s => failures.has(s.state) && !s.never_started);
+  if (!run.started && run.message && /operator approval/i.test(run.message)) {
+    return {source:'Operator approval', title:'Approval required for this revision', excerpt:run.message};
+  }
+  if (run.state === 'cancelled') {
+    return {source:'Attempt', title:'Attempt cancelled', excerpt:run.message || 'Execution ended before completion.'};
+  }
+  if (step?.name === 'Checkout') {
+    return {source:'Checkout', title:step.name + ' · ' + step.state, excerpt:step.message || run.message};
+  }
+  if (step?.name === 'mergeCraft' || (!step && failures.has(review?.state) && !failures.has(ci?.state))) {
+    const finding = review?.findings?.[0];
+    return {source:review?.source === 'workflow' ? 'Workflow review' : 'mergeCraft review',
+      title:review?.result_label || step?.message || 'Review ' + (review?.state || step.state),
+      excerpt:review?.diagnostics?.[0] || finding?.message || step?.message || run.message, qualification};
+  }
+  const job = ci?.jobs?.find(j => failures.has(j.state) || j.checks?.some(c => failures.has(c.state)));
+  const check = job?.checks?.find(c => failures.has(c.state));
+  if (job || step || (failures.has(ci?.state) && run.started && ci.jobs?.length)) {
+    return {source:'Local CI', title:check?.name || job?.name || step?.name || 'CI ' + ci.state,
+      excerpt:check?.diagnostics?.join('\n') || ci?.diagnostics?.[0] || step?.message || run.message, job:job?.name};
+  }
+  if (failures.has(run.state)) return {source:'Attempt', title:run.state === 'blocked' ? 'Attempt blocked' : 'Execution ' + run.state,
+    excerpt:run.message || ci?.diagnostics?.[0] || review?.diagnostics?.[0], qualification};
+  if (qualification) return {source:'Review evidence', title:review.result_label || review.state, excerpt:qualification};
+  if (review?.source === 'workflow') return {source:'Workflow review', title:review.result_label || review.state, excerpt:review.diagnostics?.[0]};
+  const title = {running:'Execution in progress', queued:'Waiting for a worker', success:'Attempt passed', skipped:'Execution skipped'}[run.state] || run.state;
+  return {source:'Attempt', title, excerpt:run.message};
+}
+
+export function observedIntervals(run, now = Date.now()/1000) {
+  const rows = (run.steps || []).map(step => {
+    const start = Number.isFinite(step.started) && step.started > 0 ? step.started : null;
+    const live = start !== null && step.state === 'running' && run.state === 'running' && !step.finished;
+    const end = live ? now : step.finished;
+    const measured = start !== null && Number.isFinite(end) && end >= start &&
+      !step.never_started && !['queued','skipped','not run'].includes(step.state);
+    return {step, live:!!live && measured, start:measured ? start : null, end:measured ? end : null};
+  });
+  const timed = rows.filter(row => row.start !== null);
+  const first = Math.min(...timed.map(row => row.start));
+  const last = Math.max(...timed.map(row => row.end));
+  const span = last - first || 1;
+  for (const row of timed) {
+    row.offset = (row.start - first) / span;
+    row.width = (row.end - row.start) / span;
+  }
+  return rows;
 }
