@@ -247,7 +247,10 @@ def comment_body(run: dict, kind: str, report: dict, url: str) -> str:
         return f"### mergeCraft: not run\n\nThe run ended before the review started — {literal(reason)}\n\n{footer}"
     if kind == "review" and report["state"] == "skipped":
         reason = "; ".join(c["message"] for c in report["checks"]) or "; ".join(report["diagnostics"])
-        return f"### mergeCraft: skipped\n\n{literal(reason, block=True)}\n\n{footer}"
+        title = (
+            "skipped by policy" if any(c.get("skipped_by_policy") for c in report["checks"]) else "skipped"
+        )
+        return f"### mergeCraft: {title}\n\n{literal(reason, block=True)}\n\n{footer}"
     if kind == "review":
         return review_body(run, report, url)
     title = "my-ci"

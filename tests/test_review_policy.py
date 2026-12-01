@@ -141,3 +141,31 @@ def test_legacy_repair_never_guesses_when_evidence_or_outcome_is_uncertain(tmp_p
     before = store.rows("SELECT * FROM runs WHERE id=?", (rid,))[0]
     assert reconcile_legacy_reviews(store, tmp_path) == []
     assert store.rows("SELECT * FROM runs WHERE id=?", (rid,))[0] == before
+
+
+def test_policy_skip_is_reported_as_skipped_by_policy_not_as_a_missing_check():
+    from localci.reporting import comment_body
+
+    policy = {
+        "name": "mergeCraft",
+        "state": "skipped",
+        "message": "Review skipped by trusted base policy (review.skipWhenOnly); skipped by policy, "
+        "which meets the passing-review requirement; CI still runs",
+        "skipped_by_policy": True,
+    }
+    steps = [{"name": "Checkout", "state": "success"}, {"name": "ci.yml", "state": "success"}, policy]
+    assert aggregate(steps, "success", "All configured checks passed") == (
+        "success",
+        "Checks that ran passed; mergeCraft skipped by policy",
+    )
+    other = {**policy, "message": "Dependabot PR: mergeCraft review is disabled"}
+    del other["skipped_by_policy"]
+    assert aggregate([*steps[:2], other], "success", "x")[1] == (
+        "Checks that ran passed; skipped without running: mergeCraft"
+    )
+    run = {"id": "r" * 32, "head": "a" * 40}
+    report = {"state": "skipped", "checks": [policy], "findings": [], "diagnostics": []}
+    body = comment_body(run, "review", report, "https://private.test")
+    assert body.startswith("### mergeCraft: skipped by policy\n") and "review\\.skipWhenOnly" in body
+    body = comment_body(run, "review", {**report, "checks": [other]}, "https://private.test")
+    assert body.startswith("### mergeCraft: skipped\n")
