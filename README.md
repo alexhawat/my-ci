@@ -161,6 +161,15 @@ my-ci records the skip and runs the configured CI workflows. CI failures
 still fail the run. The worker reads the rule before scheduling review and
 uses the base commit from the run snapshot.
 
+The review step and the status description say **skipped by policy**. When the
+repository has **CI requires a passing mergeCraft review** on, such a skip meets
+that requirement: the base branch decided the diff needs no review. CI runs, and
+the run ends with CI's result. Auto-merge accepts it too, because no review
+exists to fail the threshold. Every other skip still holds CI back and leaves the
+run blocked. That covers a Dependabot exemption, review turned off,
+misconfiguration, a missing provider credential, and a rule found only in the PR
+head. A failed or inconclusive review also holds CI back.
+
 ### Optional lightweight job image
 
 A repository with a lightweight workflow for the paths covered by

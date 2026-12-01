@@ -253,6 +253,7 @@ def test_review_timeout_is_bounded_and_defaults_preserve_existing_runs():
         ("skipped", "blocked"),
         ("credentials", "blocked"),
         ("exception", "error"),
+        ("inconclusive", "error"),
     ],
 )
 async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expected):
@@ -282,6 +283,8 @@ async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expe
         if args[:3] == ("docker", "start", "-a"):
             if review == "exception":
                 raise RuntimeError("Review failed to start")
+            if review == "inconclusive":
+                return 0, ""  # Exited without a verdict.
             code = 12 if review == "failure" else 0
             for event in ("verdict", "run_finished"):
                 runner.log(

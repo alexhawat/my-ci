@@ -1068,6 +1068,10 @@ class Runner:
             "Dependabot PR: mergeCraft review is disabled" if review_enabled and dependabot_pr(pr) else ""
         )
         run_review = review_enabled and not skip_reason
+        # The trusted base's own review.skipWhenOnly policy matched: the repository decided
+        # this diff needs no review, so the skip meets a "CI requires a passing review" gate.
+        # Every other skip (Dependabot, disabled, credentials, errors) still blocks it.
+        skipped_by_policy = False
         use_lightweight_jobs = False
         self.deadline = time.monotonic() + config.get("timeout", 7200)
         work = self.root / "work" / run["id"]
@@ -1140,11 +1144,21 @@ class Runner:
                 globs = take_review_skip_globs(review_config)
                 if globs and await self.review_paths_match(checkout, run["base"], run["head"], globs):
                     skip_reason = "Review skipped by trusted base policy (review.skipWhenOnly)"
+                    skipped_by_policy = True
                     run_review = False
                     use_lightweight_jobs = (
                         config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
                     )
-            if skip_reason:
+            if skipped_by_policy:
+                skip_reason += (
+                    "; skipped by policy, which meets the passing-review requirement; CI still runs"
+                    if gated
+                    else "; skipped by policy; CI still runs"
+                )
+                await asyncio.to_thread(
+                    self.step, "mergeCraft", "skipped", skip_reason, skipped_by_policy=True
+                )
+            elif skip_reason:
                 skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
                 await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
             review_secrets = self.secret_reader(run["repo"], "review") if run_review else {}
@@ -1833,7 +1847,7 @@ class Runner:
             )
 
             async def conditional_ci():
-                if gated and await review_task != "success":
+                if gated and not skipped_by_policy and await review_task != "success":
                     reason = "CI requires a passing mergeCraft review"
                     blockers.append(reason)
                     for filename in prepared:
