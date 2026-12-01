@@ -238,30 +238,55 @@ function openMerge(key, method) {
   $('merge-result').textContent='';$('merge-confirm').disabled=false;
   $('merge-dialog').showModal();
 }
-function categoryValues(select) {
-  return Array.from(select.selectedOptions, option => option.value);
+function categoryValues(field) {
+  return Array.from(field.querySelectorAll('button[aria-pressed="true"]'), button => button.value);
 }
-function restoreCategory(select, selection) {
+function restoreCategory(field, selection) {
   const values = new Set(Array.isArray(selection) ? selection : [selection]);
-  for (const option of select.options) option.selected = values.has(option.value);
+  for (const row of field.querySelectorAll('.category-row')) {
+    const [plus, minus] = row.querySelectorAll('button');
+    const excluded = values.has(minus.value);
+    plus.setAttribute('aria-pressed', values.has(plus.value) && !excluded);
+    minus.setAttribute('aria-pressed', excluded);
+  }
 }
-function setFilterOptions(select, values) {
+function setFilterOptions(field, values) {
   const signature = JSON.stringify(values);
-  if (select.dataset.options === signature) return;
-  const selected = categoryValues(select);
-  const groups = ['Include', 'Not'].map(label => {
-    const group = document.createElement('optgroup');
-    group.label = label;
-    for (const [key, title] of values) group.append(new Option(title, label === 'Not' ? '!' + key : key));
-    return group;
+  if (field.dataset.options === signature) return;
+  const selected = categoryValues(field);
+  const rows = values.map(([key, title]) => {
+    const row = document.createElement('div');
+    row.className = 'category-row';
+    const label = document.createElement('span');
+    label.textContent = title;
+    row.append(label);
+    for (const [symbol, action, value] of [['+', 'Include', key], ['−', 'Exclude', '!' + key]]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = value;
+      button.textContent = symbol;
+      button.title = action + ' ' + title;
+      button.setAttribute('aria-label', button.title);
+      row.append(button);
+    }
+    return row;
   });
-  select.replaceChildren(...groups);
-  restoreCategory(select, selected);
-  select.dataset.options = signature;
+  field.querySelector('.category-rows').replaceChildren(...rows);
+  restoreCategory(field, selected);
+  field.dataset.options = signature;
 }
-for (const select of document.querySelectorAll('select[multiple]')) {
-  setFilterOptions(select, Array.from(select.options).filter(option => option.value)
-    .map(option => [option.value, option.textContent]));
+for (const field of document.querySelectorAll('.category-filter')) {
+  const labels = field.dataset.categories.split(', ').filter(Boolean);
+  setFilterOptions(field, labels.map(label => [label.toLowerCase(), label]));
+  field.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || field.disabled) return;
+    const active = button.getAttribute('aria-pressed') === 'true';
+    for (const toggle of button.parentElement.querySelectorAll('button')) {
+      toggle.setAttribute('aria-pressed', !active && toggle === button);
+    }
+    field.dispatchEvent(new Event('change', {bubbles:true}));
+  });
 }
 let selectedPRKey = '';
 const prKey = pr => pr.repo + '#' + pr.number;
@@ -360,7 +385,8 @@ function renderOverviewRuns() {
   const matching=filteredRuns(source,'overview',overviewSort);
   const rows=matching.slice(0,Number($('overview-limit').value)), visible=new Set(rows.map(r=>r.id));
   if(!selectionAction)for(const id of selectedRuns)if(!visible.has(id))selectedRuns.delete(id);
-  const filterCount = ['overview-search','overview-repo','overview-result'].filter(id => !!$(id).value).length +
+  const filterCount = Number(!!$('overview-search').value) +
+    ['overview-repo','overview-result'].filter(id => categoryValues($(id)).length).length +
     Number($('overview-period').value !== '0');
   $('overview-filter-count').textContent = filterCount ? '(' + filterCount + ')' : '';
   $('overview-sort').value = overviewSort.key;
@@ -522,7 +548,8 @@ function bindRunFilters(prefix,resetId,tableId,sort,renderTable,isBusy=()=>false
   bindPeriodFilter(prefix,renderTable);
   $(prefix+'-search').addEventListener('input',renderTable);
   $(resetId).addEventListener('click',()=>{
-    for(const key of ['search','repo','result'])$(prefix+'-'+key).value='';
+    $(prefix+'-search').value='';
+    for(const key of ['repo','result'])restoreCategory($(prefix+'-'+key), []);
     resetPeriodFilter(prefix);Object.assign(sort,defaultRunSort);renderTable();
   });
   $(tableId).addEventListener('click',e=>{
@@ -961,8 +988,11 @@ async function loadTimeline({resetPage = false} = {}) {
     if (source === 'run' && run) params.set('run', run);
     if (logCursors.at(-1)) params.set('before', logCursors.at(-1));
     for (const [key,value] of new FormData($('logs-filters'))) {
-      if (key === 'level' && value.startsWith('!')) params.append('exclude_level', value.slice(1));
-      else if (value.trim()) params.append(key, value.trim());
+      if (value.trim()) params.append(key, value.trim());
+    }
+    for (const value of categoryValues($('logs-level'))) {
+      if (value.startsWith('!')) params.append('exclude_level', value.slice(1));
+      else params.append('level', value);
     }
     const data = await api('/logs/events?' + params);
     if (request !== timelineRequest || $('logs-mode').value !== 'structured') return;
@@ -1068,7 +1098,10 @@ async function loadLogs({reloadRuns = false} = {}) {
 }
 $('logs-mode').addEventListener('change', () => loadLogs());
 $('logs-filters').addEventListener('submit', event => { event.preventDefault(); loadTimeline({resetPage:true}); });
-$('logs-filters').addEventListener('reset', () => setTimeout(() => loadTimeline({resetPage:true}),0));
+$('logs-filters').addEventListener('reset', () => {
+  restoreCategory($('logs-level'), []);
+  setTimeout(() => loadTimeline({resetPage:true}),0);
+});
 $('logs-newer-events').addEventListener('click', () => { if (logCursors.length > 1) {logCursors.pop(); loadTimeline();} });
 $('logs-older-events').addEventListener('click', () => { if (logNextPage) {logCursors.push(logNextPage); loadTimeline();} });
 $('logs-refresh').addEventListener('click', () => loadLogs({reloadRuns:true}));
@@ -1139,7 +1172,8 @@ function updatePRMode() {
 for (const id of ['pr-repo', 'pr-status', 'pr-result']) $(id).addEventListener('change', filterPRs);
 bindPeriodFilter('pr', filterPRs);
 $('pr-reset').addEventListener('click', () => {
-  for (const id of ['pr-search', 'pr-repo', 'pr-status', 'pr-result']) $(id).value = '';
+  $('pr-search').value = '';
+  for (const id of ['pr-repo', 'pr-status', 'pr-result']) restoreCategory($(id), []);
   resetPeriodFilter('pr');
   prSort = 'updated';
   prDirection = 'desc';
@@ -1456,7 +1490,7 @@ function snapshot(invoker = document.activeElement) {
   const filters = {};
   for (const id of filterIds[currentView] || []) {
     const control = $(id);
-    filters[id] = control.multiple ? categoryValues(control) : control.type === 'checkbox' ? control.checked : control.value;
+    filters[id] = control.classList.contains('category-filter') ? categoryValues(control) : control.type === 'checkbox' ? control.checked : control.value;
   }
   const focus = invoker?.dataset?.focus || '', run = invoker?.dataset?.run || '';
   return {filters, overviewScope, previewId, selectedPRKey, prMode, historySort:{...historySort}, overviewSort:{...overviewSort},
@@ -1475,7 +1509,7 @@ function restoreContext(saved) {
   for (const [id,value] of Object.entries(saved.filters || {})) {
     const control = $(id);
     if (!control) continue;
-    if (control.multiple) restoreCategory(control,value);
+    if (control.classList.contains('category-filter')) restoreCategory(control,value);
     else if (control.type === 'checkbox') control.checked = value;
     else control.value = value;
   }

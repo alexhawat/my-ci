@@ -98,6 +98,7 @@ async def test_dependabot_keeps_ci_without_review_credentials_or_container(tmp_p
     assert not dependabot_pr(pr())
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["review-optional", "ci-requires-review"])
 @pytest.mark.parametrize(
     "case,ci_code,review_skipped,profile,lightweight_expected",
     [
@@ -118,7 +119,7 @@ async def test_dependabot_keeps_ci_without_review_credentials_or_container(tmp_p
     ],
 )
 async def test_trusted_path_policy_controls_the_review_lane(
-    tmp_path, monkeypatch, case, ci_code, review_skipped, profile, lightweight_expected
+    tmp_path, monkeypatch, case, ci_code, review_skipped, profile, lightweight_expected, gated
 ):
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "review:test")
     monkeypatch.setenv("LOCALCI_WORKER_RUNTIME", "sysbox-runc" if profile == "sysbox" else "privileged")
@@ -238,6 +239,7 @@ async def test_trusted_path_policy_controls_the_review_lane(
         snapshot,
         {
             "review": True,
+            "ci_requires_review": gated,
             "workflows": [".github/workflows/ci.yml"],
             "variables": {"LOCALCI_LIGHTWEIGHT_JOBS": "true"} if profile else {},
         },
@@ -245,18 +247,35 @@ async def test_trusted_path_policy_controls_the_review_lane(
     await runner.execute(store.claim())
     run = store.rows("SELECT * FROM runs WHERE id=?", (rid,))[0]
     review = next(step for step in json.loads(run["steps"]) if step["name"] == "mergeCraft")
-    assert seeded_archives == [
-        lightweight_archive if lightweight_expected else Path("/opt/localci/runner-image.tar")
-    ]
+    seeded = [lightweight_archive if lightweight_expected else Path("/opt/localci/runner-image.tar")]
     image = "localci-jobs-lightweight:1" if lightweight_expected else "localci-jobs:1"
-    assert f"ubuntu-latest={image}" in act_args
-    assert f"ubuntu-24.04={image}" in act_args
+    ci = next(step for step in json.loads(run["steps"]) if step["name"] == "ci.yml")
     if review_skipped:
-        assert review["state"] == "skipped"
+        # The trusted base's own skip policy meets "CI requires a passing review": CI runs
+        # and decides the outcome.
+        assert seeded_archives == seeded
+        assert f"ubuntu-latest={image}" in act_args
+        assert f"ubuntu-24.04={image}" in act_args
+        assert review["state"] == "skipped" and review["skipped_by_policy"] is True
         assert "review.skipWhenOnly" in review["message"]
+        assert "skipped by policy" in review["message"]
+        assert "CI requires a passing review" not in review["message"]
         assert scopes == ["ci"] and not created_reviews
+        assert ci["state"] == ("failure" if ci_code else "success")
         assert run["state"] == ("failure" if ci_code else "success")
+        if not ci_code:
+            assert run["message"] == "Checks that ran passed; mergeCraft skipped by policy"
+    elif gated:
+        # A review that ran (here without a verdict, so inconclusive) never stands in for
+        # a passing one: CI is held back and the run is not green.
+        assert not act_args and not seeded_archives
+        assert ci["state"] == "skipped" and ci["message"] == "CI requires a passing mergeCraft review"
+        assert run["state"] != "success"
+        assert not review.get("skipped_by_policy")
     else:
+        assert seeded_archives == seeded
+        assert f"ubuntu-latest={image}" in act_args
+        assert f"ubuntu-24.04={image}" in act_args
         assert review["state"] != "skipped"
         assert scopes == ["ci", "review"]
         assert len(created_reviews) == 1

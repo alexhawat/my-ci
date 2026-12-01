@@ -35,8 +35,19 @@ def aggregate(steps: list[dict], fallback: str, message: str) -> tuple[str, str]
         if count:
             message = f"All configured checks passed; review completed with {count} non-blocking findings"
         # A check where nothing ran is not a pass; name it instead of counting it silently.
-        skipped = [s["name"] for s in steps if s["state"] == "skipped" and s["name"] != "Checkout"]
-        if skipped:
+        skipped = [
+            s["name"]
+            for s in steps
+            if s["state"] == "skipped" and s["name"] != "Checkout" and not s.get("skipped_by_policy")
+        ]
+        by_policy = [s["name"] for s in steps if s["state"] == "skipped" and s.get("skipped_by_policy")]
+        if skipped or by_policy:
             ran = "Checks that ran passed" + (f" with {count} non-blocking review findings" if count else "")
-            message = f"{ran}; skipped without running: {', '.join(skipped)}"
+            parts = [ran]
+            if by_policy:
+                # The repository's trusted base policy, not a check that failed to run.
+                parts.append(f"{', '.join(by_policy)} skipped by policy")
+            if skipped:
+                parts.append(f"skipped without running: {', '.join(skipped)}")
+            message = "; ".join(parts)
     return outcome, message

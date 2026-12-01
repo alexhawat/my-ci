@@ -170,6 +170,22 @@ def run(state="success", head=HEAD, base=BASE, review=("success", "major")):
         (run(review=None), True, "major", "my-ci's run of this revision has no mergeCraft review"),
         (run(review=("failure", "major")), True, "major", "mergeCraft review is failure"),
         (run(), True, "major", None),
+        # The trusted base's review.skipWhenOnly policy skipped the review: nothing to fail.
+        (
+            run(review=("skipped", "major"))
+            | {
+                "steps": json.dumps(
+                    [
+                        {"name": "CI", "state": "success"},
+                        {"name": "mergeCraft", "state": "skipped", "skipped_by_policy": True},
+                    ]
+                )
+            },
+            True,
+            "minor",
+            None,
+        ),
+        (run(review=("skipped", "major")), True, "major", "mergeCraft review is skipped"),
         (run(review=("success", "trivial")), True, "minor", None),  # Stricter than now: passes.
         (
             run(review=("success", "major")),
@@ -605,3 +621,29 @@ def test_one_merge_per_repository_per_pass(tmp_path):
     github = FakeGitHub([node(1), node(2)], after={"state": "open", "merged": False})
     asyncio.run(AutoMerger(store, github).run_once())
     assert github.merge.await_count == 1
+
+
+def test_auto_merge_accepts_a_review_skipped_by_trusted_base_policy(tmp_path):
+    store = make_store(
+        tmp_path, enabled=True, review=True, ci_requires_review=True, workflows=[".github/workflows/ci.yml"]
+    )
+    rid = store.enqueue(REPO, rest_pr(), {})
+    policy = {
+        "name": "mergeCraft",
+        "state": "skipped",
+        "message": "Review skipped by trusted base policy",
+        "skipped_by_policy": True,
+    }
+    steps = [{"name": "Checkout", "state": "success"}, {"name": "ci.yml", "state": "success"}, policy]
+    store.execute("UPDATE runs SET state='success',steps=? WHERE id=?", (json.dumps(steps), rid))
+    github = FakeGitHub([node(1)])
+    asyncio.run(AutoMerger(store, github).run_once())
+    github.merge.assert_awaited_once_with(REPO, 1, HEAD, "merge")
+    assert result(store)["decisions"][0]["merged"] is True
+    # Any other skip is not a passing review.
+    del policy["skipped_by_policy"]
+    store.execute("UPDATE runs SET steps=? WHERE id=?", (json.dumps(steps), rid))
+    github = FakeGitHub([node(1)])
+    asyncio.run(AutoMerger(store, github).run_once())
+    github.merge.assert_not_awaited()
+    assert result(store)["decisions"][0]["reason"] == "not merged: mergeCraft review is skipped"

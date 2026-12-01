@@ -128,6 +128,9 @@ def local_refusal(run: dict | None, *, head: str, base: str, review: bool, thres
     step = next((s for s in steps if s.get("name") == "mergeCraft"), None)
     if not step:
         return "my-ci's run of this revision has no mergeCraft review"
+    if step.get("state") == "skipped" and step.get("skipped_by_policy"):
+        # The trusted base's review.skipWhenOnly policy: no review exists to fail the threshold.
+        return None
     if step.get("state") != "success":
         return f"mergeCraft review is {step.get('state')}"
     used = step.get("review_failure_threshold") or "major"
