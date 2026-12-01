@@ -56,7 +56,7 @@ test('PR readiness changes from running to green and retracts on failed refresh'
   await menu.locator('summary').click();
   await expect(badge).toBeVisible();
   await page.locator('#pr-filters > summary').click();
-  await page.locator('#pr-status').selectOption('ready to merge');
+  await page.locator('#pr-status').getByRole('button',{name:'Include Ready to merge'}).click();
   await expect(row).toContainText(pr.title);
   fail=true;
   await expect.poll(async()=>{await page.clock.runFor(5500);return page.locator('.pr-readiness.ready').count();}).toBe(0);
