@@ -21,6 +21,21 @@
 #run-detail pre {white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%;}
 .observation-card pre {font: .92rem/1.55 ui-monospace,monospace; max-height: 11rem; overflow: auto; margin-block: .5rem;}
 .observation-card .text-button {padding-inline: 0;}
+.verdict-card {
+  margin: 1.25rem 0; padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel);
+}
+.verdict-card h3 {margin: 0 0 .85rem; font-size: 1rem;}
+.verdict-metrics {display: grid; gap: .75rem 1.25rem; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); margin: 0;}
+.verdict-metrics > div {margin: 0;}
+.verdict-metrics dt {font-size: .75rem; font-weight: 650; color: var(--muted); margin-bottom: .2rem;}
+.verdict-metrics dd {margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .45rem;}
+.verdict-outcome {font-weight: 600;}
+.verdict-trail {margin: .85rem 0 0; font-size: .82rem; color: var(--success-text);}
+.verdict-findings {list-style: none; margin: 1rem 0 0; padding: 0; display: grid; gap: .65rem;}
+.verdict-finding {display: grid; gap: .25rem .65rem; grid-template-columns: auto 1fr; align-items: baseline;}
+.verdict-finding-loc {font: .82rem ui-monospace, monospace; color: var(--secondary);}
+.verdict-finding-msg {grid-column: 1 / -1; color: var(--text); font-size: .9rem;}
 #run-detail > .button-row {margin-block: .7rem;}
 #run-content > details {margin: 0; padding: .75rem .2rem; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent;}
 #run-content > details > summary {font-size: 1rem; padding: .2rem 0; font-weight: 600;}

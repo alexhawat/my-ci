@@ -16,6 +16,7 @@ import * as prLinks from './pr-link.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
+import {mergecraftPrSummary} from './mergecraft-ui.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
 // Native dialogs restore their invoker while it remains connected. A polled list can
@@ -301,7 +302,8 @@ function reportedChecks(pr) {
 function readinessBadge(pr) {
   const [label, reason] = mergeReadiness(pr,prRefreshFailed);
   const ready = label === 'Ready to merge';
-  return `<span class="pr-readiness${ready ? ' ready' : ''}" data-focus="readiness:${esc(prKey(pr))}" data-help-title="${esc(label)}" data-help-detail="${esc(reason)}" tabindex="0">${ready ? '<b aria-hidden="true">✓</b> ' : ''}${esc(label)}</span>`;
+  const reasonLine = reason ? `<small class="pr-readiness-reason">${esc(reason)}</small>` : '';
+  return `<span class="pr-readiness-wrap"><span class="pr-readiness${ready ? ' ready' : ''}" data-focus="readiness:${esc(prKey(pr))}" data-help-title="${esc(label)}" data-help-detail="${esc(reason)}" tabindex="0">${ready ? '<b aria-hidden="true">✓</b> ' : ''}${esc(label)}</span>${reasonLine}</span>`;
 }
 
 function renderPullRequests(prs) {
@@ -321,11 +323,14 @@ function renderPullRequests(prs) {
     const notes = [prState(pr), pr.fork && 'Fork', pr.paused && 'Paused', pr.watch_only && 'Watch only'].filter(Boolean);
     const checks = run ? (run.current ? '' : 'Previous revision: ') + (run.checks_summary || run.state) : '—';
     const github = pr.state === 'open' ? externalEvidence(pr.github) : 'External checks unavailable for closed PRs';
+    const mc = mergecraftPrSummary(pr);
+    const mcBadge = {passed:'success', failed:'failure', 'not run':'skipped'}[mc.pill] || mc.pill;
     const cells = {
       title:`<button type="button" class="pr-choice" data-pull="${key}" data-focus="pr:${key}" aria-pressed="${chosen}">${esc(pr.title || 'Pull request #' + pr.number)}</button>${readinessBadge(pr)}`,
       repository:prLinks.prLink(pr.repo,pr.number), state:esc(pr.author || '—') + '<small>' + notes.map(esc).join(' · ') + '</small>',
       branch:esc(pr.branch || '—') + ' → ' + esc(pr.base_branch || '—') + '<small>' + esc(pr.head?.slice(0,8)) + '</small>',
       local:esc(localEvidence(pr)) + '<small>' + esc(pr.ci_eligibility || '') + '</small>' + (pr.sync_error ? '<small>Sync needs attention</small>' : ''),
+      mergecraft:`${badge(mcBadge)}<small>${esc(mc.line)}</small>`,
       checks:esc(checks), github:esc(github) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
       updated:esc(date(Date.parse(pr.updated)/1000)), created:esc(date(Date.parse(pr.created)/1000)),
       head:esc(pr.head || '—'), review:esc(pr.github?.review_decision || '—'),

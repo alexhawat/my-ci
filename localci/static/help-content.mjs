@@ -166,6 +166,7 @@ const fieldHelp = {
   scopes:'Permissions granted to this token.', expires:'When this token is due to expire.', used:'When the token was last used, if recorded.',
   state:'The state recorded for this item.', start:'Start of the recorded check interval.', finish:'End of the recorded interval, or live while running.',
   detail:'Additional information recorded for this check.', timeline:'Position and length of the measured check interval relative to the other checks.',
+  mergecraft:'mergeCraft review outcome for the latest local attempt on this pull request.',
   calls:'Number of recorded calls to this tool.', seconds:'Total recorded tool time in seconds.', errors:'Number of tool calls that recorded an error.',
 };
 const tableOverrides = {
