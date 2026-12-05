@@ -2,6 +2,7 @@ import {dataTable, tableCells} from './table-columns.mjs';
 import {samplePeak} from './worker-ui.mjs';
 import {observedIntervals, runInspector, runObservation} from './investigator.mjs';
 import {prLink} from './pr-link.mjs';
+import {hasMergecraftVerdict, verdictCardMarkup} from './mergecraft-ui.mjs';
 import {replaceHTML} from './render.mjs';
 
 export function investigationView({get, api, host, refreshDashboard, esc, badge, date, elapsed, fixed, memory}) {
@@ -115,8 +116,17 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
       ${report.narrative ? '<details><summary>Agent review summary</summary><pre>' + esc(report.narrative) + '</pre></details>' : ''}`;
   }
 
+  function paintVerdict() {
+    const review = reports?.review;
+    const panel = get('run-verdict');
+    const html = hasMergecraftVerdict(review) ? verdictCardMarkup(review, esc, badge) : '';
+    panel.hidden = !html;
+    show('run-verdict', html);
+  }
+
   function paintReports(data) {
     reports = data || {};
+    paintVerdict();
     const sources = Object.entries(reports).map(([kind,report]) => {
       const name = kind === 'ci' ? 'Local CI' : report.source === 'workflow' ? 'Workflow review' : 'mergeCraft review';
       const qualifier = {evidence:'Recovered entries may overlap and do not establish review completion.',
@@ -171,7 +181,8 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
   function reset(id) {
     record = undefined; reports = {}; events = null; observation = null;
     get('run-title').textContent = 'Run ' + id.slice(0,8);
-    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-metadata','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
+    get('run-verdict').hidden = true;
+    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-verdict','run-metadata','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
       const el = get(name);
       el.replaceChildren();
       htmlByPanel.delete(el);
