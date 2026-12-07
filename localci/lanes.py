@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from localci.auto_merge import normalize_prefix
+from localci.auto_merge import head_refusal, normalize_prefix
 
 MAX_LANES = 4
 RESERVED_PREFIXES = ("promote/", "lane-fix/")
@@ -242,4 +242,32 @@ def lane_for(pr: dict, lanes: list[dict]) -> dict | None:
     return next(
         (lane for lane in lanes if lane["enabled"] and any(matches(pr, match) for match in lane["match"])),
         None,
+    )
+
+
+def lane_refusal(
+    pr: dict,
+    lane: dict,
+    *,
+    repo: str,
+    repository: dict,
+    local: str | None = None,
+    require_my_ci: bool = False,
+) -> str | None:
+    """Why the lane must not merge this routed pull request into its staging branch, or
+    None when it may: it must target the staging branch, then pass the gate auto-merge
+    uses (:func:`localci.auto_merge.head_refusal`) with the lane's merge method and
+    without the checks the lane ignores. ``local`` and ``require_my_ci`` are as for
+    auto-merge, with the staging branch's tip as the base my-ci's run must be of."""
+    staging = lane["staging_branch"]
+    if pr.get("baseRefName") != staging:
+        return f"targets {pr.get('baseRefName') or 'an unknown branch'}, not the staging branch {staging}"
+    return head_refusal(
+        pr,
+        repo=repo,
+        repository=repository,
+        method=lane["merge"]["method"],
+        ignore=frozenset(lane["green"]["ignore_checks"]),
+        local=local,
+        require_my_ci=require_my_ci,
     )
