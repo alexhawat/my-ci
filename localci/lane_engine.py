@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 from localci.auto_merge import WRITE_PERMISSIONS
 from localci.github import GitHubError
-from localci.lanes import author_login, lane_for, repo_lanes
+from localci.lanes import author_login, lane_for, matches, repo_lanes
 from localci.log_context import log_context
 
 log = logging.getLogger(__name__)
@@ -179,7 +179,9 @@ class LaneEngine:
                 own = lanes.get(row["lane"])
                 if own is not None and not current.active(own):
                     continue  # A paused or disabled lane leaves its pull requests alone.
-                if own is None or lane_for(pr, current.lanes) is not own:
+                # Only the row's own lane decides: a lane listed above it, paused or
+                # not, never takes a routed pull request away.
+                if own is None or not any(matches(pr, match) for match in own["match"]):
                     await self.release(name, number, "no longer matches the lane")
                 elif base != row["base"]:
                     await self.release(name, number, f"base changed to {base or 'an unknown branch'}")

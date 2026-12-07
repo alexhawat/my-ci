@@ -601,3 +601,59 @@ def test_worker_runs_the_lane_loop(tmp_path, monkeypatch):
     asyncio.run(serve())
     assert len(started) == 1
     assert started[0].store is not None and started[0].github is not None
+
+
+# ---------------------------------------------------------------- WV fixes
+
+
+def configure(store, lanes, repo=REPO):
+    store.execute(
+        "UPDATE repos SET config=? WHERE name=?", (json.dumps({"watch_only": True, "lanes": lanes}), repo)
+    )
+
+
+@pytest.mark.parametrize("held_first", [True, False], ids=["held-lane-first", "held-lane-second"])
+@pytest.mark.parametrize("change", [{"paused": True}, {"enabled": False}], ids=["paused", "disabled"])
+def test_a_held_lane_beside_an_active_one_releases_nothing_and_claims_nothing(tmp_path, change, held_first):
+    """M1: one paused or disabled lane and one active lane, with the same matcher, in one
+    repository. Neither lane's routed pull request is released, and the held lane writes
+    no row."""
+    matcher = [{"authors": ["dependabot[bot]"]}]
+    active = lane(id="deps", match=matcher)
+    held = lane(id="held", staging_branch="held_test", match=matcher)
+    store = make_store(tmp_path, lanes=[active, held])
+    github = FakeGitHub(
+        [node(1), node(2, base="held_test")],
+        branches={"main": BASE, STAGING: STAGING_TIP, "held_test": OTHER},
+    )
+    run_pass(store, github)
+    # #1 routed by the active lane; #2 recorded for the held lane while it was active.
+    store.upsert_lane_pr(REPO, 2, lane="held", state="waiting", head=HEAD, base="held_test")
+    held = {**held, **change}
+    configure(store, [held, active] if held_first else [active, held])
+    github.prs[REPO].append(node(3))
+    github.requests.clear()
+    run_pass(store, github)
+    states = {r["number"]: (r["lane"], r["state"], r["reason"]) for r in rows(store)}
+    assert states[1] == ("deps", "waiting", "")
+    assert states[2] == ("held", "waiting", "")
+    assert all(lane_id != "held" or number == 2 for number, (lane_id, _, _) in states.items())
+    if held_first and change == {"paused": True}:
+        # A paused lane listed first still takes what it matches (first match wins), so
+        # the lane below does not route the new pull request; nothing is written.
+        assert github.writes() == [] and 3 not in states
+    else:
+        assert github.writes() == [("PATCH", "repos/o/r/pulls/3", {"base": STAGING})]
+        assert states[3] == ("deps", "waiting", "")
+
+
+def test_a_routed_pr_stays_with_its_lane_when_an_active_lane_above_also_matches(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], branches={"main": BASE, STAGING: STAGING_TIP, "first_test": OTHER})
+    run_pass(store, github)
+    configure(store, [lane(id="first", staging_branch="first_test"), lane()])
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == []
+    assert [(r["lane"], r["state"]) for r in rows(store)] == [("deps", "waiting")]
+
