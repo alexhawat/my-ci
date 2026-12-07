@@ -984,3 +984,37 @@ def test_a_path_with_hidden_characters_is_refused(path):
     from tests.test_lane_patch_guard import write as change
 
     assert guard([change(path)], []) == f"refused {json.dumps(path)}: its name holds hidden characters"
+
+
+# ---------------------------------------------------------------- N6 a start-up that never finishes
+
+
+def test_a_fix_does_not_wait_forever_for_the_start_up_sweep(tmp_path, monkeypatch):
+    from localci import lane_fix
+    from localci.lane_fix import Fixer
+
+    monkeypatch.setattr(lane_fix, "READY_SECONDS", 0.2)
+    never = asyncio.Event()
+
+    async def wait_forever():
+        await never.wait()
+
+    case = Case(tmp_path)
+    case.fixer = Fixer(
+        root=case.root,
+        engine=case.stub,
+        secrets=case.fixer.secrets,
+        token=case.fixer.token,
+        clone_url=case.fixer.clone_url,
+        ready=wait_forever,
+    )
+    case.restart()
+    case.run()
+    assert case.stub.calls == []
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["cost_usd"]) == ("error", 0.0)
+    assert (
+        attempt["summary"] == "the worker's start-up has not removed old fix containers yet; no fix started"
+    )
+    assert case.engine.fixes == {}
+    assert rows(case.store)[1]["fix_attempts"] == 0

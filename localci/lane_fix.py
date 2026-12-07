@@ -702,6 +702,11 @@ def read_summary(out: Path, secrets: list[str]) -> str:
     return text.encode()[:SUMMARY_BYTES].decode(errors="ignore").strip()
 
 
+# How long an attempt waits for the worker's start-up to remove old fix containers; a
+# start-up that failed before that starts no fix.
+READY_SECONDS = 300
+NOT_READY = "the worker's start-up has not removed old fix containers yet; no fix started"
+
 # What an attempt's directory holds only while it runs (the env file is in ``private``).
 SCRATCH = ("work", "control", "out", "private")
 
@@ -789,7 +794,10 @@ class Fixer:
         work, control, out = directory / "work", directory / "control", directory / "out"
         secrets = await asyncio.to_thread(self.redaction, repo)
         if self.ready is not None:
-            await self.ready()
+            try:
+                await asyncio.wait_for(self.ready(), READY_SECONDS)
+            except TimeoutError:
+                return Outcome("error", NOT_READY, started=False)
         try:
             try:
                 manifest = await prepare_workspace(
