@@ -90,7 +90,8 @@ def collect_config(
     elif config.watch_repos:
         config.configure_webhooks = confirm(
             "Create or update GitHub webhooks for the listed repositories? "
-            "(optional; polling remains the default sync path)",
+            "(optional; the receiving endpoint is not implemented yet, so hooks only "
+            "record failing deliveries — polling remains the sync path)",
             default_yes=False,
             yes=yes,
         )

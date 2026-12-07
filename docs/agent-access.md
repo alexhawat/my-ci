@@ -25,8 +25,9 @@ Assume anyone who can reach the dashboard origin on your tailnet can attempt aut
 ## HTTP API
 
 - Base: `{LOCALCI_URL}/api/agent/v1`
-- OpenAPI: `{LOCALCI_URL}/api/agent/v1/docs`
 - Header: `Authorization: Bearer mci_<token-id>.<secret>`
+
+Interactive OpenAPI docs are intentionally disabled on this surface.
 
 Example (set `MY_CI_TOKEN` to the value from the dashboard; do not commit it):
 
