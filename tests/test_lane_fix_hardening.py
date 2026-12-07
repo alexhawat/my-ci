@@ -294,13 +294,9 @@ def test_the_agent_gets_file_tools_only(tmp_path):
     config = json.loads((control / "opencode.json").read_text())
     permission = config["permission"]
     assert permission["*"] == "deny"
-    assert {tool for tool, rule in permission.items() if rule != "deny"} <= {
-        "read",
-        "edit",
-        "glob",
-        "grep",
-        "list",
-    }
+    # ``external_directory`` is a map of directories, checked on its own below.
+    allowed = {tool for tool, rule in permission.items() if rule != "deny" and tool != "external_directory"}
+    assert allowed <= {"read", "edit", "glob", "grep", "list"}
     for tool in ("execute", "webfetch", "websearch"):
         assert permission[tool] == "deny"
 
@@ -944,3 +940,12 @@ def test_a_summary_holding_a_stored_credential_pushes_nothing(tmp_path):
     case.run()
     assert case.github.writes() == []
     assert case.attempt()["summary"] == "refused: the agent's summary holds a stored credential"
+
+
+# ---------------------------------------------------------------- N3 read scope
+
+
+def test_the_agent_may_read_control_and_out_but_no_other_outside_directory(tmp_path):
+    _, _, control, _ = engine_run(tmp_path, RecordingDocker())
+    permission = json.loads((control / "opencode.json").read_text())["permission"]
+    assert permission["external_directory"] == {"*": "deny", "/control/**": "allow", "/out/**": "allow"}

@@ -84,7 +84,9 @@ PROMPT = (
 # the config keys and the environment names below.
 OPENCODE_ARGS = ("run", "--standalone", "--print-logs", "--log-level", "error", "--format", "json")
 # Deny by default, as the review's OpenCode config is, with the same names for the shell
-# (``execute``) and web tools: only reading, searching and editing files is allowed.
+# (``execute``), web tools and directories outside the working one (``external_directory``,
+# which the review allows broadly and the fixer only for /control and /out): only reading,
+# searching and editing files is allowed.
 OPENCODE_CONFIG = {
     "permission": {
         "*": "deny",
@@ -93,6 +95,9 @@ OPENCODE_CONFIG = {
         "grep": "allow",
         "list": "allow",
         "edit": "allow",
+        # Outside /work (the working directory) only the task, evidence and summary
+        # directories: never /proc, where the agent's own environment holds the key.
+        "external_directory": {"*": "deny", "/control/**": "allow", "/out/**": "allow"},
         "execute": "deny",
         "webfetch": "deny",
         "websearch": "deny",
