@@ -331,7 +331,7 @@ function renderPullRequests(prs) {
       branch:esc(pr.branch || '—') + ' → ' + esc(pr.base_branch || '—') + '<small>' + esc(pr.head?.slice(0,8)) + '</small>',
       local:esc(localEvidence(pr)) + '<small>' + esc(pr.ci_eligibility || '') + '</small>' + (pr.sync_error ? '<small>Sync needs attention</small>' : ''),
       mergecraft:`${badge(mcBadge)}<small>${esc(mc.line)}</small>`,
-      checks:esc(checks), github:esc(github) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
+      checks:esc(checks), github:esc(github) + incidentNotes(pr) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
       updated:esc(date(Date.parse(pr.updated)/1000)), created:esc(date(Date.parse(pr.created)/1000)),
       head:esc(pr.head || '—'), review:esc(pr.github?.review_decision || '—'),
       actions:`<button type="button" class="text-button" data-pull="${key}" data-focus="details:${key}" data-inspect-pr>View details</button>` +
@@ -354,7 +354,7 @@ function renderPullRequests(prs) {
   updatePanel(panel, '<div class="evidence-top"><span class="evidence-kicker">Pull request evidence</span>' + prLinks.prLink(p.repo,p.number) + '</div>' +
     '<h2 tabindex="-1" class="pr-evidence-title">' + esc(p.title || 'Pull request #' + p.number) + '</h2><p class="evidence-meta">' + esc(p.branch) + ' → ' + esc(p.base_branch) + ' · ' + esc(p.head?.slice(0,8)) + '</p>' +
     '<dl>' + fact('State',esc(status)) + (p.state === 'open' ? fact('Merge readiness',readinessBadge(p)) : '') + fact('Local checks',esc(localEvidence(p)) + (r?.checks_summary ? '<br>' + esc(r.checks_summary) : '') + localLink) +
-    fact('External GitHub checks',esc(remote) + reportedChecks(p)) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
+    fact('External GitHub checks',esc(remote) + incidentNotes(p) + reportedChecks(p)) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
     fact('Scheduling',esc(p.ci_eligibility)) + auto + '</dl>' +
     '<details data-disclosure="revision:' + key + '"><summary>Revision and dates</summary><dl>' + fact('Head','<code>' + esc(p.head) + '</code>') +
     fact('Author',esc(p.author || 'Unknown')) + fact('Opened',esc(date(Date.parse(p.created)/1000))) + fact('Updated',esc(date(Date.parse(p.updated)/1000))) + '</dl></details>' +
@@ -490,7 +490,7 @@ function repoTable(repos) {
     const mode = effectiveMode(repo);
     const auto = automationState(mode,repo.config.auto_merge?.enabled);
     const cells = {
-      name:esc(repo.name) + (repo.error ? '<small>' + esc(repo.error) + '</small>' : ''), mode:esc(modeLabels[mode]),
+      name:esc(repo.name) + incidentNotes(repo) + (repo.error ? '<small>' + esc(repo.error) + '</small>' : ''), mode:esc(modeLabels[mode]),
       visibility:repo.private ? 'Private' : 'Public', description:esc(repo.description || '—'),
       auto:esc(auto) + (auto !== 'Off' ? '<small>' + esc(autoMergeSummary(repo.auto_merge_result)) + '</small>' : ''),
       actions:`<button class="button" data-repo="${esc(repo.name)}" aria-label="Configure ${esc(repo.name)}">Configure</button>`,
@@ -581,7 +581,20 @@ function filterRuns() {
   $('history-order').value = historySort.key;
   $('history-direction').textContent = historySort.direction === 'desc' ? 'Descending ↓' : 'Ascending ↑';
 }
+function incidentNotes(record) {
+  return (record.github_incident_notes || []).map(note=>'<small>'+esc(note)+'</small>').join('');
+}
+function renderIncidents(feed) {
+  const panel=$('github-incidents');
+  panel.hidden=!feed || (!feed.incidents.length && !feed.stale);
+  if(panel.hidden)return;
+  const age=feed.checked ? 'Last checked '+date(feed.checked) : 'Awaiting first successful check';
+  const heading=feed.stale ? 'GitHub Status · current status unavailable' : 'GitHub incidents';
+  const rows=feed.incidents.map(item=>`<li><a href="https://www.githubstatus.com/incidents/${encodeURIComponent(item.id)}" target="_blank" rel="noreferrer">${esc(item.name)}</a> · ${esc(item.status)} · ${esc(item.components.join(', '))}</li>`);
+  updatePanel(panel,'<strong>'+heading+'</strong> · '+esc(age)+(rows.length?'<ul>'+rows.join('')+'</ul>':''));
+}
 function render() {
+  renderIncidents(state.github_status);
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
   $('host-label').textContent=state.host || 'Worker'; titlePage();
   const health = state.worker?.online;
@@ -647,6 +660,8 @@ async function configure(name) {
   repoSession++; draftBase=null; immediateActions.clear();
   for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
+  $('repo-backup-workflow').value=r.config.backup_workflow||'';
+  $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
   $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
   $('repo-require-previous').checked=!!r.config.require_previous_workflow_success;
   $('repo-ci-requires-review').checked=!!r.config.ci_requires_review;
@@ -694,6 +709,7 @@ function readDraft() {
   return {
     Mode:repositoryMode(),
     Workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}).slice().sort(),
+    'Backup CI':values(['repo-backup-workflow','repo-backup-delay']),
     Limits:values(['repo-require-previous','repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs']),
     Variables:[...$('variable-rows').querySelectorAll('input')].map(el=>el.value),
     mergeCraft:[...values(['repo-publish-workflow-review','repo-ci-requires-review','repo-review','repo-review-threshold','repo-review-token-ceiling','repo-review-timeout']),pipe.review_pipeline,Object.keys(pipe.review_key_updates)],
@@ -722,7 +738,7 @@ function showLocalSettings() {
   showIntegrations();
   if (!selectedRepo) return;
   const auto=automationState(mode,$('repo-auto-merge').checked);
-  $('repo-effect').textContent=modeDescription(mode,effectiveMode(selectedRepo))+' Auto-merge: '+auto+'.';
+  $('repo-effect').textContent=modeDescription(mode,effectiveMode(selectedRepo),$('repo-backup-workflow').value.trim())+' Auto-merge: '+auto+'.';
   const fields=[['Policy',auto],['PR label',$('repo-auto-merge-label').value || 'execution-files'],['Path prefix',$('repo-auto-merge-prefix').value || 'Any path'],['Method',$('repo-auto-merge-method').selectedOptions[0]?.textContent || 'Merge commit'],['Branch after merge',$('repo-auto-merge-delete-branch').checked?'Delete if eligible':'Keep']];
   $('repo-auto-merge-summary').innerHTML=fields.map(([name,value])=>`<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join('');
   updateDraft();
@@ -1243,6 +1259,8 @@ $('settings-form').addEventListener('submit',async event=>{
   try {
     const config={
       ...modeFlags(mode),
+      backup_workflow:$('repo-backup-workflow').value.trim(),
+      backup_delay_minutes:Number($('repo-backup-delay').value),
       github_actions_pause:$('repo-hosted-pause').checked,
       run_bot_prs:$('repo-run-bot-prs').checked,
       publish_workflow_review:$('repo-publish-workflow-review').checked,
@@ -1470,7 +1488,7 @@ async function changeIntegration(button,key,resultId) {
 $('integration-agent-access').addEventListener('change',event=>changeIntegration(event.target,'agent_access','integration-agent-result'));
 $('integration-mergecraft').addEventListener('change',event=>changeIntegration(event.target,'mergecraft','integration-result'));
 $('settings').addEventListener('input',e=>{
-  if(e.target.name==='repo-mode'||e.target.id.startsWith('repo-auto-merge'))showLocalSettings();
+  if(e.target.name==='repo-mode'||e.target.id==='repo-backup-workflow'||e.target.id.startsWith('repo-auto-merge'))showLocalSettings();
   else updateDraft();
 });
 $('repo-review').addEventListener('change',()=>{

@@ -18,7 +18,7 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 PR_PAUSED = "pr_paused"
 PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
@@ -73,6 +73,11 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS prs (
                     repo TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY(repo, number)
+                );
+                CREATE TABLE IF NOT EXISTS backup_ci (
+                    repo TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL,
+                    workflow TEXT NOT NULL, since REAL NOT NULL, idle INTEGER NOT NULL, message TEXT NOT NULL,
                     PRIMARY KEY(repo, number)
                 );
                 CREATE TABLE IF NOT EXISTS pr_execution (
@@ -379,6 +384,10 @@ class Store:
                 [(repo, pr["number"], json.dumps(pr)) for pr in prs],
             )
             db.execute(
+                "DELETE FROM backup_ci WHERE repo=? AND number NOT IN (SELECT number FROM prs WHERE repo=?)",
+                (repo, repo),
+            )
+            db.execute(
                 """DELETE FROM dashboard_pr_status WHERE repo=? AND merged=0 AND number IN (
                     SELECT number FROM prs WHERE repo=?
                 )""",
@@ -610,6 +619,13 @@ class Store:
             watched = db.execute("SELECT enabled,config FROM repos WHERE name=?", (repo,)).fetchone()
             if require_enabled and (not watched or not watched["enabled"]):
                 return None
+            if require_enabled and not retry and watched:
+                current = json.loads(watched["config"])
+                if any(
+                    current.get(k, d) != config.get(k, d)
+                    for k, d in (("backup_workflow", ""), ("backup_delay_minutes", 10))
+                ):
+                    return None
             budget = db.execute(
                 "SELECT attempts,recoveries,approved,pause_interrupted,resumes FROM revision_attempts "
                 "WHERE repo=? AND pr=? AND head=? AND base=?",

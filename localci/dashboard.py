@@ -13,7 +13,7 @@ from fastapi import HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from localci import updater
+from localci import github_status, updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.lanes import LaneSettings, repo_lanes
@@ -96,6 +96,8 @@ def github_checks(node: dict) -> dict:
     rollup = commit.get("statusCheckRollup")
     contexts = (rollup or {}).get("contexts") or {}
     checks = []
+    actions_queued = False
+    last_actions_failure = None
     for item in contexts.get("nodes") or []:
         if not item:
             continue
@@ -107,6 +109,10 @@ def github_checks(node: dict) -> dict:
                 state = CHECK_CONCLUSIONS.get(item.get("conclusion") or "", "skipped")
             else:
                 state = "running" if item.get("status") == "IN_PROGRESS" else "queued"
+            if workflow_name and state == "failure" and item.get("completedAt"):
+                last_actions_failure = max(last_actions_failure or "", item["completedAt"])
+            if workflow_name and item.get("status") in {"QUEUED", "REQUESTED"}:
+                actions_queued = True
             label = f"{workflow_name} / {name}" if workflow_name else name
         else:
             name, url = item.get("context") or "", item.get("targetUrl") or ""
@@ -138,6 +144,8 @@ def github_checks(node: dict) -> dict:
         "state": next((s for s in CHECK_ORDER if counts[s]), "none"),
         "summary": " · ".join(f"{counts[s]} {CHECK_LABELS.get(s, s)}" for s in CHECK_ORDER if counts[s]),
         "checks": checks,
+        "actions_queued": actions_queued,
+        "last_actions_failure": last_actions_failure,
         # More than one page of checks: the counts cover only the first 100.
         "truncated": (contexts.get("totalCount") or 0) > len(contexts.get("nodes") or []),
         "mergeable": node.get("mergeable") or "UNKNOWN",
@@ -422,7 +430,13 @@ def register_dashboard(app, controller, repo_name, get_run):
             ) ranked ON ranked.id=r.id WHERE ranked.position=1""",
         )
         latest_by_pr = {(r["repo"], r["pr"]): r for r in latest_rows}
+        status_feed = await asyncio.to_thread(github_status.snapshot, store)
+        failed_checks = {entry["name"] for entry in github_errors}
         execution = await asyncio.to_thread(store.dashboard_pr_execution)
+        observations = {
+            (r["repo"], r["number"], r["head"], r["base"], r["workflow"]): r["message"]
+            for r in await asyncio.to_thread(store.rows, "SELECT * FROM backup_ci")
+        }
         items = []
         for row in rows:
             pr = json.loads(row["data"])
@@ -454,6 +468,11 @@ def register_dashboard(app, controller, repo_name, get_run):
             watch_only = not watched[row["repo"]]["enabled"]
             controls = execution.get((row["repo"], row["number"]), {})
             paused = bool(controls.get("paused"))
+            primary = json.loads(watched[row["repo"]]["config"]).get("backup_workflow")
+            backup_message = observations.get(
+                (row["repo"], row["number"], pr["head"]["sha"], pr["base"]["sha"], primary),
+                "Backup CI · awaiting poll",
+            )
             items.append(
                 {
                     "repo": row["repo"],
@@ -484,9 +503,16 @@ def register_dashboard(app, controller, repo_name, get_run):
                     if draft
                     else "Fork — not scheduled"
                     if fork
+                    else backup_message
+                    if primary
                     else "Automatic CI",
                     "latest_run": latest,
                     "github": github,
+                    "github_incident_notes": github_status.pr_impact(
+                        status_feed, github, bool(row["error"] or row["repo"] in failed_checks)
+                    )
+                    if state == "open"
+                    else [],
                     "merge_methods": remote.get(row["repo"], {}).get("merge_methods", []),
                     "sync_error": row["error"],
                 }
