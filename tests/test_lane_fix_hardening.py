@@ -974,3 +974,13 @@ def test_the_fix_fetch_is_bounded_well_below_ten_minutes():
     from localci import lane_fix
 
     assert lane_fix.FETCH_SECONDS <= 180
+
+
+# ---------------------------------------------------------------- N5 hidden characters in paths
+
+
+@pytest.mark.parametrize("path", ["src/a‮b.py", "src/​app.py", "src/a⁦b.py"])
+def test_a_path_with_hidden_characters_is_refused(path):
+    from tests.test_lane_patch_guard import write as change
+
+    assert guard([change(path)], []) == f"refused {json.dumps(path)}: its name holds hidden characters"

@@ -183,6 +183,9 @@ def patch_refusal(
     for change in changes:
         if unsafe_path(change.path, head_tree):
             return f"refused {json.dumps(change.path)}: not a plain relative path inside the checkout"
+    for change in changes:
+        if visible(change.path) != change.path:
+            return f"refused {json.dumps(change.path)}: its name holds hidden characters"
     values = credentials(secrets)
     for change in changes:
         if holds_credential(change.path, values):
