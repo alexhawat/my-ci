@@ -140,7 +140,7 @@ def test_done_when_a_red_own_pr_gets_one_fix_commit_on_its_head(tmp_path):
         attempt["summary"],
         attempt["cost_usd"],
         attempt["finished"] is not None,
-    ) == ("fix", case.sha, commit, "own", ["lint"], "pushed", "Fix lint", 0.25, True)
+    ) == ("fix", case.sha, commit, "own", ["lint"], "pushed", "Fix lint", 2.0, True)
     row = rows(case.store)[1]
     assert (row["state"], row["reason"], row["fix_attempts"], row["klass"]) == (
         "fixing",
@@ -387,7 +387,7 @@ def test_a_timeout_records_error_and_leaves_the_pr_red(tmp_path):
         True,
     )
     row = rows(case.store)[1]
-    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 0)
+    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 1)
     assert case.github.writes() == []
 
 
@@ -396,7 +396,7 @@ def test_an_engine_failure_records_error(tmp_path):
     case.run()
     attempt = case.attempt()
     assert (attempt["outcome"], attempt["summary"]) == ("error", "the fix agent failed (RuntimeError)")
-    assert rows(case.store)[1]["fix_attempts"] == 0
+    assert rows(case.store)[1]["fix_attempts"] == 1
 
 
 def test_a_github_error_while_pushing_records_error(tmp_path):
@@ -411,10 +411,10 @@ def test_a_github_error_while_pushing_records_error(tmp_path):
         "pushing the fix failed (HTTP 500)",
         "",
     )
-    assert rows(case.store)[1]["fix_attempts"] == 0
+    assert rows(case.store)[1]["fix_attempts"] == 1
 
 
-def test_a_head_pushed_while_the_agent_worked_is_head_moved_and_not_counted(tmp_path):
+def test_a_head_pushed_while_the_agent_worked_is_head_moved_and_counted(tmp_path):
     holder: dict = {}
     case = Case(tmp_path, during=lambda: holder["github"].pr(REPO, 1).__setitem__("headRefOid", "c" * 40))
     holder["github"] = case.github
@@ -424,7 +424,7 @@ def test_a_head_pushed_while_the_agent_worked_is_head_moved_and_not_counted(tmp_
     assert (attempt["outcome"], attempt["summary"], attempt["head_after"]) == ("head-moved", summary, "")
     assert case.github.writes() == []
     row = rows(case.store)[1]
-    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 0)
+    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 1)
 
 
 def test_422_on_the_ref_update_is_head_moved_and_nothing_else_is_written(tmp_path):
@@ -437,7 +437,7 @@ def test_422_on_the_ref_update_is_head_moved_and_nothing_else_is_written(tmp_pat
     assert attempt["outcome"] == "head-moved"
     assert attempt["head_after"] == ""
     assert [w[0] for w in case.github.writes()] == ["POST", "POST", "POST", "PATCH"]
-    assert rows(case.store)[1]["fix_attempts"] == 0
+    assert rows(case.store)[1]["fix_attempts"] == 1
 
 
 def test_stopping_the_worker_during_a_fix_finishes_the_attempt(tmp_path):
@@ -459,7 +459,7 @@ def test_stopping_the_worker_during_a_fix_finishes_the_attempt(tmp_path):
         True,
     )
     row = rows(case.store)[1]
-    assert (row["state"], row["fix_attempts"]) == ("red", 0)
+    assert (row["state"], row["fix_attempts"]) == ("red", 1)
     assert case.github.writes() == []
 
 
@@ -550,10 +550,10 @@ def test_another_lanes_spending_does_not_count(tmp_path):
 
 
 def test_the_daily_budget_survives_a_restart(tmp_path):
-    case = Case(tmp_path, edit=no_edit, cost=6.0)
-    seed_attempt(case.store, number=9, cost=4.5, started=time.time() - 1, finished=time.time())
+    case = Case(tmp_path, edit=no_edit, cost=0.5)
+    seed_attempt(case.store, number=9, cost=8.0, started=time.time() - 1, finished=time.time())
     case.run()
-    assert len(case.stub.calls) == 1  # 4.50 spent: allowed; this attempt costs 6.00
+    assert len(case.stub.calls) == 1  # 8.00 spent: allowed; this attempt is charged its 2.00 ceiling
     case.restart()
     case.run()
     assert len(case.stub.calls) == 1
@@ -566,13 +566,13 @@ def test_an_unknown_cost_is_charged_at_the_attempts_ceiling(tmp_path):
     assert case.attempt()["cost_usd"] == 2.0
 
 
-def test_a_known_cost_replaces_the_ceiling(tmp_path):
+def test_a_reported_cost_never_lowers_the_charge(tmp_path):
     case = Case(tmp_path, cost=0.37)
     case.run()
-    assert case.attempt()["cost_usd"] == 0.37
+    assert case.attempt()["cost_usd"] == 2.0
 
 
-def test_an_attempt_stopped_at_its_dollar_limit_pushes_nothing_and_is_not_counted(tmp_path):
+def test_an_attempt_stopped_at_its_dollar_limit_pushes_nothing_and_is_counted(tmp_path):
     case = Case(tmp_path, cost=2.0, budget=True)
     case.run()
     attempt = case.attempt()
@@ -580,7 +580,7 @@ def test_an_attempt_stopped_at_its_dollar_limit_pushes_nothing_and_is_not_counte
     assert (attempt["outcome"], attempt["summary"], attempt["cost_usd"]) == ("budget", summary, 2.0)
     assert case.github.writes() == []
     row = rows(case.store)[1]
-    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 0)
+    assert (row["state"], row["reason"], row["fix_attempts"]) == ("red", summary, 1)
 
 
 # ---------------------------------------------------------------- when no agent starts

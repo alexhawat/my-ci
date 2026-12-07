@@ -299,4 +299,4 @@ def test_a_base_fix_attempt_is_charged_to_the_lane(tmp_path):
     case = BaseCase(tmp_path, cost=1.25)
     case.run()
     [attempt] = attempts(case.store, kind="base-fix")
-    assert (attempt["lane"], attempt["cost_usd"]) == ("deps", 1.25)
+    assert (attempt["lane"], attempt["cost_usd"]) == ("deps", 2.0)

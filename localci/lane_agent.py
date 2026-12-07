@@ -19,6 +19,7 @@ the host's network.
 import asyncio
 import contextlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -105,7 +106,7 @@ def step_cost(line: str) -> float | None:
         return None
     part = event.get("part")
     cost = part.get("cost") if isinstance(part, dict) else None
-    if isinstance(cost, bool) or not isinstance(cost, int | float) or not 0 <= cost < float("inf"):
+    if isinstance(cost, bool) or not isinstance(cost, int | float) or not (math.isfinite(cost) and cost >= 0):
         return None
     return float(cost)
 
@@ -113,7 +114,8 @@ def step_cost(line: str) -> float | None:
 def opencode_cost(text: str) -> float | None:
     """The attempt's cost: the sum of every step's, or ``None`` when no step reported one."""
     costs = [cost for line in text.splitlines() if (cost := step_cost(line)) is not None]
-    return sum(costs) if costs else None
+    total = sum(costs)
+    return total if costs and math.isfinite(total) else None
 
 
 def fix_model(config: dict, credentials: dict[str, str]) -> str:

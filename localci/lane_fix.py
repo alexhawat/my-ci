@@ -487,19 +487,18 @@ def staging_fix_body(staging: str, numbers: list[int], summary: str, attempt: st
 FIX_SECONDS = 20 * 60
 SUMMARY_BYTES = 2048
 LOG_BYTES = 65_536
-# Outcomes that use up one of a pull request's fix attempts (D6). An attempt left by a
-# worker that stopped (``no-verdict``) counts too: it may have spent money or pushed.
-COUNTED = frozenset({"pushed", "refused", "no-change", "no-verdict"})
 
 
 @dataclass(frozen=True)
 class Outcome:
     """How a fix attempt ended (``lane_attempts.outcome``), or ``accepted``: the agent's
-    change set passed the guard and ``patch`` is ready to push."""
+    change set passed the guard and ``patch`` is ready to push. ``started`` is whether a
+    container may have run: such an attempt is charged at its ceiling and counts, however
+    it ended and whatever the container reported (nothing it emits can lower either)."""
 
     outcome: str
     summary: str
-    cost: float | None = None
+    started: bool = True
     patch: AcceptedPatch | None = None
     head_after: str = ""
     # A fix of the staging branch: the pull request it opened.
@@ -585,7 +584,7 @@ class Fixer:
                 )
             except (RuntimeError, OSError) as exc:
                 reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                return Outcome("error", f"preparing the fix failed: {redact(reason, secrets)}")
+                return Outcome("error", f"preparing the fix failed: {redact(reason, secrets)}", started=False)
             (control / "evidence").mkdir(parents=True)
             (control / "task.json").write_text(json.dumps(task))
             (control / "evidence" / "evidence.json").write_text(json.dumps(evidence))
@@ -605,6 +604,9 @@ class Fixer:
                 return Outcome("error", f"the fix agent failed ({type(exc).__name__})")
             text = sanitize(result.log, secrets).encode()[-LOG_BYTES:]
             await asyncio.to_thread((directory / "agent.log").write_bytes, text)
+            # Shown to people only: the container wrote it, so it never lowers a charge.
+            reported = json.dumps({"reported_cost_usd": result.cost_usd})
+            await asyncio.to_thread((directory / "result.json").write_text, reported)
             return await self.judge(result, work, out, manifest, lane, secrets)
         finally:
             for path in (work, control, out):
@@ -619,23 +621,21 @@ class Fixer:
         lane: dict,
         secrets: list[str],
     ) -> Outcome:
-        cost = result.cost_usd
         if result.budget_exhausted:
             limit = lane["fix"]["max_usd_per_attempt"]
             return Outcome(
                 "budget",
                 f"the fix agent reached the attempt's limit of ${limit:.2f}; nothing was pushed",
-                cost,
             )
         if result.exit_code:
-            return Outcome("error", f"the fix agent exited with code {result.exit_code}", cost)
+            return Outcome("error", f"the fix agent exited with code {result.exit_code}")
         summary = await asyncio.to_thread(read_summary, out, secrets)
         try:
             changes = await asyncio.to_thread(collect_changes, work, manifest)
         except OSError as exc:
-            return Outcome("error", f"reading the agent's changes failed ({type(exc).__name__})", cost)
+            return Outcome("error", f"reading the agent's changes failed ({type(exc).__name__})")
         try:
             patch = accept(changes, lane, manifest)
         except PatchRefused as exc:
-            return Outcome("no-change" if str(exc) == NO_CHANGE else "refused", str(exc), cost)
-        return Outcome("accepted", summary, cost, patch)
+            return Outcome("no-change" if str(exc) == NO_CHANGE else "refused", str(exc))
+        return Outcome("accepted", summary, patch=patch)

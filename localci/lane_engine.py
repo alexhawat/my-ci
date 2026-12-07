@@ -47,7 +47,6 @@ from localci.lane_diagnose import (
     updates_since_push,
 )
 from localci.lane_fix import (
-    COUNTED,
     Fixer,
     HeadMoved,
     Outcome,
@@ -826,7 +825,8 @@ class LaneEngine:
         )
         if any(item["outcome"] == "running" for item in history):
             return running
-        used = sum(item["head_before"] == tip and item["outcome"] in COUNTED for item in history)
+        # A started attempt is charged at its ceiling; one that never started is charged 0.
+        used = sum(item["head_before"] == tip and item["cost_usd"] > 0 for item in history)
         if used >= lane["fix"]["max_attempts"]:
             return (
                 f"my-ci's fix of the staging branch {staging} was refused or changed nothing; "
@@ -885,15 +885,13 @@ class LaneEngine:
                 body=staging_fix_body(staging, numbers, outcome.summary, attempt),
             )
         except HeadMoved as exc:
-            return Outcome("head-moved", str(exc), outcome.cost)
+            return Outcome("head-moved", str(exc))
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
-            return Outcome("error", f"pushing the fix failed ({failure(exc)})", outcome.cost)
+            return Outcome("error", f"pushing the fix failed ({failure(exc)})")
         number = pull.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
-            return Outcome(
-                "error", "GitHub returned no pull request for the fix", outcome.cost, head_after=commit
-            )
-        return Outcome("pushed", outcome.summary, outcome.cost, head_after=commit, number=number)
+            return Outcome("error", "GitHub returned no pull request for the fix", head_after=commit)
+        return Outcome("pushed", outcome.summary, head_after=commit, number=number)
 
     async def base_fix_finished(self, name: str, lane: dict, attempt: str, outcome: Outcome):
         """Record how a fix of the staging branch ended; a pushed one's pull request is
@@ -1055,7 +1053,9 @@ class LaneEngine:
         try:
             evidence = await self.evidence(name, pr, checks, history)
         except (RuntimeError, httpx.HTTPError) as exc:
-            return Outcome("error", f"reading the failing checks for the fix failed ({failure(exc)})")
+            return Outcome(
+                "error", f"reading the failing checks for the fix failed ({failure(exc)})", started=False
+            )
         return await self.fixer.propose(
             attempt,
             repo=name,
@@ -1090,13 +1090,15 @@ class LaneEngine:
                     await done
                     raise
         except asyncio.CancelledError:
-            await finished(Outcome("error", STOPPED, outcome.cost))
+            await finished(Outcome("error", STOPPED, started=outcome.started))
             raise
         except Exception as exc:
             log.warning(
                 "Lane fix attempt %s failed", attempt, exc_info=True, extra=log_context("lanes", repo=name)
             )
-            await finished(Outcome("error", f"the fix failed ({type(exc).__name__})", outcome.cost))
+            await finished(
+                Outcome("error", f"the fix failed ({type(exc).__name__})", started=outcome.started)
+            )
 
     @staticmethod
     async def push_and_record(
@@ -1124,16 +1126,16 @@ class LaneEngine:
                 message=message,
             )
         except HeadMoved as exc:
-            return Outcome("head-moved", str(exc), outcome.cost)
+            return Outcome("head-moved", str(exc))
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
-            return Outcome("error", f"pushing the fix failed ({failure(exc)})", outcome.cost)
-        return Outcome("pushed", outcome.summary, outcome.cost, head_after=commit)
+            return Outcome("error", f"pushing the fix failed ({failure(exc)})")
+        return Outcome("pushed", outcome.summary, head_after=commit)
 
     async def fix_finished(self, name: str, number: int, attempt: str, outcome: Outcome):
         """Record how a fix attempt ended, once, and what it means for the pull request:
         ``pushed`` leaves it ``fixing`` until the new head's checks are judged, ``refused``
-        parks it, anything else leaves it ``red``. Counted outcomes use up an attempt. An
-        unknown cost stays charged at the attempt's ceiling."""
+        parks it, anything else leaves it ``red``. An attempt that started a container uses up
+        one of the pull request's attempts whatever its outcome."""
         if not await self.attempt_finished(attempt, outcome):
             return
         if outcome.outcome == "pushed":
@@ -1146,7 +1148,7 @@ class LaneEngine:
             self.store.execute,
             """UPDATE lane_prs SET state=?,reason=?,fix_attempts=fix_attempts+?,updated=?
             WHERE repo=? AND number=? AND state='fixing'""",
-            (state, reason, int(outcome.outcome in COUNTED), time.time(), name, number),
+            (state, reason, int(outcome.started), time.time(), name, number),
         )
         self.log_once(name, number, f"fix attempt {attempt} ended {outcome.outcome}: {outcome.summary}")
 
@@ -1158,7 +1160,8 @@ class LaneEngine:
         )
         if not found or found[0]["outcome"] != "running":
             return False
-        cost = found[0]["cost_usd"] if outcome.cost is None else outcome.cost
+        # A started attempt stays charged at its ceiling; one that never started cost nothing.
+        cost = found[0]["cost_usd"] if outcome.started else 0.0
         await asyncio.to_thread(
             self.store.execute,
             """UPDATE lane_attempts SET outcome=?,summary=?,head_after=?,cost_usd=?,finished=?,
