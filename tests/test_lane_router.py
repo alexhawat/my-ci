@@ -31,6 +31,9 @@ def check(name="CI / test", conclusion="SUCCESS", status="COMPLETED"):
     return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
 
 
+PENDING_CHECK = check(conclusion=None, status="IN_PROGRESS")
+
+
 def node(number=1, *, login="dependabot", typename="Bot", labels=(), base="main", **fields):
     value = {
         "number": number,
@@ -50,7 +53,8 @@ def node(number=1, *, login="dependabot", typename="Bot", labels=(), base="main"
                 {
                     "commit": {
                         "oid": HEAD,
-                        "statusCheckRollup": {"contexts": {"totalCount": 1, "nodes": [check()]}},
+                        # Still running: routing tests must not also merge (plan 0002).
+                        "statusCheckRollup": {"contexts": {"totalCount": 1, "nodes": [PENDING_CHECK]}},
                     }
                 }
             ]
@@ -635,7 +639,8 @@ def test_a_held_lane_beside_an_active_one_releases_nothing_and_claims_nothing(tm
     github.requests.clear()
     run_pass(store, github)
     states = {r["number"]: (r["lane"], r["state"], r["reason"]) for r in rows(store)}
-    assert states[1] == ("deps", "waiting", "")
+    # Tracked on the second pass (plan 0002): its only check is still running.
+    assert states[1] == ("deps", "waiting", "no check has passed yet")
     assert states[2] == ("held", "waiting", "")
     assert all(lane_id != "held" or number == 2 for number, (lane_id, _, _) in states.items())
     if held_first and change == {"paused": True}:
@@ -644,7 +649,7 @@ def test_a_held_lane_beside_an_active_one_releases_nothing_and_claims_nothing(tm
         assert github.writes() == [] and 3 not in states
     else:
         assert github.writes() == [("PATCH", "repos/o/r/pulls/3", {"base": STAGING})]
-        assert states[3] == ("deps", "waiting", "")
+        assert states[3] == ("deps", "waiting", f"routed to {STAGING}; checks are read at the next pass")
 
 
 def test_a_routed_pr_stays_with_its_lane_when_an_active_lane_above_also_matches(tmp_path):
@@ -1082,3 +1087,24 @@ def test_an_unreadable_read_before_the_retarget_sends_nothing_and_says_so(tmp_pa
         {"pr": 1, "reason": "not routed: reading it before the retarget returned no readable pull request"}
     ]
     assert store.lane_refusals(REPO) == {}
+
+
+# ---------------------------------------------------------------- WV follow-up L5: a reason from the start
+
+
+ROUTED = f"routed to {STAGING}; checks are read at the next pass"
+
+
+def test_a_pr_routed_by_a_retarget_has_a_reason_in_words_at_once(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert [(r["state"], r["reason"]) for r in rows(store)] == [("waiting", ROUTED)]
+
+
+def test_a_pr_already_on_the_staging_branch_has_a_reason_in_words_at_once(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1, base=STAGING)])
+    run_pass(store, github)
+    assert github.writes() == []
+    assert [(r["state"], r["reason"]) for r in rows(store)] == [("waiting", ROUTED)]
