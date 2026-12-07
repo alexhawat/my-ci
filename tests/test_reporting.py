@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from test_service import pr
 
+from localci import reporting
 from localci.app import Controller
 from localci.github import GitHub
 from localci.reporting import comment_body, reports
@@ -67,7 +68,8 @@ def test_reports_show_phase_failures_and_redacted_review_details(tmp_path):
     assert "src/test" in comment_body(run, "review", result["review"], "https://private.test")
 
 
-def test_review_trail_when_evidence_digest_matches_runtime(tmp_path):
+@pytest.mark.parametrize("case", ["match", "mismatch", "symlink", "oversized"])
+def test_review_trail_when_evidence_digest_matches_runtime(tmp_path, monkeypatch, case):
     store, run = completed(tmp_path, review_state="success")
     store.execute(
         "UPDATE runs SET steps=? WHERE id=?",
@@ -89,6 +91,15 @@ def test_review_trail_when_evidence_digest_matches_runtime(tmp_path):
     evidence = directory / "mergecraft-evidence.json"
     evidence.write_text('{"schema_version":"1.21.0","findings":[]}')
     digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    if case == "mismatch":
+        evidence.write_text('{"schema_version":"1.21.0","findings":[],"edited":true}')
+    elif case == "symlink":
+        outside = tmp_path / "outside-evidence.json"
+        outside.write_bytes(evidence.read_bytes())
+        evidence.unlink()
+        evidence.symlink_to(outside)
+    elif case == "oversized":
+        monkeypatch.setattr(reporting, "EVIDENCE_LIMIT", evidence.stat().st_size - 1)
     directory.joinpath("mergecraft-runtime.json").write_text(
         json.dumps(
             {
@@ -101,7 +112,12 @@ def test_review_trail_when_evidence_digest_matches_runtime(tmp_path):
         )
     )
     review = reports(run, tmp_path, store, [])["review"]
-    assert review["review_trail"] == {"verified": True, "digest": digest[:7]}
+    expected = {
+        "match": {"verified": True, "digest": digest[:7]},
+        "mismatch": {"verified": False, "digest": digest[:7]},
+    }
+    # A linked or oversized evidence file is never read, so nothing is claimed.
+    assert review.get("review_trail") == expected.get(case)
 
 
 @pytest.mark.parametrize("payload", ["{", '{"findings": null}', '{"findings":[{"evidence":null}]}'])

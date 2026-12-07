@@ -67,9 +67,13 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(
                 AutoMerger(controller.store, controller.github, on_merged=controller.wake.set).loop()
             ),
-            # Likewise only this service retargets pull requests for a lane. No fix runner
-            # yet: the fix stage is not active.
-            asyncio.create_task(LaneEngine(controller.store, controller.github, runner_factory=None).loop()),
+            # Likewise only this service retargets and merges pull requests for a lane. No
+            # fix runner yet: the fix stage is not active.
+            asyncio.create_task(
+                LaneEngine(
+                    controller.store, controller.github, runner_factory=None, on_merged=controller.wake.set
+                ).loop()
+            ),
         ]
         shutdown = asyncio.create_task(stopped.wait())
         try:
