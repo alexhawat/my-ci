@@ -774,3 +774,58 @@ def test_two_prs_sharing_only_a_cancelled_job_each_get_their_one_rerun(tmp_path)
             "flaky",
             f"re-running failed jobs (workflow run {run_id})",
         )
+
+
+# ---------------------------------------------------------------- an attempt with no verdict in time is closed
+
+
+LATE = "no verdict was seen in time: its checks had not finished after 60 minutes"
+STOPPED = "no verdict was seen in time: the worker that started it stopped"
+
+
+def test_a_rerun_whose_checks_run_past_the_in_flight_window_is_closed_and_still_counts(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    engine = make_engine(store, github)
+    once(engine)
+    assert state(store, 1) == ("fixing", RERUN_77)
+    # The re-run jobs are still running more than an hour later.
+    engine.started_at -= 7200
+    store.execute("UPDATE lane_attempts SET started=started-4000")
+    once(engine)
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"]) == ("no-verdict", f"{RERUN_77}; {LATE}")
+    assert row["finished"] is not None
+    assert rows(store)[1]["state"] == "waiting"  # Judged by the gate: its checks run.
+    # The re-run was cancelled again: the closed attempt still used up this head's re-run.
+    github.set_checks(1, [check(), check("e2e", "CANCELLED")])
+    once(engine)
+    assert github.writes() == [rerun(77)]
+    assert rows(store)[1]["klass"] == "own"
+
+
+def test_an_update_left_open_by_an_earlier_worker_is_closed_and_still_counts(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    new_pass(store, github)
+    [row] = attempts(store)
+    assert (row["outcome"], row["finished"]) == ("updated", None)
+    new_pass(store, github)  # A restarted worker; the new head's checks still run.
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"], row["head_after"]) == (
+        "no-verdict",
+        f"{UPDATING}; {STOPPED}",
+        new_head(1),
+    )
+    assert row["finished"] is not None
+    github.set_checks(1, [check(), check("lint", "FAILURE")])
+    new_pass(store, github)
+    assert github.writes() == [update(1, head(1))]
+    assert len(attempts(store)) == 1
+
+
+def test_an_attempt_of_this_worker_inside_the_window_is_not_closed(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    engine = make_engine(store, github)
+    once(engine)
+    once(engine)
+    [row] = attempts(store)
+    assert (row["outcome"], row["finished"]) == ("rerun-requested", None)

@@ -604,6 +604,7 @@ class LaneEngine:
             if row["kind"] == "routed" and row["lane"] in lanes and row["state"] not in FINISHED
         ]
         for row in rows:
+            await self.expire(name, row["number"])
             if row["state"] == "fixing":
                 await self.settle(name, lanes[row["lane"]], row, candidates.get(row["number"]))
         # The staging tip's checks, read once per lane per pass, or why they are unreadable.
@@ -779,6 +780,32 @@ class LaneEngine:
             after = {}
         sha = (after.get("head") or {}).get("sha") or ""
         return "updated", f"updating the branch from {staging}", sha if sha != head else ""
+
+    async def expire(self, name: str, number: int):
+        """Close the open re-runs and updates on the pull request that are no longer in
+        flight (see :meth:`in_flight`): started by a worker that stopped, or longer ago than
+        ``ATTEMPT_IN_FLIGHT_FOR``. No verdict was seen for them, and the record says so; they
+        still count as the head's one re-run or update."""
+        since = max(self.started_at, time.time() - ATTEMPT_IN_FLIGHT_FOR)
+        found = await asyncio.to_thread(
+            self.store.rows,
+            """SELECT id,summary,started FROM lane_attempts WHERE repo=? AND number=? AND finished IS NULL
+            AND started<? AND kind IN ('rerun','update')""",
+            (name, number, since),
+        )
+        for attempt in found:
+            why = (
+                "the worker that started it stopped"
+                if attempt["started"] < self.started_at
+                else f"its checks had not finished after {ATTEMPT_IN_FLIGHT_FOR // 60} minutes"
+            )
+            summary = "; ".join(filter(None, [attempt["summary"], f"no verdict was seen in time: {why}"]))
+            await asyncio.to_thread(
+                self.store.execute,
+                "UPDATE lane_attempts SET outcome='no-verdict',summary=?,finished=? WHERE id=?",
+                (summary, time.time(), attempt["id"]),
+            )
+            self.log_once(name, number, f"an attempt ended without a verdict: {summary}", warning=True)
 
     async def settle(self, name: str, lane: dict, row: dict, pr: dict | None):
         """End this worker's open re-run or update on a ``fixing`` pull request once there is
