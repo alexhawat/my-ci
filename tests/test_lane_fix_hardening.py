@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from tests.lane_fakes import REPO, check, deps_lane, rows, staged
-from tests.lane_fix_support import attempts
+from tests.lane_fix_support import attempts, make_origin
 from tests.test_lane_fix import Case, red
 
 
@@ -326,3 +326,47 @@ def test_the_inputs_go_in_as_one_archive_the_review_user_can_write(tmp_path):
     assert members["work"].mode == 0o777 and members["work/src/app.py"].mode == 0o666
     assert members["work/run.sh"].mode == 0o777
     assert all(member.uid == 0 and member.gid == 0 and not member.uname for member in members.values())
+
+
+# ---------------------------------------------------------------- F4 the workspace is the head's bytes
+
+
+ATTRIBUTES = {
+    ".gitattributes": b"*.bat eol=crlf\nid.txt ident\n*.txt filter=hostile\n",
+    "build.bat": b"@echo off\necho build\n",
+    "id.txt": b"$Id$\n",
+}
+
+
+def test_gitattributes_change_nothing_the_agent_did_not_change(tmp_path):
+    from localci.lane_fix import collect_changes, prepare_workspace
+    from tests.lane_fakes import blob_sha
+    from tests.lane_fix_support import FAKE_TOKEN
+
+    origin, shas = make_origin(tmp_path, {"attrs": ATTRIBUTES})
+    work = tmp_path / "attempt-work"
+    manifest = asyncio.run(prepare_workspace(work, url=str(origin), head=shas["attrs"], token=FAKE_TOKEN))
+    for path, data in ATTRIBUTES.items():
+        assert (work / path).read_bytes() == data, path
+        assert manifest[path] == ("100644", blob_sha(data))
+    assert collect_changes(work, manifest) == []
+
+
+def test_the_token_is_never_on_a_command_line(tmp_path, monkeypatch):
+    from localci import lane_fix
+    from tests.lane_fix_support import FAKE_TOKEN
+
+    seen: list[tuple] = []
+    original = asyncio.create_subprocess_exec
+
+    async def recording(*args, **kwargs):
+        seen.append(args)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(lane_fix.asyncio, "create_subprocess_exec", recording)
+    origin, shas = make_origin(tmp_path)
+    asyncio.run(
+        lane_fix.prepare_workspace(tmp_path / "w", url=str(origin), head=shas["base"], token=FAKE_TOKEN)
+    )
+    assert seen
+    assert not any(FAKE_TOKEN in str(arg) for args in seen for arg in args)

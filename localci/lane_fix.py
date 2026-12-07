@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,12 +319,87 @@ def tree_entries(listing: bytes) -> dict[str, tuple[str, str]]:
     return tree
 
 
+def real_directory(work: Path, path: str) -> Path | None:
+    """The directory ``path`` is to be written in, created as plain directories below
+    ``work``; ``None`` when a link or a file is in the way."""
+    parent = work
+    for part in path.split("/")[:-1]:
+        parent = parent / part
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            return None
+        parent.mkdir(exist_ok=True)
+    return parent
+
+
+def copy_blob(source, size: int, target: Path, mode: str) -> str:
+    """Write the next ``size`` bytes of ``source`` (``git cat-file --batch``'s output) to
+    the new file ``target`` exactly, or as a link for mode ``120000``; the blob id of them."""
+    digest = hashlib.sha1(b"blob %d\0" % size)
+    if mode == "120000":
+        data = source.read(size)
+        digest.update(data)
+        os.symlink(data, target)
+    else:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 65536))
+                if not chunk:
+                    raise RuntimeError("git ended a blob early")
+                digest.update(chunk)
+                handle.write(chunk)
+                remaining -= len(chunk)
+        target.chmod(0o755 if mode == "100755" else 0o644)
+    source.read(1)  # The newline after each object.
+    return digest.hexdigest()
+
+
+def materialise(work: Path, tree: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
+    """Write every file and link of ``tree`` into ``work`` byte for byte, as git stores it:
+    no line-ending, ``ident``, encoding or filter conversion, whatever the tree's
+    ``.gitattributes`` say. Submodules are recorded, not written; a path that is not plain
+    is left out. The tree as written: path → ``(mode, blob id of the bytes written)``."""
+    written: dict[str, tuple[str, str]] = {}
+    with subprocess.Popen(
+        ["git", "-C", str(work), "cat-file", "--batch"],
+        env=git_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        for path, (mode, sha) in sorted(tree.items()):
+            if mode == "160000":
+                written[path] = (mode, sha)
+                continue
+            if mode not in ("100644", "100755", "120000") or unsafe_path(path, tree):
+                continue
+            directory = real_directory(work, path)
+            if directory is None:
+                continue
+            proc.stdin.write(f"{sha}\n".encode())
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise RuntimeError(f"git has no blob for {sha[:7]}")
+            written[path] = (
+                mode,
+                copy_blob(proc.stdout, int(header[2]), directory / path.rsplit("/", 1)[-1], mode),
+            )
+        proc.stdin.close()
+    return written
+
+
 async def prepare_workspace(work: Path, *, url: str, head: str, token: str) -> dict[str, tuple[str, str]]:
-    """Check ``head`` out into the new directory ``work`` for the agent, and return the tree
-    it is given (path → ``(mode, blob id)``). The commit is fetched by its id with the token
-    in git's environment only; the checkout has no remote, no ``FETCH_HEAD`` and neither the
-    token nor the address anywhere. Agent instruction files are removed and are not part of
-    the returned tree, so they do not count as deleted."""
+    """Write ``head`` into the new directory ``work`` for the agent, and return the tree it
+    is given (path → ``(mode, blob id)``, taken from the bytes written). The commit is
+    fetched by its id with the token in git's process environment only; the files are then
+    written from git's raw blobs, so no ``.gitattributes`` conversion, filter or hook runs
+    and nothing the agent did not change can differ. The checkout has no remote, no
+    ``FETCH_HEAD`` and neither the token nor the address anywhere; ``.git/HEAD`` names
+    ``head``. Agent instruction files are removed and are not part of the returned tree,
+    so they do not count as deleted."""
     if work.exists() or work.is_symlink():
         raise RuntimeError(f"the fix workspace {work} already exists")
     work.mkdir(parents=True)
@@ -331,17 +407,16 @@ async def prepare_workspace(work: Path, *, url: str, head: str, token: str) -> d
     if not code:
         code, _ = await git("-C", str(work), "fetch", "-q", "--no-tags", "--depth=1", url, head, token=token)
     if not code:
-        code, _ = await git("-C", str(work), "checkout", "-q", "--detach", head)
+        code, listing = await git("-C", str(work), "ls-tree", "-r", "-z", "--full-tree", head)
     if code:
         raise RuntimeError(f"fetching {head[:7]} for the fix failed")
     (work / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+    (work / ".git" / "HEAD").write_text(f"{head}\n")
+    written = await asyncio.to_thread(materialise, work, tree_entries(listing))
     removed = await asyncio.to_thread(remove_agent_configuration, work)
-    code, listing = await git("-C", str(work), "ls-tree", "-r", "-z", "--full-tree", "HEAD")
-    if code:
-        raise RuntimeError(f"listing {head[:7]} for the fix failed")
     return {
         path: entry
-        for path, entry in tree_entries(listing).items()
+        for path, entry in written.items()
         if not any(path == gone or path.startswith(gone + "/") for gone in removed)
     }
 
