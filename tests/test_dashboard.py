@@ -228,11 +228,17 @@ async def test_scheduler_parallel_slots_drain_and_resource_reservation(tmp_path)
         await release.wait()
         c.store.finish(run["id"], "success", "done")
 
+    async def until(predicate):
+        # The scheduler polls once a second, and a pass on a busy runner can outlast
+        # a fixed margin over that period: wait for the starts instead of timing them.
+        async with asyncio.timeout(5):
+            while not predicate():  # noqa: ASYNC110  (observes the scheduler loop from outside)
+                await asyncio.sleep(0.05)
+
     c.execute_run = execute
     task = asyncio.create_task(c.schedule())
     try:
-        await asyncio.sleep(0.1)
-        assert len(started) == 1
+        await until(lambda: len(started) == 1)
         # New 3x8 plan is valid, but cannot overlap a prior 24-CPU worker.
         c.store.save_settings(
             {"max_parallel_runs": 3, "cpus_per_run": 8, "memory_gb_per_run": 24, "paused": False}
@@ -240,8 +246,7 @@ async def test_scheduler_parallel_slots_drain_and_resource_reservation(tmp_path)
         await asyncio.sleep(1.1)
         assert len(started) == 1
         release.set()
-        await asyncio.sleep(1.1)
-        assert len(started) == 4
+        await until(lambda: len(started) == 4)
         assert all(json.loads(r["config"])["execution"]["cpus_per_run"] == 8 for r in started[1:])
     finally:
         task.cancel()
