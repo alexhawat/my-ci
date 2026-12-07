@@ -7,6 +7,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 ## Features
 
 - Polls open, non-draft, same-repository pull requests.
+- Can use GitHub Actions as primary CI and run selected workflows locally when the hosted run stays missing, queued or unreachable. Configure the grace period per repository. [Backup CI setup and my-ci example](docs/backup-ci.md).
 - Shows the checks and statuses GitHub itself reports for every open PR (GitHub Actions and other integrations) next to the local result, including draft and fork PRs that do not run locally.
 - Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.

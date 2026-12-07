@@ -50,6 +50,10 @@ ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
 
 class RepoConfig(BaseModel):
+    backup_workflow: str = Field(
+        default="", max_length=160, pattern=r"^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml)?$"
+    )
+    backup_delay_minutes: int = Field(default=10, ge=1, le=1440)
     github_actions_pause: bool = False
     enabled: bool = False
     # Show the repository's PRs and GitHub's own checks without running anything locally.

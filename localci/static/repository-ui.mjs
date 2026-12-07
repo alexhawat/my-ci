@@ -14,11 +14,11 @@ export function automationState(mode, enabled) {
   return mode === 'off' ? 'Dormant' : 'Active';
 }
 
-export function modeDescription(mode, previous) {
+export function modeDescription(mode, previous, primary) {
   const text = {
     off:'PR monitoring and local checks are off.',
     watch:'PRs and GitHub checks sync. Local checks are off.',
-    run:'PRs sync and eligible open pull requests run checks on this worker.',
+    run:primary ? `Eligible PRs use this worker as backup for ${primary}.` : 'PRs sync and eligible open pull requests run checks on this worker.',
   };
   const effect = previous === 'run' && mode !== 'run'
     ? ' Saving requests cancellation of queued and running local attempts.'
