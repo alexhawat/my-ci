@@ -8,6 +8,7 @@ answer leaves behind (F8), the attempt's in-flight window (F9), agent text (F10)
 crash leftovers (F11). Nothing here reaches the network or starts Docker.
 """
 
+import asyncio
 import json
 import math
 from pathlib import Path
@@ -218,3 +219,110 @@ async def test_push_changes_reads_the_default_branch_from_the_pull_request_itsel
     with pytest.raises(UnsafeBranch):
         await push_changes(github, REPO, 1, patch, head=head(1), staging=STAGING, message="m")
     assert github.writes() == []
+
+
+# ---------------------------------------------------------------- F3, F6 the container and its tools
+
+
+class RecordingDocker:
+    """``OpenCodeEngine``'s command runner, replaced: it records each call and, at the
+    moment of the call, the archive a ``docker cp -`` is fed; ``docker cp <name>:… -`` gets
+    the archive ``outputs`` holds for that source (an empty one by default)."""
+
+    def __init__(self, outputs=None, start=(0, "")):
+        self.calls: list[tuple[tuple, dict]] = []
+        self.archives: list[bytes] = []
+        self.outputs = outputs or {}
+        self.start = start
+
+    async def __call__(self, *args, **kwargs):
+        import io
+        import tarfile
+
+        self.calls.append((args, kwargs))
+        if kwargs.get("stdin_file") is not None:
+            self.archives.append(Path(kwargs["stdin_file"]).read_bytes())
+        if args[:2] == ("docker", "start"):
+            return self.start
+        if args[:2] == ("docker", "cp") and args[-1] == "-":
+            data = self.outputs.get(args[2].split(":", 1)[1])
+            if data is None:
+                buffer = io.BytesIO()
+                tarfile.open(fileobj=buffer, mode="w").close()
+                data = buffer.getvalue()
+            Path(kwargs["stdout_file"]).write_bytes(data)
+        return 0, ""
+
+
+def engine_run(tmp_path, docker, *, usd=2.0):
+    from localci.lane_fix import Limits, OpenCodeEngine
+
+    work, control, out = (
+        tmp_path / "attempt" / "work",
+        tmp_path / "attempt" / "control",
+        tmp_path / "attempt" / "out",
+    )
+    for path in (work, control, out):
+        path.mkdir(parents=True)
+    (work / "src").mkdir()
+    (work / "src" / "app.py").write_text("VALUE = 1\n")
+    (work / "run.sh").write_text("#!/bin/sh\n")
+    (work / "run.sh").chmod(0o755)
+    engine = OpenCodeEngine(docker, image="example.invalid/review:test", cpus=2, memory_gb=4)
+    limits = Limits(seconds=1200, usd=usd, model="openai/gpt-test", container="localci-lane-fix-abc")
+    result = asyncio.run(engine.run(work, control, out, limits, env={"OPENAI_API_KEY": "k-FAKE"}))
+    return result, work, control, out
+
+
+def test_the_container_drops_every_privilege_and_runs_as_the_review_user(tmp_path):
+    docker = RecordingDocker()
+    engine_run(tmp_path, docker)
+    [(create, _)] = [call for call in docker.calls if call[0][:2] == ("docker", "create")]
+    for flag in (
+        "--user=mergecraft",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=1024",
+    ):
+        assert flag in create, flag
+
+
+def test_the_agent_gets_file_tools_only(tmp_path):
+    docker = RecordingDocker()
+    _, _, control, _ = engine_run(tmp_path, docker)
+    config = json.loads((control / "opencode.json").read_text())
+    permission = config["permission"]
+    assert permission["*"] == "deny"
+    assert {tool for tool, rule in permission.items() if rule != "deny"} <= {
+        "read",
+        "edit",
+        "glob",
+        "grep",
+        "list",
+    }
+    for tool in ("execute", "webfetch", "websearch"):
+        assert permission[tool] == "deny"
+
+
+def test_the_prompt_says_the_agent_runs_no_commands():
+    from localci.lane_fix import PROMPT
+
+    assert "cannot run commands" in PROMPT
+    assert "test suite" not in PROMPT.replace("cannot run", "")  # no instruction to run one
+
+
+def test_the_inputs_go_in_as_one_archive_the_review_user_can_write(tmp_path):
+    import io
+    import tarfile
+
+    docker = RecordingDocker()
+    engine_run(tmp_path, docker)
+    [(copy, kwargs)] = [call for call in docker.calls if call[0][:3] == ("docker", "cp", "-")]
+    assert copy == ("docker", "cp", "-", "localci-lane-fix-abc:/")
+    [archive] = docker.archives
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        members = {member.name: member for member in bundle.getmembers()}
+    assert {"work", "work/src/app.py", "work/run.sh", "control/opencode.json", "out"} <= set(members)
+    assert members["work"].mode == 0o777 and members["work/src/app.py"].mode == 0o666
+    assert members["work/run.sh"].mode == 0o777
+    assert all(member.uid == 0 and member.gid == 0 and not member.uname for member in members.values())
