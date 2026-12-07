@@ -2,8 +2,9 @@
 pause or resume a lane, and record an operator request (retry, release, promote now).
 
 None of these calls GitHub. A request is stored and the execution worker applies it at
-the lane's next pass (``LaneEngine.requests``); pausing changes the lane's ``paused`` flag
-in the repository config through ``persist_repo_config``, like every other setting.
+the lane's next pass (``LaneEngine.requests``). Pausing and resuming change the lane's
+``paused`` flag in the stored repository config through ``Store.pause_lane`` and
+``Store.resume_lane``, its only writers: a whole-config save keeps the stored value.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import re
 
 from fastapi import HTTPException
 
-from localci.agent_operations import persist_repo_config
 from localci.lanes import repo_lanes
 from localci.runner import redact, redaction_values
 
@@ -75,12 +75,20 @@ def lane_config(store, name: str, lane_id: str) -> tuple[dict, dict]:
     raise HTTPException(404, "Unknown lane")
 
 
-def set_lane_paused(controller, name: str, lane_id: str, *, paused: bool) -> dict:
-    """Save the lane's ``paused`` flag; nothing else in the config changes. Idempotent."""
-    config, _ = lane_config(controller.store, name, lane_id)
-    lanes = [{**lane, "paused": paused} if lane.get("id") == lane_id else lane for lane in config["lanes"]]
-    persist_repo_config(controller, name, {**config, "lanes": lanes})
-    return {"lane": lane_id, "paused": paused}
+def pause_lane(store, name: str, lane_id: str) -> dict:
+    """Pause the lane; nothing else in the config changes. Idempotent."""
+    lane_config(store, name, lane_id)
+    if not store.pause_lane(name, lane_id, reason="paused by the operator"):
+        raise HTTPException(404, "Unknown lane")
+    return {"lane": lane_id, "paused": True}
+
+
+def resume_lane(store, name: str, lane_id: str) -> dict:
+    """Lift the lane's pause; nothing else in the config changes. Idempotent."""
+    lane_config(store, name, lane_id)
+    if not store.resume_lane(name, lane_id):
+        raise HTTPException(404, "Unknown lane")
+    return {"lane": lane_id, "paused": False}
 
 
 def request_promotion(store, name: str, lane_id: str) -> dict:

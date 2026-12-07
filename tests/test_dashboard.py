@@ -1523,3 +1523,130 @@ def test_the_attempt_route_needs_the_dashboard_login(client):
         http.get(f"/api/lanes/attempts/{ATTEMPT}", headers={"Tailscale-User-Login": "other"}).status_code
         == 403
     )
+
+
+# ------------------------------- a save never changes a lane's pause (verifier F1, F2, F6)
+
+
+def dialog_body(http, name="o/r"):
+    """The body the repository dialog sends: the config as /api/state showed it."""
+    (repo,) = [repo for repo in http.get("/api/state").json()["repos"] if repo["name"] == name]
+    return dict(repo["config"])
+
+
+def test_a_whole_config_save_keeps_each_lanes_stored_pause(client):
+    http, c = lanes_client(client)
+    stale = dialog_body(http)  # loaded before the pause, as an open dialog holds it
+    assert [lane["paused"] for lane in stale["lanes"]] == [False, False]
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    stale["timeout"] = 6000
+    assert http.put("/api/repos/o/r", json=stale).status_code == 200
+    after = saved_config(c)
+    assert after["timeout"] == 6000
+    assert [(lane["id"], lane["paused"]) for lane in after["lanes"]] == [("deps", True), ("refactors", False)]
+    # Nor can a request that asks for paused: true pause a lane: only pause and resume do.
+    asked = dialog_body(http)
+    asked["lanes"] = [{**lane, "paused": not lane["paused"]} for lane in asked["lanes"]]
+    assert http.put("/api/repos/o/r", json=asked).status_code == 200
+    assert [lane["paused"] for lane in saved_config(c)["lanes"]] == [True, False]
+    assert http.post("/api/repos/o/r/lanes/deps/resume").status_code == 200
+    assert [lane["paused"] for lane in saved_config(c)["lanes"]] == [False, False]
+    assert saved_config(c)["timeout"] == 6000
+
+
+def test_a_lane_new_in_a_save_starts_with_the_pause_it_is_sent_with(client):
+    http, c = lanes_client(client)
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    body = dialog_body(http)
+    body["lanes"] = [
+        *body["lanes"],
+        lane_rule(id="held", staging_branch="held_test", paused=True),
+        lane_rule(id="open", staging_branch="open_test", paused=False),
+    ]
+    assert http.put("/api/repos/o/r", json=body).status_code == 200
+    assert [(lane["id"], lane["paused"]) for lane in saved_config(c)["lanes"]] == [
+        ("deps", True),
+        ("refactors", False),
+        ("held", True),
+        ("open", False),
+    ]
+
+
+def test_pause_and_resume_are_store_writes_that_change_only_paused(client):
+    http, c = lanes_client(client)
+    before = saved_config(c)
+    assert c.store.pause_lane("o/r", "refactors", reason="the staging branch conflicts with main") is True
+    after = saved_config(c)
+    assert after["lanes"][1]["paused"] is True
+    after["lanes"][1]["paused"] = False
+    assert after == before
+    assert c.store.pause_lane("o/r", "refactors") is True  # idempotent
+    assert c.store.resume_lane("o/r", "refactors") is True
+    assert saved_config(c) == before
+    assert c.store.resume_lane("o/r", "refactors") is True
+    # An unknown lane is reported, and nothing is written.
+    assert c.store.pause_lane("o/r", "nope") is False
+    assert c.store.resume_lane("o/r", "nope") is False
+    assert saved_config(c) == before
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_a_save_that_lands_during_a_pause_or_resume_is_not_lost(client, monkeypatch, action):
+    """F2: the pause's read-modify-write is one transaction. A config save that commits
+    after the route has looked the lane up, but before the flag is written, is kept; and
+    the flag is kept by the save."""
+    from localci.agent_operations import persist_repo_config
+
+    http, c = lanes_client(client)
+    if action == "resume":
+        assert c.store.pause_lane("o/r", "deps") is True
+    stale = dialog_body(http)
+    original = c.store.repo
+    landed: list[int] = []
+
+    def repo_then_a_concurrent_save(name):
+        # Every lookup the route makes is raced by a save that commits right after it.
+        row = original(name)
+        landed.append(4800 + 60 * len(landed))
+        persist_repo_config(c, "o/r", {**stale, "timeout": landed[-1]})
+        return row
+
+    monkeypatch.setattr(c.store, "repo", repo_then_a_concurrent_save)
+    assert http.post(f"/api/repos/o/r/lanes/deps/{action}").status_code == 200
+    monkeypatch.setattr(c.store, "repo", original)
+    assert len(landed) >= 2
+    after = saved_config(c)
+    assert after["timeout"] == landed[-1]
+    assert after["lanes"][0]["paused"] is (action == "pause")
+
+
+def test_interleaved_pauses_resumes_and_saves_keep_every_write(client):
+    from localci.agent_operations import persist_repo_config
+
+    http, c = lanes_client(client)
+    body = dialog_body(http)
+    steps = [
+        ("pause", "deps"),
+        ("save", 600),
+        ("pause", "refactors"),
+        ("save", 1200),
+        ("resume", "deps"),
+        ("save", 1800),
+        ("resume", "refactors"),
+        ("pause", "deps"),
+        ("save", 2400),
+    ]
+    paused = {"deps": False, "refactors": False}
+    timeout = body["timeout"]
+    for kind, value in steps:
+        if kind == "save":
+            # Every save carries the stale lanes the dialog loaded first.
+            persist_repo_config(c, "o/r", {**body, "timeout": value})
+            timeout = value
+        else:
+            lane = str(value)
+            assert getattr(c.store, f"{kind}_lane")("o/r", lane) is True
+            paused[lane] = kind == "pause"
+        after = saved_config(c)
+        assert after["timeout"] == timeout
+        assert {lane["id"]: lane["paused"] for lane in after["lanes"]} == paused

@@ -13,7 +13,7 @@ from fastapi import HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from localci import github_status, updater
+from localci import github_status, lane_operations, updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.lane_operations import (
@@ -21,7 +21,7 @@ from localci.lane_operations import (
     lanes_payload,
     request_lane_pr,
 )
-from localci.lanes import LaneSettings, repo_lanes
+from localci.lanes import LaneSettings
 from localci.log_context import log_context
 from localci.log_timeline import SQLITE_MAX, parse_cursor, timeline
 from localci.policy import (
@@ -671,49 +671,20 @@ def register_dashboard(app, controller, repo_name, get_run):
         store.save_lane_settings(value.model_dump())
         return store.lane_settings()
 
-    def saved_lane(name: str, lane_id: str) -> dict:
-        lane = next(
-            (value for value in repo_lanes(json.loads(store.repo(name)["config"])) if value["id"] == lane_id),
-            None,
-        )
-        if lane is None:
-            raise HTTPException(404, "Unknown lane")
-        return lane
-
     # Pausing and resuming change only the lane's stored ``paused`` (a repository settings
     # save keeps it) and never call GitHub; the worker's next pass follows the flag.
     @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/pause")
     def pause_lane(owner: str, repo: str, lane_id: str):
-        name = repo_name(owner, repo)
-        saved_lane(name, lane_id)
-        if not store.pause_lane(name, lane_id, reason="paused by the operator"):
-            raise HTTPException(404, "Unknown lane")
-        return {"lane": lane_id, "paused": True}
+        return lane_operations.pause_lane(store, repo_name(owner, repo), lane_id)
 
     @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/resume")
     def resume_lane(owner: str, repo: str, lane_id: str):
-        name = repo_name(owner, repo)
-        saved_lane(name, lane_id)
-        if not store.resume_lane(name, lane_id):
-            raise HTTPException(404, "Unknown lane")
-        return {"lane": lane_id, "paused": False}
+        return lane_operations.resume_lane(store, repo_name(owner, repo), lane_id)
 
     @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/promote")
     def promote_lane(owner: str, repo: str, lane_id: str):
         # Only stored: the worker's next lane pass decides and acts (it alone writes to GitHub).
-        name = repo_name(owner, repo)
-        lane = saved_lane(name, lane_id)
-        if not lane["promote"]["enabled"]:
-            raise HTTPException(409, f"Promotion is off for lane {lane_id}")
-        # A request nobody acts on would say something is queued when it is not.
-        if lane["paused"]:
-            raise HTTPException(409, f"Lane {lane_id} is paused")
-        store.request_lane_promotion(name, lane_id)
-        if not lane["enabled"]:
-            next_ = f"lane {lane_id} is off; the promotion opens after it is turned on"
-        else:
-            next_ = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
-        return {"lane": lane_id, "requested": True, "next": next_}
+        return lane_operations.request_promotion(store, repo_name(owner, repo), lane_id)
 
     latest: dict = {}
 
