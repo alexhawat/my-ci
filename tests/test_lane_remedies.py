@@ -1,0 +1,695 @@
+"""The ``act`` step: classify each red routed pull request and apply at most one remedy that
+needs no agent (spec §8.1, §8.2; plan 0003 D2–D5, D7, W1.2).
+
+The fake (``tests/lane_fakes.RemedyGitHub``) records every request; ``writes()`` is the
+list of mutations. The two lane-only reads (``branch_checks``, ``check_runs``) are recorded
+in their own lists. Tests that need "the next pass of the same worker" reuse one engine;
+tests of a restart make a new one (spec: an attempt left open by an earlier worker is not
+in flight).
+"""
+
+import asyncio
+import json
+import time
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from localci.github import GitHub, GitHubError
+from tests.lane_fakes import (
+    MERGE_SHA,
+    REFACTOR_STAGING,
+    REPO,
+    STAGING,
+    STAGING_TIP,
+    RemedyGitHub,
+    check,
+    deps_lane,
+    head,
+    lane_result,
+    make_engine,
+    make_store,
+    new_head,
+    refactor_lane,
+    refactor_pr,
+    repository,
+    rows,
+    seed,
+    staged,
+    state,
+    status,
+)
+
+OLD_TIP = "b" * 40
+NO_FIX = "no automatic fix: fixing is off for this lane"
+PENDING_NOTE = "diagnosis waits for pending checks and GitHub's mergeability"
+RERUN_77 = "re-running failed jobs (workflow run 77)"
+UPDATING = "updating the branch from dep_test"
+RERUN_PATH = "repos/o/r/actions/runs/{}/rerun-failed-jobs"
+UPDATE_PATH = "repos/o/r/pulls/{}/update-branch"
+
+
+def rerun(run_id):
+    return ("POST", RERUN_PATH.format(run_id), None)
+
+
+def update(number, sha):
+    return ("PUT", UPDATE_PATH.format(number), {"expected_head_sha": sha})
+
+
+def merge_puts(github):
+    return [r for r in github.requests if r[0] == "PUT" and r[1].endswith("/merge")]
+
+
+def attempts(store, number=None):
+    query = "SELECT * FROM lane_attempts WHERE repo=?"
+    args: tuple = (REPO,)
+    if number is not None:
+        query += " AND number=?"
+        args += (number,)
+    return store.rows(query + " ORDER BY started, rowid", args)
+
+
+def flaky_pr(number=1, *, conclusion="CANCELLED", **fields):
+    return staged(number, checks=[check(), check("e2e", conclusion)], **fields)
+
+
+def red_pr(number=1, name="lint", **fields):
+    return staged(number, checks=[check(), check(name, "FAILURE")], **fields)
+
+
+def setup(tmp_path, prs, *, lanes=None, runs=None, **github_fields):
+    """A store with the lane's rows for ``prs`` (``waiting``: ``track`` judges them) and the fake."""
+    store = make_store(tmp_path, lanes=lanes or [deps_lane()])
+    for pr in prs:
+        seed(store, pr["number"], sha=pr["headRefOid"])
+    github = RemedyGitHub(prs, **github_fields)
+    for (sha, name), ids in (runs or {}).items():
+        github.workflow_runs[(sha, name)] = ids
+    return store, github
+
+
+def once(engine):
+    asyncio.run(engine.run_once())
+
+
+def new_pass(store, github, **kwargs):
+    """A pass by a freshly started worker (a new engine)."""
+    engine = make_engine(store, github, **kwargs)
+    once(engine)
+    return engine
+
+
+# ---------------------------------------------------------------- done when (plan)
+
+
+def test_done_when_three_prs_failing_the_same_check_are_base_wide_with_no_attempt(tmp_path):
+    prs = [red_pr(n, "image-scan-slim") for n in (1, 2, 3)]
+    store, github = setup(tmp_path, prs)
+    new_pass(store, github)
+    reason = (
+        "checks failing: image-scan-slim failure; "
+        "the same check fails on 3 pull requests of this lane; fix the staging branch"
+    )
+    for number in (1, 2, 3):
+        row = rows(store)[number]
+        assert (row["state"], row["klass"], row["reason"]) == ("red", "base-wide", reason)
+    assert attempts(store) == []
+    assert github.writes() == []
+    assert lane_result(store)["counts"] == {"red": 3}
+
+
+def test_done_when_a_cancelled_job_is_re_run_once(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    engine = make_engine(store, github)
+    before = time.time()
+    once(engine)
+    after = time.time()
+    assert github.writes() == [rerun(77)]
+    [row] = attempts(store)
+    assert (
+        row["repo"],
+        row["number"],
+        row["lane"],
+        row["kind"],
+        row["head_before"],
+        row["head_after"],
+        row["klass"],
+        json.loads(row["checks"]),
+        row["outcome"],
+        row["finished"],
+        row["cost_usd"],
+    ) == (REPO, 1, "deps", "rerun", head(1), "", "flaky", ["e2e"], "rerun-requested", None, 0)
+    assert before <= row["started"] <= after
+    assert (rows(store)[1]["state"], rows(store)[1]["reason"], rows(store)[1]["klass"]) == (
+        "fixing",
+        RERUN_77,
+        "flaky",
+    )
+    once(engine)
+    assert github.writes() == [rerun(77)]
+    assert len(attempts(store)) == 1
+
+
+def test_the_attempt_row_is_written_before_the_rerun_request(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    seen = []
+    github.before_write = lambda method, path, body: seen.append(
+        [(r["kind"], r["head_before"], r["outcome"], r["finished"]) for r in attempts(store)]
+    )
+    new_pass(store, github)
+    assert seen == [[("rerun", head(1), "running", None)]]
+
+
+def test_the_pr_is_read_again_before_the_rerun(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    new_pass(store, github)
+    read = ("GET", "repos/o/r/pulls/1", None)
+    assert read in github.requests
+    assert github.requests.index(read) < github.requests.index(rerun(77))
+
+
+# ---------------------------------------------------------------- re-run (spec §8.2)
+
+
+def test_rerun_sends_one_request_per_distinct_workflow_run(tmp_path):
+    pr = staged(
+        1,
+        checks=[
+            check(),
+            check("e2e-a", "CANCELLED"),
+            check("e2e-b", "TIMED_OUT"),
+            check("build", "STARTUP_FAILURE"),
+        ],
+    )
+    runs = {(head(1), "e2e-a"): (78, 501), (head(1), "e2e-b"): (78, 502), (head(1), "build"): (77, 503)}
+    store, github = setup(tmp_path, [pr], runs=runs)
+    new_pass(store, github)
+    assert github.writes() == [rerun(77), rerun(78)]
+    [row] = attempts(store)
+    assert (row["kind"], json.loads(row["checks"])) == ("rerun", ["build", "e2e-a", "e2e-b"])
+    assert state(store, 1) == ("fixing", "re-running failed jobs (workflow runs 77, 78)")
+
+
+def test_a_failing_check_with_no_workflow_run_is_not_re_run(tmp_path):
+    store, github = setup(tmp_path, [staged(1, checks=[check(), check("external-scan", "CANCELLED")])])
+    new_pass(store, github)
+    assert github.writes() == []
+    assert attempts(store) == []
+    assert state(store, 1) == ("red", f"checks failing: external-scan cancelled; {NO_FIX}")
+    assert rows(store)[1]["klass"] == "own"
+
+
+def test_the_workflow_run_ids_come_from_the_lane_only_read_of_the_head(tmp_path):
+    """The candidate read carries no ids (the shared query does not ask for them)."""
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    candidate_checks = github.pr(REPO, 1)["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"][
+        "nodes"
+    ]
+    assert all("databaseId" not in c and "checkSuite" not in c for c in candidate_checks)
+    new_pass(store, github)
+    assert github.check_run_reads == [(REPO, head(1))]
+    assert github.writes() == [rerun(77)]
+
+
+def test_a_status_context_failure_beside_a_cancelled_job_is_not_re_run(tmp_path):
+    pr = staged(1, checks=[check(), check("e2e", "CANCELLED"), status("deploy", "ERROR")])
+    store, github = setup(tmp_path, [pr], runs={(head(1), "e2e"): (77, 501)})
+    new_pass(store, github)
+    assert github.writes() == []
+    assert rows(store)[1]["klass"] == "own"
+
+
+def test_a_plain_failure_is_never_re_run(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, "e2e")], runs={(head(1), "e2e"): (77, 501)})
+    new_pass(store, github)
+    assert github.writes() == []
+    assert state(store, 1) == ("red", f"checks failing: e2e failure; {NO_FIX}")
+
+
+def test_403_on_rerun_records_error_with_githubs_status_and_the_pr_stays_red(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.rerun_errors[77] = [GitHubError(403, "POST", RERUN_PATH.format(77))]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "GitHub refused to re-run workflow run 77 (HTTP 403)"
+    [row] = attempts(store)
+    assert (row["kind"], row["outcome"], row["summary"]) == ("rerun", "error", summary)
+    assert row["finished"] is not None
+    assert state(store, 1) == ("red", f"checks failing: e2e cancelled; {summary}")
+    # Not sent again for this head, by this worker or after a restart.
+    once(engine)
+    new_pass(store, github)
+    assert github.writes() == [rerun(77)]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GitHubError(502, "POST", RERUN_PATH.format(77)),
+        GitHubError(503, "POST", RERUN_PATH.format(77)),
+        GitHubError(429, "POST", RERUN_PATH.format(77)),
+        GitHubError(403, "POST", RERUN_PATH.format(77), retry_after=30.0),
+    ],
+    ids=["502", "503", "429", "403-rate-limited"],
+)
+def test_a_transient_rerun_failure_is_retried_next_pass_and_not_remembered(tmp_path, error):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.rerun_errors[77] = [error]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = f"re-running workflow run 77 failed (HTTP {error.status}); the next pass tries again"
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"]) == ("retry", summary)
+    assert row["finished"] is not None
+    assert state(store, 1) == ("red", f"checks failing: e2e cancelled; {summary}")
+    once(engine)
+    assert github.writes() == [rerun(77), rerun(77)]
+    assert [r["outcome"] for r in attempts(store)] == ["retry", "rerun-requested"]
+    assert state(store, 1) == ("fixing", RERUN_77)
+
+
+def test_a_rerun_is_not_repeated_for_the_same_head_after_a_restart(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    new_pass(store, github)
+    # The re-run was cancelled too; a restarted worker finds the same head red again.
+    github.set_checks(1, [check(), check("e2e", "CANCELLED")])
+    new_pass(store, github)
+    assert github.writes() == [rerun(77)]
+    assert len(attempts(store)) == 1
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == (
+        "red",
+        "own",
+        f"checks failing: e2e cancelled; {NO_FIX}",
+    )
+
+
+def test_a_rerun_is_sent_again_for_a_new_head(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    new_pass(store, github)
+    pushed = "c" * 40
+    pr = github.pr(REPO, 1)
+    pr["headRefOid"] = pushed
+    github.set_checks(1, [check(), check("e2e", "CANCELLED")])
+    github.workflow_runs[(pushed, "e2e")] = (79, 601)
+    new_pass(store, github)
+    assert github.writes() == [rerun(77), rerun(79)]
+    assert [(r["kind"], r["head_before"]) for r in attempts(store)] == [("rerun", head(1)), ("rerun", pushed)]
+
+
+def test_a_head_that_moved_before_the_rerun_cancels_it(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.moves[1] = "c" * 40
+    new_pass(store, github)
+    assert github.writes() == []
+    assert attempts(store) == []
+    assert state(store, 1) == (
+        "red",
+        "checks failing: e2e cancelled; its head moved before the re-run; the next pass decides again",
+    )
+
+
+def test_a_failed_read_before_the_rerun_sends_nothing_and_is_retried(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.read_errors[1] = [GitHubError(502, "GET", "repos/o/r/pulls/1")]
+    engine = make_engine(store, github)
+    once(engine)
+    assert github.writes() == []
+    assert attempts(store) == []
+    assert state(store, 1) == (
+        "red",
+        "checks failing: e2e cancelled; reading it before the re-run failed (HTTP 502); the next pass tries again",
+    )
+    once(engine)
+    assert github.writes() == [rerun(77)]
+
+
+# ---------------------------------------------------------------- update (spec §8.2)
+
+
+def test_update_sends_expected_head_sha_and_reads_the_new_head_back(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    new_pass(store, github)
+    assert github.writes() == [update(1, head(1))]
+    [row] = attempts(store)
+    assert (
+        row["kind"],
+        row["head_before"],
+        row["head_after"],
+        row["klass"],
+        json.loads(row["checks"]),
+        row["outcome"],
+        row["finished"],
+    ) == ("update", head(1), new_head(1), "stale", ["lint"], "updated", None)
+    assert (rows(store)[1]["state"], rows(store)[1]["reason"], rows(store)[1]["klass"]) == (
+        "fixing",
+        UPDATING,
+        "stale",
+    )
+    put = update(1, head(1))
+    reads = [i for i, r in enumerate(github.requests) if r == ("GET", "repos/o/r/pulls/1", None)]
+    assert reads and reads[0] < github.requests.index(put) < reads[-1]
+
+
+def test_the_attempt_row_is_written_before_the_update_request(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    seen = []
+    github.before_write = lambda method, path, body: seen.append(
+        [(r["kind"], r["head_before"], r["outcome"], r["finished"]) for r in attempts(store)]
+    )
+    new_pass(store, github)
+    assert seen == [[("update", head(1), "running", None)]]
+
+
+def test_422_on_update_records_head_moved_and_is_not_sent_again_for_that_head(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    github.update_errors[1] = [GitHubError(422, "PUT", UPDATE_PATH.format(1))]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "GitHub refused to update the branch (HTTP 422)"
+    [row] = attempts(store)
+    assert (row["kind"], row["outcome"], row["summary"], row["head_after"]) == (
+        "update",
+        "head-moved",
+        summary,
+        "",
+    )
+    assert row["finished"] is not None
+    assert state(store, 1) == ("red", f"checks failing: lint failure; {summary}")
+    once(engine)
+    new_pass(store, github)
+    assert github.writes() == [update(1, head(1))]
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == (
+        "red",
+        "own",
+        f"checks failing: lint failure; {NO_FIX}",
+    )
+
+
+def test_a_transient_update_failure_is_retried_next_pass(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    github.update_errors[1] = [GitHubError(502, "PUT", UPDATE_PATH.format(1))]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "updating the branch failed (HTTP 502); the next pass tries again"
+    assert [(r["outcome"], r["summary"]) for r in attempts(store)] == [("retry", summary)]
+    assert state(store, 1) == ("red", f"checks failing: lint failure; {summary}")
+    once(engine)
+    assert github.writes() == [update(1, head(1)), update(1, head(1))]
+    assert state(store, 1) == ("fixing", UPDATING)
+
+
+def test_a_head_that_moved_before_the_update_cancels_it(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    github.moves[1] = "c" * 40
+    new_pass(store, github)
+    assert github.writes() == []
+    assert attempts(store) == []
+    assert state(store, 1) == (
+        "red",
+        "checks failing: lint failure; its head moved before the branch update; the next pass decides again",
+    )
+
+
+# ---------------------------------------------------------------- fixing until a verdict
+
+
+def test_after_a_rerun_the_pr_is_fixing_while_checks_run_then_judged_and_merged(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    engine = make_engine(store, github)
+    once(engine)
+    assert state(store, 1) == ("fixing", RERUN_77)
+    once(engine)  # The re-run jobs are still running.
+    assert state(store, 1) == ("fixing", RERUN_77)
+    assert attempts(store)[0]["finished"] is None
+    github.set_checks(1, [check(), check("e2e")])
+    once(engine)  # The re-run finished: the attempt ends.
+    assert attempts(store)[0]["finished"] is not None
+    once(engine)  # Judged by the gate again, and merged.
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert github.remedies() == [rerun(77)]
+    assert merge_puts(github) == [
+        ("PUT", "repos/o/r/pulls/1/merge", {"sha": head(1), "merge_method": "squash"})
+    ]
+
+
+def test_after_an_update_the_pr_is_fixing_while_checks_run_then_judged_and_merged(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    engine = make_engine(store, github)
+    once(engine)
+    once(engine)  # The new head's checks are still running.
+    assert state(store, 1) == ("fixing", UPDATING)
+    assert attempts(store)[0]["finished"] is None
+    github.set_checks(1, [check()])
+    once(engine)
+    assert attempts(store)[0]["finished"] is not None
+    once(engine)
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert merge_puts(github) == [
+        ("PUT", "repos/o/r/pulls/1/merge", {"sha": new_head(1), "merge_method": "squash"})
+    ]
+
+
+def test_an_update_github_applies_later_is_read_back_on_the_next_pass_and_keeps_the_attempts(tmp_path):
+    """``update-branch`` answers 202 before the new head exists: the attempt stays open
+    until the new head is read and written to ``head_after``, so it is never taken for a
+    push by someone else (no reset of the attempt count)."""
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    store.execute("UPDATE lane_prs SET fix_attempts=1 WHERE repo=? AND number=1", (REPO,))
+    github.delayed_update.add(1)
+    engine = make_engine(store, github)
+    once(engine)
+    [row] = attempts(store)
+    assert (row["outcome"], row["head_after"], row["finished"]) == ("updated", "", None)
+    once(engine)  # GitHub has made the new head; its checks run.
+    [row] = attempts(store)
+    assert (row["head_after"], row["finished"]) == (new_head(1), None)
+    assert state(store, 1) == ("fixing", UPDATING)
+    github.set_checks(1, [check()])
+    once(engine)
+    once(engine)
+    row = rows(store)[1]
+    assert (row["state"], row["fix_attempts"]) == ("merged", 1)
+    assert github.writes()[0] == update(1, head(1))
+    assert len([r for r in github.writes() if r[1].endswith("/update-branch")]) == 1
+
+
+# ---------------------------------------------------------------- base-wide and the staging tip (D2, D7)
+
+
+def test_base_wide_by_the_staging_tip_with_a_single_pr(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, "image-scan-slim")])
+    github.staging_outcomes[STAGING] = [("image-scan-slim", "FAILURE"), ("CI / test", "SUCCESS")]
+    new_pass(store, github)
+    assert state(store, 1) == (
+        "red",
+        "checks failing: image-scan-slim failure; the same check fails on the staging branch dep_test; fix the staging branch",
+    )
+    assert rows(store)[1]["klass"] == "base-wide"
+    assert github.writes() == [] and attempts(store) == []
+
+
+def test_base_wide_beats_a_cancelled_job_shared_with_the_staging_tip(tmp_path):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.staging_outcomes[STAGING] = [("e2e", "CANCELLED")]
+    new_pass(store, github)
+    assert github.writes() == []
+    assert rows(store)[1]["klass"] == "base-wide"
+
+
+def test_the_staging_tip_is_read_once_per_lane_per_pass(tmp_path):
+    prs = [red_pr(n, "image-scan-slim") for n in (1, 2, 3)]
+    store, github = setup(tmp_path, prs)
+    new_pass(store, github)
+    assert github.branch_check_reads == [(REPO, STAGING)]
+
+
+def test_a_lane_with_no_red_pr_reads_no_staging_checks(tmp_path):
+    store, github = setup(tmp_path, [staged(1, checks=[check("lint", None, "QUEUED")])])
+    new_pass(store, github)
+    assert github.branch_check_reads == [] and github.check_run_reads == []
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (
+            RuntimeError("More than 100 checks on dep_test; refusing a partial list"),
+            "More than 100 checks on dep_test; refusing a partial list",
+        ),
+        (GitHubError(502, "POST", "graphql"), "HTTP 502"),
+    ],
+    ids=["incomplete", "502"],
+)
+def test_an_unreadable_staging_tip_fails_closed_and_is_read_again_next_pass(tmp_path, error, detail):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.branch_check_errors.append(error)
+    engine = make_engine(store, github)
+    once(engine)
+    assert github.writes() == [] and attempts(store) == []
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == (
+        "red",
+        "",
+        f"checks failing: e2e cancelled; not diagnosed: reading the staging branch's checks failed ({detail})",
+    )
+    once(engine)
+    assert github.writes() == [rerun(77)]
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (
+            RuntimeError("More than 100 checks on 1111111; refusing a partial list"),
+            "More than 100 checks on 1111111; refusing a partial list",
+        ),
+        (GitHubError(403, "POST", "graphql"), "HTTP 403"),
+    ],
+    ids=["incomplete", "403"],
+)
+def test_an_unreadable_check_run_list_sends_no_rerun(tmp_path, error, detail):
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.check_run_errors.append(error)
+    engine = make_engine(store, github)
+    once(engine)
+    assert github.writes() == [] and attempts(store) == []
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == (
+        "red",
+        "",
+        f"checks failing: e2e cancelled; not diagnosed: reading the head's check runs failed ({detail})",
+    )
+    once(engine)
+    assert github.writes() == [rerun(77)]
+
+
+# ---------------------------------------------------------------- the classes that do nothing here (D5)
+
+
+@pytest.mark.parametrize(
+    ("pr", "expected"),
+    [
+        (red_pr(1), ("red", "own", f"checks failing: lint failure; {NO_FIX}")),
+        (
+            staged(1, mergeable="CONFLICTING"),
+            ("red", "conflict", f"GitHub reports it CONFLICTING; {NO_FIX}"),
+        ),
+        (
+            staged(1, checks=[check(), check("lint", "FAILURE"), check("e2e", None, "QUEUED")]),
+            ("waiting", "pending", f"checks failing: lint failure; {PENDING_NOTE}"),
+        ),
+    ],
+    ids=["own", "conflict", "pending"],
+)
+def test_classes_without_an_agent_free_remedy_change_only_the_row(tmp_path, pr, expected):
+    store, github = setup(tmp_path, [pr])
+    new_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == expected
+    assert github.writes() == [] and attempts(store) == []
+
+
+def test_the_diagnosis_is_the_same_on_every_pass(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1)])
+    engine = make_engine(store, github)
+    once(engine)
+    once(engine)
+    assert state(store, 1) == ("red", f"checks failing: lint failure; {NO_FIX}")
+
+
+def test_act_never_fixes_or_merges(tmp_path):
+    """Fixing switched on: the fix stage is plan 0004's. ``act`` starts no container, pushes
+    nothing and merges nothing; the red pull request keeps its class."""
+    store, github = setup(tmp_path, [red_pr(1)], lanes=[deps_lane(fix={"enabled": True})])
+    runner_factory = Mock(side_effect=AssertionError("no container in plan 0003"))
+    from localci.lane_engine import LaneEngine
+
+    asyncio.run(LaneEngine(store, github, runner_factory=runner_factory).run_once())
+    runner_factory.assert_not_called()
+    assert github.writes() == [] and attempts(store) == []
+    row = rows(store)[1]
+    assert (row["state"], row["klass"]) == ("red", "own")
+
+
+def test_act_alone_acts_only_on_red_rows(tmp_path):
+    """With every other step stubbed, ``act`` re-runs the stored red row and leaves the
+    green one to the merge step."""
+    store, github = setup(tmp_path, [flaky_pr(1), staged(2)], runs={(head(1), "e2e"): (77, 501)})
+    store.execute("UPDATE lane_prs SET state='red',reason='checks failing: e2e cancelled' WHERE number=1")
+    store.execute("UPDATE lane_prs SET state='green',reason='ready to merge' WHERE number=2")
+    engine = make_engine(store, github)
+    engine.route = engine.track = engine.merge = engine.promote = AsyncMock()
+    once(engine)
+    assert github.writes() == [rerun(77)]
+    assert state(store, 1) == ("fixing", RERUN_77)
+    assert state(store, 2) == ("green", "ready to merge")
+
+
+def test_a_paused_lane_acts_on_nothing(tmp_path):
+    lanes = [deps_lane(paused=True), refactor_lane()]
+    store = make_store(tmp_path, lanes=lanes)
+    seed(store, 1, state="red", reason="checks failing: e2e cancelled")
+    seed(store, 3, lane_id="refactor", base=REFACTOR_STAGING, sha=head(3))
+    github = RemedyGitHub([flaky_pr(1), refactor_pr(3)], repo=repository())
+    github.workflow_runs[(head(1), "e2e")] = (77, 501)
+    new_pass(store, github)
+    assert github.remedies() == []
+    assert github.check_run_reads == []
+    assert (REPO, STAGING) not in github.branch_check_reads
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["klass"]) == ("red", "checks failing: e2e cancelled", "")
+    assert attempts(store) == []
+
+
+def test_lanes_still_never_enqueue_a_run(tmp_path):
+    store, github = setup(
+        tmp_path, [flaky_pr(), red_pr(2, baseRefOid=OLD_TIP)], runs={(head(1), "e2e"): (77, 501)}
+    )
+    new_pass(store, github)
+    assert sorted(github.writes()) == sorted([rerun(77), update(2, head(2))])
+    assert store.rows("SELECT id FROM runs") == []
+
+
+def test_a_merge_in_the_same_pass_does_not_change_what_act_decided_against(tmp_path):
+    """``act`` runs before ``merge``: the staging tip it compares with is the one read in
+    this pass, so a pull request current with it is not called stale."""
+    store, github = setup(tmp_path, [staged(1), red_pr(2)])
+    new_pass(store, github)
+    assert github.branches[REPO][STAGING] == MERGE_SHA  # #1 merged after act.
+    assert state(store, 2) == ("red", f"checks failing: lint failure; {NO_FIX}")
+    assert github.remedies() == []
+    assert STAGING_TIP != MERGE_SHA
+
+
+# ---------------------------------------------------------------- the GitHub calls (W3.1)
+
+
+async def test_rerun_failed_jobs_posts_to_the_workflow_run(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value=None)
+    await github.rerun_failed_jobs(REPO, 77)
+    github.request.assert_awaited_once_with("POST", "repos/o/r/actions/runs/77/rerun-failed-jobs")
+
+
+async def test_update_branch_names_the_expected_head(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value={"message": "Updating pull request branch."})
+    await github.update_branch(REPO, 7, head(1))
+    github.request.assert_awaited_once_with(
+        "PUT", "repos/o/r/pulls/7/update-branch", json={"expected_head_sha": head(1)}
+    )
+
+
+async def test_the_remedy_calls_pass_githubs_errors_through(tmp_path):
+    github = GitHub(tmp_path / "token")
+    error = GitHubError(422, "PUT", "repos/o/r/pulls/7/update-branch")
+    github.request = AsyncMock(side_effect=error)
+    with pytest.raises(GitHubError) as caught:
+        await github.update_branch(REPO, 7, head(1))
+    assert (
+        caught.value is error
+        and str(caught.value) == "GitHub returned HTTP 422 for PUT repos/o/r/pulls/7/update-branch"
+    )
