@@ -45,7 +45,7 @@ curl -sS "$LOCALCI_URL/api/agent/v1/queue" -H "Authorization: Bearer ${MY_CI_TOK
 | Promote a lane now | `write-runs` | `POST /repos/{owner}/{repo}/lanes/{lane_id}/promote` |
 | Retry a parked pull request of a lane (its fix attempts start again) | `write-runs` | `POST /repos/{owner}/{repo}/lanes/{lane_id}/prs/{number}/retry` |
 
-The two writes are requests: they are stored and the execution worker applies them at the lane's next pass, so the answer means "requested", not "done". Read `GET /lanes` again to see the effect (`request` is empty again and the pull request has moved). Retry answers **409** for a pull request that is not parked; an unknown repository, lane or pull request is **404**. Pausing, resuming and releasing a pull request from a lane are dashboard-only. See [Merge lanes](lanes.md).
+The two writes are requests: they are stored and the execution worker applies them at the lane's next pass, so the answer means "requested", not "done". Read `GET /lanes` again to see the effect (`request` is empty again and the pull request has moved). Retry answers **409** for a pull request that is not parked, and promote for a lane whose promotion is off or that is paused; an unknown repository, lane or pull request is **404**. Pausing, resuming and releasing a pull request from a lane are dashboard-only. See [Merge lanes](lanes.md).
 
 When the add-on is disabled, agent routes return **404**. Invalid tokens return **401**; missing scope returns **403**.
 

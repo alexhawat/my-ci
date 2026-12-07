@@ -1325,7 +1325,7 @@ def test_lane_controls_refuse_an_unknown_lane_or_repository(client, action):
 def test_promote_now_is_a_request_and_sends_nothing_to_github(client):
     """Plan 0005 owns the promote-now request's storage and response body; this plan only
     adds the route when 0005 has not. Either way it is a stored request (spec §11)."""
-    http, c = lanes_client(client)
+    http, c = lanes_client(client, lanes=promoting_lanes())
     before = saved_config(c)
     assert http.post("/api/repos/o/r/lanes/deps/promote").status_code == 200
     assert saved_config(c) == before
@@ -1650,3 +1650,40 @@ def test_interleaved_pauses_resumes_and_saves_keep_every_write(client):
         after = saved_config(c)
         assert after["timeout"] == timeout
         assert {lane["id"]: lane["paused"] for lane in after["lanes"]} == paused
+
+
+def promoting_lanes():
+    return [
+        lane_rule(promote={"enabled": True, "every_hours": 6}),
+        lane_rule(id="refactors", staging_branch="ref_test"),
+    ]
+
+
+def test_promote_now_is_refused_for_a_lane_that_does_not_promote(client):
+    http, c = lanes_client(client)
+    response = http.post("/api/repos/o/r/lanes/refactors/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Promotion is off for lane refactors"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+def test_promote_now_is_refused_for_a_paused_lane(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    assert c.store.pause_lane("o/r", "deps") is True
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is paused"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+def test_the_lanes_payload_says_which_lanes_have_a_promote_request_pending(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+    assert http.post("/api/repos/o/r/lanes/deps/promote").status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": True, "refactors": False}
+    # The lane objects stay the saved rules.
+    assert repo["lanes"] == saved_config(c)["lanes"]

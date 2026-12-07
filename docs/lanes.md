@@ -255,7 +255,7 @@ This walk-through sets up the example lane for a repository `example/atlas` whos
 | Route | Does | Refused with |
 |---|---|---|
 | `POST /api/repos/{owner}/{repo}/lanes/{id}/pause`, `/resume` | Sets the lane's `paused` in the repository's settings; answers `{"lane", "paused"}`. Idempotent. These two routes are the only way to change `paused`: saving the repository settings keeps each existing lane's stored value, so a dialog opened before a pause cannot lift it. | 404 `Unknown lane` or `Unknown repository` |
-| `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` | Stores a promote-now request; asking twice is one request. | 404 as above |
+| `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` | Stores a promote-now request; asking twice is one request. `GET /api/lanes` shows it in the repository's `promote_requested` (by lane id) until the worker has consumed it. | 409 `Promotion is off for lane <id>` or `Lane <id> is paused`, storing nothing; 404 as above |
 | `POST /api/repos/{owner}/{repo}/lanes/{id}/prs/{number}/retry` | Sets the routed pull request's `request` to `retry`. | 409 `Only a parked pull request can be retried`; 404 `Unknown pull request` (no such pull request in that lane) |
 | `POST /api/repos/{owner}/{repo}/lanes/{id}/prs/{number}/release` | Sets the routed pull request's `request` to `release`. | 409 `This pull request has already left the lane` (merged or released); 404 as above |
 

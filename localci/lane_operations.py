@@ -93,13 +93,17 @@ def resume_lane(store, name: str, lane_id: str) -> dict:
 
 def request_promotion(store, name: str, lane_id: str) -> dict:
     """Store a promote-now request for the lane; the worker's promote step consumes it and
-    opens a promotion when the staging branch is ahead of the target."""
+    opens a promotion when the staging branch is ahead of the target. A lane that does not
+    promote, or is paused, refuses it and stores nothing: a request nobody acts on would
+    say something is queued when it is not, and fire later when nobody expects it."""
     _, lane = lane_config(store, name, lane_id)
-    store.request_lane_promotion(name, lane_id)
     if not lane["promote"]["enabled"]:
-        follows = f"promotion is off for lane {lane_id}; nothing is promoted until it is turned on"
-    elif lane["paused"]:
-        follows = f"lane {lane_id} is paused; the promotion opens after it is resumed"
+        raise HTTPException(409, f"Promotion is off for lane {lane_id}")
+    if lane["paused"]:
+        raise HTTPException(409, f"Lane {lane_id} is paused")
+    store.request_lane_promotion(name, lane_id)
+    if not lane["enabled"]:
+        follows = f"lane {lane_id} is off; the promotion opens after it is turned on"
     else:
         follows = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
     return {"lane": lane_id, "requested": True, "next": follows}
