@@ -694,3 +694,54 @@ def test_a_head_someone_else_pushed_starts_the_count_again():
     history = [update_made(head(1), H1), update_made(H1, H2), update_made(H2, H3)]
     diagnosis = classify(failing(1, "lint", sha=PUSHED, baseRefOid=OLD_TIP), history=history)
     assert (diagnosis.klass, diagnosis.remedy) == ("stale", "update")
+
+
+# ---------------------------------------------------------------- interrupted jobs are not evidence of a base-wide failure
+
+
+def test_two_prs_sharing_only_a_cancelled_job_are_each_flaky():
+    """A runner outage cancels the same job on several pull requests: that says nothing about
+    the staging branch, so each is re-run rather than called base-wide."""
+    pr = failing(1, "e2e", outcome="CANCELLED")
+    diagnosis = classify(pr, peers=[failing(2, "e2e", outcome="CANCELLED")], runs=runs_of(pr, {"e2e": 77}))
+    assert (diagnosis.klass, diagnosis.remedy, diagnosis.run_ids) == ("flaky", "rerun", (77,))
+
+
+@pytest.mark.parametrize("conclusion", FLAKY)
+def test_interrupted_jobs_on_threshold_prs_are_not_base_wide(conclusion):
+    pr = failing(1, "e2e", outcome=conclusion)
+    peers = [failing(n, "e2e", outcome=conclusion) for n in (2, 3, 4)]
+    assert classify(pr, peers=peers, runs=runs_of(pr, {"e2e": 77})).klass == "flaky"
+
+
+def test_a_check_that_plainly_fails_on_several_prs_stays_base_wide():
+    peers = [failing(2, "e2e"), failing(3, "e2e")]
+    diagnosis = classify(failing(1, "e2e"), peers=peers)
+    assert (diagnosis.klass, diagnosis.shared) == ("base-wide", 3)
+
+
+def test_only_plain_failures_count_towards_the_threshold():
+    """The same check fails plainly on two pull requests and is cancelled on two: 2 of 4 is
+    below the threshold of 3."""
+    peers = [
+        failing(2, "e2e"),
+        failing(3, "e2e", outcome="CANCELLED"),
+        failing(4, "e2e", outcome="TIMED_OUT"),
+    ]
+    assert classify(failing(1, "e2e"), peers=peers).klass == "own"
+
+
+def test_a_cancelled_pr_beside_threshold_plain_failures_is_base_wide():
+    """Three pull requests fail the check plainly: it is the staging branch's, so the one
+    where it was cancelled is not re-run against it."""
+    pr = failing(1, "e2e", outcome="CANCELLED")
+    peers = [failing(n, "e2e") for n in (2, 3, 4)]
+    diagnosis = classify(pr, peers=peers, runs=runs_of(pr, {"e2e": 77}))
+    assert (diagnosis.klass, diagnosis.shared) == ("base-wide", 3)
+
+
+def test_all_of_them_counts_only_plain_failures():
+    """Two routed pull requests, one plain failure and one cancelled job: not "all of them"."""
+    plain, cancelled = failing(1, "e2e"), failing(2, "e2e", outcome="CANCELLED")
+    assert classify(plain, peers=[cancelled]).klass == "own"
+    assert classify(cancelled, peers=[plain], runs=runs_of(cancelled, {"e2e": 78})).klass == "flaky"

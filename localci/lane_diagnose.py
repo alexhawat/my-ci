@@ -72,8 +72,12 @@ def required(pr: dict, lane: dict) -> tuple[list[tuple[str, str, str]], bool]:
     return checks, complete
 
 
-def failing_names(pr: dict, lane: dict) -> set[str]:
-    return {name for name, _, outcome in required(pr, lane)[0] if failing(outcome)}
+def plainly_failing_names(pr: dict, lane: dict) -> set[str]:
+    """The required checks that failed other than by being interrupted (``INTERRUPTED``):
+    only these say anything about the code the pull request is built on."""
+    return {
+        name for name, _, outcome in required(pr, lane)[0] if failing(outcome) and outcome not in INTERRUPTED
+    }
 
 
 def attempted(history: list[dict], kind: str, head: str) -> bool:
@@ -130,16 +134,19 @@ def interrupted_runs(names: tuple[str, ...], runs: list[dict]) -> tuple[int, ...
     return tuple(sorted(found))
 
 
-def shared_failure(names: tuple[str, ...], lane: dict, peers: list[dict], staging: dict) -> Diagnosis | None:
-    """Class ``base-wide``: a failing check also fails on the staging tip, or on at least
-    ``base_wide_threshold`` of the lane's routed pull requests, or on all of them when
-    there are two or more but fewer than the threshold."""
+def shared_failure(
+    pr: dict, names: tuple[str, ...], lane: dict, peers: list[dict], staging: dict
+) -> Diagnosis | None:
+    """Class ``base-wide``: a failing check also fails on the staging tip, or fails plainly
+    on at least ``base_wide_threshold`` of the lane's routed pull requests, or on all of
+    them when there are two or more but fewer than the threshold. A job that was cancelled,
+    timed out or did not start on a pull request (a runner outage) does not count there."""
     on_tip = {name for name, outcome in staging["outcomes"] if failing(outcome)}
     if on_tip & set(names):
         return Diagnosis("base-wide", names, "base-fix", on_staging=True)
     routed, threshold = 1 + len(peers), lane["fix"]["base_wide_threshold"]
-    failures = [failing_names(peer, lane) for peer in peers]
-    counts = [1 + sum(name in failed for failed in failures) for name in names]
+    failures = [plainly_failing_names(item, lane) for item in [pr, *peers]]
+    counts = [sum(name in failed for failed in failures) for name in names]
     shared = max(
         (count for count in counts if count >= threshold or (2 <= routed < threshold and count == routed)),
         default=0,
@@ -172,7 +179,7 @@ def classify(
         return Diagnosis("pending", names, "")
     if mergeable == "CONFLICTING":
         return Diagnosis("conflict", names, "fix")
-    base_wide = shared_failure(names, lane, peers, staging)
+    base_wide = shared_failure(pr, names, lane, peers, staging)
     if base_wide:
         return base_wide
     if runs is not None and rerunnable(pr, lane, history):

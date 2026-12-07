@@ -757,3 +757,20 @@ def test_a_red_pr_is_updated_at_most_three_times_until_someone_else_pushes(tmp_p
 
 
 PUSHED_HEAD = "c" * 40
+
+
+# ---------------------------------------------------------------- interrupted jobs are not evidence of a base-wide failure
+
+
+def test_two_prs_sharing_only_a_cancelled_job_each_get_their_one_rerun(tmp_path):
+    runs = {(head(1), "e2e"): (77, 501), (head(2), "e2e"): (78, 502)}
+    store, github = setup(tmp_path, [flaky_pr(1), flaky_pr(2)], runs=runs)
+    new_pass(store, github)
+    assert sorted(github.writes()) == [rerun(77), rerun(78)]
+    for number, run_id in ((1, 77), (2, 78)):
+        row = rows(store)[number]
+        assert (row["state"], row["klass"], row["reason"]) == (
+            "fixing",
+            "flaky",
+            f"re-running failed jobs (workflow run {run_id})",
+        )
