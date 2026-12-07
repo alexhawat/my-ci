@@ -250,6 +250,7 @@ async def job_log(github, repo: str, check: dict) -> tuple[str | None, str]:
         log = await github.job_log_tail(repo, check["job_id"])
     except GitHubError as exc:
         return None, f"log could not be read (HTTP {exc.status})"
-    except (httpx.HTTPError, OSError, RuntimeError) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError) as exc:
+        # ``InvalidURL`` (not an ``HTTPError``): a malformed address to read the log from.
         return None, f"log could not be read ({type(exc).__name__})"
     return log, LOG_GONE

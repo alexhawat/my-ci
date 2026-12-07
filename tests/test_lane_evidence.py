@@ -320,3 +320,30 @@ async def test_pull_diff_raises_githubs_error(tmp_path, monkeypatch):
     with pytest.raises(GitHubError) as caught:
         await github_client(tmp_path).pull_diff(REPO, 7)
     assert str(caught.value) == "GitHub returned HTTP 404 for GET repos/o/r/pulls/7"
+
+
+# ---------------------------------------------------------------- a malformed redirect
+
+
+def test_a_log_whose_redirect_address_is_malformed_is_noted_and_is_not_an_error():
+    github = EvidenceGitHub(logs={501: httpx.InvalidURL("Invalid port: ':1'"), 502: "fine\n"})
+    checks = evidence(github, [failing_check("e2e", 501), failing_check("lint", 502)])["checks"]
+    assert [(c["name"], c["log"]) for c in checks] == [
+        ("e2e", "log could not be read (InvalidURL)"),
+        ("lint", "fine"),
+    ]
+
+
+def test_a_malformed_redirect_from_the_real_fetcher_is_noted(tmp_path, monkeypatch):
+    """httpx itself reports a malformed ``Location`` of the API's answer as a protocol error."""
+
+    def handler(request):
+        if request.url == LOGS_URL:
+            return httpx.Response(302, headers={"Location": "https://[::1"})
+        if request.url == "https://api.github.com/repos/o/r/pulls/1":
+            return httpx.Response(200, text="diff --git a/x b/x\n")
+        raise AssertionError(f"unexpected {request.url}")
+
+    transport(monkeypatch, handler)
+    [check] = evidence(github_client(tmp_path), [failing_check("e2e", 501)])["checks"]
+    assert check["log"] == "log could not be read (RemoteProtocolError)"
