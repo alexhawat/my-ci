@@ -228,11 +228,17 @@ async def test_scheduler_parallel_slots_drain_and_resource_reservation(tmp_path)
         await release.wait()
         c.store.finish(run["id"], "success", "done")
 
+    async def until(predicate):
+        # The scheduler polls once a second, and a pass on a busy runner can outlast
+        # a fixed margin over that period: wait for the starts instead of timing them.
+        async with asyncio.timeout(5):
+            while not predicate():  # noqa: ASYNC110  (observes the scheduler loop from outside)
+                await asyncio.sleep(0.05)
+
     c.execute_run = execute
     task = asyncio.create_task(c.schedule())
     try:
-        await asyncio.sleep(0.1)
-        assert len(started) == 1
+        await until(lambda: len(started) == 1)
         # New 3x8 plan is valid, but cannot overlap a prior 24-CPU worker.
         c.store.save_settings(
             {"max_parallel_runs": 3, "cpus_per_run": 8, "memory_gb_per_run": 24, "paused": False}
@@ -240,8 +246,7 @@ async def test_scheduler_parallel_slots_drain_and_resource_reservation(tmp_path)
         await asyncio.sleep(1.1)
         assert len(started) == 1
         release.set()
-        await asyncio.sleep(1.1)
-        assert len(started) == 4
+        await until(lambda: len(started) == 4)
         assert all(json.loads(r["config"])["execution"]["cpus_per_run"] == 8 for r in started[1:])
     finally:
         task.cancel()
@@ -325,6 +330,36 @@ def test_pr_tab_includes_all_open_enabled_prs_with_current_revision_status(clien
     assert http.get("/api/prs", headers={"Tailscale-User-Login": "stranger"}).status_code == 403
     assert http.put("/api/repos/o/r", json={"enabled": False}).status_code == 200
     assert http.get("/api/prs").json()["prs"] == []
+
+
+def test_pr_latest_run_carries_the_mergecraft_step_summary(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"enabled": True, "review": True}).status_code == 200
+    c.store.replace_prs("o/r", [pr(1), pr(2)])
+    reviewed = c.store.enqueue("o/r", pr(1), {})
+    steps = [
+        {"name": "ci.yml", "state": "success"},
+        {
+            "name": "mergeCraft",
+            "state": "cancelled",
+            "never_started": True,
+            "message": "Cancelled by operator",
+        },
+    ]
+    c.store.execute("UPDATE runs SET steps=? WHERE id=?", (json.dumps(steps), reviewed))
+    c.store.finish(reviewed, "cancelled", "Cancelled by operator")
+    plain = c.store.enqueue("o/r", pr(2), {})
+    c.store.execute("UPDATE runs SET steps=? WHERE id=?", (json.dumps(steps[:1]), plain))
+    c.store.finish(plain, "success", "passed")
+    by_number = {p["number"]: p["latest_run"] for p in http.get("/api/prs").json()["prs"]}
+    assert by_number[1]["mergecraft"] == {
+        "state": "cancelled",
+        "non_blocking_findings": 0,
+        "never_started": True,
+        "message": "Cancelled by operator",
+    }
+    assert "mergecraft" not in by_number[2]
+    assert all("steps" not in run for run in by_number.values())
 
 
 def test_pr_refresh_replaces_closed_prs_atomically(client):

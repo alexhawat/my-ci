@@ -323,7 +323,10 @@ def comment_body(run: dict, kind: str, report: dict, url: str) -> str:
     return body
 
 
-def read_artifact(path: Path, limit: int = 10_000_000):
+EVIDENCE_LIMIT = 10_000_000
+
+
+def read_artifact(path: Path, limit: int = EVIDENCE_LIMIT):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         return None
     return json.loads(path.read_text())
@@ -428,8 +431,14 @@ def add_review_record(report: dict, directory: Path, secrets: list[str]) -> None
                     record[key] = clean(runtime[key], secrets, 500)
             evidence_path = directory / "mergecraft-evidence.json"
             expected = runtime.get("evidence_sha256")
-            if isinstance(expected, str) and evidence_path.is_file() and not evidence_path.is_symlink():
-                actual = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            if (
+                isinstance(expected, str)
+                and evidence_path.is_file()
+                and not evidence_path.is_symlink()
+                and evidence_path.stat().st_size <= EVIDENCE_LIMIT
+            ):
+                with evidence_path.open("rb") as evidence:
+                    actual = hashlib.file_digest(evidence, "sha256").hexdigest()
                 report["review_trail"] = {"verified": actual == expected, "digest": expected[:7]}
         profile = summarize_profile(directory / "mergecraft-profile.jsonl")
         if profile:

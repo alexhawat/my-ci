@@ -53,6 +53,8 @@ export function mergecraftPrSummary(pr) {
   const state = mc.state || 'not run';
   const nonBlocking = mc.non_blocking_findings || 0;
   if (state === 'not run') return {pill: 'not run', line: mc.detail || 'Not run'};
+  // Cancelled or blocked before it began: not run, as in the run-detail reports.
+  if (mc.never_started) return {pill: 'not run', line: mc.message || mc.detail || 'Not run'};
   if (['queued', 'running'].includes(state)) return {pill: state, line: mc.detail || state};
   if (state === 'blocked') return {pill: 'blocked', line: mc.message || mc.detail || 'Blocked'};
   if (['failure', 'error', 'cancelled'].includes(state)) return {pill: 'failed', line: mc.message || mc.detail || state};
