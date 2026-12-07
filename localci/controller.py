@@ -397,6 +397,13 @@ class Controller:
             self.store.execute("DELETE FROM legacy_log_imports WHERE run_id=?", (run["id"],))
             self.publish_retries.pop(run["id"], None)
             self.publish_backoff.pop(run["id"], None)
+        # A lane fix attempt's files (its agent log) go with the same 14-day rule.
+        lanes = self.root / "lanes"
+        for directory in lanes.iterdir() if lanes.is_dir() else ():
+            if self.store.rows(
+                "SELECT 1 FROM lane_attempts WHERE id=? AND finished<?", (directory.name, cutoff)
+            ):
+                shutil.rmtree(directory, ignore_errors=True)
         self.store.execute(
             """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number

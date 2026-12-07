@@ -14,15 +14,27 @@ import base64
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import httpx
+
 from localci.github import GitHubError
-from localci.runner import remove_agent_configuration
+from localci.lane_agent import PROMPT as PROMPT
+from localci.lane_agent import EngineResult as EngineResult
+from localci.lane_agent import FixEngine, Limits
+from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
+from localci.lane_agent import opencode_cost as opencode_cost
+from localci.runner import redact, redaction_values, remove_agent_configuration, sanitize
+
+log = logging.getLogger(__name__)
 
 NO_CHANGE = "the agent changed no file"
 LINKS = "symlinks, submodules and file modes other than 100644 and 100755 are not allowed"
@@ -371,7 +383,11 @@ async def push_changes(
                 "nothing was overwritten"
             ) from None
         raise
-    await github.branch_tip(repo, branch)
+    try:
+        await github.branch_tip(repo, branch)
+    except (RuntimeError, httpx.HTTPError):
+        # GitHub took the fast forward; a failed read-back does not undo it.
+        log.warning("Lanes %s could not read %s back after pushing %s", repo, branch, commit[:12])
     return commit
 
 
@@ -407,3 +423,159 @@ def commit_message(lane_id: str, summary: str, attempt_id: str) -> str:
     rest = neutral("\n".join(lines[first + 1 :]).strip())
     body = f"\n\n{rest}" if rest else ""
     return f"fix({lane_id}): {fix_title(summary)}{body}\n\nMy-CI-Lane-Attempt: {attempt_id}"
+
+
+# What a fix attempt may take and keep (spec §9.1, §9.2).
+FIX_SECONDS = 20 * 60
+SUMMARY_BYTES = 2048
+LOG_BYTES = 65_536
+# Outcomes that use up one of a pull request's fix attempts (D6). An attempt left by a
+# worker that stopped (``no-verdict``) counts too: it may have spent money or pushed.
+COUNTED = frozenset({"pushed", "refused", "no-change", "no-verdict"})
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """How a fix attempt ended (``lane_attempts.outcome``), or ``accepted``: the agent's
+    change set passed the guard and ``patch`` is ready to push."""
+
+    outcome: str
+    summary: str
+    cost: float | None = None
+    patch: AcceptedPatch | None = None
+    head_after: str = ""
+
+
+def read_summary(out: Path, secrets: list[str]) -> str:
+    """The agent's ``summary.md``: a regular file only (never through a link), sanitised,
+    then cut to 2 KB. Nothing else in ``out`` is read."""
+    try:
+        fd = os.open(out / "summary.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return ""
+        data = handle.read(LOG_BYTES)
+    text = sanitize(data.decode(errors="replace"), secrets)
+    return text.encode()[:SUMMARY_BYTES].decode(errors="ignore").strip()
+
+
+def github_clone_url(repo: str) -> str:
+    return f"https://github.com/{repo}.git"
+
+
+class Fixer:
+    """Runs one fix attempt in the engine's container and judges what it left.
+
+    ``root`` is ``$LOCALCI_DATA``: an attempt works under ``lanes/<attempt id>/``, and only
+    its ``agent.log`` stays. ``secrets(repo, scope)`` reads a repository's stored
+    credentials: the container gets the ``review`` scope only, and both scopes are
+    redacted from everything kept. ``token()`` is the host's GitHub token, used for nothing
+    but fetching the head into the work directory."""
+
+    def __init__(
+        self,
+        root: Path,
+        engine: FixEngine,
+        secrets: Callable[[str, str], dict[str, str]],
+        token: Callable[[], str],
+        clone_url: Callable[[str], str] = github_clone_url,
+    ):
+        self.root, self.engine, self.secrets, self.token, self.clone_url = (
+            root,
+            engine,
+            secrets,
+            token,
+            clone_url,
+        )
+
+    def credentials(self, repo: str) -> dict[str, str]:
+        """What the fix container may hold: the repository's review-scope credentials."""
+        return self.secrets(repo, "review")
+
+    def redaction(self, repo: str) -> list[str]:
+        return redaction_values(self.secrets(repo, "ci"), self.secrets(repo, "review"))
+
+    def directory(self, attempt: str) -> Path:
+        return self.root / "lanes" / attempt
+
+    async def propose(
+        self,
+        attempt: str,
+        *,
+        repo: str,
+        head: str,
+        lane: dict,
+        task: dict,
+        evidence: dict,
+        model: str,
+        env: dict[str, str],
+    ) -> Outcome:
+        """Let the agent work on ``head`` and judge the result: ``accepted`` with the patch
+        and the agent's summary, or the outcome that ends the attempt here. The work,
+        control and out directories are removed on every path."""
+        directory = self.directory(attempt)
+        work, control, out = directory / "work", directory / "control", directory / "out"
+        secrets = await asyncio.to_thread(self.redaction, repo)
+        try:
+            try:
+                manifest = await prepare_workspace(
+                    work, url=self.clone_url(repo), head=head, token=await asyncio.to_thread(self.token)
+                )
+            except (RuntimeError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                return Outcome("error", f"preparing the fix failed: {redact(reason, secrets)}")
+            (control / "evidence").mkdir(parents=True)
+            (control / "task.json").write_text(json.dumps(task))
+            (control / "evidence" / "evidence.json").write_text(json.dumps(evidence))
+            out.mkdir()
+            limits = Limits(
+                seconds=FIX_SECONDS,
+                usd=lane["fix"]["max_usd_per_attempt"],
+                model=model,
+                container=f"localci-lane-fix-{attempt}",
+            )
+            try:
+                result = await self.engine.run(work, control, out, limits, env=env)
+            except TimeoutError:
+                return Outcome("error", f"the fix agent did not finish within {FIX_SECONDS // 60} minutes")
+            except Exception as exc:
+                log.warning("Lane fix attempt %s failed", attempt, exc_info=True)
+                return Outcome("error", f"the fix agent failed ({type(exc).__name__})")
+            text = sanitize(result.log, secrets).encode()[-LOG_BYTES:]
+            await asyncio.to_thread((directory / "agent.log").write_bytes, text)
+            return await self.judge(result, work, out, manifest, lane, secrets)
+        finally:
+            for path in (work, control, out):
+                await asyncio.to_thread(shutil.rmtree, path, True)
+
+    async def judge(
+        self,
+        result: EngineResult,
+        work: Path,
+        out: Path,
+        manifest: dict[str, tuple[str, str]],
+        lane: dict,
+        secrets: list[str],
+    ) -> Outcome:
+        cost = result.cost_usd
+        if result.budget_exhausted:
+            limit = lane["fix"]["max_usd_per_attempt"]
+            return Outcome(
+                "budget",
+                f"the fix agent reached the attempt's limit of ${limit:.2f}; nothing was pushed",
+                cost,
+            )
+        if result.exit_code:
+            return Outcome("error", f"the fix agent exited with code {result.exit_code}", cost)
+        summary = await asyncio.to_thread(read_summary, out, secrets)
+        try:
+            changes = await asyncio.to_thread(collect_changes, work, manifest)
+        except OSError as exc:
+            return Outcome("error", f"reading the agent's changes failed ({type(exc).__name__})", cost)
+        try:
+            patch = accept(changes, lane, manifest)
+        except PatchRefused as exc:
+            return Outcome("no-change" if str(exc) == NO_CHANGE else "refused", str(exc), cost)
+        return Outcome("accepted", summary, cost, patch)

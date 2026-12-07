@@ -4,8 +4,9 @@ their checks, and merge the green ones there.
 The execution worker runs :meth:`LaneEngine.loop`, so exactly one process acts for a lane.
 Every interval it reads the open pull requests of each repository that has an enabled,
 unpaused lane, once, and runs the steps of a pass in order: ``route``, ``track``, ``act``,
-``merge``, ``promote``. ``act`` diagnoses red pull requests and applies the remedies that
-need no agent; fixing and ``promote`` are placeholders the later lane stages fill in.
+``merge``, ``promote``. ``act`` diagnoses red pull requests, applies the remedies that
+need no agent and starts a fix agent (``localci.lane_fix``) where one fits; ``promote`` is
+a placeholder a later lane stage fills in.
 
 A lane works on a repository my-ci only watches. It never queues a run, never lifts the
 hold on bot-authored pull requests and never holds ``Controller.lock``. Every change it
@@ -19,8 +20,9 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 
@@ -32,7 +34,25 @@ from localci.auto_merge import (
     merge_error,
 )
 from localci.github import GitHubError
-from localci.lane_diagnose import MAX_UPDATES, Diagnosis, classify, required, rerunnable
+from localci.lane_agent import fix_model
+from localci.lane_diagnose import (
+    MAX_UPDATES,
+    Diagnosis,
+    classify,
+    failing,
+    failure_evidence,
+    required,
+    rerunnable,
+)
+from localci.lane_fix import (
+    COUNTED,
+    Fixer,
+    HeadMoved,
+    Outcome,
+    commit_message,
+    pull_changed,
+    push_changes,
+)
 from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
 
@@ -56,6 +76,17 @@ ATTEMPT_IN_FLIGHT_FOR = 3600
 NO_FIX = "no automatic fix: fixing is off for this lane"
 NO_FIXER = "no automatic fix: fixing is not active yet"
 PENDING_NOTE = "diagnosis waits for pending checks and GitHub's mergeability"
+# Why ``act`` starts no fix agent for a pull request it would fix (spec §9.5; plan D4, D5).
+DAILY = "the lane's fix budget of ${limit:.2f} for today (UTC) is spent; fixing resumes after midnight UTC"
+NO_CREDENTIALS = "no model credentials are stored for this repository's review scope"
+NO_MODEL = (
+    "no model to fix with: name one in the repository's reviewer pipeline, or store "
+    "OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY in its review scope"
+)
+WAIT_FIX = "a fix waits: another fix is running on this worker"
+WAIT_QUEUE = "a fix waits: runs are queued for execution"
+STOPPED = "the worker stopped before the fix finished"
+CRASHED = "the worker that ran it stopped before it finished"
 
 
 def failure(exc: Exception) -> str:
@@ -116,13 +147,19 @@ class LaneEngine:
         github,
         runner_factory,
         *,
+        fixer: Fixer | None = None,
         on_merged: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store, self.github = store, github
-        # Starts fix containers; the fix stage is not active yet, so nothing calls it.
+        # Unused: the fixer starts the fix containers.
         self.runner_factory = runner_factory
+        # Runs fix agents; without one, red pull requests are only diagnosed.
+        self.fixer = fixer
+        # The fix attempts running in the background, by attempt id: at most one.
+        self.fixes: dict[str, asyncio.Task] = {}
+        self.write_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
         # Called once per pull request GitHub reads back as merged.
         self.on_merged = on_merged
         self.clock, self.sleep = clock, sleep
@@ -134,13 +171,31 @@ class LaneEngine:
         self.logged: dict[tuple[str, int], str] = {}
 
     async def loop(self):
-        while True:
-            try:
-                await self.tick()
-            except Exception:
-                log.warning("Lane pass failed", exc_info=True, extra=log_context("lanes"))
-            # Short, so a changed interval or newly enabled lane applies quickly.
-            await self.sleep(1)
+        try:
+            while True:
+                try:
+                    await self.tick()
+                except Exception:
+                    log.warning("Lane pass failed", exc_info=True, extra=log_context("lanes"))
+                # Short, so a changed interval or newly enabled lane applies quickly.
+                await self.sleep(1)
+        finally:
+            # The worker is stopping: end the running fix, which records how it ended.
+            for task in self.fixes.values():
+                task.cancel()
+            await self.drain()
+
+    async def drain(self):
+        """Wait for the fix attempts this engine started."""
+        await asyncio.gather(*self.fixes.values(), return_exceptions=True)
+
+    def writing(self) -> asyncio.Lock:
+        """Held by a pass and by a fix while it writes to GitHub and records the result, so
+        neither acts on what the other is changing."""
+        loop = asyncio.get_running_loop()
+        if self.write_lock is None or self.write_lock[0] is not loop:
+            self.write_lock = (loop, asyncio.Lock())
+        return self.write_lock[1]
 
     async def tick(self) -> bool:
         """Run a pass when the configured interval has elapsed since the last one began."""
@@ -198,8 +253,9 @@ class LaneEngine:
             message = MISSING_PERMISSION.format(repo=name, permission=permission)
             self.log_once(name, 0, message, warning=True)
             return {"error": message, "permission": message, "lanes": await self.summary(current)}
-        for step in (self.route, self.track, self.act, self.merge, self.promote):
-            await step(current)
+        async with self.writing():
+            for step in (self.route, self.track, self.act, self.merge, self.promote):
+                await step(current)
         return {"error": "", "permission": "", "lanes": await self.summary(current)}
 
     async def summary(self, current: Pass) -> dict:
@@ -376,16 +432,7 @@ class LaneEngine:
     @staticmethod
     def changed(now: dict, pr: dict, target: str) -> str:
         """Why the pull request read just now no longer fits the decision, or ``""``."""
-        base = (now.get("base") or {}).get("ref") or ""
-        if now.get("state") != "open":
-            return "it was closed"
-        if now.get("draft") is not False:
-            return "it became a draft"
-        if base != target:
-            return f"its base changed to {base or 'an unknown branch'}"
-        if (now.get("head") or {}).get("sha") != pr.get("headRefOid"):
-            return "its head moved"
-        return ""
+        return pull_changed(now, pr.get("headRefOid") or "", target)
 
     def not_routed(self, current: Pass, lane: dict, number: int, why: str) -> str:
         reason = current.refuse(lane, number, f"not routed: {why}")["reason"]
@@ -629,6 +676,7 @@ class LaneEngine:
             for row in await asyncio.to_thread(self.store.lane_prs, name)
             if row["kind"] == "routed" and row["lane"] in lanes and row["state"] not in FINISHED
         ]
+        await self.expire_fixes(name)
         for row in rows:
             await self.expire(name, row["number"])
             if row["state"] == "fixing":
@@ -669,7 +717,7 @@ class LaneEngine:
                     await self.set_state(name, row["number"], "red", f"{row['reason']}; {why}", warning=True)
                     continue
                 diagnosis = classify(pr, lane, peers=peers, staging=tip, history=history, runs=runs)
-            await self.diagnosed(name, lane, row, pr, diagnosis)
+            await self.diagnosed(current, lane, row, pr, diagnosis, history)
 
     async def attempts(self, name: str, number: int) -> list[dict]:
         return await asyncio.to_thread(
@@ -678,11 +726,17 @@ class LaneEngine:
             (name, number),
         )
 
-    async def diagnosed(self, name: str, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis):
-        """Record the class and what follows from it; apply the remedy that needs no agent."""
-        number, staging = row["number"], lane["staging_branch"]
+    async def diagnosed(
+        self, current: Pass, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis, history: list[dict]
+    ):
+        """Record the class and what follows from it; apply the remedy that needs no agent,
+        or start a fix agent when the lane fixes and its budgets allow."""
+        name, number, staging = current.repo, row["number"], lane["staging_branch"]
         if diagnosis.remedy in ("rerun", "update"):
             await self.remedy(name, lane, row, pr, diagnosis)
+            return
+        if diagnosis.remedy == "fix" and self.fixing(lane):
+            await self.fix(current, lane, row, pr, diagnosis, history)
             return
         state = "red"
         if diagnosis.klass == "pending":
@@ -699,6 +753,274 @@ class LaneEngine:
         else:
             note = NO_FIXER if lane["fix"]["enabled"] else NO_FIX
         await self.set_diagnosis(name, number, state, f"{row['reason']}; {note}", diagnosis.klass)
+
+    def fixing(self, lane: dict) -> bool:
+        """Whether a fix agent may be started for the lane at all."""
+        return self.fixer is not None and lane["fix"]["enabled"]
+
+    async def fix(
+        self, current: Pass, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis, history: list[dict]
+    ):
+        """Start a fix agent on the pull request's head in the background, or say why not:
+        its attempts are used up (``parked``), or the lane's daily budget, a missing
+        credential or the worker's capacity holds it (``red``, tried again next pass)."""
+        assert self.fixer is not None
+        name, number = current.repo, row["number"]
+        found = await asyncio.to_thread(
+            self.store.rows, "SELECT fix_attempts FROM lane_prs WHERE repo=? AND number=?", (name, number)
+        )
+        used, allowed = found[0]["fix_attempts"], lane["fix"]["max_attempts"]
+        if used >= allowed:
+            reason = f"{used} fix attempts used (the lane allows {allowed})"
+            await self.set_diagnosis(name, number, "parked", reason, diagnosis.klass, warning=True)
+            return
+        env = await asyncio.to_thread(self.fixer.credentials, name)
+        model = fix_model(current.config, env)
+        why = await self.fix_held(name, lane, env, model)
+        if why:
+            await self.set_diagnosis(name, number, "red", f"{row['reason']}; {why}", diagnosis.klass)
+            return
+        head = pr.get("headRefOid") or ""
+        attempt = await self.attempt_started(name, number, lane, "fix", head, diagnosis)
+        await self.set_diagnosis(
+            name, number, "fixing", f"an agent is working on a fix (attempt {attempt[:8]})", diagnosis.klass
+        )
+        task = {
+            "kind": "fix",
+            "repo": name,
+            "number": number,
+            "head": head,
+            "staging": lane["staging_branch"],
+            "class": diagnosis.klass,
+            "checks": list(diagnosis.checks),
+            "title": pr.get("title") or "",
+        }
+        proposal = self.fix_proposal(name, lane, pr, diagnosis, attempt, task, history, model=model, env=env)
+        self.background(
+            attempt,
+            self.run_attempt(
+                name,
+                attempt,
+                proposal,
+                lambda outcome: self.push_fix(name, lane, number, head, attempt, outcome),
+                lambda outcome: self.fix_finished(name, number, attempt, outcome),
+            ),
+        )
+
+    async def fix_held(self, name: str, lane: dict, env: dict[str, str], model: str) -> str:
+        """Why no fix agent may start for the lane now, or ``""``: the lane's spending since
+        midnight UTC (read from the stored attempts, so a restart does not reset it), no
+        review credential or model, another fix of this worker, or runs waiting to run."""
+        midnight = time.time() // 86400 * 86400
+        spent = await asyncio.to_thread(
+            self.store.rows,
+            "SELECT COALESCE(SUM(cost_usd),0) AS spent FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
+            (name, lane["id"], midnight),
+        )
+        if spent[0]["spent"] >= lane["fix"]["daily_usd"]:
+            return DAILY.format(limit=lane["fix"]["daily_usd"])
+        if not env:
+            return NO_CREDENTIALS
+        if not model:
+            return NO_MODEL
+        if self.fixes:
+            return WAIT_FIX
+        queued = await asyncio.to_thread(
+            self.store.rows, "SELECT 1 FROM runs WHERE state='queued' AND cancel=0 LIMIT 1"
+        )
+        return WAIT_QUEUE if queued else ""
+
+    async def attempt_started(
+        self, name: str, number: int, lane: dict, kind: str, head: str, diagnosis: Diagnosis
+    ) -> str:
+        """Record a fix attempt as running, charged at its ceiling until it reports less."""
+        attempt = uuid.uuid4().hex
+        await asyncio.to_thread(
+            self.store.execute,
+            """INSERT INTO lane_attempts(id,repo,number,lane,kind,head_before,klass,checks,outcome,cost_usd,started)
+            VALUES(?,?,?,?,?,?,?,?,'running',?,?)""",
+            (
+                attempt,
+                name,
+                number,
+                lane["id"],
+                kind,
+                head,
+                diagnosis.klass,
+                json.dumps(list(diagnosis.checks)),
+                lane["fix"]["max_usd_per_attempt"],
+                time.time(),
+            ),
+        )
+        self.log_once(name, number, f"started fix attempt {attempt} ({kind}) at {head[:12]}")
+        return attempt
+
+    def background(self, attempt: str, job: Coroutine[Any, Any, None]):
+        task = asyncio.create_task(job)
+        self.fixes[attempt] = task
+        task.add_done_callback(lambda _: self.fixes.pop(attempt, None))
+
+    async def evidence(self, name: str, pr: dict, checks: tuple[str, ...], history: list[dict]) -> dict:
+        """What the agent starts from (spec §8.3), redacted with the repository's credentials."""
+        assert self.fixer is not None
+        runs = await self.github.check_runs(name, pr.get("headRefOid") or "")
+        failed = [run for run in runs if run["name"] in checks and failing(run["outcome"])]
+        secrets = await asyncio.to_thread(self.fixer.redaction, name)
+        return await failure_evidence(self.github, name, pr, failed, secrets=secrets, attempts=history)
+
+    async def fix_proposal(
+        self,
+        name: str,
+        lane: dict,
+        pr: dict,
+        diagnosis: Diagnosis,
+        attempt: str,
+        task: dict,
+        history: list[dict],
+        *,
+        model: str,
+        env: dict[str, str],
+    ) -> Outcome:
+        """The evidence for the pull request's head, then the agent's proposal for it."""
+        assert self.fixer is not None
+        try:
+            evidence = await self.evidence(name, pr, diagnosis.checks, history)
+        except (RuntimeError, httpx.HTTPError) as exc:
+            return Outcome("error", f"reading the failing checks for the fix failed ({failure(exc)})")
+        return await self.fixer.propose(
+            attempt,
+            repo=name,
+            head=pr.get("headRefOid") or "",
+            lane=lane,
+            task=task,
+            evidence=evidence,
+            model=model,
+            env=env,
+        )
+
+    async def run_attempt(
+        self,
+        name: str,
+        attempt: str,
+        proposal: Awaitable[Outcome],
+        push: Callable[[Outcome], Awaitable[Outcome]],
+        finished: Callable[[Outcome], Awaitable[None]],
+    ):
+        """One fix attempt, in the background: the agent's proposal, then, under the pass's
+        write lock, the push of an accepted patch and the record of how it ended. Every way
+        it ends is recorded: a push under way when the worker stops is completed and
+        recorded first; a stop before that records the stop."""
+        outcome = Outcome("error", STOPPED)
+        try:
+            outcome = await proposal
+            async with self.writing():
+                done = asyncio.ensure_future(self.push_and_record(outcome, push, finished))
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    await done
+                    raise
+        except asyncio.CancelledError:
+            await finished(Outcome("error", STOPPED, outcome.cost))
+            raise
+        except Exception as exc:
+            log.warning(
+                "Lane fix attempt %s failed", attempt, exc_info=True, extra=log_context("lanes", repo=name)
+            )
+            await finished(Outcome("error", f"the fix failed ({type(exc).__name__})", outcome.cost))
+
+    @staticmethod
+    async def push_and_record(
+        outcome: Outcome,
+        push: Callable[[Outcome], Awaitable[Outcome]],
+        finished: Callable[[Outcome], Awaitable[None]],
+    ):
+        if outcome.patch is not None:
+            outcome = await push(outcome)
+        await finished(outcome)
+
+    async def push_fix(
+        self, name: str, lane: dict, number: int, head: str, attempt: str, outcome: Outcome
+    ) -> Outcome:
+        assert outcome.patch is not None
+        message = commit_message(lane["id"], outcome.summary, attempt)
+        try:
+            commit = await push_changes(
+                self.github,
+                name,
+                number,
+                outcome.patch,
+                head=head,
+                staging=lane["staging_branch"],
+                message=message,
+            )
+        except HeadMoved as exc:
+            return Outcome("head-moved", str(exc), outcome.cost)
+        except (RuntimeError, httpx.HTTPError, OSError) as exc:
+            return Outcome("error", f"pushing the fix failed ({failure(exc)})", outcome.cost)
+        return Outcome("pushed", outcome.summary, outcome.cost, head_after=commit)
+
+    async def fix_finished(self, name: str, number: int, attempt: str, outcome: Outcome):
+        """Record how a fix attempt ended, once, and what it means for the pull request:
+        ``pushed`` leaves it ``fixing`` until the new head's checks are judged, ``refused``
+        parks it, anything else leaves it ``red``. Counted outcomes use up an attempt. An
+        unknown cost stays charged at the attempt's ceiling."""
+        if not await self.attempt_finished(attempt, outcome):
+            return
+        if outcome.outcome == "pushed":
+            state, reason = "fixing", f"pushed a fix ({outcome.head_after[:7]}); waiting for its checks"
+        elif outcome.outcome == "refused":
+            state, reason = "parked", f"fix refused: {outcome.summary}"
+        else:
+            state, reason = "red", outcome.summary
+        await asyncio.to_thread(
+            self.store.execute,
+            """UPDATE lane_prs SET state=?,reason=?,fix_attempts=fix_attempts+?,updated=?
+            WHERE repo=? AND number=? AND state='fixing'""",
+            (state, reason, int(outcome.outcome in COUNTED), time.time(), name, number),
+        )
+        self.log_once(name, number, f"fix attempt {attempt} ended {outcome.outcome}: {outcome.summary}")
+
+    async def attempt_finished(self, attempt: str, outcome: Outcome, number: int | None = None) -> bool:
+        """Record the end of a running fix attempt; whether it was still running. An unknown
+        cost stays charged at the ceiling it started with."""
+        found = await asyncio.to_thread(
+            self.store.rows, "SELECT outcome,cost_usd FROM lane_attempts WHERE id=?", (attempt,)
+        )
+        if not found or found[0]["outcome"] != "running":
+            return False
+        cost = found[0]["cost_usd"] if outcome.cost is None else outcome.cost
+        await asyncio.to_thread(
+            self.store.execute,
+            """UPDATE lane_attempts SET outcome=?,summary=?,head_after=?,cost_usd=?,finished=?,
+            number=COALESCE(?,number) WHERE id=?""",
+            (outcome.outcome, outcome.summary, outcome.head_after, cost, time.time(), number, attempt),
+        )
+        return True
+
+    async def expire_fixes(self, name: str):
+        """Close the fix attempts a worker that stopped left running: outcome ``no-verdict``,
+        cost kept, and each counts as one of its pull request's attempts (it may have spent
+        money or pushed). Only attempts still ``running`` are touched."""
+        found = await asyncio.to_thread(
+            self.store.rows,
+            """SELECT id,number,kind FROM lane_attempts WHERE repo=? AND kind IN ('fix','base-fix')
+            AND outcome='running' AND finished IS NULL AND started<?""",
+            (name, self.started_at),
+        )
+        for attempt in found:
+            await asyncio.to_thread(
+                self.store.execute,
+                "UPDATE lane_attempts SET outcome='no-verdict',summary=?,finished=? WHERE id=?",
+                (CRASHED, time.time(), attempt["id"]),
+            )
+            if attempt["kind"] == "fix":
+                await asyncio.to_thread(
+                    self.store.execute,
+                    "UPDATE lane_prs SET fix_attempts=fix_attempts+1 WHERE repo=? AND number=?",
+                    (name, attempt["number"]),
+                )
+            self.log_once(name, attempt["number"], f"fix attempt {attempt['id']} ended no-verdict: {CRASHED}")
 
     async def remedy(self, name: str, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis):
         """Re-run the interrupted workflow runs, or update the branch, for the head they
