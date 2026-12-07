@@ -537,3 +537,89 @@ def test_collecting_refuses_one_changed_file_larger_than_any_lane_allows(tmp_pat
     with pytest.raises(PatchRefused) as caught:
         collect_changes(work, {})
     assert str(caught.value) == "refused big.txt: its new content is larger than 1000000 bytes"
+
+
+# ---------------------------------------------------------------- F7 process control and the meter
+
+
+def step(cost):
+    return json.dumps({"type": "step_finish", "part": {"cost": cost}})
+
+
+class StreamingDocker(RecordingDocker):
+    """``docker start -a`` feeds ``lines`` to the meter one by one, as the agent prints them."""
+
+    def __init__(self, lines):
+        super().__init__()
+        self.lines = lines
+        self.fed: list[str] = []
+
+    async def __call__(self, *args, **kwargs):
+        if args[:2] == ("docker", "start"):
+            self.calls.append((args, kwargs))
+            for line in self.lines:
+                self.fed.append(line)
+                kwargs["on_line"](line)
+            return 0, "\n".join(self.lines)
+        return await super().__call__(*args, **kwargs)
+
+
+def test_the_meter_stops_the_agent_once_the_reported_cost_reaches_the_ceiling(tmp_path):
+    docker = StreamingDocker([step(0.9), "log", step(0.9), step(0.9), step(0.9)])
+    result, *_ = engine_run(tmp_path, docker)
+    assert result.budget_exhausted and result.cost_usd == pytest.approx(2.7)
+    assert len(docker.fed) == 4
+    assert docker.calls[-1][0] == ("docker", "rm", "-fv", "localci-lane-fix-abc")
+    assert not any(call[0][:3] == ("docker", "cp", "localci-lane-fix-abc:/work") for call in docker.calls)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["garbage", '{"type":"step_finish"', step(0.0001)],
+        ["x" + step(5), step(5) + step(5)],
+        ['{"type":"step_finish","part":{"cost":NaN}}', step(-3), step(True)],
+    ],
+    ids=["garbled-and-tiny", "glued", "nan-negative-bool"],
+)
+def test_lines_the_meter_cannot_read_do_not_stop_it_and_charge_nothing_less(tmp_path, lines):
+    docker = StreamingDocker(lines)
+    result, *_ = engine_run(tmp_path, docker)
+    assert not result.budget_exhausted
+
+
+def test_one_huge_reported_step_stops_the_agent(tmp_path):
+    result, *_ = engine_run(tmp_path, StreamingDocker([step(1e308)]))
+    assert result.budget_exhausted
+
+
+async def test_a_line_split_across_reads_and_stderr_between_lines_are_metered(tmp_path):
+    from localci.lane_agent import run_command, step_cost
+
+    seen: list[float] = []
+    line = step(0.5)
+    half = len(line) // 2
+    script = (
+        f"printf '%s' '{line[:half]}'; sleep 0.2; printf '%s\\n' '{line[half:]}'; "
+        f"echo 'log on stderr' >&2; printf '%s\\n' '{line}'"
+    )
+    await run_command("sh", "-c", script, on_line=lambda text: seen.append(step_cost(text) or 0.0))
+    assert sum(seen) == 1.0
+
+
+async def test_a_timeout_kills_the_whole_process_group(tmp_path):
+    from localci.lane_agent import run_command
+
+    marker = tmp_path / "survived"
+    with pytest.raises(TimeoutError):
+        await run_command("sh", "-c", f"(sleep 2; touch {marker}) & sleep 30", max_seconds=1)
+    await asyncio.sleep(2.5)
+    assert not marker.exists()
+
+
+async def test_output_past_the_cap_ends_the_command(tmp_path):
+    from localci.lane_agent import OUTPUT_LIMIT, run_command
+
+    with pytest.raises(RuntimeError) as caught:
+        await run_command("sh", "-c", f"head -c {OUTPUT_LIMIT + 10} /dev/zero; sleep 30", max_seconds=30)
+    assert str(caught.value) == f"sh wrote more than {OUTPUT_LIMIT} bytes"
