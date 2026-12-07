@@ -10,7 +10,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from localci.lanes import LaneSettings
+from localci.lanes import LaneSettings, repo_lanes
 from localci.results import aggregate
 
 ACTIVE = ("queued", "running")
@@ -1095,6 +1095,24 @@ class Store:
             else {}
             for part in ("pending", "cleanup", "reset")
         }
+
+    def pause_lane(self, repo: str, lane: str) -> bool:
+        """Set ``paused`` on one lane of the repository's stored config, changing nothing
+        else, and report whether the stored config reads back with the lane paused."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT config FROM repos WHERE name=?", (repo,)).fetchone()
+            try:
+                config = json.loads(row["config"]) if row else None
+            except ValueError:
+                config = None
+            lanes = config.get("lanes") if isinstance(config, dict) else None
+            for value in lanes if isinstance(lanes, list) else []:
+                if isinstance(value, dict) and value.get("id") == lane:
+                    value["paused"] = True
+                    db.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(config), repo))
+        saved = repo_lanes(json.loads(self.repo(repo)["config"]))
+        return any(value["id"] == lane and value["paused"] for value in saved)
 
     def save_lane_promotion_work(self, repo: str, value: dict[str, dict]):
         if not any(value.values()):

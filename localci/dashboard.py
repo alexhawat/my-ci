@@ -686,6 +686,27 @@ def register_dashboard(app, controller, repo_name, get_run):
         store.save_lane_settings(value.model_dump())
         return store.lane_settings()
 
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/promote")
+    def promote_lane(owner: str, repo: str, lane_id: str):
+        # Only stored: the worker's next lane pass decides and acts (it alone writes to GitHub).
+        name = repo_name(owner, repo)
+        lane = next(
+            (value for value in repo_lanes(json.loads(store.repo(name)["config"])) if value["id"] == lane_id),
+            None,
+        )
+        if lane is None:
+            raise HTTPException(404, "Unknown lane")
+        if not lane["promote"]["enabled"]:
+            raise HTTPException(409, f"Promotion is off for lane {lane_id}")
+        store.request_lane_promotion(name, lane_id)
+        if not lane["enabled"]:
+            next_ = f"lane {lane_id} is off; the promotion opens after it is turned on"
+        elif lane["paused"]:
+            next_ = f"lane {lane_id} is paused; the promotion opens after it is resumed"
+        else:
+            next_ = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
+        return {"lane": lane_id, "requested": True, "next": next_}
+
     latest: dict = {}
 
     async def latest_commit() -> dict:

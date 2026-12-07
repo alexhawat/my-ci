@@ -2,7 +2,7 @@
 
 A **lane** is a per-repository rule that collects matching pull requests on a staging branch instead of the main branch. For example, a lane can take every pull request opened by `dependabot[bot]`, and every pull request labelled `refactor`, and move them onto a branch named `dep_test`.
 
-**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). Fixing a red pull request and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
+**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). With promotion on, it also opens a pull request from the staging branch to the target branch every few hours (see [Promotion](#promotion)). Fixing a red pull request is stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
 
 **Lanes work on watched-only repositories.** A repository needs to be either run locally or watched (**Repositories → Configure → Watch**). A lane never queues a run, and never lifts the hold on pull requests opened by bots.
 
@@ -17,6 +17,8 @@ The execution worker checks every repository that has an enabled lane that is no
 Before the first retarget, my-ci checks that the staging branch exists. When it does not exist and the lane's **create branch** option is on (the default), my-ci creates it at the target branch's current tip and reads it back. With the option off, the lane records `staging branch <name> does not exist` and routes nothing.
 
 A routed pull request that stops matching (for example, its label was removed), or whose base someone changed away from the staging branch, becomes `released`. my-ci never moves it back, and a released pull request is not routed again.
+
+A pull request from a `promote/` or `lane-fix/` branch, my-ci's own, is never routed, even when it matches a lane.
 
 A lane whose staging branch is its target branch routes nothing. When the target is left empty, the target is the repository's default branch, so a staging branch named like the default branch is refused when the lane runs.
 
@@ -74,7 +76,50 @@ On each pass, for each lane, my-ci merges the `green` pull requests in the order
 
 **Merge queues on the staging branch are not supported by lanes yet:** a merge GitHub queues instead of merging takes the lane's one merge per pass, so the lane's other green pull requests wait for as long as it stays queued.
 
-my-ci merges only into a lane's staging branch. The target branch is reached only through promotion, which is not active yet.
+my-ci merges routed pull requests only into a lane's staging branch. The target branch is reached only through a promotion pull request, under the target branch's own rules.
+
+## Promotion
+
+With `promote.enabled`, a lane brings its staging branch to the target branch through a **promotion pull request**.
+
+### When a promotion opens
+
+On a pass, a lane opens a promotion when all of these hold (the lane's result shows the time of the next one as `next_promotion`):
+
+- no promotion of the lane is open: a lane has at most one, also across a worker restart;
+- `promote.every_hours` (default 6, 1–168) have passed since the lane's last promotion was opened, whatever became of it (merged, closed, or refused by GitHub), or the lane has none;
+- GitHub reports the staging branch ahead of the target (`compare`, `ahead_by > 0`);
+- no base-fix pull request of the lane is being fixed.
+
+The interval is counted from the stored opening time, so a restarted worker neither opens a second promotion nor forgets when the last one was. A changed `every_hours` applies at the next pass.
+
+**Promote now** (`POST /api/repos/{owner}/{repo}/lanes/{id}/promote`) stores a request; the dashboard sends nothing to GitHub. The next pass treats the lane as if the interval had passed; every other condition still holds. The request stays until a promotion opens or the staging branch is found not ahead, so it also waits while a promotion is open and while the lane is paused. For a lane whose promotion is off the route answers 409.
+
+### What it opens
+
+1. A **snapshot branch** `promote/<staging>-<YYYYMMDD-HHMM>` (UTC) at the staging branch's tip. When that name exists, my-ci tries `-2`, `-3` and so on, and never touches the existing branch.
+2. One pull request from the snapshot branch to the target branch, titled `chore(<lane id>): promote <staging> (<n> pull requests)`. Its body names the snapshot commit and lists the lane's pull requests merged into the staging branch since the lane's last merged promotion, with title and author (at most 60, then how many more). Titles and authors are escaped for Markdown, and authors are written without `@`, so the body mentions nobody.
+
+Both are read back from GitHub before the promotion is recorded. When GitHub refuses the pull request (HTTP 422, or 403 or 404 that is not a rate limit), the snapshot branch is deleted and the refusal is recorded; the next promotion waits for the interval or a promote-now. When an answer is lost or GitHub is briefly unavailable, nothing is recorded and the next pass finishes the same promotion: it records the pull request GitHub opened, or opens it from the snapshot branch it created, and never opens a second one.
+
+**Why a snapshot.** The pull request's head is the snapshot branch, not the staging branch, so routed pull requests merged into the staging branch while the promotion is open do not change it: its checks and review are not restarted by every lane merge. Those merges go into the next promotion.
+
+### Gate and merge
+
+The promotion pull request is tracked with the lane's pull requests (`kind: promotion`) and judged by [the same gate](#what-green-means), with three differences: its base is the target branch, **no check is ignored** (`green.ignore_checks` applies to routed pull requests only), and the method checked is `promote.method`. For a repository my-ci runs, my-ci's latest run must be of the promotion's head on the target branch's tip, as for auto-merge.
+
+**Who merges it.** By default the operator does: a green promotion stays `green` with `ready; waiting for the operator to merge`, and my-ci never merges it. With `promote.auto_merge: true`, my-ci merges it at the head the gate passed with `promote.method`.
+
+### After it merges or closes
+
+- **Merged with `promote.method: merge` (the default):** my-ci asks GitHub to merge the target branch into the staging branch (`POST merges`), which brings the promotion's merge commit, and anything else that landed on the target, into the staging branch. A conflict (HTTP 409) pauses the lane with `staging branch conflicts with <target>; merge <target> into it by hand`. Another refusal is recorded in the lane's result and not sent again. A server error, rate limit or network error is tried again on the next pass; meanwhile no new promotion opens.
+- **Merged with `squash` or `rebase`:** what landed on the target has none of the staging branch's commits, so the staging branch is **reset to the target's tip**: deleted and created again. This is the only time a lane deletes a branch that is not its own snapshot, and it is logged at warning level with both commits. It happens only when nothing would be lost: no pull request of any kind is open against the staging branch (GitHub closes those when their base is deleted), and the staging branch is still at the promotion's snapshot commit. Otherwise the lane pauses with the reason and you reset the branch yourself, then resume the lane.
+- **Closed without merging:** recorded as `closed`; the next promotion is due after the interval.
+- **Merged into another branch** (someone changed its base): recorded, with no sync-back or reset.
+
+In every case the snapshot branch is then deleted, under the same rules as a routed pull request's head branch: it is kept when someone pushed to it after the head GitHub reports, or another open pull request targets it.
+
+**Choosing squash or rebase.** With squash or rebase promotion, any lane merge that lands while a promotion is open stops the reset (the staging branch is no longer at the snapshot), so **the lane pauses after that promotion merges** and the branch has to be reset by hand. Promotion with `merge`, the default, has no such step: merging the target back into the staging branch keeps every lane merge, so lanes keep running.
 
 ## Auto-merge and lanes
 
@@ -104,7 +149,8 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 | `match` | required | 1 to 8 matchers. A pull request matches the lane when **any** matcher holds. |
 | `green` | `ignore_checks: []` (at most 30) | Check and status names a routed pull request does not need to pass; see [Ignoring checks](#ignoring-checks). |
 | `merge` | `method: "squash"` (`merge`, `squash` or `rebase`), `delete_branch: true` | How a green pull request is merged into the staging branch, and whether its head branch is deleted afterwards. |
-| `fix`, `promote` | see below | Stored and validated; not active yet. |
+| `promote` | `enabled: false`, `every_hours: 6` (1–168), `method: "merge"` (`merge`, `squash` or `rebase`), `auto_merge: false` | Promotion of the staging branch to the target; see [Promotion](#promotion). |
+| `fix` | see below | Stored and validated; not active yet. |
 
 A pull request that no lane has routed yet is taken by the first enabled lane, paused or not, in the order the lanes are listed, that matches it.
 
@@ -131,14 +177,14 @@ Each decision is logged by the worker with the `lanes` tag; an unchanged message
 
 - `GET /api/lanes` lists every repository that has lanes: its lanes, the result of the last pass (per lane: an error, the routed pull requests counted by state, the pull requests that were not routed with the reason, and each merge request with its outcome and, after a merge, what happened to the head branch), and the routed pull requests with their state and reason.
 - `GET /api/lanes/settings` and `PUT /api/lanes/settings` read and set `interval_seconds`.
+- `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` asks for a promotion at the next pass (see [When a promotion opens](#when-a-promotion-opens)).
 
 ## What is not active yet
 
-These sections are accepted and stored so that saved lanes keep their settings, but my-ci does not act on them yet:
+This section is accepted and stored so that saved lanes keep their settings, but my-ci does not act on them yet:
 
 | Section | Fields and defaults | Planned behaviour |
 |---|---|---|
 | `fix` | `enabled: false`, `max_attempts: 3` (1–5), `max_usd_per_attempt: 2.0` (0.1–5), `daily_usd: 10.0` (0–100), `deny_paths: [".github/workflows/"]`, `max_files: 30` (1–100), `max_bytes: 200000` (1–1000000), `base_wide_threshold: 3` (2–20) | Diagnose a red pull request and let an agent propose a fix. |
-| `promote` | `enabled: false`, `every_hours: 6` (1–168), `method: "merge"` (`merge`, `squash` or `rebase`), `auto_merge: false` | Open a pull request from the staging branch to the target branch. |
 
-Until then, a `red` pull request stays `red` until its checks change, and you fix it and promote the staging branch yourself.
+Until then, a `red` pull request stays `red` until its checks change, and you fix it yourself.
