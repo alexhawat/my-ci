@@ -674,3 +674,23 @@ def test_a_fix_attempt_running_longer_than_an_hour_is_still_in_flight(tmp_path):
     row = rows(case.store)[1]
     assert (row["state"], row["fix_attempts"]) == ("fixing", 1)
     assert case.attempt()["outcome"] == "pushed"
+
+
+# ---------------------------------------------------------------- F10 agent text
+
+
+HIDDEN = "‮⁦​‍﻿\x07\x1b"
+
+
+def test_agent_text_loses_bidi_zero_width_and_control_characters():
+    from localci.lane_fix import commit_message, fix_title, staging_fix_body
+
+    summary = f"Fix{HIDDEN} lint\n\nThe {HIDDEN}import was unused.\n"
+    texts = [
+        commit_message("deps", summary, "abc"),
+        fix_title(summary),
+        staging_fix_body("dep_test", [1], summary, "abc"),
+    ]
+    for text in texts:
+        assert not any(char in text for char in HIDDEN), repr(text)
+    assert texts[0] == "fix(deps): Fix lint\n\nThe import was unused.\n\nMy-CI-Lane-Attempt: abc"

@@ -21,6 +21,7 @@ import re
 import shutil
 import stat
 import subprocess
+import unicodedata
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -532,9 +533,17 @@ REFERENCES = [
 ]
 
 
+def visible(text: str) -> str:
+    """``text`` without format characters (bidi overrides and isolates, zero-width
+    characters) or control characters other than line breaks and tabs."""
+    return "".join(char for char in text if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf"))
+
+
 def neutral(text: str) -> str:
-    """Agent text that mentions nobody and references or closes nothing on GitHub: each
-    such marker is bracketed (``[@]name``, ``[#]12``, ``GH[-]12``, ``https[:]//``)."""
+    """Agent text that shows what it says, mentions nobody and references or closes nothing
+    on GitHub: hidden characters are dropped (:func:`visible`) and each such marker is
+    bracketed (``[@]name``, ``[#]12``, ``GH[-]12``, ``https[:]//``)."""
+    text = visible(text)
     for pattern, replacement in REFERENCES:
         text = pattern.sub(replacement, text)
     return text
