@@ -645,8 +645,8 @@ class Outcome:
 
 
 def read_summary(out: Path, secrets: list[str]) -> str:
-    """The agent's ``summary.md``: a regular file only (never through a link), sanitised,
-    then cut to 2 KB. Nothing else in ``out`` is read."""
+    """The agent's ``summary.md``: a regular file only (never through a link), sanitised and
+    without hidden characters, then cut to 2 KB. Nothing else in ``out`` is read."""
     try:
         fd = os.open(out / "summary.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -655,7 +655,7 @@ def read_summary(out: Path, secrets: list[str]) -> str:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             return ""
         data = handle.read(LOG_BYTES)
-    text = sanitize(data.decode(errors="replace"), secrets)
+    text = visible(sanitize(data.decode(errors="replace"), secrets))
     return text.encode()[:SUMMARY_BYTES].decode(errors="ignore").strip()
 
 

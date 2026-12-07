@@ -779,3 +779,12 @@ def test_a_fix_waits_until_the_worker_has_removed_old_containers(tmp_path):
 
     assert asyncio.run(go()) == 0
     assert order == ["waited"] and len(case.stub.calls) == 1
+
+
+def test_the_stored_summary_loses_hidden_characters_too(tmp_path):
+    from localci.lane_fix import read_summary
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "summary.md").write_text(f"Fix{HIDDEN} lint\n")
+    assert read_summary(out, []) == "Fix lint"
