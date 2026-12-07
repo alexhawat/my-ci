@@ -61,7 +61,7 @@ test('columns are available in every remaining view and both analytics tables',a
     const grid = table(page,id);
     await expect(grid).toBeVisible();
     if (id === 'prs') {
-      await expect(grid.locator('thead th:visible')).toHaveCount(10);
+      await expect(grid.locator('thead th:visible')).toHaveCount(11);
       await expect(grid.locator('tbody [data-field=state]').first()).toContainText('contributor');
     }
     const header = grid.locator('thead [data-field="'+key+'"]');
