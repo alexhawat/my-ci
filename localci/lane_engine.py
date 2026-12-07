@@ -32,7 +32,7 @@ from localci.auto_merge import (
     merge_error,
 )
 from localci.github import GitHubError
-from localci.lane_diagnose import Diagnosis, classify, required, rerunnable
+from localci.lane_diagnose import MAX_UPDATES, Diagnosis, classify, required, rerunnable
 from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
 
@@ -667,6 +667,8 @@ class LaneEngine:
                 else f"{diagnosis.shared} pull requests of this lane"
             )
             note = f"the same check fails on {where}; fix the staging branch"
+        elif diagnosis.klass == "stale":
+            note = f"it is behind the staging branch {staging}; my-ci has stopped updating it after {MAX_UPDATES} updates"
         else:
             note = NO_FIXER if lane["fix"]["enabled"] else NO_FIX
         await self.set_diagnosis(name, number, state, f"{row['reason']}; {note}", diagnosis.klass)

@@ -21,6 +21,9 @@ INTERRUPTED = frozenset({"CANCELLED", "TIMED_OUT", "STARTUP_FAILURE"})
 # An attempt with this outcome did nothing: GitHub failed transiently, so the remedy is
 # tried again. Every other outcome counts towards "one re-run and one update per head".
 RETRY = "retry"
+# my-ci updates a pull request's branch at most this many times since the last head someone
+# else pushed: each update makes a new head, so "one update per head" alone bounds nothing.
+MAX_UPDATES = 3
 
 # Bounds of the evidence for a fix (spec §8.3).
 EVIDENCE_JOBS = 6
@@ -78,6 +81,24 @@ def attempted(history: list[dict], kind: str, head: str) -> bool:
     except a transient failure that did nothing."""
     return any(
         item["kind"] == kind and item["head_before"] == head and item["outcome"] != RETRY for item in history
+    )
+
+
+def updates_since_push(history: list[dict], head: str) -> int:
+    """How many branch updates my-ci sent for the pull request since the last head someone
+    else pushed: the updates of ``head`` and of every head before it that a lane attempt
+    made (``head_after``), back to the first head no attempt made. A transient failure
+    (``retry``) sent nothing and does not count."""
+    heads, current = {head}, head
+    while True:
+        made = next((item for item in history if (item.get("head_after") or "") == current), None)
+        if made is None or made["head_before"] in heads:
+            break
+        current = made["head_before"]
+        heads.add(current)
+    return sum(
+        item["kind"] == "update" and item["outcome"] != RETRY and item["head_before"] in heads
+        for item in history
     )
 
 
@@ -159,6 +180,8 @@ def classify(
         if run_ids:
             return Diagnosis("flaky", names, "rerun", run_ids)
     if pr.get("baseRefOid") != staging["oid"] and not attempted(history, "update", head):
+        if updates_since_push(history, head) >= MAX_UPDATES:
+            return Diagnosis("stale", names, "")
         return Diagnosis("stale", names, "update")
     return Diagnosis("own", names, "fix")
 

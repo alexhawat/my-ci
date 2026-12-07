@@ -693,3 +693,67 @@ async def test_the_remedy_calls_pass_githubs_errors_through(tmp_path):
         caught.value is error
         and str(caught.value) == "GitHub returned HTTP 422 for PUT repos/o/r/pulls/7/update-branch"
     )
+
+
+# ---------------------------------------------------------------- at most three branch updates per pull request
+
+
+def moving_github(prs):
+    """The remedy fake, but each branch update makes a distinct new head (as on GitHub)."""
+    from tests.lane_fakes import rollup
+
+    class MovingGitHub(RemedyGitHub):
+        made = 0
+
+        def apply_update(self, number):
+            self.made += 1
+            sha = f"{self.made:x}".rjust(40, "e")
+            pr = self.pr(REPO, number)
+            pr["headRefOid"] = sha
+            pr["baseRefOid"] = self.branches[REPO][pr["baseRefName"]]
+            pr["commits"] = rollup(sha, [check(conclusion=None, status="IN_PROGRESS")])
+            self.branches[REPO][pr["headRefName"]] = sha
+
+    return MovingGitHub(prs)
+
+
+def updates_sent(github):
+    return [r for r in github.writes() if r[1].endswith("/update-branch")]
+
+
+CAPPED = "it is behind the staging branch dep_test; my-ci has stopped updating it after 3 updates"
+
+
+def test_a_red_pr_is_updated_at_most_three_times_until_someone_else_pushes(tmp_path):
+    """Every staging move would otherwise update a pull request that fails on its own again
+    (each update makes a new head, which has had no update)."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, fix_attempts=2)
+    github = moving_github([red_pr(1, baseRefOid=OLD_TIP)])
+    engine = make_engine(store, github)
+    for move in range(4):
+        once(engine)  # Updates the branch (the fourth time: does not).
+        github.set_checks(1, [check(), check("lint", "FAILURE")])  # The new head fails too.
+        once(engine)  # The update's checks finished: the attempt ends.
+        github.branches[REPO][STAGING] = str(move) * 40  # The staging branch moves on.
+    assert len(updates_sent(github)) == 3
+    once(engine)
+    assert len(updates_sent(github)) == 3
+    row = rows(store)[1]
+    assert (row["state"], row["klass"], row["reason"]) == (
+        "red",
+        "stale",
+        f"checks failing: lint failure; {CAPPED}",
+    )
+    assert row["fix_attempts"] == 2  # Every head since was my-ci's own.
+    assert [r["outcome"] for r in attempts(store)] == ["updated"] * 3
+    # Someone else pushes: my-ci may update the new head again.
+    pr = github.pr(REPO, 1)
+    pr["headRefOid"] = PUSHED_HEAD
+    github.set_checks(1, [check(), check("lint", "FAILURE")])
+    once(engine)
+    assert updates_sent(github)[-1] == update(1, PUSHED_HEAD)
+    assert len(updates_sent(github)) == 4
+
+
+PUSHED_HEAD = "c" * 40

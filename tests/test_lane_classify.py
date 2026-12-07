@@ -643,3 +643,54 @@ async def test_a_failed_lane_read_raises_githubs_error_unchanged(tmp_path):
     with pytest.raises(GitHubError) as caught:
         await github.check_runs(REPO, head(1))
     assert caught.value is error
+
+
+# ---------------------------------------------------------------- at most three branch updates per pull request
+
+
+H1, H2, H3 = "a1" * 20, "a2" * 20, "a3" * 20
+PUSHED = "c" * 40
+
+
+def update_made(before: str, after: str, outcome: str = "updated") -> dict:
+    return {"kind": "update", "head_before": before, "head_after": after, "outcome": outcome, "summary": ""}
+
+
+def test_stale_after_three_updates_by_my_ci_is_not_updated_again():
+    """Each update makes a new head, so "one update per head" alone bounds nothing: my-ci
+    updates a pull request at most three times since a head someone else pushed."""
+    history = [update_made(head(1), H1), update_made(H1, H2), update_made(H2, H3)]
+    diagnosis = classify(failing(1, "lint", sha=H3, baseRefOid=OLD_TIP), history=history)
+    assert (diagnosis.klass, diagnosis.remedy, diagnosis.checks) == ("stale", "", ("lint",))
+
+
+def test_two_updates_by_my_ci_leave_room_for_a_third():
+    history = [update_made(head(1), H1), update_made(H1, H2)]
+    diagnosis = classify(failing(1, "lint", sha=H2, baseRefOid=OLD_TIP), history=history)
+    assert (diagnosis.klass, diagnosis.remedy) == ("stale", "update")
+
+
+def test_an_update_that_failed_transiently_does_not_count_towards_the_three():
+    history = [
+        update_made(head(1), "", "retry"),
+        update_made(head(1), H1),
+        update_made(H1, H2),
+    ]
+    diagnosis = classify(failing(1, "lint", sha=H2, baseRefOid=OLD_TIP), history=history)
+    assert (diagnosis.klass, diagnosis.remedy) == ("stale", "update")
+
+
+@pytest.mark.parametrize("outcome", ["head-moved", "error", "running"])
+def test_an_update_request_that_was_sent_counts_towards_the_three(outcome):
+    """The third update went out for H2 and made no head; my-ci's fix then pushed H3. The
+    count follows every head my-ci made, whatever kind of attempt made it."""
+    fix = {"kind": "fix", "head_before": H2, "head_after": H3, "outcome": "pushed", "summary": ""}
+    history = [update_made(head(1), H1), update_made(H1, H2), update_made(H2, "", outcome), fix]
+    diagnosis = classify(failing(1, "lint", sha=H3, baseRefOid=OLD_TIP), history=history)
+    assert (diagnosis.klass, diagnosis.remedy) == ("stale", "")
+
+
+def test_a_head_someone_else_pushed_starts_the_count_again():
+    history = [update_made(head(1), H1), update_made(H1, H2), update_made(H2, H3)]
+    diagnosis = classify(failing(1, "lint", sha=PUSHED, baseRefOid=OLD_TIP), history=history)
+    assert (diagnosis.klass, diagnosis.remedy) == ("stale", "update")
