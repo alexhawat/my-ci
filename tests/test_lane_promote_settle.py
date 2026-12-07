@@ -46,6 +46,8 @@ from tests.test_lane_router import PENDING_CHECK
 N = FIRST_PROMOTION
 SYNC = ("POST", "repos/o/r/merges", {"base": STAGING, "head": "main"})
 CONFLICT = "staging branch conflicts with main; merge main into it by hand"
+# What every reason for a pause the lane engine makes ends with: how to resume.
+RESUME = "; then resume the lane with Resume on the Lanes screen or POST /api/repos/o/r/lanes/deps/resume"
 TRANSIENT = [
     GitHubError(502, "POST", "repos/o/r/merges"),
     GitHubError(429, "POST", "repos/o/r/merges", retry_after=30.0),
@@ -125,9 +127,9 @@ def test_a_conflicting_sync_back_pauses_the_lane_and_still_deletes_the_snapshot(
         for item in value["lanes"]:
             item.pop("paused", None)
     assert after == before  # only the lane's paused flag changed
-    assert lane_result(store)["error"] == CONFLICT
+    assert lane_result(store)["error"] == CONFLICT + RESUME
     row = promotion_row(store)
-    assert (row["state"], row["reason"]) == ("merged", CONFLICT)
+    assert (row["state"], row["reason"]) == ("merged", CONFLICT + RESUME)
     # A paused lane does nothing at all.
     github.requests.clear()
     reads = len(github.candidate_reads)
@@ -219,7 +221,7 @@ def test_a_squashed_promotion_never_resets_a_branch_with_open_prs_against_it(tmp
     assert github.pr(REPO, against["number"])  # still open
     message = (
         f"staging branch {STAGING} must be reset to main after a squash promotion, but pull requests "
-        f"are open against it: #{against['number']}; reset it by hand, then resume the lane"
+        f"are open against it: #{against['number']}; reset it by hand{RESUME}"
     )
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
@@ -235,7 +237,7 @@ def test_a_squashed_promotion_never_drops_commits_merged_after_the_snapshot(tmp_
     assert github.branches[REPO][STAGING] == "7" * 40
     message = (
         f"staging branch {STAGING} has commits the promotion did not include; "
-        "reset it to main by hand, then resume the lane"
+        f"reset it to main by hand{RESUME}"
     )
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
@@ -329,7 +331,7 @@ def refused_reset(status):
     return (
         f"staging branch {STAGING} could not be reset to main (HTTP {status}): branch protection that "
         f"blocks force pushes to {STAGING} causes this; reset it to main by hand or switch the lane's "
-        "promotion method to merge, then resume the lane"
+        f"promotion method to merge{RESUME}"
     )
 
 
@@ -388,7 +390,7 @@ def test_the_reset_re_lists_pull_requests_against_the_staging_branch_just_before
     assert github.branches[REPO][STAGING] == STAGING_TIP
     message = (
         f"staging branch {STAGING} must be reset to main after a squash promotion, but pull requests "
-        "are open against it: #5; reset it by hand, then resume the lane"
+        f"are open against it: #5; reset it by hand{RESUME}"
     )
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
@@ -408,7 +410,7 @@ def test_a_staging_tip_that_moved_before_a_retried_reset_pauses_the_lane(tmp_pat
     assert github.branches[REPO][STAGING] == "7" * 40
     message = (
         f"staging branch {STAGING} has commits the promotion did not include; "
-        "reset it to main by hand, then resume the lane"
+        f"reset it to main by hand{RESUME}"
     )
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
@@ -423,7 +425,7 @@ def test_a_reset_github_does_not_read_back_pauses_the_lane(tmp_path):
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == (
         f"staging branch {STAGING} is at {STAGING_TIP[:12]} after my-ci reset it to main "
-        f"({PROMOTED[:12]}); check it by hand, then resume the lane"
+        f"({PROMOTED[:12]}); check it by hand{RESUME}"
     )
 
 
@@ -519,3 +521,41 @@ def test_snapshot_clean_up_retries_on_a_failed_outcome_whatever_its_wording(tmp_
     promote_pass(store, github, clock)
     assert github.promote_branches() == []
     assert github.writes().count(SYNC) == 1
+
+
+# ---------------------------------------------------------------- third round: pause reasons kept
+
+
+def test_a_409_from_the_forced_update_pauses_the_lane_and_is_not_retried(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", GitHubError(409, "PATCH", "repos/o/r/git/refs"))
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_patch(STAGING, PROMOTED), ref_delete()]
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == refused_reset(409)
+
+
+def test_a_pause_reason_is_stored_and_reported_on_every_later_pass(tmp_path):
+    """Another lane of the repository keeps passes running: the paused lane's result
+    still says why it is paused."""
+    from tests.lane_fakes import refactor_lane
+
+    store = make_store(tmp_path, lanes=[promote_lane(method="squash"), refactor_lane()])
+    merged_row(store, 1, updated=T0 - HOUR)
+    github = PromoteGitHub()
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert [p["number"] for p in promotions(store, "open")] == [N]
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", GitHubError(422, "PATCH", "repos/o/r/git/refs"))
+    github.merge_promotion(N)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    assert store.lane_pause_reasons(REPO) == {"deps": {"reason": refused_reset(422), "at": clock.now}}
+    for _ in range(2):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+        assert lane_result(store)["error"] == refused_reset(422)
+    assert store.resume_lane(REPO, "deps") is True
+    assert store.lane_pause_reasons(REPO) == {}

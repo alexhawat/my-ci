@@ -951,7 +951,7 @@ def test_lanes_api_shape(client):
     value = http.get("/api/lanes").json()
     assert value["settings"] == {"interval_seconds": 60}
     (repo,) = value["repos"]
-    assert set(repo) == {"name", "lanes", "result", "prs", "promotions"}
+    assert set(repo) == {"name", "lanes", "result", "prs", "promotions", "paused_reasons"}
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]
     (routed,) = repo["prs"]
@@ -1144,3 +1144,68 @@ def test_resume_lane_changes_only_that_lanes_pause(client):
     assert after == before
     # Resuming a lane that does not exist reports it.
     assert c.store.resume_lane("o/r", "missing") is False
+
+
+# ---------------------------------------------------------------- lane pause and resume routes
+
+
+def test_pause_and_resume_routes_round_trip_and_a_config_save_undoes_neither(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    stale = saved_config(c)
+    c.github.request = AsyncMock(side_effect=AssertionError("the dashboard never calls GitHub for lanes"))
+    response = http.post("/api/repos/o/r/lanes/deps/pause")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": True}
+    assert saved_config(c)["lanes"][0]["paused"] is True
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["paused_reasons"] == {
+        "deps": {"reason": "paused by the operator", "at": pytest.approx(time.time(), abs=60)}
+    }
+    assert http.put("/api/repos/o/r", json=stale).status_code == 200  # paused: false in the body
+    assert saved_config(c)["lanes"][0]["paused"] is True
+    assert http.post("/api/repos/o/r/lanes/deps/pause").json() == {"lane": "deps", "paused": True}
+    response = http.post("/api/repos/o/r/lanes/deps/resume")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": False}
+    asked = {**stale, "lanes": [{**stale["lanes"][0], "paused": True}]}
+    assert http.put("/api/repos/o/r", json=asked).status_code == 200
+    assert saved_config(c)["lanes"][0]["paused"] is False
+    assert http.post("/api/repos/o/r/lanes/deps/resume").json() == {"lane": "deps", "paused": False}
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["paused_reasons"] == {}
+    c.github.request.assert_not_awaited()
+
+
+def test_an_operator_pause_keeps_the_reason_the_engine_gave(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    assert c.store.pause_lane("o/r", "deps", reason="staging branch conflicts with main") is True
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    assert c.store.lane_pause_reasons("o/r")["deps"]["reason"] == "staging branch conflicts with main"
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_pause_and_resume_refuse_an_unknown_lane_or_repository(client, action):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    before = saved_config(c)
+    unknown = http.post(f"/api/repos/o/r/lanes/nope/{action}")
+    assert unknown.status_code == 404 and unknown.json() == {"detail": "Unknown lane"}
+    missing = http.post(f"/api/repos/o/missing/lanes/deps/{action}")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Unknown repository"}
+    assert saved_config(c) == before
+    assert c.store.lane_pause_reasons("o/r") == {}
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_pause_and_resume_have_the_protections_of_the_neighbouring_write_routes(client, action):
+    http, c = client
+    rule = promote_rule(paused=action == "resume")
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
+    before = saved_config(c)
+    route = f"/api/repos/o/r/lanes/deps/{action}"
+    assert http.post(route, headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert http.post(route, headers={"Tailscale-User-Login": ""}).status_code == 403
+    assert http.post(route, headers={"Origin": "https://evil.test"}).status_code == 403
+    assert saved_config(c) == before
