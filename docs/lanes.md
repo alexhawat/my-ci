@@ -93,7 +93,7 @@ On a pass, a lane opens a promotion when all of these hold (the lane's result sh
 
 The interval is counted from the stored opening time, so a restarted worker neither opens a second promotion nor forgets when the last one was. A changed `every_hours` applies at the next pass.
 
-**Promote now** (`POST /api/repos/{owner}/{repo}/lanes/{id}/promote`) stores a request; the dashboard sends nothing to GitHub. The next pass treats the lane as if the interval had passed; every other condition still holds. The request stays until a promotion opens or the staging branch is found not ahead, so it also waits while a promotion is open and while the lane is paused. For a lane whose promotion is off the route answers 409.
+**Promote now** (`POST /api/repos/{owner}/{repo}/lanes/{id}/promote`) stores a request; the dashboard sends nothing to GitHub. The next pass treats the lane as if the interval had passed; every other condition still holds. The request stays until a promotion opens or the staging branch is found not ahead, so it also waits while a promotion is open (and, if the lane is paused after the request, until it is resumed). The route answers 409 `Promotion is off for lane <id>` for a lane whose promotion is off, and 409 `Lane <id> is paused` for a paused lane, and stores nothing then. `GET /api/lanes` shows per lane whether a request is pending (`promote_requested`).
 
 ### What it opens
 

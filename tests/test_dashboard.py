@@ -951,7 +951,15 @@ def test_lanes_api_shape(client):
     value = http.get("/api/lanes").json()
     assert value["settings"] == {"interval_seconds": 60}
     (repo,) = value["repos"]
-    assert set(repo) == {"name", "lanes", "result", "prs", "promotions", "paused_reasons"}
+    assert set(repo) == {
+        "name",
+        "lanes",
+        "result",
+        "prs",
+        "promotions",
+        "paused_reasons",
+        "promote_requested",
+    }
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]
     (routed,) = repo["prs"]
@@ -1065,13 +1073,9 @@ def test_promote_now_on_a_paused_lane_waits_for_it_to_be_resumed(client):
     rule = promote_rule(paused=True)
     assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
     response = http.post(PROMOTE)
-    assert response.status_code == 200
-    assert response.json() == {
-        "lane": "deps",
-        "requested": True,
-        "next": "lane deps is paused; the promotion opens after it is resumed",
-    }
-    assert c.store.lane_promotion_requests("o/r") == {"deps"}
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is paused"}
+    assert c.store.lane_promotion_requests("o/r") == set()
 
 
 def test_promote_now_is_refused_when_the_lane_does_not_promote(client):
@@ -1209,3 +1213,27 @@ def test_pause_and_resume_have_the_protections_of_the_neighbouring_write_routes(
     assert http.post(route, headers={"Tailscale-User-Login": ""}).status_code == 403
     assert http.post(route, headers={"Origin": "https://evil.test"}).status_code == 403
     assert saved_config(c) == before
+
+
+def test_the_lanes_payload_says_which_lanes_have_a_promote_request_pending(client):
+    http, c = client
+    lanes = [promote_rule(), lane_rule(id="refactors", staging_branch="ref_test")]
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes}).status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+    assert http.post(PROMOTE).status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": True, "refactors": False}
+    assert repo["lanes"] == saved_config(c)["lanes"]
+    c.store.consume_lane_promotion_request("o/r", "deps")
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+
+
+def test_promote_now_checks_promotion_off_before_paused(client):
+    http, c = client
+    rule = lane_rule(paused=True)  # promotion off and paused
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
+    response = http.post(PROMOTE)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Promotion is off for lane deps"}

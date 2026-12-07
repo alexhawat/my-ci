@@ -665,6 +665,7 @@ def register_dashboard(app, controller, repo_name, get_run):
                 for row in store.lane_prs(repo["name"])
             ]
             paused = {lane["id"] for lane in rules if lane["paused"]}
+            requested = store.lane_promotion_requests(repo["name"])
             # Attempts and promotions start once their lane stages are active.
             repos.append(
                 {
@@ -679,6 +680,8 @@ def register_dashboard(app, controller, repo_name, get_run):
                         for lane, entry in store.lane_pause_reasons(repo["name"]).items()
                         if lane in paused
                     },
+                    # Per lane: a promote-now request waits for the worker's promote step.
+                    "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
                 }
             )
         return {"settings": store.lane_settings(), "repos": repos}
@@ -727,11 +730,12 @@ def register_dashboard(app, controller, repo_name, get_run):
         lane = saved_lane(name, lane_id)
         if not lane["promote"]["enabled"]:
             raise HTTPException(409, f"Promotion is off for lane {lane_id}")
+        # A request nobody acts on would say something is queued when it is not.
+        if lane["paused"]:
+            raise HTTPException(409, f"Lane {lane_id} is paused")
         store.request_lane_promotion(name, lane_id)
         if not lane["enabled"]:
             next_ = f"lane {lane_id} is off; the promotion opens after it is turned on"
-        elif lane["paused"]:
-            next_ = f"lane {lane_id} is paused; the promotion opens after it is resumed"
         else:
             next_ = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
         return {"lane": lane_id, "requested": True, "next": next_}
