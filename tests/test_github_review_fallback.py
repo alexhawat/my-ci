@@ -116,3 +116,57 @@ def test_sdk_publication_gate(tmp_path, verdict, returned, passes):
     }
     publish = job_step("review", "Publish the backup review and enforce its verdict")
     assert (subprocess.run(["bash", "-c", publish], env=env).returncode == 0) == passes
+
+
+def run_ci_wait(tmp_path, check_runs):
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s" "$CHECK_RESPONSE"\n')
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CHECK_RESPONSE": json.dumps({"check_runs": check_runs}),
+        "GH_TOKEN": "fixture",
+        "REPO": "example/project",
+        "HEAD_SHA": HEAD,
+        "CI_JOB_PREFIX": "CI (",
+        "WAIT_BUDGET_SECONDS": "0",
+        "APPEAR_BUDGET_SECONDS": "0",
+        "GITHUB_OUTPUT": str(output),
+    }
+    result = subprocess.run(["bash", "-c", job_step("wait-for-ci", "wait")], env=env, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+
+def ci_job(name, conclusion, app="github-actions", suite=7):
+    return {
+        "name": name,
+        "status": "completed",
+        "conclusion": conclusion,
+        "app": {"slug": app},
+        "check_suite": {"id": suite},
+    }
+
+
+def test_ci_wait_counts_only_github_actions_jobs(tmp_path):
+    outputs = run_ci_wait(
+        tmp_path,
+        [ci_job("CI (python)", "success"), ci_job("CI (python)", "failure", app="other-app", suite=9)],
+    )
+    assert outputs == {"state": "complete", "failed_count": "0", "failed_names": "", "check_suite_id": ""}
+    # A lookalike from another App alone is not CI.
+    assert run_ci_wait(tmp_path, [ci_job("CI (python)", "success", app="other-app")])["state"] == "absent"
+
+
+def test_ci_wait_cannot_add_outputs_through_a_job_name(tmp_path):
+    outputs = run_ci_wait(
+        tmp_path,
+        [ci_job("CI (unit)\nstate=injected", "failure"), ci_job("CI (" + "x" * 500 + ")", "failure")],
+    )
+    assert outputs["state"] == "complete"
+    assert outputs["failed_count"] == "2"
+    assert outputs["check_suite_id"] == "7"
+    names = outputs["failed_names"]
+    assert names.startswith("CI (unit)stateinjected, CI (")
+    assert len(names) <= 400 and "\n" not in names and "=" not in names
