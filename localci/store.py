@@ -1018,6 +1018,93 @@ class Store:
     def reset_lane_pr_attempts(self, repo: str, number: int):
         self.execute("UPDATE lane_prs SET fix_attempts=0 WHERE repo=? AND number=?", (repo, number))
 
+    def request_lane_promotion(self, repo: str, lane: str):
+        """Ask the lane engine to promote the lane at its next pass, without waiting for
+        the interval. One settings row per lane, so asking twice is one request and the
+        engine consuming it cannot drop another lane's."""
+        self.execute(
+            "INSERT INTO settings VALUES(?,'1') ON CONFLICT(key) DO NOTHING",
+            (f"lane_promote_request:{repo}:{lane}",),
+        )
+
+    def lane_promotion_requests(self, repo: str) -> set[str]:
+        """The ids of the repository's lanes with a pending promote-now request."""
+        prefix = f"lane_promote_request:{repo}:"
+        rows = self.rows("SELECT key FROM settings WHERE substr(key,1,?)=?", (len(prefix), prefix))
+        return {row["key"][len(prefix) :] for row in rows}
+
+    def consume_lane_promotion_request(self, repo: str, lane: str):
+        self.execute("DELETE FROM settings WHERE key=?", (f"lane_promote_request:{repo}:{lane}",))
+
+    def lane_promotions(self, repo: str) -> list[dict]:
+        return self.rows("SELECT * FROM lane_promotions WHERE repo=? ORDER BY created,rowid", (repo,))
+
+    def add_lane_promotion(
+        self,
+        repo: str,
+        *,
+        lane: str,
+        branch: str,
+        number: int | None,
+        head: str,
+        state: str,
+        included: list[int],
+        created: float,
+        reason: str = "",
+        finished: float | None = None,
+    ):
+        self.execute(
+            """INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                uuid.uuid4().hex,
+                repo,
+                lane,
+                branch,
+                number,
+                head,
+                state,
+                json.dumps(included),
+                reason,
+                created,
+                finished,
+            ),
+        )
+
+    def finish_lane_promotion(self, promotion_id: str, state: str, reason: str, finished: float):
+        self.execute(
+            "UPDATE lane_promotions SET state=?,reason=?,finished=? WHERE id=?",
+            (state, reason, finished, promotion_id),
+        )
+
+    def lane_promotion_work(self, repo: str) -> dict[str, dict]:
+        """Promotion work the lane engine has started on GitHub and not finished (see
+        ``localci.lane_promote.LanePromoter``): ``pending`` snapshot branches by lane,
+        ``cleanup`` snapshot branches to delete, ``reset`` staging branches to recreate by
+        lane. A corrupt value reads as no work."""
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_promotion_work:{repo}",))
+        try:
+            value = json.loads(rows[0]["value"]) if rows else {}
+        except ValueError:
+            value = {}
+        if not isinstance(value, dict):
+            value = {}
+        return {
+            part: {key: entry for key, entry in (value.get(part) or {}).items() if isinstance(entry, dict)}
+            if isinstance(value.get(part), dict)
+            else {}
+            for part in ("pending", "cleanup", "reset")
+        }
+
+    def save_lane_promotion_work(self, repo: str, value: dict[str, dict]):
+        if not any(value.values()):
+            self.execute("DELETE FROM settings WHERE key=?", (f"lane_promotion_work:{repo}",))
+            return
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lane_promotion_work:{repo}", json.dumps(value)),
+        )
+
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")

@@ -697,3 +697,18 @@ class GitHub:
                 await self.request("DELETE", "installation/token", credential=token)
             except RuntimeError:
                 pass
+
+    async def compare(self, repo: str, base: str, head: str) -> dict:
+        """GitHub's three-dot comparison of two branches: ``ahead_by`` counts the commits
+        ``head`` has that ``base`` lacks."""
+        result = await self.request(
+            "GET", f"repos/{repo}/compare/{quote(base, safe='/')}...{quote(head, safe='/')}"
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def open_pull(self, repo: str, *, head: str, base: str, title: str, body: str) -> dict:
+        """Open a pull request from ``head`` to ``base`` in the same repository."""
+        result = await self.request(
+            "POST", f"repos/{repo}/pulls", json={"title": title, "head": head, "base": base, "body": body}
+        )
+        return result if isinstance(result, dict) else {}

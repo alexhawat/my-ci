@@ -4,8 +4,8 @@ their checks, and merge the green ones there.
 The execution worker runs :meth:`LaneEngine.loop`, so exactly one process acts for a lane.
 Every interval it reads the open pull requests of each repository that has an enabled,
 unpaused lane, once, and runs the steps of a pass in order: ``route``, ``track``, ``act``,
-``merge``, ``promote``. ``act`` and ``promote`` are placeholders the later lane stages
-fill in.
+``merge``, ``promote`` (:mod:`localci.lane_promote`). ``act`` is a placeholder a later
+lane stage fills in.
 
 A lane works on a repository my-ci only watches. It never queues a run, never lifts the
 hold on bot-authored pull requests and never holds ``Controller.lock``. Every change it
@@ -31,6 +31,7 @@ from localci.auto_merge import (
     merge_error,
 )
 from localci.github import GitHubError
+from localci.lane_promote import LanePromoter, promotion_refusal, promotion_state
 from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
 
@@ -82,6 +83,10 @@ class Pass:
     green: dict[str, list[dict]] = field(default_factory=dict)
     # Merge requests sent whose outcome is not read yet, by number (see ``merge_pr``).
     merge_requests: dict[str, dict] = field(default_factory=dict)
+    # Green promotion pull requests of lanes with ``promote.auto_merge``, with their lane.
+    green_promotions: list[tuple[dict, dict]] = field(default_factory=list)
+    # Per lane, when it may open its next promotion (see ``lane_promote.next_promotion``).
+    next_promotion: dict[str, float | None] = field(default_factory=dict)
 
     def bases(self) -> set[str]:
         """The base branches of the open pull requests, for the branch-deletion rules."""
@@ -106,8 +111,11 @@ class LaneEngine:
         on_merged: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wall_clock: Callable[[], float] = time.time,
     ):
         self.store, self.github = store, github
+        # Every promotion time (stamp, interval, created, finished) comes from it.
+        self.wall_clock = wall_clock
         # Starts fix containers; the fix stage is not active yet, so nothing calls it.
         self.runner_factory = runner_factory
         # Called once per pull request GitHub reads back as merged.
@@ -196,7 +204,7 @@ class LaneEngine:
                 "error": current.errors.get(lane["id"], ""),
                 "counts": dict(Counter(row["state"] for row in rows if row["lane"] == lane["id"])),
                 "decisions": current.decisions.get(lane["id"], []),
-                "next_promotion": None,
+                "next_promotion": current.next_promotion.get(lane["id"]),
             }
             for lane in current.lanes
         }
@@ -255,6 +263,8 @@ class LaneEngine:
                 pr.get("isDraft")
                 or pr.get("isCrossRepository") is not False
                 or head_repo.casefold() != name.casefold()
+                # my-ci's own promotion and fix branches never go to a staging branch.
+                or (pr.get("headRefName") or "").startswith(("promote/", "lane-fix/"))
             ):
                 continue
             lane = lane_for(pr, current.lanes)
@@ -439,7 +449,7 @@ class LaneEngine:
         rows = {
             row["number"]: row
             for row in known
-            if row["kind"] == "routed"
+            if row["kind"] in ("routed", "promotion")
             and row["state"] not in FINISHED
             and row["lane"] in lanes
             and row["number"] not in current.routed
@@ -455,7 +465,9 @@ class LaneEngine:
                 if row is not None:
                     await self.track_open(current, lanes[row["lane"]], row, pr, tips)
             for row in rows.values():  # No longer open.
-                await self.track_closed(current, lanes[row["lane"]], row)
+                # A promotion that is no longer open is settled by ``promote``.
+                if row["kind"] == "routed":
+                    await self.track_closed(current, lanes[row["lane"]], row)
         finally:
             if current.merge_requests != stored:
                 await self.save_merge_requests(current)
@@ -481,7 +493,10 @@ class LaneEngine:
         )
         if pushed:
             await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
-        method = lane["merge"]["method"]
+        # A promotion is gated against its target branch with the promotion's method.
+        promotion = row["kind"] == "promotion"
+        base = row["base"] if promotion else lane["staging_branch"]
+        method = lane["promote" if promotion else "merge"]["method"]
         if row["state"] == "parked" and not pushed:
             state, reason = "parked", row["reason"]
         elif not current.repository.get(MERGE_ALLOWED[method]):
@@ -489,39 +504,53 @@ class LaneEngine:
         else:
             local = None
             if current.runs_here:
-                staging = lane["staging_branch"]
-                if staging not in tips:
-                    tips[staging] = await self.github.branch_tip(name, staging)
+                if base not in tips:
+                    tips[base] = await self.github.branch_tip(name, base)
                 local = local_refusal(
                     await self.latest_run(name, number),
                     head=head,
-                    base=tips[staging],
+                    base=tips[base],
                     review=bool(current.config.get("review")),
                     threshold=current.config.get("review_failure_threshold") or "major",
                 )
-            refusal = lane_refusal(
-                pr,
-                lane,
-                repo=name,
-                repository=current.repository,
-                local=local,
-                require_my_ci=current.runs_here,
-            )
-            state, reason = lane_state(pr, lane, refusal)
+            if promotion:
+                refusal = promotion_refusal(
+                    pr,
+                    lane,
+                    target=base,
+                    repo=name,
+                    repository=current.repository,
+                    local=local,
+                    require_my_ci=current.runs_here,
+                )
+                state, reason = promotion_state(pr, lane, refusal)
+            else:
+                refusal = lane_refusal(
+                    pr,
+                    lane,
+                    repo=name,
+                    repository=current.repository,
+                    local=local,
+                    require_my_ci=current.runs_here,
+                )
+                state, reason = lane_state(pr, lane, refusal)
         await asyncio.to_thread(
             self.store.upsert_lane_pr,
             name,
             number,
             lane=lane["id"],
+            kind=row["kind"],
             state=state,
             head=head,
-            base=lane["staging_branch"],
+            base=base,
             reason=reason,
             title=pr.get("title") or "",
             author=author_login(pr),
         )
-        if state == "green":
+        if state == "green" and not promotion:
             current.green.setdefault(lane["id"], []).append(pr)
+        elif state == "green" and lane["promote"]["auto_merge"]:
+            current.green_promotions.append((lane, pr))
         self.log_once(name, number, f"{state}: {reason}")
 
     async def latest_run(self, name: str, number: int) -> dict | None:
@@ -592,21 +621,27 @@ class LaneEngine:
                     await self.set_state(name, pr["number"], "green", reason)
                 elif await self.merge_pr(current, lanes[lane_id], pr):
                     requested = pr["number"]
+        for lane, pr in current.green_promotions:
+            await self.merge_pr(current, lane, pr, promotion=True)
 
-    async def merge_pr(self, current: Pass, lane: dict, pr: dict) -> bool:
+    async def merge_pr(self, current: Pass, lane: dict, pr: dict, *, promotion: bool = False) -> bool:
         """Merge one green pull request at the head the gate passed. It counts as merged
         only when GitHub reads it back as merged into the staging branch. Returns whether
         the request may have changed the staging branch, that is, whether GitHub did not
         refuse it. Until its outcome is read, the request is stored, so a later pass that
-        finds the pull request merged still does the merge's bookkeeping (``track_closed``)."""
-        name, number, staging = current.repo, pr["number"], lane["staging_branch"]
+        finds the pull request merged still does the merge's bookkeeping (``track_closed``).
+        A ``promotion`` is merged into its target branch with the promotion's method, and
+        its head branch is left to ``promote``, which deletes it after the sync-back."""
+        name, number = current.repo, pr["number"]
+        staging = (pr.get("baseRefName") or "") if promotion else lane["staging_branch"]
+        method = lane["promote" if promotion else "merge"]["method"]
         head = pr.get("headRefOid") or ""
         decision = {"pr": number, "title": pr.get("title") or "", "head": head, "merged": False}
         current.decisions.setdefault(lane["id"], []).append(decision)
         current.merge_requests[str(number)] = {"head": head, "lane": lane["id"], "at": time.time()}
         await self.save_merge_requests(current)
         try:
-            await self.github.merge(name, number, head, lane["merge"]["method"])
+            await self.github.merge(name, number, head, method)
         except GitHubError as exc:
             # Refused, or failed before GitHub acted: nothing landed, and nothing is
             # remembered, so the next pass decides again.
@@ -646,7 +681,7 @@ class LaneEngine:
             return True
         decision.update(merged=True, reason=f"merged into {staging}")
         await self.set_state(name, number, "merged", decision["reason"])
-        await self.merged(current, lane, number, pr, decision, delete=True)
+        await self.merged(current, lane, number, pr, decision, delete=not promotion)
         return True
 
     async def merged(self, current: Pass, lane: dict, number: int, pr: dict, decision: dict, *, delete: bool):
@@ -685,7 +720,8 @@ class LaneEngine:
         self.log_once(name, number, f"{state}: {reason}", warning=warning)
 
     async def promote(self, current: Pass):
-        """Open the promotion pull request into the target branch (not active yet)."""
+        """Open, settle and clean up each lane's promotion pull request (spec §10)."""
+        await LanePromoter(self, current).run()
 
     def log_once(self, name: str, number: int, message: str, *, warning: bool = False):
         if self.logged.get((name, number)) == message:
