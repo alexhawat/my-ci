@@ -2,6 +2,7 @@
 const views = {
   overview:'Scan recent attempts, select runs and inspect the check that needs attention.',
   prs:'Compare local CI and GitHub checks for each pull request, inspect its revision and choose a merge method.',
+  lanes:'Watch each merge lane: its rule, its routed pull requests by state with the reason for each, its attempts and when it next promotes. Pause a lane, retry or release a pull request, or promote now; the worker applies each request at its next pass.',
   runs:'Search attempts by repository, revision or result and open the evidence for one exact run.',
   logs:'Filter retained service and workflow events or read and export their raw output.',
   repositories:'Choose which repositories to watch or run, and configure their workflows, credentials and automation.',
@@ -192,6 +193,10 @@ const controlHelp = {
   move:'Move this reviewer row earlier or later in the staged pipeline.', column:'Edit this model and its position in the reviewer pipeline.',
   backup:'Add a fallback model to this reviewer row.', discover:descriptions.sync,
   close:'Close this dialog and return to its originating control.',
+  'lane-action':'Ask the worker to apply this lane request at its next pass. A confirmation states what the request changes first.',
+  'lane-edit':'Open this repository’s lane rules in its settings.',
+  'lane-attempt':'Show this attempt’s summary, outcome, cost and the end of its agent log.',
+  'lane-inspector-close':'Close the attempt inspector.',
 };
 const formHelp = {
   'logs-filters':'Apply the chosen filters to retained events.', 'execution-form':'Save the proposed concurrency and resource limits for future work.',

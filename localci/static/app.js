@@ -16,6 +16,7 @@ import * as prLinks from './pr-link.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
+import {laneView} from './lanes.mjs';
 import {mergecraftPrSummary} from './mergecraft-ui.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
@@ -64,7 +65,7 @@ async function api(path, options={}) {
   const method=(options.method||'GET').toUpperCase();
   if(method!=='GET'&&method!=='HEAD'){const token=csrfToken();if(token)headers['X-CSRF-Token']=token;}
   const response=await fetch('/api'+path,{credentials:'same-origin',...options,headers});
-  if(!response.ok) {const body=await response.json().catch(()=>({})); throw new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`));}
+  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`)); error.status=response.status; error.detail=body.detail; throw error;}
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }
 function renderCurrentList() {
@@ -104,6 +105,7 @@ async function view(name) {
   if (name === 'preferences') renderPreferences();
   if (name === 'logs') await loadLogs({reloadRuns:true});
   if (name === 'prs') await loadPRs();
+  if (name === 'lanes') await loadLanes();
   if (name === 'execution') await loadExecution();
   if (name === 'analytics') await loadAnalytics();
 }
@@ -122,6 +124,196 @@ async function loadPRs() {
     filterPRs();
   } catch(e) {if(request===prRequest && mode===prMode){prRefreshFailed=true;filterPRs();$('pr-errors').textContent=e.message;$('pr-summary').textContent='Unable to load PRs';}}
 }
+// ------------------------------------------------------------------ Lanes
+// The worker applies every lane request at its next pass, so a control never reports
+// success from its POST: the screen says "requested; applies at the next pass" until the
+// payload shows the change (plan D5).
+let lanesPayload = null, lanesError = '', lanesRequest = 0, laneAttemptId = '', laneAttemptRequest = 0;
+const lanePending = new Map(), laneBusy = new Set();
+const laneStateClass = {waiting:'status-queued', red:'status-failure', fixing:'status-running', green:'status-success', merged:'status-success', parked:'status-blocked'};
+const repoPath = name => name.split('/').map(encodeURIComponent).join('/');
+const laneKey = (repo, id, number = '') => repo + '\n' + id + '\n' + number;
+async function loadLanes() {
+  const request = ++lanesRequest;
+  try {
+    const data = await api('/lanes');
+    if (request !== lanesRequest) return;
+    lanesPayload = data; lanesError = '';
+    // A pull request's request is in the payload itself from the first read after the POST.
+    for (const [key, item] of lanePending) if (item.kind === 'pr' && item.seq < request) lanePending.delete(key);
+  } catch (error) {
+    if (request === lanesRequest) lanesError = error.message;
+  }
+  if (currentView === 'lanes') renderLanes();
+}
+function settleLanePending() {
+  for (const [key, item] of lanePending) {
+    if (item.kind === 'pr') continue;
+    const repo = lanesPayload?.repos?.find(r => r.name === item.repo);
+    const lane = repo?.lanes?.find(l => l.id === item.id);
+    if (!lane) { lanePending.delete(key); continue; }
+    if (item.kind === 'pause' && lane.paused === item.want) lanePending.delete(key);
+    if (item.kind === 'promote' && ((repo.result?.checked ?? null) !== item.checked ||
+        JSON.stringify(repo.promotions || []) !== item.promotions)) lanePending.delete(key);
+  }
+}
+function laneButton(action, label, name, data) {
+  const attributes = Object.entries(data).map(([key, value]) => ` data-${key}="${esc(value)}"`).join('');
+  const busy = laneBusy.has(laneKey(data['lane-repo'], data['lane-id'], data['lane-number'] || '') + action);
+  return `<button type="button" class="button" data-lane-action="${action}"${attributes} aria-label="${esc(name)}"${busy ? ' disabled' : ''}>${esc(label)}</button>`;
+}
+function lanePrRow(pr, lane) {
+  const overlay = lanePending.get(laneKey(pr.repo, lane.id, pr.number));
+  const pending = pr.requestText || overlay?.text || '';
+  const data = {'lane-repo':pr.repo, 'lane-id':lane.id, 'lane-number':pr.number};
+  const buttons = pending ? [] : pr.actions.map(action => action === 'retry' ?
+    laneButton('retry', 'Retry', `Retry for ${pr.repo} #${pr.number}`, data) :
+    laneButton('release', 'Release', `Release for ${pr.repo} #${pr.number}`, data));
+  const meta = [prLinks.prLink(pr.repo, pr.number), esc(pr.author || 'unknown author'), pr.base ? 'into ' + esc(pr.base) : ''].filter(Boolean).join(' · ');
+  const kind = pr.kind && pr.kind !== 'routed' ? `<span class="lane-kind">${esc(pr.kind)}</span> ` : '';
+  return `<li class="lane-pr" data-number="${esc(pr.number)}"><div class="row-copy"><strong class="lane-pr-title">${kind}${esc(pr.title || 'Pull request #' + pr.number)}</strong>` +
+    `<div class="row-meta">${meta}</div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p>` +
+    (pending ? `<p class="lane-request" role="status">${esc(pending)}</p>` : '') + '</div>' +
+    (buttons.length ? `<div class="button-row">${buttons.join('')}</div>` : '') + '</li>';
+}
+function laneAttempts(lane) {
+  const rows = lane.groups.flatMap(group => group.prs.flatMap(pr => (pr.attempts || []).map(attempt => ({pr, attempt}))));
+  if (!rows.length) return '';
+  const body = rows.map(({pr, attempt}) => `<tr><td>${prLinks.prLink(pr.repo, pr.number)}</td><td>${esc(attempt.kind)}</td><td>${esc(attempt.outcome)}</td>` +
+    `<td>${esc(attempt.klass || '—')}</td><td>${esc(laneCost(attempt.cost_usd))}</td><td>${esc(date(attempt.started))}</td>` +
+    `<td><button type="button" class="text-button" data-lane-attempt="${esc(attempt.id)}" aria-label="View ${esc(attempt.kind)} attempt on ${esc(pr.repo)} #${esc(pr.number)}">View attempt</button></td></tr>`).join('');
+  return `<details class="lane-attempts" data-disclosure="attempts:${esc(lane.repo)}/${esc(lane.id)}"><summary>Attempts (${rows.length})</summary>` +
+    `<div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Kind</th><th>Outcome</th><th>Class</th><th>Cost</th><th>Started</th><th aria-label="Actions"></th></tr></thead><tbody>${body}</tbody></table></div></details>`;
+}
+const laneCost = value => value == null ? '—' : '$' + Number(value).toFixed(2);
+function lanePanel(lane) {
+  const data = {'lane-repo':lane.repo, 'lane-id':lane.id};
+  const pending = lanePending.get(laneKey(lane.repo, lane.id));
+  const switchText = !lane.enabled ? 'Off' : lane.paused ? 'Paused' : 'Active';
+  const controls = [];
+  if (!pending || pending.kind !== 'pause') controls.push(lane.paused ?
+    laneButton('resume', 'Resume', `Resume lane ${lane.id} in ${lane.repo}`, data) :
+    laneButton('pause', 'Pause', `Pause lane ${lane.id} in ${lane.repo}`, data));
+  if (lane.canPromote && pending?.kind !== 'promote') controls.push(laneButton('promote', 'Promote now', `Promote lane ${lane.id} in ${lane.repo} now`, data));
+  const groups = lane.groups.map(group => `<section class="lane-group" data-state="${esc(group.state)}" aria-label="${esc(group.label)}: ${group.count}">` +
+    `<h4><span class="state-label ${laneStateClass[group.state] || ''}">${esc(group.label)}</span> <span class="lane-count">${group.count}</span></h4>` +
+    `<ul class="lane-prs">${group.prs.map(pr => lanePrRow(pr, lane)).join('')}</ul></section>`).join('');
+  return `<article class="lane-panel" data-repo="${esc(lane.repo)}" data-lane="${esc(lane.id)}" aria-label="Lane ${esc(lane.id)} in ${esc(lane.repo)}">` +
+    lane.notices.map(text => `<p class="lane-notice">${esc(text)}</p>`).join('') +
+    `<div class="lane-head"><div class="row-copy"><h3>Lane ${esc(lane.id)} <span class="lane-switch" data-switch="${switchText.toLowerCase()}">${switchText}</span></h3>` +
+    `<p class="lane-rule">${esc(lane.sentence)}</p><p class="lane-next-promotion">${esc(lane.nextPromotion)}</p></div>` +
+    (controls.length ? `<div class="button-row">${controls.join('')}</div>` : '') + '</div>' +
+    (pending ? `<p class="lane-request" role="status">${esc(pending.text)}</p>` : '') +
+    (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
+}
+function renderLanes() {
+  settleLanePending();
+  const defaultBranches = Object.fromEntries(state.repos.map(repo => [repo.name, repo.default_branch || '']));
+  const repos = laneView(lanesPayload || {repos:[]}, {defaultBranches});
+  if (lanesError) $('lanes-status').textContent = 'Could not load the lanes: ' + lanesError;
+  else if (!lanesPayload) $('lanes-status').textContent = 'Loading lanes…';
+  else if (!$('lanes-status').dataset.action) $('lanes-status').textContent = '';
+  const html = repos.map(repo => `<section class="lane-repo" aria-label="Lanes of ${esc(repo.name)}"><div class="work-heading"><h2>${esc(repo.name)}</h2>` +
+    `<button type="button" class="button" data-lane-edit="${esc(repo.name)}" aria-label="Edit lane rules for ${esc(repo.name)}">Edit lane rules</button></div>` +
+    repo.lanes.map(lanePanel).join('') + '</section>').join('');
+  updatePanel($('lanes-list'), html || (lanesPayload ? '<div class="empty"><strong>No lanes yet</strong>Add one in Repositories → Configure → Lanes. A lane moves matching pull requests to a staging branch and merges the green ones there.</div>' : ''));
+}
+function laneConfirmation(action, lane, pr) {
+  const where = `lane ${lane.id} in ${lane.repo}`, target = lane.target || 'the default branch';
+  return {
+    retry:['Retry', `Retry ${pr?.repo} #${pr?.number} in ${where}. Its fix attempts start again from 0 of ${laneMax(lane)}, and the worker takes it out of Parked and judges it again at the lane's next pass.`],
+    release:['Release', `Release ${pr?.repo} #${pr?.number} from ${where}. The pull request stays on ${lane.staging} as its base and my-ci stops tracking it: it is not merged, fixed or moved back to ${target}. Applies at the lane's next pass.`],
+    pause:['Pause lane', `Pause ${where}. While it is paused, nothing is routed, fixed, merged or promoted; its pull requests keep their states and requests wait until you resume it.`],
+    resume:['Resume lane', `Resume ${where}. From the next pass the worker routes, tracks and merges its pull requests again, and applies the requests waiting on it.`],
+    promote:['Promote now', `Promote ${where} now. At the lane's next pass the worker snapshots ${lane.staging} and opens a pull request from it to ${target}, if ${lane.staging} is ahead. Only the interval is skipped: the promotion pull request still needs its checks and review.`],
+  }[action];
+}
+function laneMax(lane) {
+  const rule = lanesPayload.repos.find(repo => repo.name === lane.repo)?.lanes.find(item => item.id === lane.id);
+  return rule?.fix?.max_attempts ?? 'the lane limit';
+}
+async function laneAction(button) {
+  const {laneAction:action, laneRepo:repo, laneId:id, laneNumber:number = ''} = button.dataset;
+  const lane = laneView(lanesPayload || {repos:[]}, {defaultBranches:Object.fromEntries(state.repos.map(r => [r.name, r.default_branch || '']))})
+    .find(item => item.name === repo)?.lanes.find(item => item.id === id);
+  if (!lane) return;
+  const pr = number ? lane.groups.flatMap(group => group.prs).find(item => String(item.number) === number) : null;
+  const [title, explanation] = laneConfirmation(action, lane, pr);
+  if (!await confirmAction(title, explanation)) return;
+  const busy = laneKey(repo, id, number) + action;
+  if (laneBusy.has(busy)) return;
+  laneBusy.add(busy);
+  renderLanes();
+  const path = `/repos/${repoPath(repo)}/lanes/${encodeURIComponent(id)}/` + (number ? `prs/${encodeURIComponent(number)}/` : '') + action;
+  try {
+    await api(path, {method:'POST'});
+    delete $('lanes-status').dataset.action;
+    const label = {retry:'Retry', release:'Release', pause:'Pause', resume:'Resume', promote:'Promotion'}[action];
+    const text = label + ' requested; applies at the next pass';
+    if (number) lanePending.set(laneKey(repo, id, number), {kind:'pr', text, seq:lanesRequest});
+    else if (action === 'promote') {
+      const entry = lanesPayload.repos.find(r => r.name === repo);
+      lanePending.set(laneKey(repo, id), {kind:'promote', repo, id, text, checked:entry?.result?.checked ?? null, promotions:JSON.stringify(entry?.promotions || [])});
+    } else lanePending.set(laneKey(repo, id), {kind:'pause', repo, id, want:action === 'pause', text});
+  } catch (error) {
+    $('lanes-status').dataset.action = 'failed';
+    $('lanes-status').textContent = `${title} for ${number ? repo + ' #' + number : 'lane ' + id + ' in ' + repo} was not recorded: ${error.message}`;
+  } finally {
+    laneBusy.delete(busy);
+  }
+  renderLanes();
+  await loadLanes();
+}
+async function openLaneAttempt(id) {
+  laneAttemptId = id;
+  const request = ++laneAttemptRequest, panel = $('lane-inspector');
+  panel.hidden = false;
+  updatePanel(panel, '<p class="muted" role="status">Loading the attempt…</p>');
+  let html;
+  try {
+    const a = await api('/lanes/attempts/' + encodeURIComponent(id));
+    if (request !== laneAttemptRequest) return;
+    const fact = (name, value) => '<div><dt>' + esc(name) + '</dt><dd>' + value + '</dd></div>';
+    const checks = Array.isArray(a.checks) && a.checks.length ? a.checks.map(esc).join(', ') : 'None recorded';
+    html = '<div class="evidence-top"><span class="evidence-kicker">Lane attempt</span>' + prLinks.prLink(a.repo, a.number) + '</div>' +
+      '<h2 tabindex="-1">' + esc(a.kind) + ' attempt · ' + esc(a.outcome) + '</h2><p class="evidence-meta">' + esc(a.id) + '</p>' +
+      '<dl>' + fact('Summary', esc(a.summary || 'No summary recorded')) + fact('Lane', esc(a.lane)) + fact('Outcome', esc(a.outcome)) +
+      fact('Class', esc(a.klass || '—')) + fact('Failing checks', checks) + fact('Cost', esc(laneCost(a.cost_usd))) +
+      fact('Head before', '<code>' + esc(a.head_before || '—') + '</code>') + fact('Head after', '<code>' + esc(a.head_after || '—') + '</code>') +
+      fact('Started', esc(date(a.started))) + fact('Finished', esc(a.finished ? date(a.finished) : 'Not finished')) + '</dl>' +
+      '<div class="evidence-block"><h3>Agent log</h3><p class="evidence-note">The end of the log, with this repository’s credentials redacted.</p>' +
+      '<pre class="lane-log" tabindex="0" aria-label="Agent log of this attempt">' + esc(a.log || 'No log was kept for this attempt.') + '</pre></div>';
+  } catch (error) {
+    if (request !== laneAttemptRequest) return;
+    html = '<h2 tabindex="-1">Attempt unavailable</h2><p class="evidence-note">' + esc(error.message) + '</p>';
+  }
+  updatePanel(panel, html + '<div class="button-row"><button type="button" class="button" data-lane-inspector-close>Close attempt</button></div>');
+  panel.querySelector('h2').focus();
+}
+function showLaneSection() {
+  const section = $('lane-settings');
+  if (!section) return;
+  section.tabIndex = -1;
+  section.focus({preventScroll:true});
+  section.scrollIntoView({block:'start'});
+}
+async function editLaneRules(repo) {
+  const loaded = configure(repo);
+  showLaneSection();
+  await loaded;
+}
+$('lanes').addEventListener('click', event => {
+  const action = event.target.closest('[data-lane-action]'), edit = event.target.closest('[data-lane-edit]');
+  const attempt = event.target.closest('[data-lane-attempt]'), close = event.target.closest('[data-lane-inspector-close]');
+  if (action) laneAction(action).catch(error => notice(error.message));
+  if (edit) editLaneRules(edit.dataset.laneEdit).catch(error => notice(error.message));
+  if (attempt) openLaneAttempt(attempt.dataset.laneAttempt).catch(error => notice(error.message));
+  if (close) {
+    laneAttemptId = ''; laneAttemptRequest++;
+    $('lane-inspector').hidden = true;
+    $('lanes').querySelector('[data-lane-attempt]')?.focus();
+  }
+});
 function mergeUnavailable(p) {
   if (p.draft) return 'Draft pull requests cannot be merged';
   if (!p.github) return 'GitHub status unavailable';
@@ -636,6 +828,7 @@ async function refresh({shellOnly = false} = {}) {
     if (selectedRun && $('run-detail').open) await refreshRun();
     if (currentView === 'analytics') await loadAnalytics();
     if (currentView === 'prs' && prMode === 'open') await loadPRs();
+    if (currentView === 'lanes') await loadLanes();
   } catch (error) {
     notice(error.message);
   } finally {
