@@ -27,3 +27,97 @@ def test_agent_access_controls_are_present():
         "write-config",
         "write-runs",
     ]
+
+
+# ---------------------------------------------------- the Lanes screen (plan 0006 D1, W1.2)
+
+
+def element(page: str, element_id: str) -> str:
+    """The markup of the element with this id, up to its matching close tag."""
+    start = re.search(rf'<(\w+)[^>]*\bid="{re.escape(element_id)}"', page)
+    assert start, f"no element with id {element_id}"
+    tag = start.group(1)
+    depth, position = 0, start.start()
+    for match in re.finditer(rf"<(/?){tag}\b[^>]*>", page[start.start() :]):
+        depth += -1 if match.group(1) else 1
+        if depth == 0:
+            return page[position : start.start() + match.end()]
+    raise AssertionError(f"element {element_id} is not closed")
+
+
+def unlabelled_controls(markup: str) -> list[str]:
+    """Inputs, selects and textareas with no label: not inside a <label>, no <label for>,
+    no aria-label or aria-labelledby."""
+    found = []
+    for match in re.finditer(r"<(input|select|textarea)\b([^>]*)>", markup):
+        attributes = match.group(2)
+        if re.search(r'type="(hidden|submit|button)"', attributes):
+            continue
+        if re.search(r"\baria-label(ledby)?=", attributes):
+            continue
+        control_id = re.search(r'\bid="([^"]+)"', attributes)
+        if control_id and f'for="{control_id.group(1)}"' in markup:
+            continue
+        before = markup[: match.start()]
+        if before.rfind("<label") > before.rfind("</label>"):
+            continue
+        found.append(match.group(0))
+    return found
+
+
+def test_lanes_is_a_destination_between_pull_requests_and_run_history():
+    navigation = (STATIC / "navigation.mjs").read_text()
+    assert re.search(r"\blanes\s*:\s*'Lanes'", navigation)
+    page = (STATIC / "index.html").read_text()
+    nav = element(page, "primary-nav")
+    top_level = nav.split('<details id="admin-menu"')[0]
+    assert re.findall(r'data-view="([a-z]+)"', top_level) == ["overview", "prs", "lanes", "runs", "logs"]
+    assert '<a href="?view=lanes" data-view="lanes">Lanes</a>' in top_level
+    # A place to watch work, not a settings page: not in the Manage menu.
+    assert 'data-view="lanes"' not in element(page, "admin-menu")
+
+
+def test_the_lanes_view_section_is_present_hidden_until_routed():
+    page = (STATIC / "index.html").read_text()
+    section = element(page, "lanes")
+    assert re.match(r'<section id="lanes" class="view" hidden>', section)
+    for required in ('id="lanes-list"', 'id="lanes-status"'):
+        assert required in section
+    assert re.search(r'id="lanes-status"[^>]*role="status"', section)
+    assert unlabelled_controls(section) == []
+
+
+def test_the_repository_dialog_has_a_lanes_section_beside_automation():
+    page = (STATIC / "index.html").read_text()
+    buttons = re.findall(
+        r'<button type="button" data-section="([a-z-]+)">([^<]+)</button>', element(page, "settings")
+    )
+    assert buttons[-2:] == [("auto-merge-settings", "Automation"), ("lane-settings", "Lanes")]
+    dialog = element(page, "settings")
+    section = element(page, "lane-settings")
+    assert section in dialog
+    assert "<h3>Lanes</h3>" in section
+    for required in ('id="lane-rules"', 'id="lane-add"', 'id="lane-editor"', 'id="lane-advanced"'):
+        assert required in section, required
+    assert re.search(r'<details id="lane-advanced"(?![^>]*\bopen\b)', section), "advanced fields start closed"
+    assert unlabelled_controls(section) == []
+
+
+def test_every_lane_editor_field_has_contextual_help():
+    page = (STATIC / "index.html").read_text()
+    help_text = (STATIC / "help-content.mjs").read_text()
+    section = element(page, "lane-settings")
+    controls = re.findall(r'<(?:input|select|textarea)\b[^>]*\bid="([^"]+)"', section)
+    assert controls, "the lanes section has its fields in the page"
+    missing = [
+        c
+        for c in controls
+        if not re.search(rf"""(['"]){re.escape(c)}\1\s*:|\b{re.escape(c)}\s*:""", help_text)
+    ]
+    assert missing == []
+
+
+def test_the_lanes_view_has_contextual_help():
+    help_text = (STATIC / "help-content.mjs").read_text()
+    views = help_text.split("const views", 1)[1].split("};", 1)[0]
+    assert re.search(r"\blanes\s*:\s*'[^']+'", views)

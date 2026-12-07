@@ -66,7 +66,57 @@ function makeFixture() {
     dashboard_auth: { enabled: false, session: false } };
   const events = [{ timestamp: now - 30, source: 'run', level: 'error', phase: 'ci', job: 'unit',
     tag: 'workflow', repo, pr: 148, run: runs[0].id, attempt: 2, message: 'Expected invoice total 4.25, received 4.24.' }];
-  return { state, runs, prs, events, requests: [] };
+  const lanes = { settings: { interval_seconds: 60 }, repos: [] };
+  return { state, runs, prs, events, lanes, requests: [] };
+}
+
+// A lane as GET /api/lanes returns it: the example lane of the lanes spec, every field.
+function exampleLane(fields = {}) {
+  return {
+    id: 'deps', enabled: true, paused: false, staging_branch: 'dep_test', target_branch: '', create_branch: true,
+    match: [{ authors: ['dependabot[bot]'], labels: [], title_regex: '', head_prefix: '' },
+      { authors: [], labels: ['refactor'], title_regex: '', head_prefix: '' }],
+    green: { ignore_checks: ['mergecraft review', 'mergecraft-approval'] },
+    merge: { method: 'squash', delete_branch: true },
+    fix: { enabled: true, max_attempts: 3, max_usd_per_attempt: 2.0, daily_usd: 10.0,
+      deny_paths: ['.github/workflows/'], max_files: 30, max_bytes: 200000, base_wide_threshold: 3 },
+    promote: { enabled: true, every_hours: 6, method: 'merge', auto_merge: false },
+    ...fields,
+  };
+}
+
+function lanePr(number, state, fields = {}) {
+  const now = Date.now() / 1000;
+  return {
+    number, lane: 'deps', kind: 'routed', state, reason: '', klass: '', fix_attempts: 0, request: '',
+    head: String(number % 10).repeat(40), base: 'dep_test', title: 'Bump package ' + number,
+    author: 'dependabot[bot]', created: now - 3600, updated: now - 60, attempts: [], ...fields,
+  };
+}
+
+// The Lanes screen's done-when scenario: one repository, one lane, one routed pull request
+// in each live state. Plans 0003-0005 are not merged, so no attempts, promotions or
+// next promotion time are in the payload.
+function makeLanesFixture({ lane = exampleLane(), prs, result } = {}) {
+  const fixture = makeFixture();
+  const repo = fixture.state.repos[0];
+  repo.default_branch = 'main';
+  repo.config.lanes = [lane];
+  fixture.lanes.repos = [{
+    name: repo.name,
+    lanes: repo.config.lanes,
+    result: result || { checked: fixture.state.last_poll, error: '', permission: '',
+      lanes: { deps: { error: '', counts: { waiting: 1, red: 1, fixing: 1, green: 1, parked: 1 }, next_promotion: null, decisions: [] } } },
+    prs: prs || [
+      lanePr(151, 'waiting', { title: 'Bump lodash from 4.17.20 to 4.17.21', reason: 'checks pending or failing: unit pending' }),
+      lanePr(152, 'red', { klass: 'base-wide', reason: 'waiting for the staging-branch fix #160' }),
+      lanePr(153, 'fixing', { fix_attempts: 2, reason: 'fix attempt running' }),
+      lanePr(154, 'green', { reason: 'ready to merge' }),
+      lanePr(155, 'parked', { fix_attempts: 3, reason: 'fix budget spent' }),
+    ],
+    promotions: [],
+  }];
+  return fixture;
 }
 
 function getResponse(fixture, url) {
@@ -78,6 +128,8 @@ function getResponse(fixture, url) {
     case '/api/prs': return { prs: searchParams.get('state') === 'closed' ? [] : prs, errors: [], github_errors: [], last_poll: now };
     case '/api/execution': return { settings: state.execution, capacity: state.capacity };
     case '/api/auto-merge': return { settings: { interval_seconds: 60 }, results: {} };
+    case '/api/lanes': return fixture.lanes;
+    case '/api/lanes/settings': return fixture.lanes.settings;
     case '/api/update': return { current: 'b'.repeat(40), update: {}, latest: { sha: 'b'.repeat(40), branch: 'main' } };
     case '/api/analytics': {
       const totals = { runs: 5, success: 1, failure: 2, minutes: 11, cpu_minutes: 7, peak_memory_bytes: 2 ** 29, measured_runs: 3 };
@@ -140,4 +192,4 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
   return fixture;
 }
 
-module.exports = { test, expect, makeFixture, openDashboard };
+module.exports = { test, expect, makeFixture, makeLanesFixture, exampleLane, lanePr, openDashboard };

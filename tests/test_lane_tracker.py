@@ -589,3 +589,75 @@ def test_a_head_my_ci_made_neither_resets_attempts_nor_unparks(tmp_path, kind):
         2,
         head(1),
     )
+
+
+# ------------------------------------- operator requests (spec §5 step 2; plan 0006 W1.2, W2.1)
+#
+# The dashboard's retry and release routes only set ``lane_prs.request``; the worker applies
+# the request at the start of the lane's next pass, before routing and tracking.
+
+
+def request(store, number, value):
+    store.execute("UPDATE lane_prs SET request=? WHERE repo=? AND number=?", (value, REPO, number))
+
+
+def test_a_retry_request_clears_the_attempts_and_takes_the_pr_out_of_parked(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    request(store, 1, "retry")
+    github = LaneGitHub([staged(1, checks=PENDING)])
+    track_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["request"]) == (
+        "waiting",
+        "checks pending or failing: lint pending",
+        0,
+        "",
+    )
+    assert github.writes() == []
+
+
+def test_a_retried_pr_is_judged_in_the_same_pass(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    request(store, 1, "retry")
+    track_pass(store, LaneGitHub([staged(1)]))
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["request"]) == (
+        "green",
+        "ready to merge",
+        0,
+        "",
+    )
+
+
+def test_a_release_request_releases_the_pr_and_leaves_it_on_the_staging_branch(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="green", reason="ready to merge")
+    request(store, 1, "release")
+    github = LaneGitHub([staged(1)])
+    run_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["request"], row["base"]) == (
+        "released",
+        "released by the operator",
+        "",
+        STAGING,
+    )
+    # Not merged, not retargeted back, nothing sent: the PR simply stops being tracked.
+    assert github.writes() == []
+    run_pass(store, github)
+    assert state(store, 1) == ("released", "released by the operator")
+    assert github.writes() == []
+
+
+def test_requests_on_a_paused_lane_wait_until_it_is_resumed(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane(paused=True), refactor_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    seed(store, 2)
+    request(store, 1, "retry")
+    request(store, 2, "release")
+    track_pass(store, LaneGitHub([staged(1, checks=PENDING), staged(2)], repo=repository()))
+    found = rows(store)
+    assert (found[1]["state"], found[1]["fix_attempts"], found[1]["request"]) == ("parked", 3, "retry")
+    assert (found[2]["state"], found[2]["request"]) == ("waiting", "release")
