@@ -1,5 +1,6 @@
 """Bounded, redacted check evidence shared by the dashboard and PR comments."""
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -425,6 +426,11 @@ def add_review_record(report: dict, directory: Path, secrets: list[str]) -> None
             for key in ("image", "container_seconds", "timeout_seconds", "model_attempt_limit", "exit_code"):
                 if key in runtime:
                     record[key] = clean(runtime[key], secrets, 500)
+            evidence_path = directory / "mergecraft-evidence.json"
+            expected = runtime.get("evidence_sha256")
+            if isinstance(expected, str) and evidence_path.is_file() and not evidence_path.is_symlink():
+                actual = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+                report["review_trail"] = {"verified": actual == expected, "digest": expected[:7]}
         profile = summarize_profile(directory / "mergecraft-profile.jsonl")
         if profile:
             record["profile"] = profile

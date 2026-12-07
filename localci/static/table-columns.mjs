@@ -15,7 +15,7 @@ const tables = {
   overview:schema('Overview runs',runFields,runExtras,['repository','result','checks','actions']),
   runs:schema('Run history',runFields,runExtras,['repository','result','checks','created','duration','actions']),
   prs:schema('Pull requests',[prColumns[1],prColumns[0],...prColumns.slice(2),['actions','Actions']],
-    [['head','Head SHA'],['review','Review decision']],['title','repository','local','github']),
+    [['head','Head SHA'],['review','Review decision']],['title','repository','local','mergecraft','github']),
   repos:schema('Repositories',[['name','Repository'],['mode','Mode'],['visibility','Visibility'],['description','Description'],['auto','Auto-merge'],['actions','Actions']],
     [['branch','Default branch'],['prs','Open PRs'],['workflows','Workflows'],['review','Local review']]),
   logs:schema('Log timeline',[['time','Time'],['level','Level'],['source','Source'],['tags','Tags'],['pr','PR'],['run','Run / merge'],['message','Message']],

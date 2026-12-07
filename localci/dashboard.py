@@ -430,8 +430,18 @@ def register_dashboard(app, controller, repo_name, get_run):
             latest = latest_by_pr.get((row["repo"], row["number"]))
             latest = dict(latest) if latest else None
             if latest:
+                steps = json.loads(latest["steps"]) if isinstance(latest["steps"], str) else latest["steps"]
                 latest["current"] = (latest["head"], latest["base"]) == (pr["head"]["sha"], pr["base"]["sha"])
-                latest["checks_summary"] = check_summary(json.loads(latest.pop("steps")))
+                latest["checks_summary"] = check_summary(steps)
+                review = next((s for s in steps if s.get("name") == "mergeCraft"), None)
+                if review:
+                    latest["mergecraft"] = {
+                        "state": review.get("state"),
+                        "non_blocking_findings": review.get("non_blocking_findings", 0),
+                        "never_started": bool(review.get("never_started")),
+                        "message": review.get("message") or "",
+                    }
+                latest.pop("steps")
             draft = bool(pr.get("draft"))
             node = remote.get(row["repo"], {}).get("prs", {}).get(row["number"])
             github = github_checks(node) if node else None

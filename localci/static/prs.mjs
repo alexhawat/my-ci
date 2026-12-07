@@ -1,9 +1,10 @@
 import {categoryPredicate} from './category-filter.mjs';
+import {mergecraftPrSummary} from './mergecraft-ui.mjs';
 import {matchesPeriod} from './period.mjs';
 export const prColumns = [
   ['repository', 'Repository / PR'], ['title', 'Title'], ['state', 'Author / state'],
-  ['branch', 'Branch → base'], ['local', 'my-ci'], ['checks', 'Checks'],
-  ['github', 'GitHub CI'], ['updated', 'Updated'], ['created', 'Opened'],
+  ['branch', 'Branch → base'], ['local', 'my-ci'], ['mergecraft', 'mergeCraft review'],
+  ['checks', 'Checks'], ['github', 'GitHub CI'], ['updated', 'Updated'], ['created', 'Opened'],
 ];
 
 export const mergeMethods = {
@@ -50,6 +51,7 @@ function prValues(pr, date) {
     state: [pr.author, prState(pr), pr.fork ? 'Fork' : ''].join(' '),
     branch: `${pr.branch} → ${pr.base_branch} ${pr.head}`,
     local: [localResult(pr), pr.ci_eligibility, pr.sync_error ? 'Sync needs attention' : ''].join(' '),
+    mergecraft: (() => { const mc = mergecraftPrSummary(pr); return [mc.pill, mc.line].join(' '); })(),
     checks: run ? `${run.current ? '' : 'Previous revision: '}${run.checks_summary || run.state}` : '—',
     github: pr.state !== 'open' ? '—' : !github ? 'Unavailable' :
       [github.state === 'none' ? 'No GitHub checks' : github.state,

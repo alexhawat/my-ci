@@ -37,8 +37,11 @@ column-picker {display:inline-block; position:relative; flex:none}
 .data-table tr.selected > :first-child {box-shadow:inset 3px 0 var(--green)}
 .data-table :is(.activity-title,.pr-choice,.attempt-link) {display:inline-block; max-width:100%}
 .data-table .run-select {width:auto; margin:0 .45rem 0 0}
-.pr-readiness {display:table; margin-top:.4rem; color:var(--muted); font-size:.78rem; font-weight:600}
+.pr-readiness-wrap {display:block; margin-top:.4rem;}
+.pr-readiness {display:inline-block; color:var(--muted); font-size:.78rem; font-weight:600}
 .pr-readiness.ready {padding:.12rem .45rem; border:1px solid currentColor; border-radius:.4rem; color:var(--success-text)}
+.pr-readiness-reason {display:block; margin-top:.2rem; color:var(--muted); font-size:.74rem; font-weight:500; line-height:1.35;}
+.data-table [data-field=mergecraft] {min-width:10rem;}
 .data-table [data-field=actions] {min-width:8rem}
 .data-table [data-field=message] {white-space:pre-wrap; min-width:16rem}
 .data-table [data-field=repository],.data-table [data-field=title] {min-width:12rem}
