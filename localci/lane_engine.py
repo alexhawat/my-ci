@@ -480,6 +480,34 @@ class LaneEngine:
         since = max(self.started_at, time.time() - ATTEMPT_IN_FLIGHT_FOR)
         return await asyncio.to_thread(self.store.lane_attempt_open, name, number, since)
 
+    async def made_by_lane(self, name: str, number: int, before: str, head: str) -> bool:
+        """Whether a lane attempt made ``head``, the pull request's new head after ``before``:
+        an attempt recorded it in ``head_after``, or it is the merge commit of a branch update
+        of ``before`` whose new head no worker read (GitHub makes it after answering, and the
+        worker that asked stopped first). That head has two parents, one of them ``before``;
+        it is then recorded as the update's. When that one read fails, the head counts as
+        someone else's push, as before."""
+        if await asyncio.to_thread(self.store.lane_attempt_head, name, number, head):
+            return True
+        found = await asyncio.to_thread(
+            self.store.rows,
+            """SELECT id FROM lane_attempts WHERE repo=? AND number=? AND kind='update' AND head_before=?
+            AND head_after='' ORDER BY started DESC,rowid DESC LIMIT 1""",
+            (name, number, before),
+        )
+        if not found:
+            return False
+        try:
+            parents = await self.github.commit_parents(name, head)
+        except (RuntimeError, httpx.HTTPError):
+            return False
+        if len(parents) != 2 or before not in parents:
+            return False
+        await asyncio.to_thread(
+            self.store.execute, "UPDATE lane_attempts SET head_after=? WHERE id=?", (head, found[0]["id"])
+        )
+        return True
+
     async def save_merge_requests(self, current: Pass):
         await asyncio.to_thread(self.store.save_lane_merge_requests, current.repo, current.merge_requests)
 
@@ -489,9 +517,7 @@ class LaneEngine:
         current.merge_requests.pop(str(number), None)
         head = pr.get("headRefOid") or ""
         # A head no lane attempt made: someone else changed the pull request (spec §4).
-        pushed = head != row["head"] and not await asyncio.to_thread(
-            self.store.lane_attempt_head, name, number, head
-        )
+        pushed = head != row["head"] and not await self.made_by_lane(name, number, row["head"], head)
         if pushed:
             await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
         method = lane["merge"]["method"]

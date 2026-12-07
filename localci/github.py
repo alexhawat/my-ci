@@ -566,6 +566,12 @@ class GitHub:
             "PUT", f"repos/{repo}/pulls/{number}/update-branch", json={"expected_head_sha": sha}
         )
 
+    async def commit_parents(self, repo: str, sha: str) -> list[str]:
+        """The parent commits of ``sha``, in order (the git data API: no diff, no files)."""
+        commit = await self.request("GET", f"repos/{repo}/git/commits/{sha}")
+        parents = commit.get("parents") if isinstance(commit, dict) else None
+        return [str(item.get("sha") or "") for item in parents or [] if isinstance(item, dict)]
+
     async def job_log_tail(self, repo: str, job_id: int, *, max_bytes: int = 1_000_000) -> str | None:
         """The end of a job's log, at most ``max_bytes`` bytes, or ``None`` when GitHub no
         longer has it (HTTP 404 or 410). GitHub answers with a redirect to a short-lived

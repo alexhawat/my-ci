@@ -829,3 +829,84 @@ def test_an_attempt_of_this_worker_inside_the_window_is_not_closed(tmp_path):
     once(engine)
     [row] = attempts(store)
     assert (row["outcome"], row["finished"]) == ("rerun-requested", None)
+
+
+# ---------------------------------------------------------------- an update's head read after a restart
+
+
+COMMIT_PATH = "repos/o/r/git/commits/{}"
+
+
+def commits_github(prs, parents):
+    """The remedy fake, also answering ``GET git/commits/{sha}`` with ``parents[sha]``."""
+
+    class CommitsGitHub(RemedyGitHub):
+        async def request(self, method, path, *, credential=None, **kwargs):
+            if method == "GET" and path.startswith("repos/o/r/git/commits/"):
+                self.requests.append((method, path, None))
+                sha = path.rsplit("/", 1)[1]
+                value = parents[sha]
+                if isinstance(value, Exception):
+                    raise value
+                return {"sha": sha, "parents": [{"sha": p} for p in value]}
+            return await super().request(method, path, credential=credential, **kwargs)
+
+    return CommitsGitHub(prs)
+
+
+def commit_reads(github):
+    return [r for r in github.requests if "/git/commits/" in r[1]]
+
+
+def restart_before_the_update_head_is_read(tmp_path, parents):
+    """A worker asks for an update GitHub makes later, and stops before reading its head."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, fix_attempts=2)
+    github = commits_github([red_pr(1, baseRefOid=OLD_TIP)], parents)
+    github.delayed_update.add(1)
+    new_pass(store, github)
+    [row] = attempts(store)
+    assert (row["outcome"], row["head_after"], row["finished"]) == ("updated", "", None)
+    new_pass(store, github)  # A restarted worker; GitHub has made the new head.
+    return store, github
+
+
+def test_a_merge_commit_on_the_old_head_is_taken_as_the_updates_head_after_a_restart(tmp_path):
+    store, github = restart_before_the_update_head_is_read(tmp_path, {new_head(1): [head(1), STAGING_TIP]})
+    assert commit_reads(github) == [("GET", COMMIT_PATH.format(new_head(1)), None)]
+    [row] = attempts(store)
+    assert row["head_after"] == new_head(1)
+    lane_row = rows(store)[1]
+    assert (lane_row["fix_attempts"], lane_row["head"]) == (2, new_head(1))
+    new_pass(store, github)  # Read once: the head is now known as my-ci's.
+    assert len(commit_reads(github)) == 1
+
+
+@pytest.mark.parametrize(
+    "parents",
+    [["c" * 40], [STAGING_TIP, "c" * 40], GitHubError(502, "GET", "repos/o/r/git/commits/x")],
+    ids=["one-parent", "not-on-the-old-head", "unreadable"],
+)
+def test_any_other_new_head_after_a_restart_is_someone_elses(tmp_path, parents):
+    """Fail safe: a head that is not a two-parent merge on the old head, or that cannot be
+    read, counts as a push by someone else (attempts reset, as before)."""
+    store, github = restart_before_the_update_head_is_read(tmp_path, {new_head(1): parents})
+    [row] = attempts(store)
+    assert row["head_after"] == ""
+    assert rows(store)[1]["fix_attempts"] == 0
+
+
+def test_an_open_update_is_not_looked_up_for_a_head_my_ci_already_knows(tmp_path):
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    new_pass(store, github)
+    new_pass(store, github)
+    assert commit_reads(github) == []
+
+
+async def test_commit_parents_reads_the_git_commit(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(
+        return_value={"sha": head(2), "parents": [{"sha": head(1)}, {"sha": STAGING_TIP}]}
+    )
+    assert await github.commit_parents(REPO, head(2)) == [head(1), STAGING_TIP]
+    github.request.assert_awaited_once_with("GET", f"repos/o/r/git/commits/{head(2)}")
