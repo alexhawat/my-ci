@@ -52,6 +52,8 @@ UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until i
 RETRY_REFUSED_AFTER = 24 * 3600
 # States a routed pull request never leaves.
 FINISHED = {"merged", "released"}
+# Why a routed pull request of a lane taken out of the rules was released.
+LANE_REMOVED = "its lane was removed"
 # An attempt open longer than this is not in flight: the fix container's wall-clock limit
 # (spec §9.1) is 20 minutes, so its worker stopped tending it.
 ATTEMPT_IN_FLIGHT_FOR = 3600
@@ -174,6 +176,7 @@ class LaneEngine:
             except ValueError:
                 continue  # Unreadable config: no lanes.
             lanes = repo_lanes(config)
+            await self.release_removed(name, config, lanes)
             if not any(lane["enabled"] and not lane["paused"] for lane in lanes):
                 continue
             if name not in watched:
@@ -199,6 +202,18 @@ class LaneEngine:
                         "lanes": {},
                     }
             await asyncio.to_thread(self.store.record_lane_result, name, {**result, "checked": time.time()})
+
+    async def release_removed(self, name: str, config: dict, lanes: list[dict]):
+        """Release the routed pull requests of lanes no longer in the repository's rules,
+        whether or not a lane is left to pass over it. Nothing is sent to GitHub: they stay
+        on their staging branch. A lane list that cannot be read releases nothing."""
+        value = config.get("lanes") if isinstance(config, dict) else None
+        if not isinstance(value, list) or (value and not lanes):
+            return
+        ids = {lane["id"] for lane in lanes}
+        for row in await asyncio.to_thread(self.store.lane_prs, name):
+            if row["kind"] == "routed" and row["state"] not in FINISHED and row["lane"] not in ids:
+                await self.release(name, row["number"], LANE_REMOVED)
 
     async def repository(self, name: str, lanes: list[dict], *, config: dict, runs_here: bool) -> dict:
         repository, prs = await self.github.lane_candidates(name)

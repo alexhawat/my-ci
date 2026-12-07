@@ -22,7 +22,7 @@ A pull request from a `promote/` or `lane-fix/` branch, my-ci's own, is never ro
 
 A lane whose staging branch is its target branch routes nothing. When the target is left empty, the target is the repository's default branch, so a staging branch named like the default branch is refused when the lane runs.
 
-A paused lane does nothing and leaves its routed pull requests as they are (see [Pausing and resuming a lane](#pausing-and-resuming-a-lane)). A disabled lane never matches. A routed pull request stays with its own lane as long as that lane's matchers hold, even when a lane listed above it matches it too. A paused lane still counts for "first lane that matches", so a new pull request that a paused lane matches is not routed by a lane listed below it.
+A paused lane does nothing and leaves its routed pull requests as they are (see [Pausing and resuming a lane](#pausing-and-resuming-a-lane)). When a lane is removed from a repository's rules, the next pass releases its routed pull requests with the reason `its lane was removed`, even when no enabled lane is left in the repository; they stay on their staging branch and nothing is sent to GitHub. A disabled lane never matches. A routed pull request stays with its own lane as long as that lane's matchers hold, even when a lane listed above it matches it too. A paused lane still counts for "first lane that matches", so a new pull request that a paused lane matches is not routed by a lane listed below it.
 
 ## States
 

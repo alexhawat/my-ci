@@ -661,3 +661,50 @@ def test_requests_on_a_paused_lane_wait_until_it_is_resumed(tmp_path):
     found = rows(store)
     assert (found[1]["state"], found[1]["fix_attempts"], found[1]["request"]) == ("parked", 3, "retry")
     assert (found[2]["state"], found[2]["request"]) == ("waiting", "release")
+
+
+# ------------------------------------- a removed lane releases its pull requests (F7)
+# The rules editor says a removed lane's routed pull requests "are released at the
+# worker's next pass". That holds when no enabled lane is left in the repository too.
+
+
+def set_lanes(store, lanes):
+    saved = json.loads(store.repo(REPO)["config"])
+    store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps({**saved, "lanes": lanes}), REPO))
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [[], [refactor_lane(enabled=False)], [refactor_lane(paused=True)], [refactor_lane()]],
+    ids=["no-lane-left", "only-an-off-lane-left", "only-a-paused-lane-left", "an-active-lane-left"],
+)
+def test_removing_a_lane_releases_its_prs_at_the_next_pass(tmp_path, remaining):
+    store = make_store(tmp_path, lanes=[deps_lane(), *remaining])
+    seed(store, 1, state="waiting")
+    seed(store, 2, state="parked", reason="fix budget spent", fix_attempts=3)
+    seed(store, 3, state="green", reason="ready to merge")
+    seed(store, 4, state="merged", reason="merged into dep_test")
+    if remaining:
+        seed(store, 5, lane_id="refactor", state="waiting", base=REFACTOR_STAGING)
+    set_lanes(store, remaining)
+    github = LaneGitHub([staged(1), staged(2), staged(3), refactor_pr(5)])
+    track_pass(store, github)
+    for number in (1, 2, 3):
+        assert state(store, number) == ("released", "its lane was removed"), number
+    # A finished row stays as it is, and the remaining lane's row is not touched.
+    assert state(store, 4) == ("merged", "merged into dep_test")
+    if remaining:
+        assert state(store, 5)[0] != "released"
+    # Nothing is sent to GitHub: the pull requests stay on their staging branch.
+    assert github.writes() == []
+    track_pass(store, github)
+    assert state(store, 1) == ("released", "its lane was removed")
+
+
+def test_an_unreadable_lane_list_releases_nothing(tmp_path):
+    """Fail closed: lanes that cannot be read are not lanes that were removed."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="waiting")
+    set_lanes(store, [deps_lane(), {"id": "Not A Valid Id"}])
+    run_pass(store, LaneGitHub([staged(1)]))
+    assert state(store, 1)[0] == "waiting"
