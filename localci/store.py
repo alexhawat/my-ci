@@ -967,6 +967,38 @@ class Store:
             )
         )
 
+    def lane_attempt_open(self, repo: str, number: int, since: float) -> bool:
+        """Whether a lane attempt on this pull request started at or after ``since`` and
+        has not finished: an attempt in flight (see ``LaneEngine.in_flight``)."""
+        return bool(
+            self.rows(
+                """SELECT 1 FROM lane_attempts
+                WHERE repo=? AND number=? AND finished IS NULL AND started>=? LIMIT 1""",
+                (repo, number, since),
+            )
+        )
+
+    def lane_merge_requests(self, repo: str) -> dict[str, dict]:
+        """Merge requests a lane sent whose outcome it has not read yet, by pull request
+        number (see ``LaneEngine.merge_pr``). A corrupt value reads as none."""
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_merges:{repo}",))
+        try:
+            value = json.loads(rows[0]["value"]) if rows else {}
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        return {number: entry for number, entry in value.items() if isinstance(entry, dict)}
+
+    def save_lane_merge_requests(self, repo: str, value: dict[str, dict]):
+        if not value:
+            self.execute("DELETE FROM settings WHERE key=?", (f"lane_merges:{repo}",))
+            return
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lane_merges:{repo}", json.dumps(value)),
+        )
+
     def reset_lane_pr_attempts(self, repo: str, number: int):
         self.execute("UPDATE lane_prs SET fix_attempts=0 WHERE repo=? AND number=?", (repo, number))
 

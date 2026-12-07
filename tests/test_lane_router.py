@@ -649,7 +649,7 @@ def test_a_held_lane_beside_an_active_one_releases_nothing_and_claims_nothing(tm
         assert github.writes() == [] and 3 not in states
     else:
         assert github.writes() == [("PATCH", "repos/o/r/pulls/3", {"base": STAGING})]
-        assert states[3] == ("deps", "waiting", "")
+        assert states[3] == ("deps", "waiting", f"routed to {STAGING}; checks are read at the next pass")
 
 
 def test_a_routed_pr_stays_with_its_lane_when_an_active_lane_above_also_matches(tmp_path):

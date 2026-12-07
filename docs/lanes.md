@@ -24,7 +24,7 @@ A paused lane does nothing and leaves its routed pull requests as they are. A di
 
 ## States
 
-On each pass after the one that routed it, my-ci gives every routed pull request of an enabled, unpaused lane a state and a reason, decided from that pass's read of the open pull requests. A pull request routed in a pass is first judged on the next pass: the read that routed it was made before its base changed, and GitHub works out its checks and mergeability again for the new base.
+On each pass after the one that routed it, my-ci gives every routed pull request of an enabled, unpaused lane a state and a reason, decided from that pass's read of the open pull requests. A pull request routed in a pass is first judged on the next pass: the read that routed it was made before its base changed, and GitHub works out its checks and mergeability again for the new base. Until then it is `waiting` with the reason `routed to <staging branch>; checks are read at the next pass`.
 
 | State | Meaning |
 |---|---|
@@ -34,9 +34,9 @@ On each pass after the one that routed it, my-ci gives every routed pull request
 | `merged` | GitHub reads it back as merged into the staging branch. |
 | `released` | It stopped matching, someone changed its base away from the staging branch, it was closed, or it was merged into another branch outside the lane. |
 
-A routed pull request that is no longer open is read once more from GitHub: merged into the staging branch is `merged`, closed is `released` with the reason `closed`. If that read fails, nothing changes and the next pass reads it again. `merged` and `released` pull requests are not read again.
+A routed pull request that is no longer open is read once more from GitHub: merged into the staging branch is `merged`, merged into another branch is `released` with the reason `merged into <branch> outside the lane`, closed is `released` with the reason `closed`. If that read fails, nothing changes and the next pass reads it again. `merged` and `released` pull requests are not read again.
 
-A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`. (`parked`, `fixing` and fix attempts belong to the fix stage, which is not active yet.)
+A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`; a head my-ci's own fix or branch update made does neither. A `fixing` pull request keeps its state and reason, and is not merged, while its fix attempt is running: an attempt this worker started less than an hour ago that has not finished. An attempt left unfinished by a worker that stopped does not hold it; the pull request is judged again. (`parked`, `fixing` and fix attempts belong to the fix stage, which is not active yet.)
 
 ### What green means
 
@@ -66,10 +66,13 @@ This is the gate auto-merge uses, without its default-branch and label tests, an
 On each pass, for each lane, my-ci merges the `green` pull requests in the order GitHub lists them (oldest first), **one merge per lane per pass**:
 
 - The merge request names the head commit the gate passed and the lane's merge method. GitHub refuses it (HTTP 409) when the head moved since; the pull request stays `green` with that reason and the next pass decides again on the new head.
-- A pull request counts as `merged` only when GitHub reads it back as merged. A merge queue may accept the request and merge later: the reason is then `merge requested; GitHub says OPEN`, and a later pass records the merge once GitHub reports it.
+- A pull request counts as `merged` only when GitHub reads it back as merged into the staging branch. If someone changed its base just before the merge and GitHub merged it into that branch instead, it is `released` with `merged into <branch> outside the lane`, and its head branch is not deleted. When GitHub answers the merge request but reports the pull request still open, the reason is `merge requested; GitHub says OPEN` and the next pass decides again.
+- When the merge request went out but reading it back failed, the reason says so. The next pass that finds the pull request merged records it and then does everything a merge read back at once does: deletes the head branch under the rules below and updates the dashboard.
 - When GitHub refuses the merge (for example HTTP 405 for branch protection), the reason says why, the pull request stays `green`, and the lane's next green pull request may be merged in the same pass, since nothing landed. A server error, rate limit or network error is not remembered: the next pass tries again.
 - Once a merge request has gone through (or its answer was lost), the lane's other green pull requests wait with `#<n> merged first; checking again next interval`: the staging branch moved, so their checks and mergeability are worked out again.
-- After a merge, the head branch is deleted when `merge.delete_branch` is on (the default), under auto-merge's rules: never the default branch, never a branch another open pull request targets, and never a branch someone pushed to after the merged head.
+- After a merge, the head branch is deleted when `merge.delete_branch` is on (the default), under auto-merge's rules: never the default branch, never a branch another open pull request targets, and never a branch someone pushed to after the merged head. An error while deleting it is recorded with the merge in the lane's result; the merge stays recorded and the rest of the pass goes on.
+
+**Merge queues on the staging branch are not supported by lanes yet:** a merge GitHub queues instead of merging takes the lane's one merge per pass, so the lane's other green pull requests wait for as long as it stays queued.
 
 my-ci merges only into a lane's staging branch. The target branch is reached only through promotion, which is not active yet.
 
