@@ -327,6 +327,36 @@ def test_pr_tab_includes_all_open_enabled_prs_with_current_revision_status(clien
     assert http.get("/api/prs").json()["prs"] == []
 
 
+def test_pr_latest_run_carries_the_mergecraft_step_summary(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"enabled": True, "review": True}).status_code == 200
+    c.store.replace_prs("o/r", [pr(1), pr(2)])
+    reviewed = c.store.enqueue("o/r", pr(1), {})
+    steps = [
+        {"name": "ci.yml", "state": "success"},
+        {
+            "name": "mergeCraft",
+            "state": "cancelled",
+            "never_started": True,
+            "message": "Cancelled by operator",
+        },
+    ]
+    c.store.execute("UPDATE runs SET steps=? WHERE id=?", (json.dumps(steps), reviewed))
+    c.store.finish(reviewed, "cancelled", "Cancelled by operator")
+    plain = c.store.enqueue("o/r", pr(2), {})
+    c.store.execute("UPDATE runs SET steps=? WHERE id=?", (json.dumps(steps[:1]), plain))
+    c.store.finish(plain, "success", "passed")
+    by_number = {p["number"]: p["latest_run"] for p in http.get("/api/prs").json()["prs"]}
+    assert by_number[1]["mergecraft"] == {
+        "state": "cancelled",
+        "non_blocking_findings": 0,
+        "never_started": True,
+        "message": "Cancelled by operator",
+    }
+    assert "mergecraft" not in by_number[2]
+    assert all("steps" not in run for run in by_number.values())
+
+
 def test_pr_refresh_replaces_closed_prs_atomically(client):
     _, c = client
     c.store.replace_prs("o/r", [pr(1), pr(2)])

@@ -36,6 +36,11 @@ test('pull-request mergecraft column text reflects attempt state', () => {
   assert.deepEqual(mergecraftPrSummary(pr), {pill: 'passed', line: '0 findings'});
   const failed = {latest_run: {mergecraft: {state: 'failure', message: 'Blocking review findings'}}};
   assert.equal(mergecraftPrSummary(failed).pill, 'failed');
+  // Cancelled or blocked before the review began reads as not run, like the run-detail reports.
+  const neverStarted = {latest_run: {mergecraft: {state: 'cancelled', never_started: true, message: 'Cancelled by operator'}}};
+  assert.deepEqual(mergecraftPrSummary(neverStarted), {pill: 'not run', line: 'Cancelled by operator'});
+  const cutShort = {latest_run: {mergecraft: {state: 'cancelled', never_started: false, message: 'Cancelled by operator'}}};
+  assert.equal(mergecraftPrSummary(cutShort).pill, 'failed');
 });
 
 test('verdict card includes threshold, findings and verified trail digest', () => {
