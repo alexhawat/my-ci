@@ -132,9 +132,9 @@ class AgentService:
             {
                 "run_id": run_id,
                 "log_bytes": log_path.stat().st_size if log_path.is_file() else 0,
-                "events_count": len(
-                    self.controller.store.rows("SELECT 1 FROM run_events WHERE run_id=?", (run_id,))
-                ),
+                "events_count": self.controller.store.rows(
+                    "SELECT COUNT(*) AS n FROM run_events WHERE run_id=?", (run_id,)
+                )[0]["n"],
                 "artifacts": artifact_files[:100],
             }
         )

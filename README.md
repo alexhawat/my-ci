@@ -58,7 +58,7 @@ MYCI_SETUP_TARGET=local MYCI_SETUP_URL=https://ci.example.com MYCI_TAILSCALE_LOG
   ./setup.sh --yes --dry-run
 ```
 
-The **`fly`** target is **EXPERIMENTAL** (no host Docker socket on Fly Machines). **`--accept-experimental`** is required with `--yes`. Optional GitHub webhooks stay off by default; polling remains authoritative.
+The **`fly`** target is **EXPERIMENTAL** (no host Docker socket on Fly Machines). **`--accept-experimental`** is required with `--yes`. Optional GitHub webhooks stay off by default: the receiving endpoint is not implemented yet (see `docs/setup.md`), so polling remains authoritative.
 
 `myci doctor` re-runs preflight and health checks after you deploy.
 
