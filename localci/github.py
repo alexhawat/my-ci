@@ -96,8 +96,6 @@ query($owner: String!, $name: String!, $cursor: String) {
                       name
                       status
                       conclusion
-                      databaseId
-                      checkSuite { workflowRun { databaseId } }
                     }
                     ... on StatusContext { context state }
                   }

@@ -669,3 +669,10 @@ def test_a_stored_config_that_is_not_an_object_does_not_stop_the_pass(tmp_path):
     assert [r["state"] for r in rows(store)] == ["waiting"]
     assert "a/broken" not in store.lane_results()
 
+
+def test_the_shared_query_reads_no_workflow_run_ids():
+    """L1: the plan that needs check-run and workflow-run ids adds them with its own
+    token check; until then the shared auto-merge read does not ask for them."""
+    compact = " ".join(AUTO_MERGE_QUERY.split())
+    assert "databaseId" not in compact
+    assert "workflowRun" not in compact
