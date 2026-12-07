@@ -75,8 +75,8 @@ UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until i
 RETRY_REFUSED_AFTER = 24 * 3600
 # States a routed pull request never leaves.
 FINISHED = {"merged", "released"}
-# An attempt open longer than this is not in flight: the fix container's wall-clock limit
-# (spec §9.1) is 20 minutes, so its worker stopped tending it.
+# A re-run or update open longer than this is not in flight: its worker stopped tending it.
+# A fix attempt is in flight for as long as this engine runs it (``LaneEngine.in_flight``).
 ATTEMPT_IN_FLIGHT_FOR = 3600
 # What ``act`` adds to the reason of a red pull request it cannot help without an agent.
 NO_FIX = "no automatic fix: fixing is off for this lane"
@@ -551,9 +551,18 @@ class LaneEngine:
                 await self.save_merge_requests(current)
 
     async def in_flight(self, name: str, number: int) -> bool:
-        """Whether a lane attempt on the pull request is in flight: a ``lane_attempts`` row
-        for it with no ``finished`` time, started by this engine (not before it started)
-        and less than ``ATTEMPT_IN_FLIGHT_FOR`` seconds ago."""
+        """Whether a lane attempt on the pull request is in flight: a fix attempt this
+        engine is still running, however long it takes, or a ``lane_attempts`` row for it
+        with no ``finished`` time, started by this engine (not before it started) and less
+        than ``ATTEMPT_IN_FLIGHT_FOR`` seconds ago (a re-run or update)."""
+        if self.fixes:
+            open_attempts = await asyncio.to_thread(
+                self.store.rows,
+                "SELECT id FROM lane_attempts WHERE repo=? AND number=? AND finished IS NULL",
+                (name, number),
+            )
+            if any(attempt["id"] in self.fixes for attempt in open_attempts):
+                return True
         since = max(self.started_at, time.time() - ATTEMPT_IN_FLIGHT_FOR)
         return await asyncio.to_thread(self.store.lane_attempt_open, name, number, since)
 
@@ -1227,6 +1236,8 @@ class LaneEngine:
             (name, self.started_at),
         )
         for attempt in found:
+            if attempt["id"] in self.fixes:
+                continue  # This engine's own, still running.
             await asyncio.to_thread(
                 self.store.execute,
                 "UPDATE lane_attempts SET outcome='no-verdict',summary=?,finished=? WHERE id=?",

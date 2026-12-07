@@ -11,6 +11,7 @@ crash leftovers (F11). Nothing here reaches the network or starts Docker.
 import asyncio
 import json
 import math
+import time
 from pathlib import Path
 
 import pytest
@@ -649,3 +650,27 @@ def test_a_ref_move_whose_answer_is_lost_still_leaves_the_head_known_as_my_cis(t
     case.run()
     row = rows(case.store)[1]
     assert (row["head"], row["fix_attempts"]) == (commit, 1)  # not taken for someone else's push
+
+
+# ---------------------------------------------------------------- F9 a long attempt stays in flight
+
+
+def test_a_fix_attempt_running_longer_than_an_hour_is_still_in_flight(tmp_path):
+    block = asyncio.Event()
+    case = Case(tmp_path, block=block)
+
+    async def go():
+        await case.engine.run_once()
+        assert case.stub.started is not None
+        await asyncio.wait_for(case.stub.started.wait(), 30)
+        case.store.execute("UPDATE lane_attempts SET started=? WHERE kind='fix'", (time.time() - 7200,))
+        await case.engine.run_once()
+        during = rows(case.store)[1]["state"]
+        block.set()
+        await case.engine.drain()
+        return during
+
+    assert asyncio.run(go()) == "fixing"
+    row = rows(case.store)[1]
+    assert (row["state"], row["fix_attempts"]) == ("fixing", 1)
+    assert case.attempt()["outcome"] == "pushed"
