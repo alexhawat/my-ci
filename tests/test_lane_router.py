@@ -918,3 +918,167 @@ def test_a_non_404_on_the_branch_check_fails_the_repository_closed(tmp_path):
     assert result(store)["error"] == (
         "Could not check pull requests: GitHub returned HTTP 500 for GET repos/o/r/git/ref/heads/dep_test"
     )
+
+
+# ---------------------------------------------------------------- WV2: refusals versus transient failures
+
+
+def answer_every_patch(github, error_for):
+    """Every PATCH fails with ``error_for(method, path)``; everything else is the fake's."""
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "PATCH":
+            github.requests.append((method, path, kwargs.get("json")))
+            raise error_for(method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+
+
+def transport_error(method, path):
+    import httpx
+
+    return httpx.ConnectError("connection reset")
+
+
+@pytest.mark.parametrize(
+    ("error_for", "sent"),
+    [
+        (lambda m, p: GitHubError(502, m, p), 2),
+        (lambda m, p: GitHubError(429, m, p, retry_after=30.0), 2),
+        (lambda m, p: GitHubError(429, m, p), 2),
+        (lambda m, p: GitHubError(403, m, p, retry_after=60.0), 2),
+        (lambda m, p: GitHubError(403, m, p, retry_after=0.0), 2),
+        (transport_error, 2),
+        (lambda m, p: GitHubError(422, m, p), 1),
+        (lambda m, p: GitHubError(403, m, p), 1),
+        (lambda m, p: GitHubError(404, m, p), 1),
+    ],
+    ids=[
+        "502",
+        "429-retry-after",
+        "429",
+        "403-rate-limited",
+        "403-primary-limit-reset-now",
+        "transport",
+        "422",
+        "403",
+        "404",
+    ],
+)
+def test_only_a_real_refusal_is_remembered_a_transient_failure_is_retried_next_pass(
+    tmp_path, error_for, sent
+):
+    """M2: 422, and 403/404 that are not rate limits, are refusals and are not sent again
+    for the same head. Server errors, rate limits and transport errors are retried on the
+    next pass."""
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    answer_every_patch(github, error_for)
+    run_pass(store, github)
+    run_pass(store, github)
+    assert patches(github) == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})] * sent
+    assert rows(store) == []
+    assert (store.lane_refusals(REPO) != {}) is (sent == 1)
+
+
+@pytest.mark.parametrize("status", [502, 429])
+def test_a_transient_patch_failure_records_the_reason_for_this_pass_and_routes_next_pass(tmp_path, status):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=status)
+    run_pass(store, github)
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {
+            "pr": 1,
+            "reason": f"not routed: retargeting it to dep_test failed (HTTP {status}); the next pass tries again",
+        }
+    ]
+    assert store.lane_refusals(REPO) == {}
+    github.patch_error = None
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+    assert [(r["state"], r["base"]) for r in rows(store)] == [("waiting", STAGING)]
+    assert result(store)["lanes"]["deps"]["decisions"] == []
+
+
+@pytest.mark.parametrize("retry_after", [None, 30.0], ids=["429", "403-rate-limited"])
+def test_a_rate_limited_read_back_is_not_remembered_as_a_refusal(tmp_path, retry_after):
+    """The PATCH was answered but did not take, and the read-back hit a rate limit: the
+    next pass reads and sends the retarget again."""
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], ignore_patch=True)
+    original = github.request
+    status = 429 if retry_after is None else 403
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "repos/o/r/pulls/1" and patches(github):
+            github.requests.append((method, path, None))
+            raise GitHubError(status, method, path, retry_after=retry_after)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert store.lane_refusals(REPO) == {}
+    github.request = original
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+
+
+# ---------------------------------------------------------------- WV2: a corrupt refusal memory (L5)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["{not json", '{"1": "x"}', '{"1": 5, "2": ["a"]}', "[1, 2]", '"x"', "null"],
+    ids=["not-json", "string-entry", "non-dict-entries", "list", "string", "null"],
+)
+def test_a_corrupt_refusal_memory_does_not_stop_the_repositorys_lanes(tmp_path, value):
+    store = make_store(tmp_path)
+    store.execute("INSERT INTO settings VALUES(?,?)", (f"lane_refusals:{REPO}", value))
+    assert store.lane_refusals(REPO) == {}
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert "error" not in result(store) or not result(store)["error"]
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    assert [(r["state"], r["base"]) for r in rows(store)] == [("waiting", STAGING)]
+
+
+def test_a_refusal_memory_keeps_only_well_formed_entries_and_the_next_save_overwrites_it(tmp_path):
+    store = make_store(tmp_path)
+    store.execute(
+        "INSERT INTO settings VALUES(?,?)",
+        (f"lane_refusals:{REPO}", json.dumps({"1": "x", "2": {"head": HEAD}, "3": None})),
+    )
+    assert store.lane_refusals(REPO) == {"2": {"head": HEAD}}
+    store.execute("UPDATE settings SET value=? WHERE key=?", ("{not json", f"lane_refusals:{REPO}"))
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    assert list(store.lane_refusals(REPO)) == ["1"]
+    raw = store.rows("SELECT value FROM settings WHERE key=?", (f"lane_refusals:{REPO}",))
+    assert list(json.loads(raw[0]["value"])) == ["1"]
+
+
+# ---------------------------------------------------------------- WV2: an unreadable pre-read (nit)
+
+
+@pytest.mark.parametrize("body", [None, [], "closed"], ids=["null", "list", "string"])
+def test_an_unreadable_read_before_the_retarget_sends_nothing_and_says_so(tmp_path, body):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "repos/o/r/pulls/1":
+            github.requests.append((method, path, None))
+            return body
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert github.writes() == []
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {"pr": 1, "reason": "not routed: reading it before the retarget returned no readable pull request"}
+    ]
+    assert store.lane_refusals(REPO) == {}

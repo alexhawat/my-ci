@@ -38,6 +38,14 @@ UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until i
 RETRY_REFUSED_AFTER = 24 * 3600
 
 
+def refused(exc: GitHubError) -> bool:
+    """Whether GitHub refused the change itself (422, or 403/404 that is not a rate limit),
+    so sending it again for the same pull request will not help. Server errors, rate
+    limits (429, and 403 with a requested wait) and authentication failures are transient:
+    as for publication (``Controller.publish``), they are tried again."""
+    return exc.status == 422 or (exc.status in (403, 404) and exc.retry_after is None)
+
+
 @dataclass
 class Pass:
     """One repository's pass: the candidate read every step decides from, and what the
@@ -272,13 +280,18 @@ class LaneEngine:
     async def retarget(self, current: Pass, lane: dict, pr: dict, target: str):
         """Move the pull request's base to the staging branch. It is read again first, so a
         pull request moved, drafted, closed or pushed since the candidate read is left
-        alone. A refusal is remembered (see :meth:`remembered`)."""
+        alone. A refusal is remembered (see :meth:`remembered`); a transient failure is not."""
         name, number, staging = current.repo, pr["number"], lane["staging_branch"]
         try:
             now = await self.github.pull(name, number)
         except GitHubError as exc:
             self.not_routed(
                 current, lane, number, f"reading it before the retarget failed (HTTP {exc.status})"
+            )
+            return
+        if not now:
+            self.not_routed(
+                current, lane, number, "reading it before the retarget returned no readable pull request"
             )
             return
         changed = self.changed(now, pr, target)
@@ -293,6 +306,10 @@ class LaneEngine:
                 reason = (
                     f"GitHub took the retarget to {staging} but could not read it back (HTTP {exc.status})"
                 )
+                self.not_routed(current, lane, number, reason)
+                return
+            if not refused(exc):
+                reason = f"retargeting it to {staging} failed (HTTP {exc.status}); the next pass tries again"
                 self.not_routed(current, lane, number, reason)
                 return
             reason = f"GitHub refused to retarget it to {staging} (HTTP {exc.status})"

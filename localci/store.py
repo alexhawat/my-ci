@@ -902,10 +902,16 @@ class Store:
 
     def lane_refusals(self, repo: str) -> dict[str, dict]:
         """Retargets GitHub refused, by pull request number, so a refusal is not re-sent
-        every pass (see ``LaneEngine.retarget``)."""
+        every pass (see ``LaneEngine.retarget``). A corrupt value reads as no refusals and
+        the next save overwrites it, so it cannot stop the repository's lanes."""
         rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_refusals:{repo}",))
-        value = json.loads(rows[0]["value"]) if rows else {}
-        return value if isinstance(value, dict) else {}
+        try:
+            value = json.loads(rows[0]["value"]) if rows else {}
+        except ValueError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        return {number: entry for number, entry in value.items() if isinstance(entry, dict)}
 
     def save_lane_refusals(self, repo: str, value: dict[str, dict]):
         if not value:
