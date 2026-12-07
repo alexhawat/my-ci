@@ -1096,9 +1096,12 @@ class Store:
             for part in ("pending", "cleanup", "reset")
         }
 
-    def pause_lane(self, repo: str, lane: str) -> bool:
+    def pause_lane(self, repo: str, lane: str, reason: str = "") -> bool:
         """Set ``paused`` on one lane of the repository's stored config, changing nothing
-        else, and report whether the stored config reads back with the lane paused."""
+        else, and report whether the stored config reads back with the lane paused. With
+        :meth:`resume_lane` the only writer of ``paused``: a whole-config save keeps the
+        stored value (``persist_repo_config``), so a form loaded before the pause cannot
+        lift it. ``reason`` is the caller's (shown as the lane's error), not stored here."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT config FROM repos WHERE name=?", (repo,)).fetchone()
@@ -1113,6 +1116,25 @@ class Store:
                     db.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(config), repo))
         saved = repo_lanes(json.loads(self.repo(repo)["config"]))
         return any(value["id"] == lane and value["paused"] for value in saved)
+
+    def resume_lane(self, repo: str, lane: str) -> bool:
+        """Lift a lane's pause, changing nothing else in the stored config. Returns whether
+        the lane exists and reads back unpaused."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT config FROM repos WHERE name=?", (repo,)).fetchone()
+            try:
+                config = json.loads(row["config"]) if row else None
+            except ValueError:
+                config = None
+            lanes = config.get("lanes") if isinstance(config, dict) else None
+            for value in lanes if isinstance(lanes, list) else []:
+                if isinstance(value, dict) and value.get("id") == lane:
+                    value["paused"] = False
+                    db.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(config), repo))
+        row = self.repo(repo)
+        saved = repo_lanes(json.loads(row["config"])) if row else []
+        return any(value["id"] == lane and not value["paused"] for value in saved)
 
     def save_lane_promotion_work(self, repo: str, value: dict[str, dict]):
         if not any(value.values()):

@@ -1110,35 +1110,32 @@ def test_a_pause_the_lane_engine_set_survives_saving_a_form_loaded_before_it(cli
     assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
     loaded = saved_config(c)  # the form, opened before the pause
     reason = "staging branch conflicts with main; merge main into it by hand"
-    assert c.store.pause_lane("o/r", "deps", reason) is True
-    # The stale form is saved: the engine's pause stays, the rest of the form is taken.
+    assert c.store.pause_lane("o/r", "deps", reason=reason) is True
+    # The stale form is saved: the stored pause stays, the rest of the form is taken.
     stale = {**loaded, "lanes": [{**loaded["lanes"][0], "paused": False, "promote": {"enabled": False}}]}
     assert http.put("/api/repos/o/r", json=stale).status_code == 200
     (lane,) = saved_config(c)["lanes"]
     assert lane["paused"] is True and lane["promote"]["enabled"] is False
-    assert c.store.lane_engine_pauses("o/r") == {
-        "deps": {"reason": reason, "at": pytest.approx(time.time(), abs=60)}
-    }
-    # Only an explicit resume lifts it; afterwards the form decides again.
+    # Only an explicit resume lifts it; a whole-config save never sets it either way.
     assert c.store.resume_lane("o/r", "deps") is True
     assert saved_config(c)["lanes"][0]["paused"] is False
-    assert c.store.lane_engine_pauses("o/r") == {}
-    assert (
-        http.put(
-            "/api/repos/o/r", json={**stale, "lanes": [{**stale["lanes"][0], "paused": True}]}
-        ).status_code
-        == 200
-    )
-    assert saved_config(c)["lanes"][0]["paused"] is True
-    assert http.put("/api/repos/o/r", json=stale).status_code == 200
+    paused = {**stale, "lanes": [{**stale["lanes"][0], "paused": True}]}
+    assert http.put("/api/repos/o/r", json=paused).status_code == 200
     assert saved_config(c)["lanes"][0]["paused"] is False
+    # A lane new in the request starts as it is sent.
+    added = {
+        **stale,
+        "lanes": [*stale["lanes"], lane_rule(id="other", staging_branch="other_test", paused=True)],
+    }
+    assert http.put("/api/repos/o/r", json=added).status_code == 200
+    assert [item["paused"] for item in saved_config(c)["lanes"]] == [False, True]
 
 
 def test_resume_lane_changes_only_that_lanes_pause(client):
     http, c = client
     lanes = [promote_rule(), lane_rule(id="other", staging_branch="other_test", paused=True)]
     assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes}).status_code == 200
-    assert c.store.pause_lane("o/r", "deps", "why") is True
+    assert c.store.pause_lane("o/r", "deps", reason="why") is True
     before = saved_config(c)
     assert c.store.resume_lane("o/r", "deps") is True
     after = saved_config(c)
