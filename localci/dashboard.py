@@ -423,6 +423,10 @@ def register_dashboard(app, controller, repo_name, get_run):
         )
         latest_by_pr = {(r["repo"], r["pr"]): r for r in latest_rows}
         execution = await asyncio.to_thread(store.dashboard_pr_execution)
+        observations = {
+            (r["repo"], r["number"], r["head"], r["base"], r["workflow"]): r["message"]
+            for r in await asyncio.to_thread(store.rows, "SELECT * FROM backup_ci")
+        }
         items = []
         for row in rows:
             pr = json.loads(row["data"])
@@ -454,6 +458,11 @@ def register_dashboard(app, controller, repo_name, get_run):
             watch_only = not watched[row["repo"]]["enabled"]
             controls = execution.get((row["repo"], row["number"]), {})
             paused = bool(controls.get("paused"))
+            primary = json.loads(watched[row["repo"]]["config"]).get("backup_workflow")
+            backup_message = observations.get(
+                (row["repo"], row["number"], pr["head"]["sha"], pr["base"]["sha"], primary),
+                "Backup CI · awaiting poll",
+            )
             items.append(
                 {
                     "repo": row["repo"],
@@ -484,6 +493,8 @@ def register_dashboard(app, controller, repo_name, get_run):
                     if draft
                     else "Fork — not scheduled"
                     if fork
+                    else backup_message
+                    if primary
                     else "Automatic CI",
                     "latest_run": latest,
                     "github": github,

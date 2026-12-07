@@ -76,6 +76,11 @@ def persist_repo_config(controller, name: str, config) -> None:
                 saved[key] = current.get(key, False)
         if saved["ci_requires_review"] and not config.review:
             raise HTTPException(400, "Enable mergeCraft review or remove the CI prerequisite")
+        for key in ("backup_workflow", "backup_delay_minutes"):
+            if key not in config.model_fields_set:
+                saved[key] = current.get(key, saved[key])
+        if not config.enabled or saved["backup_workflow"] != current.get("backup_workflow", ""):
+            db.execute("DELETE FROM backup_ci WHERE repo=?", (name,))
         if "github_actions_pause" not in config.model_fields_set:
             saved["github_actions_pause"] = current.get("github_actions_pause", False)
         if "review_pipeline" not in config.model_fields_set:
