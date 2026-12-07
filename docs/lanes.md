@@ -2,7 +2,7 @@
 
 A **lane** is a per-repository rule that collects matching pull requests on a staging branch instead of the main branch. For example, a lane can take every pull request opened by `dependabot[bot]`, and every pull request labelled `refactor`, and move them onto a branch named `dep_test`.
 
-**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). A red pull request is diagnosed: my-ci says why it is red, re-runs jobs that were interrupted and updates a branch that is behind the staging branch, at most once each per head (see [Diagnosing a red pull request](#diagnosing-a-red-pull-request)). Fixing a red pull request with an agent and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
+**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). A red pull request is diagnosed: my-ci says why it is red, re-runs jobs that were interrupted and updates a branch that is behind the staging branch, at most once each per head (see [Diagnosing a red pull request](#diagnosing-a-red-pull-request)). With `fix.enabled` on, a pull request red for its own change gets a fix commit from an agent that runs without any GitHub credential, and a failure the staging branch causes gets one fix pull request against the staging branch, within budgets (see [Fixing with an agent](#fixing-with-an-agent)). Promoting the staging branch is stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
 
 **Lanes work on watched-only repositories.** A repository needs to be either run locally or watched (**Repositories → Configure → Watch**). A lane never queues a run, and never lifts the hold on pull requests opened by bots.
 
@@ -30,14 +30,15 @@ On each pass after the one that routed it, my-ci gives every routed pull request
 |---|---|
 | `waiting` | Not decided yet: a draft, checks still pending, no check passed yet, more than 100 checks, GitHub has not worked out whether it can merge (`UNKNOWN`), my-ci's own run is missing, or the lane's merge method is not allowed. The reason says which. |
 | `red` | A check the lane requires failed (reason `checks failing: ` and the failing checks), or GitHub reports a conflict (`GitHub reports it CONFLICTING`). The rest of the reason is the diagnosis; see [Diagnosing a red pull request](#diagnosing-a-red-pull-request). |
-| `fixing` | my-ci re-ran its interrupted jobs or updated its branch, and the checks of that head have not finished yet. |
+| `fixing` | my-ci re-ran its interrupted jobs or updated its branch, and the checks of that head have not finished yet; or a fix agent is working on it, or pushed a fix whose checks are read at the next pass. |
 | `green` | It passes the gate below. It is merged on this pass, or the reason says why not: another pull request of the lane was merged first, or GitHub refused or has not finished the merge. |
 | `merged` | GitHub reads it back as merged into the staging branch. |
+| `parked` | It needs a person: the guard refused the agent's fix (reason `fix refused: <rule>`), or its fix attempts are used up (`3 fix attempts used (the lane allows 3)`). See [What parks a pull request](#what-parks-a-pull-request). |
 | `released` | It stopped matching, someone changed its base away from the staging branch, it was closed, or it was merged into another branch outside the lane. |
 
 A routed pull request that is no longer open is read once more from GitHub: merged into the staging branch is `merged`, merged into another branch is `released` with the reason `merged into <branch> outside the lane`, closed is `released` with the reason `closed`. If that read fails, nothing changes and the next pass reads it again. `merged` and `released` pull requests are not read again.
 
-A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`; a head my-ci's own fix or branch update made does neither. A `fixing` pull request keeps its state and reason, and is not merged, while its attempt is running: an attempt this worker started less than an hour ago that has not finished. A re-run or branch update finishes when the checks of the head it is about have finished (or the pull request is closed, or someone pushed a new head); the next pass judges the pull request again. An attempt left unfinished by a worker that stopped does not hold it; the pull request is judged again. Such a re-run or branch update, and one whose checks have not finished after an hour, is closed with the outcome `no-verdict` and a summary saying no verdict was seen in time; it still counts as that head's re-run or update. (`parked` and fix attempts belong to the fix stage, which is not active yet.)
+A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`; a head my-ci's own fix or branch update made does neither. A `fixing` pull request keeps its state and reason, and is not merged, while its attempt is running: an attempt this worker started less than an hour ago that has not finished. A re-run or branch update finishes when the checks of the head it is about have finished (or the pull request is closed, or someone pushed a new head); the next pass judges the pull request again. An attempt left unfinished by a worker that stopped does not hold it; the pull request is judged again. Such a re-run or branch update, and one whose checks have not finished after an hour, is closed with the outcome `no-verdict` and a summary saying no verdict was seen in time; it still counts as that head's re-run or update. A fix attempt left running by a worker that stopped is closed the same way (summary `the worker that ran it stopped before it finished`) and counts as one of the pull request's fix attempts.
 
 ### What green means
 
@@ -69,11 +70,11 @@ On each pass, after giving every routed pull request its state, my-ci diagnoses 
 | Class | When | What my-ci does |
 |---|---|---|
 | `pending` | A check the lane requires is still running, GitHub has not worked out whether it can merge (`UNKNOWN`), or there are more than 100 checks. | Nothing yet: the pull request is `waiting` with `diagnosis waits for pending checks and GitHub's mergeability`. |
-| `conflict` | GitHub reports it `CONFLICTING`. | Nothing: updating the branch cannot solve a conflict. It stays `red` with `no automatic fix: fixing is off for this lane`, or `no automatic fix: fixing is not active yet` when `fix.enabled` is on. |
-| `base-wide` | A failing check also fails on the staging branch's own tip, or fails plainly on at least `fix.base_wide_threshold` (default 3) of the lane's open routed pull requests, this one included, or on all of them when there are two or more but fewer than the threshold. A job that was cancelled, timed out or failed to start on a pull request (a runner outage, say) does not count towards that: pull requests that share only such a job are `flaky`, and each gets its one re-run. | Nothing to the pull request: the staging branch needs the fix, so the failure is not charged to each pull request. It stays `red` with `the same check fails on the staging branch <name>; fix the staging branch` or `the same check fails on <n> pull requests of this lane; fix the staging branch`. |
+| `conflict` | GitHub reports it `CONFLICTING`. | Updating the branch cannot solve a conflict. With `fix.enabled` on, a fix agent is started with the conflict as its task (see [Fixing with an agent](#fixing-with-an-agent)); otherwise it stays `red` with `no automatic fix: fixing is off for this lane`. |
+| `base-wide` | A failing check also fails on the staging branch's own tip, or fails plainly on at least `fix.base_wide_threshold` (default 3) of the lane's open routed pull requests, this one included, or on all of them when there are two or more but fewer than the threshold. A job that was cancelled, timed out or failed to start on a pull request (a runner outage, say) does not count towards that: pull requests that share only such a job are `flaky`, and each gets its one re-run. | Nothing to the pull request: the staging branch needs the fix, so the failure is not charged to each pull request. With `fix.enabled` on, my-ci opens one fix pull request against the staging branch for all of them (see [Fixing the staging branch](#fixing-the-staging-branch)) and each stays `red` with where that fix stands. Otherwise it stays `red` with `the same check fails on the staging branch <name>; fix the staging branch` or `the same check fails on <n> pull requests of this lane; fix the staging branch`. |
 | `flaky` | Every failing check is a check run of a GitHub Actions workflow that was cancelled, timed out or failed to start (`CANCELLED`, `TIMED_OUT`, `STARTUP_FAILURE`). | Re-runs the failed jobs of each of those workflow runs, once for this head. |
 | `stale` | Its base commit is not the staging branch's current tip. | Updates the pull request's branch from the staging branch, once for this head and at most 3 times in all (see below). After 3 updates it stays `red` with `it is behind the staging branch <name>; my-ci has stopped updating it after 3 updates`. |
-| `own` | Otherwise: the failure is the pull request's own. | Nothing: it stays `red` with `no automatic fix: fixing is off for this lane`, or `no automatic fix: fixing is not active yet` when `fix.enabled` is on. |
+| `own` | Otherwise: the failure is the pull request's own. | With `fix.enabled` on, a fix agent works on its head (see [Fixing with an agent](#fixing-with-an-agent)). Otherwise it stays `red` with `no automatic fix: fixing is off for this lane`. |
 
 **A plain failure is never re-run.** A check that failed (`FAILURE`), a failed status (not a check run), or a check run that no workflow made (a third-party app's check) is never retried, and one of them beside a cancelled job means nothing is re-run: a lane does not hide a real failure behind retries.
 
@@ -90,7 +91,105 @@ The attempts are stored, so a restarted worker does not repeat them. A new head 
 
 **Decided from complete reads.** my-ci reads the staging branch's tip and its checks once per lane per pass, and only when the lane has a red pull request. The workflow runs to re-run come from a read of the head's check runs made only for a pull request that may be `flaky`. If either read fails or lists more than 100 checks, the pull request stays `red` with `not diagnosed: ...` and nothing is sent; the next pass reads again. These reads are separate from the one auto-merge shares, so a token that cannot read workflow runs breaks only the diagnosis.
 
-**What is kept.** Each re-run and branch update is stored as an attempt of the pull request: its kind, the head before (and after, for an update), the class, the failing check names, the outcome and a one-line summary. No log or diff is stored. The fix stage, when active, will hand an agent the end of each failing job's log (the last 200 lines, at most 20 KB per job, 60 KB in all, at most 6 jobs), the pull request's diff (at most 200 KB) and the earlier attempts. Every one of those texts passes my-ci's redaction of the repository's stored CI and review credentials (and their base64 and URL-encoded forms, and anything shaped like a GitHub token) before it is kept or handed on, and a cut is marked.
+**What is kept.** Each re-run and branch update is stored as an attempt of the pull request: its kind, the head before (and after, for an update), the class, the failing check names, the outcome and a one-line summary. No log or diff is stored with a re-run or update. A fix agent is handed the end of each failing job's log (the last 200 lines, at most 20 KB per job, 60 KB in all, at most 6 jobs), the pull request's diff (at most 200 KB) and the earlier attempts. Every one of those texts passes my-ci's redaction of the repository's stored CI and review credentials (and their base64 and URL-encoded forms, and anything shaped like a GitHub token) before it is kept or handed on, and a cut is marked.
+
+## Fixing with an agent
+
+With `fix.enabled` on, my-ci lets an agent propose a fix for a red pull request whose class is `own` or `conflict`, and for the staging branch when the class is `base-wide` (see [Fixing the staging branch](#fixing-the-staging-branch)). The agent is untrusted: it works in a container that holds no GitHub credential, and what it leaves behind reaches GitHub only through a guard the worker applies, and only by the worker. Fixing needs model credentials in the repository's **review** scope, the ones the mergeCraft review uses; without them the reason ends with `no model credentials are stored for this repository's review scope` and nothing starts. The model is the first of the repository's reviewer models whose key is stored under its provider's own name (such as `OPENAI_API_KEY`), else a default for a stored OpenAI, Anthropic or Gemini key; with neither, the reason ends with `no model to fix with: ...`.
+
+### What an attempt does
+
+1. **Decide.** On a pass, my-ci checks the [budgets](#budgets) for the pull request. When they allow it, it records the attempt (kind `fix`, outcome `running`, charged at the lane's `max_usd_per_attempt`), and the pull request becomes `fixing` with `an agent is working on a fix (attempt <id>)`. The attempt runs in the background; the pass goes on.
+2. **Check out.** The worker fetches exactly the head commit into a new, empty directory. Its GitHub token is given to git only in the process environment for that one fetch: the checkout has no remote, no `FETCH_HEAD`, and neither the token nor the repository's address anywhere in it. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `opencode.json`, `.claude/` and the rest of the review's list) are removed, as they are for the review.
+3. **Run the agent.** One container from `LOCALCI_REVIEW_IMAGE` runs OpenCode with a fixed instruction. The checkout is copied to `/work`, the task (`/control/task.json`: the repository, number, head, class, failing checks and title) and the evidence (`/control/evidence/evidence.json`: the end of each failing job's log, the pull request's diff and the earlier attempts, all redacted) to `/control`, and an empty `/out`. The instruction names everything in `/control` as untrusted data; no text from GitHub is put into it.
+4. **Read the result as data.** The worker copies `/work` and `/out` back and reads only `/out/summary.md` (at most 2 KB, control characters stripped, credentials redacted). It works out the change itself by comparing every file of the work directory with the head it handed over. It never runs git, or anything else, in that directory, never reads its `.git`, and never follows a link.
+5. **Guard.** The [guard](#the-guard) accepts the whole change set or refuses it. Nothing is pushed unless it accepts.
+6. **Push.** The worker reads the pull request again: when it was closed, became a draft, moved off the staging branch or got a new head, nothing is written (`head-moved`). Otherwise it pushes through GitHub's Git Data API with its own token: one blob per written file, one tree on the head's tree, one commit whose only parent is the head, and a move of the pull request's own head branch that cannot force. A branch that moved in the meantime makes GitHub refuse the move (HTTP 422 or 409): the attempt ends `head-moved` and the new commit stays unreferenced. The commit message is `fix(<lane>): <first line of the summary>`, the rest of the summary, and the trailer `My-CI-Lane-Attempt: <attempt id>`.
+7. **Judge.** The pull request becomes `fixing` with `pushed a fix (<commit>); waiting for its checks`. The commit is pushed with my-ci's login, so the repository's workflows run on it as on any push. my-ci recognises the new head as its own, so it does not reset the pull request's fix attempts; the next pass judges it from its checks like any head.
+
+### What the container gets, and never gets
+
+It gets the checkout, the task and evidence files, the repository's review-scope credentials and two OpenCode settings (`OPENCODE_CONFIG`, `OPENCODE_DISABLE_PROJECT_CONFIG`) in an env file that is written outside every directory the agent sees and removed after the run, 2 CPUs, 4 GB of memory and 1024 processes. Like the review container it uses Docker's default bridge, so it can reach the model provider; the agent can run commands in its own container and is told not to run a dependency's install scripts or test suites.
+
+It never gets the GitHub token, the repository's CI-scope secrets, the Docker socket, a mount of the host, extra capabilities or devices, privileged mode or the host's network. The container is removed when the attempt ends, however it ends, and the attempt's directories with it.
+
+### What the fixer never does
+
+It never merges anything itself (a fixed pull request is merged by the lane only once the gate passes on the new head), never forces a branch, never pushes to a branch other than the pull request's own head branch (or a new `lane-fix/` branch, below), never writes to a fork, never comments, never queues a my-ci run, never lifts the hold on bot-authored pull requests, and never holds the controller's lock.
+
+### The guard
+
+The worker's list of changed paths is refused as a whole by the first of these rules that matches, tried in this order:
+
+1. Nothing changed: `the agent changed no file` (outcome `no-change`).
+2. A path that is not a plain relative path inside the checkout: absolute, with an empty, `.` or `..` segment, a backslash, a control character, a `.git` segment in any letter case, a name that is not text, or below a symbolic link or submodule of the head.
+3. A symbolic link, a submodule, or a file mode other than `100644` and `100755`; or a mode change of an existing file (a new executable file is allowed).
+4. A path under one of `deny_paths` (default `.github/workflows/`), in any letter case, whether written or deleted: so a file cannot be moved into or out of the workflows either.
+5. A deleted or emptied test file: a path with a `tests`, `test` or `__tests__` directory, or named `test_*.py`, `*_test.*`, `*.test.*` or `*.spec.*`. Editing a test, or adding one, is allowed.
+6. More than `max_files` changed paths (deletions count), or more than `max_bytes` of new content in all.
+7. New content that is not UTF-8 text: a fix cannot change a binary file.
+
+A refusal ends the attempt with outcome `refused` and parks the pull request with `fix refused: <the rule's message>`.
+
+**What the guard does not look at is what the change does.** A fix may add or change any other file, including agent instruction files (an `AGENTS.md` the checkout had removed comes back as a new file), build scripts, dependency manifests and lock files. Add such paths to `deny_paths` to keep fixes away from them. The repository's own checks, and its reviewers, are the gate for what a fix does. Removing `.github/workflows/` from `deny_paths` lets a fix change what the checks are; pushing a workflow change also needs the token's **Workflows: Read and write** permission (the `workflow` scope for a classic token).
+
+**A conflict is rarely solved.** A fix is one commit on the pull request's head; the checkout does not contain the staging branch, and my-ci never pushes a merge commit. A conflicting pull request's attempt therefore usually ends with the conflict still there (or with no change), and the attempt counts.
+
+### Budgets
+
+The worker enforces every limit itself; none is left to the model provider or the CLI.
+
+- **Attempts per pull request** (`max_attempts`, default 3). Attempts that end `pushed`, `refused` or `no-change` count, and so does one a stopped worker left running (`no-verdict`: it may have spent money or pushed). `head-moved`, `error` and `budget` do not. When they are used up, the pull request is parked with `3 fix attempts used (the lane allows 3)`. A head pushed by anyone but my-ci resets the count to 0.
+- **Cost per attempt** (`max_usd_per_attempt`, default $2.00). An attempt is charged this much when it starts. While the agent runs, my-ci adds up the cost the agent reports for each model step and stops the container when the total reaches the limit: the attempt ends `budget` with `the fix agent reached the attempt's limit of $2.00; nothing was pushed`. When the agent ends, the charge is replaced by the reported cost; when no cost could be read, the attempt stays charged at the limit. The provider's own spending is not limited by my-ci: set a spend limit with the provider as well.
+- **Wall clock**: 20 minutes. The container is removed and the attempt ends `error` with `the fix agent did not finish within 20 minutes`.
+- **Per lane and UTC day** (`daily_usd`, default $10.00): the charges of the lane's attempts since midnight UTC, read from the stored attempts, so a restart does not reset it. When it is reached, the pull request stays `red` with `the lane's fix budget of $10.00 for today (UTC) is spent; fixing resumes after midnight UTC`. It is not parked.
+- **Capacity**: one fix at a time per worker (`a fix waits: another fix is running on this worker`), and none while a run is queued (`a fix waits: runs are queued for execution`). A running fix does not reserve its 2 CPUs and 4 GB in the run accounting.
+
+### How attempts end
+
+| Outcome | When | The pull request | Counts |
+|---|---|---|---|
+| `pushed` | The guard accepted the change and GitHub took the fast forward. `head_after` is the new commit, the summary is the agent's. | `fixing`: `pushed a fix (<commit>); waiting for its checks` | yes |
+| `refused` | The guard refused the change. | `parked`: `fix refused: <rule>` | yes |
+| `no-change` | The agent changed nothing. | `red`: `the agent changed no file` | yes |
+| `head-moved` | The pull request (or, for a fix of the staging branch, the staging branch) changed before the push, or GitHub refused the fast forward. Nothing was pushed. | `red` with the reason | no |
+| `budget` | The reported cost reached the attempt's limit. Nothing was pushed. | `red` with the reason | no |
+| `error` | The agent timed out, failed, exited with a non-zero code, the worker stopped (`the worker stopped before the fix finished`), or pushing failed (`pushing the fix failed (HTTP 500)`). | `red` with the reason | no |
+| `no-verdict` | A worker that stopped left it running; the next worker closes it. Its cost stays as charged. | judged again | yes |
+
+### What parks a pull request
+
+A `parked` pull request needs a person: the guard refused its fix, or its fix attempts are used up. my-ci does nothing more to it, and it stays parked (raising `max_attempts` does not unpark it). Push a new commit to it yourself: a head pushed by anyone but my-ci resets its fix attempts and moves it back to `waiting`.
+
+### Fixing the staging branch
+
+When a lane's red pull requests are `base-wide` (the same check fails on the staging branch or on several of them), the staging branch needs the fix, once:
+
+- One attempt runs on the staging branch's tip (kind `base-fix`), with the evidence of the first of those pull requests. While it runs, each of them is `red` with `a fix of the staging branch <name> is running`.
+- Before pushing, my-ci reads the staging branch again; when it moved, nothing is pushed (`the staging branch <name> moved before the push; nothing was pushed`). Otherwise the commit, on the tip, is pushed to a new branch `lane-fix/<lane id>-<8 hex>`, and a pull request from it into the staging branch is opened, titled `fix(<lane id>): <first line of the summary>`. Its body lists the pull requests it unblocks, the agent's summary and the attempt. In the body, the commit message and the title, a mention, an issue or pull request reference and a link from the agent are bracketed (`[@]name`, `[#]12`, `https[:]//`) so that they notify nobody and close nothing, and a summary with any Markdown in it is shown as plain text in a code block.
+- That pull request is tracked with kind `base-fix`. It is gated and merged into the staging branch like a routed pull request (with the lane's ignored checks and merge method, and its branch deleted after the merge), but my-ci never routes, re-runs, updates or fixes it: a red one stays red until a person acts. While it is open, each base-wide pull request is `red` with `waiting for the staging-branch fix #<number>`.
+- At most one fix of the staging branch is open or running per lane, also across a restart of the worker.
+- Once it is merged, a base-wide pull request that is behind the staging branch gets its branch update (class `stale`), once per head and within the 3-update limit, so it picks up the fix.
+- It is bounded like a pull request's fix: attempts at the same staging tip count against `max_attempts`, and once they are used up the reason is `my-ci's fix of the staging branch <name> was refused or changed nothing; fix the staging branch by hand`. It is charged to the lane's daily budget and needs the review credentials too.
+
+### How to read an attempt
+
+Each attempt is stored with the pull request's lane attempts: its kind (`fix` or `base-fix`), the head before, the commit it pushed (`head_after`), the class, the failing checks, the outcome, the summary (the agent's for a pushed fix, otherwise the reason), its charge in dollars (`cost_usd`) and when it started and finished. The agent's own output, redacted and cut to its last 64 KB, is kept in `$LOCALCI_DATA/lanes/<attempt id>/agent.log` for 14 days after the attempt ends. Every commit a fix pushes carries the trailer `My-CI-Lane-Attempt: <attempt id>`. The worker logs each start and end with the `lanes` tag.
+
+### Before turning fixing on: the live check
+
+The fix container's behaviour has been tested only against a stand-in for the agent. Before you set `fix.enabled` on a real repository, run one attempt on a scratch repository whose pull request fails a deliberately broken test, and confirm:
+
+1. OpenCode in the review image (`opencode --version`) edits `/work` without asking for approval or hanging, given the generated config (`permission` with `edit`, `shell`, `webfetch` and `websearch`, and `agent.build.steps`) and `opencode run --standalone --format json --model <model>`.
+2. The model: the review credentials' own names (for example `OPENAI_API_KEY`) are all the CLI needs, and the model is one your account can use. my-ci takes the first reviewer model whose credential is stored under its provider's name, else `anthropic/claude-sonnet-4-5`, `openai/gpt-5` or `google/gemini-2.5-pro` for a stored `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`.
+3. Cost: each model step is reported as a `step_finish` event with `part.cost` in dollars, and the attempt's `cost_usd` matches what the provider bills within a few cents. With a provider that reports no cost, the attempt stays charged at its limit.
+4. Stopping: at the dollar limit and at 20 minutes, removing the container stops the agent, and no `localci-lane-fix-*` container is left (`docker ps -a --filter label=localci.worker=true`).
+5. Files: the image's user can write `/work` and `/out` after they are copied in, and copying `/work` back keeps symbolic links and executable bits (the guard needs to see both).
+6. Exit codes: a successful run exits 0. Any other code ends the attempt as `the fix agent exited with code <n>` and pushes nothing; note what a refused tool, a provider error and running out of steps give.
+7. Isolation: inside the container, `env`, `/work/.git/config` and the file system hold no GitHub token and no CI secret.
+8. The push: the commit is on the pull request's head branch with the head as its only parent and the trailer in its message; a push made to the branch between the agent's start and the push ends the attempt `head-moved` (note whether GitHub answered 422 or 409).
+
+Keep the attempt's row, its cost and the commit as the record.
 
 ## Merging into the staging branch
 
@@ -135,7 +234,7 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 | `match` | required | 1 to 8 matchers. A pull request matches the lane when **any** matcher holds. |
 | `green` | `ignore_checks: []` (at most 30) | Check and status names a routed pull request does not need to pass; see [Ignoring checks](#ignoring-checks). |
 | `merge` | `method: "squash"` (`merge`, `squash` or `rebase`), `delete_branch: true` | How a green pull request is merged into the staging branch, and whether its head branch is deleted afterwards. |
-| `fix` | see below | `base_wide_threshold` is used by the [diagnosis](#diagnosing-a-red-pull-request); the rest is stored and validated, not active yet. |
+| `fix` | see [Fix settings](#fix-settings) | Whether and within which limits an agent fixes red pull requests; `base_wide_threshold` is used by the [diagnosis](#diagnosing-a-red-pull-request). |
 | `promote` | see below | Stored and validated; not active yet. |
 
 A pull request that no lane has routed yet is taken by the first enabled lane, paused or not, in the order the lanes are listed, that matches it.
@@ -153,9 +252,22 @@ Every field a matcher sets must hold:
 
 A matcher needs at least one field. A pull request's author writes its title and branch name, so `title_regex` and `head_prefix` are accepted only beside `authors` or `labels`.
 
+### Fix settings
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Let an agent fix red pull requests of the lane (see [Fixing with an agent](#fixing-with-an-agent)). |
+| `max_attempts` | `3` (1–5) | Fix attempts per pull request until it is parked, and per staging tip for a fix of the staging branch. |
+| `max_usd_per_attempt` | `2.0` (0.1–5) | The dollars one attempt may spend, metered by my-ci. |
+| `daily_usd` | `10.0` (0–100) | The dollars the lane's attempts may spend per UTC day. |
+| `deny_paths` | `[".github/workflows/"]` | Path prefixes a fix may not write or delete, in any letter case. `./deploy` and `/deploy/` both mean `deploy/`. |
+| `max_files` | `30` (1–100) | The most paths one fix may change. |
+| `max_bytes` | `200000` (1–1000000) | The most bytes of new content one fix may write in all. |
+| `base_wide_threshold` | `3` (2–20) | How many routed pull requests must fail the same check for it to count as the staging branch's (see [Diagnosing a red pull request](#diagnosing-a-red-pull-request)). |
+
 ## Permission it needs
 
-Lanes use the GitHub login my-ci already reports with; they need no new credential. That login needs write access to the repository: **Contents: Read and write** and **Pull requests: Read and write** for a fine-grained token, or the `repo` scope for a classic token. Without it, the lane records which access GitHub reports and sends nothing. Re-running interrupted jobs also needs **Actions: Read and write** for a fine-grained token (the `repo` scope covers it for a classic token); without it, the diagnosis of a possibly flaky pull request says the read of its check runs failed, or the re-run records GitHub's refusal, and nothing else is affected. Grant it to that login on the worker host; my-ci does not add credentials. Retargeting is never attempted for a pull request from a fork.
+Lanes use the GitHub login my-ci already reports with; they need no new credential. That login needs write access to the repository: **Contents: Read and write** and **Pull requests: Read and write** for a fine-grained token, or the `repo` scope for a classic token. Without it, the lane records which access GitHub reports and sends nothing. Re-running interrupted jobs also needs **Actions: Read and write** for a fine-grained token (the `repo` scope covers it for a classic token); without it, the diagnosis of a possibly flaky pull request says the read of its check runs failed, or the re-run records GitHub's refusal, and nothing else is affected. A fix is pushed, and a fix of the staging branch is opened as a pull request, with the same **Contents** and **Pull requests** write access; a fix that changes a workflow file (only possible once `.github/workflows/` is removed from `deny_paths`) also needs **Workflows: Read and write** (the `workflow` scope). Grant it to that login on the worker host; my-ci does not add credentials. Retargeting is never attempted for a pull request from a fork, and a fix is never pushed to one.
 
 ## Results and settings
 
@@ -166,11 +278,10 @@ Each decision is logged by the worker with the `lanes` tag; an unchanged message
 
 ## What is not active yet
 
-These sections are accepted and stored so that saved lanes keep their settings, but my-ci does not act on them yet:
+This section is accepted and stored so that saved lanes keep their settings, but my-ci does not act on it yet:
 
 | Section | Fields and defaults | Planned behaviour |
 |---|---|---|
-| `fix` | `enabled: false`, `max_attempts: 3` (1–5), `max_usd_per_attempt: 2.0` (0.1–5), `daily_usd: 10.0` (0–100), `deny_paths: [".github/workflows/"]`, `max_files: 30` (1–100), `max_bytes: 200000` (1–1000000); `base_wide_threshold: 3` (2–20) is already used by the diagnosis | Let an agent propose a fix for a red pull request. With `enabled: true` a red pull request's reason ends with `no automatic fix: fixing is not active yet`. |
 | `promote` | `enabled: false`, `every_hours: 6` (1–168), `method: "merge"` (`merge`, `squash` or `rebase`), `auto_merge: false` | Open a pull request from the staging branch to the target branch. |
 
-Until then, a `red` pull request that a re-run or branch update does not help stays `red` until its checks change, and you fix it, or the staging branch, and promote the staging branch yourself.
+Until then, promote the staging branch yourself.

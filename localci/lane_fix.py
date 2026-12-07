@@ -11,6 +11,7 @@ cannot force.
 
 import asyncio
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -409,6 +410,19 @@ def neutral(text: str) -> str:
     return text
 
 
+PLAIN_LINE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9 .,;:'\"()/_%+=-]*)?")
+
+
+def markdown_text(text: str) -> str:
+    """Agent text for a pull request body: :func:`neutral`, and in a fenced code block
+    unless every line is plain words and punctuation, so it adds no Markdown."""
+    text = neutral(text)
+    if all(PLAIN_LINE.fullmatch(line) for line in text.splitlines()):
+        return text
+    fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return f"{fence}text\n{text}\n{fence}"
+
+
 def fix_title(summary: str) -> str:
     """The first non-empty line of the agent's summary, at most 72 characters."""
     line = next((line.strip() for line in summary.splitlines() if line.strip()), "")
@@ -423,6 +437,50 @@ def commit_message(lane_id: str, summary: str, attempt_id: str) -> str:
     rest = neutral("\n".join(lines[first + 1 :]).strip())
     body = f"\n\n{rest}" if rest else ""
     return f"fix({lane_id}): {fix_title(summary)}{body}\n\nMy-CI-Lane-Attempt: {attempt_id}"
+
+
+async def push_staging_fix(
+    github,
+    repo: str,
+    patch: AcceptedPatch,
+    *,
+    tip: str,
+    staging: str,
+    branch: str,
+    message: str,
+    title: str,
+    body: str,
+) -> tuple[str, dict]:
+    """Push ``patch`` as one commit on the staging branch's ``tip`` onto the new branch
+    ``branch``, and open a pull request from it into the staging branch: the commit and the
+    pull request. The staging branch is read first: when it is no longer at ``tip``,
+    :class:`HeadMoved` is raised before anything is written. A pull request that cannot be
+    opened takes its new branch with it."""
+    if not isinstance(patch, AcceptedPatch):
+        raise TypeError("push_staging_fix takes a patch lane_fix.accept returned")
+    if await github.branch_tip(repo, staging) != tip:
+        raise HeadMoved(f"the staging branch {staging} moved before the push; nothing was pushed")
+    tree = await write_tree(github, repo, patch, tip)
+    commit = await github.create_commit(repo, message, tree, [tip])
+    await github.create_branch(repo, branch, commit)
+    try:
+        pull = await github.open_pull(repo, head=branch, base=staging, title=title, body=body)
+    except (RuntimeError, httpx.HTTPError):
+        with contextlib.suppress(RuntimeError, httpx.HTTPError):
+            await github.delete_branch(repo, branch)
+        raise
+    return commit, pull if isinstance(pull, dict) else {}
+
+
+def staging_fix_body(staging: str, numbers: list[int], summary: str, attempt: str) -> str:
+    """The body of a pull request that fixes the staging branch: the pull requests it
+    unblocks, the agent's summary as text, and the attempt."""
+    unblocks = ", ".join(f"#{number}" for number in numbers)
+    parts = [
+        f"Fixes the check failing on the staging branch {staging} for {unblocks}.",
+        markdown_text(summary),
+    ]
+    return "\n\n".join([*filter(None, parts), f"My-CI-Lane-Attempt: {attempt}"])
 
 
 # What a fix attempt may take and keep (spec §9.1, §9.2).
@@ -444,6 +502,8 @@ class Outcome:
     cost: float | None = None
     patch: AcceptedPatch | None = None
     head_after: str = ""
+    # A fix of the staging branch: the pull request it opened.
+    number: int = 0
 
 
 def read_summary(out: Path, secrets: list[str]) -> str:
