@@ -197,7 +197,10 @@ def validate_lanes(lanes: list[LaneConfig]) -> list[LaneConfig]:
 
 def repo_lanes(config: dict) -> list[dict]:
     """The saved lanes of a repository with defaults filled in. Unreadable lanes are no
-    lanes: one bad entry refuses the whole list, never a part of it."""
+    lanes: one bad entry refuses the whole list, never a part of it, and a stored config
+    that is not an object has none."""
+    if not isinstance(config, dict):
+        return []
     value = config.get("lanes")
     if not isinstance(value, list) or len(value) > MAX_LANES:
         return []

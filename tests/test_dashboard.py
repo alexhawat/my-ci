@@ -976,3 +976,22 @@ def test_lane_settings_api(client):
     assert http.get("/api/lanes", headers={"Tailscale-User-Login": "other"}).status_code == 403
     assert http.get("/api/lanes/settings", headers={"Tailscale-User-Login": "other"}).status_code == 403
     assert c.store.lane_settings() == {"interval_seconds": 120}
+
+
+def test_lanes_api_skips_a_stored_config_that_is_not_an_object(client):
+    http, c = client
+    c.store.discover(
+        [
+            {
+                "full_name": "a/broken",
+                "private": True,
+                "html_url": "https://github.com/a/broken",
+                "default_branch": "main",
+            }
+        ]
+    )
+    c.store.execute("UPDATE repos SET config='null' WHERE name='a/broken'")
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [lane_rule()]}).status_code == 200
+    response = http.get("/api/lanes")
+    assert response.status_code == 200
+    assert [repo["name"] for repo in response.json()["repos"]] == ["o/r"]

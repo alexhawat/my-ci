@@ -546,3 +546,13 @@ def test_lane_settings_bounds():
     assert LaneSettings(interval_seconds=3600).interval_seconds == 3600
     assert refusal(LaneSettings, {"interval_seconds": 29}) == "Input should be greater than or equal to 30"
     assert refusal(LaneSettings, {"interval_seconds": 3601}) == "Input should be less than or equal to 3600"
+
+
+# ---------------------------------------------------------------- WV fixes (L2)
+
+
+@pytest.mark.parametrize("config", [None, [], "lanes", 3, [{"lanes": [lane()]}]])
+def test_repo_lanes_is_empty_for_a_stored_config_that_is_not_an_object(config):
+    from localci.lanes import repo_lanes
+
+    assert repo_lanes(config) == []  # type: ignore[arg-type]

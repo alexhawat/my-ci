@@ -480,12 +480,14 @@ class Store:
     def watched_repos(self) -> list[dict]:
         """Repositories whose open PRs are synced and shown: those that run checks
         locally (``enabled``) and those that are only watched. A watched-only repository
-        stays disabled, so every path that queues or retries a run refuses it."""
-        return [
-            repo
-            for repo in self.rows("SELECT * FROM repos ORDER BY name")
-            if repo["enabled"] or json.loads(repo["config"]).get("watch_only")
-        ]
+        stays disabled, so every path that queues or retries a run refuses it. A stored
+        config that is not an object watches nothing."""
+        watched = []
+        for repo in self.rows("SELECT * FROM repos ORDER BY name"):
+            config = json.loads(repo["config"])
+            if repo["enabled"] or (isinstance(config, dict) and config.get("watch_only")):
+                watched.append(repo)
+        return watched
 
     def integrations(self) -> dict:
         """Optional add-ons chosen in Settings. mergeCraft review is off until added,

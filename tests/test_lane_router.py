@@ -657,3 +657,15 @@ def test_a_routed_pr_stays_with_its_lane_when_an_active_lane_above_also_matches(
     assert github.writes() == []
     assert [(r["lane"], r["state"]) for r in rows(store)] == [("deps", "waiting")]
 
+
+def test_a_stored_config_that_is_not_an_object_does_not_stop_the_pass(tmp_path):
+    """L2: repositories are checked by name; a JSON null config sorts first."""
+    store = make_store(tmp_path)
+    add_repo(store, "a/broken")
+    store.execute("UPDATE repos SET config='null' WHERE name='a/broken'")
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert github.candidate_reads == [REPO]
+    assert [r["state"] for r in rows(store)] == ["waiting"]
+    assert "a/broken" not in store.lane_results()
+
