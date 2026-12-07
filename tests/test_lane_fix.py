@@ -739,6 +739,11 @@ class Docker:
             self.env_path, self.env_file = path, path.read_text()
         if args[:2] == ("docker", "start") and self.start_error is not None:
             raise self.start_error
+        if kwargs.get("stdout_file") is not None:
+            # A copy out of the container streams an archive: an empty one here.
+            import tarfile
+
+            tarfile.open(kwargs["stdout_file"], "w").close()
         return 0, ""
 
 

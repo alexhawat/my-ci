@@ -31,7 +31,7 @@ import httpx
 from localci.github import GitHubError
 from localci.lane_agent import PROMPT as PROMPT
 from localci.lane_agent import EngineResult as EngineResult
-from localci.lane_agent import FixEngine, Limits
+from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
 from localci.lanes import valid_branch
@@ -44,9 +44,10 @@ LINKS = "symlinks, submodules and file modes other than 100644 and 100755 are no
 FILE_MODES = ("100644", "100755")
 TEST_DIRECTORIES = {"tests", "test", "__tests__"}
 TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*")
-# A changed file is read up to one byte past the largest ``fix.max_bytes`` a lane allows:
-# a larger one is refused for its size whatever the lane says, so its tail is never needed.
-MAX_READ = 1_000_000 + 1
+# The most any lane allows (``LaneFix.max_files`` and ``max_bytes``): collecting stops with
+# a refusal beyond them, so the worker never holds more of the agent's output than this.
+MAX_CHANGED = 100
+MAX_CONTENT = 1_000_000
 GIT_SECONDS = 600
 
 
@@ -206,42 +207,58 @@ def accept(changes: list[Change], lane: dict, head_tree: dict[str, tuple[str, st
     return AcceptedPatch._accepted(tuple(changes))
 
 
-def read_bounded(path: Path) -> tuple[bytes, str]:
-    """A regular file's first ``MAX_READ`` bytes and the git blob id of all of it."""
-    digest = hashlib.sha1()
-    data = bytearray()
+def file_blob(path: Path) -> str:
+    """The git blob id of a regular file, hashed as it is read, never held."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
-        digest.update(b"blob %d\0" % os.fstat(handle.fileno()).st_size)
+        digest = hashlib.sha1(b"blob %d\0" % os.fstat(handle.fileno()).st_size)
         while chunk := handle.read(65536):
             digest.update(chunk)
-            data += chunk[: MAX_READ - len(data)]
-    return bytes(data), digest.hexdigest()
+    return digest.hexdigest()
 
 
-def found_entry(path: Path) -> tuple[str, bytes, str] | None:
-    """``(mode, data, blob id)`` of one entry of the work directory, without following a
-    link; ``None`` for a directory. Anything that is not a file or link is reported with
-    no mode, never opened."""
+def read_change(path: Path) -> bytes:
+    """A changed regular file's content, at most one byte past ``MAX_CONTENT``."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(MAX_CONTENT + 1)
+
+
+def found_entry(path: Path) -> tuple[str, str] | None:
+    """``(mode, blob id)`` of one entry of the work directory, without following a link;
+    ``None`` for a directory. Anything that is not a file or link has no mode and is never
+    opened."""
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode):
-        target = os.fsencode(os.readlink(path))
-        return "120000", target, blob_id(target)
+        return "120000", blob_id(os.fsencode(os.readlink(path)))
     if stat.S_ISDIR(info.st_mode):
         return None
     if not stat.S_ISREG(info.st_mode):
-        return "", b"", ""
-    data, blob = read_bounded(path)
-    return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), data, blob
+        return "", ""
+    return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), file_blob(path)
+
+
+def changed_content(path: Path, relative: str, mode: str) -> bytes:
+    if mode == "120000":
+        return os.fsencode(os.readlink(path))
+    if not mode:
+        return b""
+    data = read_change(path)
+    if len(data) > MAX_CONTENT:
+        raise PatchRefused(f"refused {relative}: its new content is larger than {MAX_CONTENT} bytes")
+    return data
 
 
 def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Change]:
-    """What the agent changed in ``work`` against ``manifest`` (the head tree it was given,
-    path → ``(mode, blob id)``), sorted by path. Computed by walking the directory: git is
-    never run and the checkout's own ``.git`` is never read. Links are reported as links
-    (mode ``120000``, the target as content), never followed. A submodule of the head is not
-    reported as deleted."""
-    found: dict[str, tuple[str, bytes, str]] = {}
+    """What the agent changed in ``work`` against ``manifest`` (the tree it was given, path
+    → ``(mode, blob id)``), sorted by path. Computed by walking the directory: git is never
+    run and the checkout's own ``.git`` is never read. Links are reported as links (mode
+    ``120000``, the target as content), never followed. Every file is hashed as it is read;
+    only a changed one's content is kept. More changed paths or content than any lane
+    allows raises :class:`PatchRefused` at once. A submodule is not reported as deleted."""
+    seen: set[str] = set()
+    changes: list[Change] = []
+    content = 0
     pending = [work]
     while pending:
         directory = pending.pop()
@@ -251,20 +268,26 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
                 if directory == work and entry.name == ".git":
                     continue
                 relative = path.relative_to(work).as_posix()
-                seen = found_entry(path)
-                if seen is None:
+                found = found_entry(path)
+                if found is None:
                     pending.append(path)
-                else:
-                    found[relative] = seen
-    changes = [
-        Change(path, "write", mode, data)
-        for path, (mode, data, blob) in found.items()
-        if manifest.get(path) != (mode, blob)
-    ]
+                    continue
+                seen.add(relative)
+                if manifest.get(relative) == found:
+                    continue
+                if len(changes) == MAX_CHANGED:
+                    raise PatchRefused(f"refused: the agent changed more than {MAX_CHANGED} paths")
+                data = changed_content(path, relative, found[0])
+                content += len(data)
+                if content > MAX_CONTENT:
+                    raise PatchRefused(
+                        f"refused: the agent's changes hold more than {MAX_CONTENT} bytes of new content"
+                    )
+                changes.append(Change(relative, "write", found[0], data))
     changes += [
         Change(path, "delete", mode)
         for path, (mode, _) in manifest.items()
-        if path not in found and mode != "160000"
+        if path not in seen and mode != "160000"
     ]
     return sorted(changes, key=lambda change: change.path)
 
@@ -317,18 +340,6 @@ def tree_entries(listing: bytes) -> dict[str, tuple[str, str]]:
         mode, _kind, sha = meta.decode().split(" ")
         tree[os.fsdecode(path)] = (mode, sha)
     return tree
-
-
-def real_directory(work: Path, path: str) -> Path | None:
-    """The directory ``path`` is to be written in, created as plain directories below
-    ``work``; ``None`` when a link or a file is in the way."""
-    parent = work
-    for part in path.split("/")[:-1]:
-        parent = parent / part
-        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-            return None
-        parent.mkdir(exist_ok=True)
-    return parent
 
 
 def copy_blob(source, size: int, target: Path, mode: str) -> str:
@@ -714,6 +725,8 @@ class Fixer:
                 result = await self.engine.run(work, control, out, limits, env=env)
             except TimeoutError:
                 return Outcome("error", f"the fix agent did not finish within {FIX_SECONDS // 60} minutes")
+            except WorkTooLarge as exc:
+                return Outcome("refused", f"refused: {exc}")
             except Exception as exc:
                 log.warning("Lane fix attempt %s failed", attempt, exc_info=True)
                 return Outcome("error", f"the fix agent failed ({type(exc).__name__})")
@@ -747,10 +760,9 @@ class Fixer:
         summary = await asyncio.to_thread(read_summary, out, secrets)
         try:
             changes = await asyncio.to_thread(collect_changes, work, manifest)
+            patch = accept(changes, lane, manifest)
         except OSError as exc:
             return Outcome("error", f"reading the agent's changes failed ({type(exc).__name__})")
-        try:
-            patch = accept(changes, lane, manifest)
         except PatchRefused as exc:
             return Outcome("no-change" if str(exc) == NO_CHANGE else "refused", str(exc))
         return Outcome("accepted", summary, patch=patch)

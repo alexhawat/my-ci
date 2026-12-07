@@ -23,6 +23,7 @@ import math
 import os
 import shutil
 import signal
+import stat
 import tarfile
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -110,6 +111,12 @@ DEFAULT_MODELS = {
 }
 # More output than this ends the attempt as an error: its cost could not be read whole.
 OUTPUT_LIMIT = 8 * 1024 * 1024
+# How much the work directory may grow in the container before the worker refuses to take
+# it back: more than any lane accepts as a change, with room for the agent's own files.
+GROWTH_BYTES = 16 * 1024 * 1024
+GROWTH_ENTRIES = 1000
+# The most of ``/out/summary.md`` taken back; only its first 2 KB are used.
+SUMMARY_ARCHIVE = 64 * 1024
 
 
 def step_cost(line: str) -> float | None:
@@ -149,54 +156,148 @@ class BudgetReached(Exception):
     """The metered cost reached the attempt's limit while the agent ran."""
 
 
+class WorkTooLarge(Exception):
+    """What the container left is larger than the worker takes back."""
+
+
 async def run_command(
     *args: str,
     check: bool = True,
     max_seconds: int = 600,
     on_line: Callable[[str], None] | None = None,
     stdin_file: Path | None = None,
+    stdout_file: Path | None = None,
+    limit: int = OUTPUT_LIMIT,
 ) -> tuple[int, str]:
     """Run a command (``docker``), with stdout and stderr together, at most ``max_seconds``
-    (``TimeoutError``) and ``OUTPUT_LIMIT`` bytes of output. ``on_line`` sees each line as
-    it comes; what it raises ends the command. ``stdin_file`` is fed to its input. The
-    process group is killed on every early exit."""
+    (``TimeoutError``) and ``limit`` bytes of output (``RuntimeError``). ``on_line`` sees
+    each line as it comes; what it raises ends the command. ``stdin_file`` is fed to its
+    input. With ``stdout_file`` its stdout goes to that file instead, stderr is dropped,
+    and more than ``limit`` bytes raises :class:`WorkTooLarge`. The process group is
+    killed on every early exit."""
+    output = bytearray()
     with contextlib.ExitStack() as files:
         stdin = files.enter_context(stdin_file.open("rb")) if stdin_file else asyncio.subprocess.DEVNULL
+        sink = files.enter_context(stdout_file.open("wb")) if stdout_file else None
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.DEVNULL if sink else asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
-    output = bytearray()
 
-    async def read():
-        assert proc.stdout is not None
-        pending = b""
-        while chunk := await proc.stdout.read(65536):
-            output.extend(chunk)
-            if len(output) > OUTPUT_LIMIT:
-                raise RuntimeError(f"{args[0]} wrote more than {OUTPUT_LIMIT} bytes")
-            if on_line is not None:
-                *lines, pending = (pending + chunk).split(b"\n")
-                for line in lines:
-                    on_line(line.decode(errors="replace"))
-        if on_line is not None and pending:
-            on_line(pending.decode(errors="replace"))
-        await proc.wait()
-
-    try:
-        await asyncio.wait_for(read(), max_seconds)
-    finally:
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+        async def read():
+            assert proc.stdout is not None
+            pending, written = b"", 0
+            while chunk := await proc.stdout.read(65536):
+                if sink is not None:
+                    written += len(chunk)
+                    if written > limit:
+                        raise WorkTooLarge(f"the agent's work directory holds more than {limit} bytes")
+                    sink.write(chunk)
+                    continue
+                output.extend(chunk)
+                if len(output) > limit:
+                    raise RuntimeError(f"{args[0]} wrote more than {limit} bytes")
+                if on_line is not None:
+                    *lines, pending = (pending + chunk).split(b"\n")
+                    for line in lines:
+                        on_line(line.decode(errors="replace"))
+            if on_line is not None and pending:
+                on_line(pending.decode(errors="replace"))
             await proc.wait()
+
+        try:
+            await asyncio.wait_for(read(), max_seconds)
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
     code = proc.returncode or 0
     if code and check:
         raise RuntimeError(f"{' '.join(args[:2])} exited {code}")
     return code, output.decode(errors="replace")
+
+
+def real_directory(root: Path, path: str) -> Path | None:
+    """The directory ``path`` is to be written in, created as plain directories below
+    ``root``; ``None`` when a link or a file is in the way (nothing is written through it)."""
+    parent = root
+    for part in path.split("/")[:-1]:
+        parent = parent / part
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            return None
+        parent.mkdir(exist_ok=True)
+    return parent
+
+
+def tree_size(root: Path) -> tuple[int, int]:
+    """The bytes of regular files and the number of entries below ``root``, links not followed."""
+    size = entries = 0
+    for directory, dirs, files in os.walk(root):
+        for name in [*dirs, *files]:
+            entries += 1
+            info = (Path(directory) / name).lstat()
+            size += info.st_size if stat.S_ISREG(info.st_mode) else 0
+    return size, entries
+
+
+def unpack_work(archive: Path, dest: Path, *, max_members: int, max_bytes: int, prefix: str = "work"):
+    """Extract the archive ``docker cp <name>:/<prefix> -`` wrote into the new directory
+    ``dest``, without trusting it: nothing is written through a link or outside ``dest``,
+    no device, FIFO, socket or hard link is made (each becomes an empty FIFO the guard
+    refuses as a mode it does not allow, and the worker never opens), and more than
+    ``max_members`` entries or ``max_bytes`` of file content raises :class:`WorkTooLarge`."""
+    dest.mkdir()
+    members = content = 0
+    with tarfile.open(archive, "r|") as bundle:
+        for member in bundle:
+            members += 1
+            if members > max_members:
+                raise WorkTooLarge(f"the agent's work directory holds more than {max_members} entries")
+            if member.name == prefix or not member.name.startswith(prefix + "/"):
+                continue
+            relative = member.name[len(prefix) + 1 :].rstrip("/")
+            if any(part in ("", ".", "..") for part in relative.split("/")):
+                raise RuntimeError("the agent's work directory came back malformed")
+            parent = real_directory(dest, relative)
+            if parent is None:
+                continue  # Below a link: the link itself is reported, and refused.
+            target = parent / relative.rsplit("/", 1)[-1]
+            if target.is_symlink() or target.exists():
+                if member.isdir() and target.is_dir() and not target.is_symlink():
+                    continue
+                raise RuntimeError("the agent's work directory came back malformed")
+            if member.isdir():
+                target.mkdir()
+            elif member.issym():
+                os.symlink(member.linkname, target)
+            elif member.isreg():
+                content += member.size
+                if content > max_bytes:
+                    raise WorkTooLarge(f"the agent's work directory holds more than {max_bytes} bytes")
+                source = bundle.extractfile(member)
+                assert source is not None
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    shutil.copyfileobj(source, handle)
+                target.chmod(0o755 if member.mode & 0o100 else 0o644)
+            else:
+                os.mkfifo(target, 0o600)
+
+
+def unpack_summary(archive: Path, out: Path):
+    """``summary.md`` from the archive ``docker cp <name>:/out/summary.md -`` wrote, when it
+    is a regular file; nothing else."""
+    with tarfile.open(archive, "r|") as bundle:
+        for member in bundle:
+            if member.name == "summary.md" and member.isreg() and member.size <= SUMMARY_ARCHIVE:
+                source = bundle.extractfile(member)
+                assert source is not None
+                (out / "summary.md").write_bytes(source.read(SUMMARY_ARCHIVE))
+                return
 
 
 def writable(member: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -286,11 +387,36 @@ class OpenCodeEngine:
             except BudgetReached:
                 return EngineResult(cost_usd=spent[0], log="".join(lines), budget_exhausted=True)
             if not code:
-                # Back into fresh directories: a file the agent deleted must be gone here too.
-                shutil.rmtree(work)
-                await self.command("docker", "cp", f"{name}:/work/.", str(work))
-                await self.command("docker", "cp", f"{name}:/out/.", str(out))
+                await self.copy_out(name, work, out, private)
             return EngineResult(cost_usd=opencode_cost(log), log=log, exit_code=code)
         finally:
             shutil.rmtree(private, ignore_errors=True)
             await self.command("docker", "rm", "-fv", name, check=False)
+
+    async def copy_out(self, name: str, work: Path, out: Path, private: Path):
+        """``/work`` back into a fresh ``work`` (a file the agent deleted must be gone here
+        too) and ``/out/summary.md`` into ``out``, as bounded archive streams: ``/work`` may
+        grow by ``GROWTH_BYTES`` and ``GROWTH_ENTRIES`` over what went in."""
+        size, entries = await asyncio.to_thread(tree_size, work)
+        max_bytes, max_members = size + GROWTH_BYTES, entries + GROWTH_ENTRIES
+        archive = private / "work.tar"
+        await self.command(
+            "docker", "cp", f"{name}:/work", "-", stdout_file=archive, limit=max_bytes + 1536 * max_members
+        )
+        await asyncio.to_thread(shutil.rmtree, work)
+        await asyncio.to_thread(unpack_work, archive, work, max_members=max_members, max_bytes=max_bytes)
+        summary = private / "summary.tar"
+        try:
+            code, _ = await self.command(
+                "docker",
+                "cp",
+                f"{name}:/out/summary.md",
+                "-",
+                check=False,
+                stdout_file=summary,
+                limit=2 * SUMMARY_ARCHIVE,
+            )
+        except WorkTooLarge:
+            return
+        if not code:
+            await asyncio.to_thread(unpack_summary, summary, out)

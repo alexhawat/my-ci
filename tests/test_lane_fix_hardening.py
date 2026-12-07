@@ -370,3 +370,170 @@ def test_the_token_is_never_on_a_command_line(tmp_path, monkeypatch):
     )
     assert seen
     assert not any(FAKE_TOKEN in str(arg) for args in seen for arg in args)
+
+
+# ---------------------------------------------------------------- F5 the worker's memory and disk
+
+
+def tar_of(entries, prefix="work"):
+    """An archive as ``docker cp <name>:/work -`` streams it: ``entries`` are
+    ``(name, kind, data_or_target)`` with kind ``file``, ``exec``, ``dir``, ``link``,
+    ``hardlink``, ``fifo`` or ``chardev``."""
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as bundle:
+        root = tarfile.TarInfo(prefix)
+        root.type, root.mode = tarfile.DIRTYPE, 0o755
+        bundle.addfile(root)
+        for name, kind, value in entries:
+            member = tarfile.TarInfo(f"{prefix}/{name}")
+            member.mode = 0o755 if kind == "exec" else 0o644
+            if kind in ("file", "exec"):
+                member.size = len(value)
+                bundle.addfile(member, io.BytesIO(value))
+                continue
+            member.type = {
+                "dir": tarfile.DIRTYPE,
+                "link": tarfile.SYMTYPE,
+                "hardlink": tarfile.LNKTYPE,
+                "fifo": tarfile.FIFOTYPE,
+                "chardev": tarfile.CHRTYPE,
+            }[kind]
+            member.linkname = value if kind in ("link", "hardlink") else ""
+            bundle.addfile(member)
+    return buffer.getvalue()
+
+
+def unpack(tmp_path, data, **limits):
+    from localci.lane_agent import unpack_work
+
+    archive = tmp_path / "work.tar"
+    archive.write_bytes(data)
+    dest = tmp_path / "unpacked"
+    unpack_work(archive, dest, **{"max_members": 1000, "max_bytes": 1_000_000, **limits})
+    return dest
+
+
+def test_unpacking_never_writes_through_a_link_or_outside(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = unpack(
+        tmp_path,
+        tar_of(
+            [
+                ("a.py", "file", b"x = 1\n"),
+                ("run.sh", "exec", b"#!/bin/sh\n"),
+                ("escape", "link", str(outside)),
+                ("escape/pwned.txt", "file", b"through the link\n"),
+            ]
+        ),
+    )
+    assert (dest / "a.py").read_bytes() == b"x = 1\n"
+    assert (dest / "run.sh").stat().st_mode & 0o100
+    assert (dest / "escape").is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["fifo", "chardev", "hardlink"])
+def test_a_special_member_becomes_an_entry_the_guard_refuses(tmp_path, kind):
+    from localci.lane_fix import collect_changes, patch_refusal
+    from tests.test_lane_patch_guard import fix_lane
+
+    dest = unpack(tmp_path, tar_of([("odd", kind, "a.py" if kind == "hardlink" else "")]))
+    changes = collect_changes(dest, {})
+    assert [(c.path, c.mode) for c in changes] == [("odd", "")]
+    assert patch_refusal(changes, fix_lane(), {}).startswith("refused odd: symlinks, submodules")
+
+
+def test_unpacking_stops_at_the_member_and_byte_caps(tmp_path):
+    from localci.lane_agent import WorkTooLarge
+
+    with pytest.raises(WorkTooLarge) as caught:
+        unpack(tmp_path, tar_of([(f"f{i}", "file", b"x") for i in range(20)]), max_members=10)
+    assert str(caught.value) == "the agent's work directory holds more than 10 entries"
+    with pytest.raises(WorkTooLarge) as caught:
+        (tmp_path / "b").mkdir()
+        unpack(tmp_path / "b", tar_of([("big", "file", b"x" * 5000)]), max_bytes=4096)
+    assert str(caught.value) == "the agent's work directory holds more than 4096 bytes"
+
+
+async def test_the_copy_out_stream_is_capped_and_the_copier_killed(tmp_path):
+    from localci.lane_agent import WorkTooLarge, run_command
+
+    with pytest.raises(WorkTooLarge):
+        await run_command(
+            "sh",
+            "-c",
+            "head -c 3000000 /dev/zero; sleep 30",
+            stdout_file=tmp_path / "out.tar",
+            limit=1_000_000,
+        )
+    assert (tmp_path / "out.tar").stat().st_size <= 1_000_000 + 65_536
+
+
+def test_a_work_directory_that_grew_too_large_is_refused_and_parks(tmp_path):
+    from localci.lane_agent import WorkTooLarge
+
+    case = Case(tmp_path)
+
+    async def huge(work, control, out, limits, *, env):
+        raise WorkTooLarge("the agent's work directory holds more than 10 entries")
+
+    case.stub.run = huge  # type: ignore[method-assign]
+    case.run()
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["summary"]) == (
+        "refused",
+        "refused: the agent's work directory holds more than 10 entries",
+    )
+    assert rows(case.store)[1]["state"] == "parked"
+
+
+def test_unchanged_files_are_hashed_and_never_kept(tmp_path, monkeypatch):
+    from localci import lane_fix
+    from tests.lane_fakes import blob_sha
+
+    work = tmp_path / "work"
+    work.mkdir()
+    manifest = {}
+    for i in range(40):
+        data = bytes([i]) * 200_000
+        (work / f"f{i}.bin").write_bytes(data)
+        manifest[f"f{i}.bin"] = ("100644", blob_sha(data))
+    (work / "f0.bin").write_bytes(b"changed\n")
+    kept: list[str] = []
+    original = lane_fix.read_change
+
+    def counting(path):
+        kept.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(lane_fix, "read_change", counting)
+    changes = lane_fix.collect_changes(work, manifest)
+    assert [(c.path, c.data) for c in changes] == [("f0.bin", b"changed\n")]
+    assert kept == ["f0.bin"]
+
+
+def test_collecting_stops_at_more_changes_than_any_lane_allows(tmp_path):
+    from localci.lane_fix import PatchRefused, collect_changes
+
+    work = tmp_path / "work"
+    work.mkdir()
+    for i in range(150):
+        (work / f"n{i}.py").write_text("x = 1\n")
+    with pytest.raises(PatchRefused) as caught:
+        collect_changes(work, {})
+    assert str(caught.value) == "refused: the agent changed more than 100 paths"
+
+
+def test_collecting_refuses_one_changed_file_larger_than_any_lane_allows(tmp_path):
+    from localci.lane_fix import PatchRefused, collect_changes
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "big.txt").write_bytes(b"a" * 1_000_001)
+    with pytest.raises(PatchRefused) as caught:
+        collect_changes(work, {})
+    assert str(caught.value) == "refused big.txt: its new content is larger than 1000000 bytes"
