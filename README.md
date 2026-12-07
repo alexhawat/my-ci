@@ -7,6 +7,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 ## Features
 
 - Polls open, non-draft, same-repository pull requests.
+- Can use GitHub Actions as primary CI and run selected workflows locally when the hosted run stays missing, queued or unreachable. Configure the grace period per repository. [Backup CI setup and my-ci example](docs/backup-ci.md).
 - Shows the checks and statuses GitHub itself reports for every open PR (GitHub Actions and other integrations) next to the local result, including draft and fork PRs that do not run locally.
 - Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
@@ -17,6 +18,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 - Runs optional mergeCraft AI review alongside CI. In Repositories → Configure → mergeCraft, enable **Run CI workflows only after mergeCraft passes** to gate new attempts. Under Workflows & limits, you can also require earlier selected workflows to pass before later workflows run.
 - Publishes commit statuses, bounded CI comments, and native review summaries.
 - Encrypts locally configured credentials and redacts known values (and, on a best-effort basis, their common encodings) from logs and PR comments; CI artifacts are not redacted.
+- Checks the public GitHub Status feed every five minutes. The dashboard links active incidents and flags matching observations on monitored repositories and open PRs. [Incident reporting](docs/github-status.md).
 - Provides cancellation, bounded retries, history, logs, artifacts, analytics, and backups.
 - Lets the operator replace a repository's workflow file with a versioned local override.
 - Separates the dashboard from the execution service and its Docker socket.

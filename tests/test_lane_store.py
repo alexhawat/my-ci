@@ -75,14 +75,14 @@ def user_version(path) -> int:
         return db.execute("PRAGMA user_version").fetchone()[0]
 
 
-def test_schema_version_is_11():
-    assert SCHEMA_VERSION == 11
+def test_schema_supports_lanes():
+    assert SCHEMA_VERSION >= 11
 
 
 def test_a_fresh_database_has_the_lane_tables(tmp_path):
     path = tmp_path / "localci.db"
     Store(path)
-    assert user_version(path) == 11
+    assert user_version(path) == SCHEMA_VERSION
     for table, expected in LANE_TABLES.items():
         assert columns(path, table) == expected, table
     assert primary_key(path, "lane_prs") == ["repo", "number"]
@@ -152,12 +152,12 @@ def make_version_10(path):
     store.close()
 
 
-def test_a_version_10_database_opens_as_11_with_rows_intact(tmp_path):
+def test_a_version_10_database_upgrades_with_rows_intact(tmp_path):
     path = tmp_path / "localci.db"
     make_version_10(path)
     assert user_version(path) == 10
     migrated = Store(path)
-    assert user_version(path) == 11
+    assert user_version(path) == SCHEMA_VERSION
     for table, expected in LANE_TABLES.items():
         assert columns(path, table) == expected, table
     (repo,) = migrated.rows("SELECT * FROM repos")
@@ -169,14 +169,14 @@ def test_a_version_10_database_opens_as_11_with_rows_intact(tmp_path):
     assert user_version(backup) == 10
     # Opening again is a no-op.
     Store(path)
-    assert user_version(path) == 11
+    assert user_version(path) == SCHEMA_VERSION
 
 
 def test_a_newer_database_is_still_refused(tmp_path):
     path = tmp_path / "localci.db"
     Store(path)
     with sqlite3.connect(path) as db:
-        db.execute("PRAGMA user_version=12")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
     with pytest.raises(RuntimeError) as caught:
         Store(path)
     assert str(caught.value) == "Database is newer than this my-ci release"
