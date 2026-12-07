@@ -199,9 +199,12 @@ class LaneEngine:
 
     async def summary(self, current: Pass) -> dict:
         rows = await asyncio.to_thread(self.store.lane_prs, current.repo)
+        # A paused lane reports why it was paused, on every pass until it is resumed.
+        pauses = await asyncio.to_thread(self.store.lane_pause_reasons, current.repo)
         return {
             lane["id"]: {
-                "error": current.errors.get(lane["id"], ""),
+                "error": (lane["paused"] and (pauses.get(lane["id"]) or {}).get("reason"))
+                or current.errors.get(lane["id"], ""),
                 "counts": dict(Counter(row["state"] for row in rows if row["lane"] == lane["id"])),
                 "decisions": current.decisions.get(lane["id"], []),
                 "next_promotion": current.next_promotion.get(lane["id"]),

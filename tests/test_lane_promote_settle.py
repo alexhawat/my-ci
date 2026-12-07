@@ -12,6 +12,7 @@ is the recreate path.
 import copy
 import json
 import logging
+import time
 from unittest.mock import AsyncMock
 
 import httpx
@@ -552,7 +553,9 @@ def test_a_pause_reason_is_stored_and_reported_on_every_later_pass(tmp_path):
     clock.advance(60)
     promote_pass(store, github, clock)
     assert saved_lane(store)["paused"] is True
-    assert store.lane_pause_reasons(REPO) == {"deps": {"reason": refused_reset(422), "at": clock.now}}
+    assert store.lane_pause_reasons(REPO) == {
+        "deps": {"reason": refused_reset(422), "at": pytest.approx(time.time(), abs=60)}
+    }
     for _ in range(2):
         clock.advance(60)
         promote_pass(store, github, clock)

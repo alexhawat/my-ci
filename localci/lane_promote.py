@@ -43,21 +43,23 @@ SYNC_REFUSED = (
 # Why a squash or rebase promotion's reset of the staging branch did not happen.
 RESET_OPEN = (
     "staging branch {staging} must be reset to {target} after a {method} promotion, but pull "
-    "requests are open against it: {numbers}; reset it by hand, then resume the lane"
+    "requests are open against it: {numbers}; reset it by hand"
 )
 RESET_MOVED = (
-    "staging branch {staging} has commits the promotion did not include; "
-    "reset it to {target} by hand, then resume the lane"
+    "staging branch {staging} has commits the promotion did not include; reset it to {target} by hand"
 )
-RESET_MISSING = "staging branch {staging} does not exist; create it at {target} by hand, then resume the lane"
+RESET_MISSING = "staging branch {staging} does not exist; create it at {target} by hand"
+# Ends every reason the lane engine pauses a lane for.
+RESUME = (
+    "; then resume the lane with Resume on the Lanes screen or POST /api/repos/{repo}/lanes/{lane}/resume"
+)
 RESET_REFUSED = (
     "staging branch {staging} could not be reset to {target} (HTTP {status}): branch protection that "
     "blocks force pushes to {staging} causes this; reset it to {target} by hand or switch the lane's "
-    "promotion method to merge, then resume the lane"
+    "promotion method to merge"
 )
 RESET_UNREAD = (
-    "staging branch {staging} is at {tip} after my-ci reset it to {target} ({new}); "
-    "check it by hand, then resume the lane"
+    "staging branch {staging} is at {tip} after my-ci reset it to {target} ({new}); check it by hand"
 )
 # Pull requests listed in a promotion's body; the rest are counted.
 MAX_LISTED = 60
@@ -217,6 +219,17 @@ async def branch_tip_or_empty(github: "GitHub", repo: str, branch: str) -> str:
         if exc.status == 404:
             return ""
         raise
+
+
+def permanent(exc: GitHubError) -> bool:
+    """Whether sending the same write again cannot help: the engine's ``refused`` (422, or
+    403 or 404 that is not a rate limit), or any other 4xx except 401 (credentials), 408
+    and 429 (transient)."""
+    from localci.lane_engine import refused
+
+    return refused(exc) or (
+        400 <= exc.status < 500 and exc.status not in (401, 408, 429) and exc.retry_after is None
+    )
 
 
 def failure(exc: Exception) -> str:
@@ -559,7 +572,7 @@ class LanePromoter:
             reason = ""
         await self.settled(lane, promotion, head, "merged", reason, ("merged", f"merged into {target}"))
         if reason == CONFLICT.format(target=target):
-            await self.pause(lane, reason)
+            await self.pause(lane, reason, promotion=promotion)
         elif reason:
             self.current.errors[lane["id"]] = reason
             self.engine.log_once(self.repo, promotion["number"], reason, warning=True)
@@ -591,7 +604,7 @@ class LanePromoter:
             await self.settled(lane, promotion, head, "merged", "", merged)
             return
         await self.settled(lane, promotion, head, "merged", reason, merged)
-        await self.pause(lane, reason)
+        await self.pause(lane, reason, promotion=promotion)
 
     async def finish_reset(self, lane: dict):
         """Carry out a queued reset of the lane's staging branch: one forced ref update to
@@ -599,12 +612,11 @@ class LanePromoter:
         branch, so it closes no pull request. Just before it, the branch is read again
         (still at the snapshot) and its open pull requests listed again (none); after it,
         the branch is read back. Any check failing, or GitHub refusing the write (branch
-        protection that blocks force pushes), pauses the lane; a transient failure raises
+        protection that blocks force pushes; any 4xx that is not a rate limit, 401 or 408),
+        pauses the lane; a transient failure raises
         and the next pass tries again. GitHub cannot make the update conditional on the
         old tip, so a merge by someone else between the check and the write is dropped
         from the branch (its commit stays reachable from its pull request)."""
-        from localci.lane_engine import refused
-
         lane_id = lane["id"]
         entry = self.work["reset"].get(lane_id)
         if entry is None:
@@ -635,7 +647,7 @@ class LanePromoter:
             try:
                 await self.github.update_branch(self.repo, staging, new, force=True)
             except GitHubError as exc:
-                if not refused(exc):
+                if not permanent(exc):
                     raise
                 reason = RESET_REFUSED.format(staging=staging, target=target, status=exc.status)
             else:
@@ -669,9 +681,16 @@ class LanePromoter:
             self.repo, promotion["number"], f"promotion {state}" + (f": {reason}" if reason else "")
         )
 
-    async def pause(self, lane: dict, reason: str):
-        """Pause the lane in the stored repository config: an operator resumes it."""
+    async def pause(self, lane: dict, reason: str, *, promotion: dict | None = None):
+        """Pause the lane in the stored repository config, keeping the reason, which gains
+        how to resume it (an operator does). The ``promotion`` that led to it, already
+        settled, records the same reason."""
         lane_id = lane["id"]
+        reason += RESUME.format(repo=self.repo, lane=lane_id)
+        if promotion is not None:
+            await asyncio.to_thread(
+                self.store.finish_lane_promotion, promotion["id"], "merged", reason, self.now
+            )
         self.paused.add(lane_id)
         if await asyncio.to_thread(self.store.pause_lane, self.repo, lane_id, reason=reason):
             self.current.errors[lane_id] = reason
