@@ -12,6 +12,7 @@ stored before the write and finished by a later pass (:class:`LanePromoter`).
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from localci.auto_merge import delete_merged_branch, head_refusal
+from localci.auto_merge import delete_branch_outcome, head_refusal
 from localci.github import GitHubError
 from localci.lanes import lane_state
 from localci.log_context import log_context
@@ -33,6 +34,31 @@ log = logging.getLogger(__name__)
 READY = "ready; waiting for the operator to merge"
 NOT_AHEAD = "nothing to promote: {staging} is not ahead of the target branch"
 CONFLICT = "staging branch conflicts with {target}; merge {target} into it by hand"
+# ``POST merges`` refused otherwise (403, 404, 422): recorded once, not sent again.
+SYNC_REFUSED = (
+    "staging branch {staging} could not be brought level with {target} (HTTP {status}): a rule that "
+    "requires pull requests on {staging} causes this; merge {target} into {staging} through a pull "
+    "request, or allow my-ci's login to bypass that rule"
+)
+# Why a squash or rebase promotion's reset of the staging branch did not happen.
+RESET_OPEN = (
+    "staging branch {staging} must be reset to {target} after a {method} promotion, but pull "
+    "requests are open against it: {numbers}; reset it by hand, then resume the lane"
+)
+RESET_MOVED = (
+    "staging branch {staging} has commits the promotion did not include; "
+    "reset it to {target} by hand, then resume the lane"
+)
+RESET_MISSING = "staging branch {staging} does not exist; create it at {target} by hand, then resume the lane"
+RESET_REFUSED = (
+    "staging branch {staging} could not be reset to {target} (HTTP {status}): branch protection that "
+    "blocks force pushes to {staging} causes this; reset it to {target} by hand or switch the lane's "
+    "promotion method to merge, then resume the lane"
+)
+RESET_UNREAD = (
+    "staging branch {staging} is at {tip} after my-ci reset it to {target} ({new}); "
+    "check it by hand, then resume the lane"
+)
 # Pull requests listed in a promotion's body; the rest are counted.
 MAX_LISTED = 60
 # Snapshot names tried for one stamp: the stamp itself, then ``-2`` to ``-9``.
@@ -104,11 +130,20 @@ def escape(text: str) -> str:
 
 
 def included_rows(lane_id: str, promotions: list[dict], rows: list[dict]) -> list[dict]:
-    """The lane's pull requests merged into the staging branch since its last merged
-    promotion was opened, by number. A promotion that closed unmerged carried nothing to
-    the target, so it does not cut the list."""
-    merged = [row["created"] for row in promotions if row["lane"] == lane_id and row["state"] == "merged"]
-    since = max(merged, default=None)
+    """The lane's pull requests merged into the staging branch that no merged promotion of
+    the lane carried, by number. Decided from the promotions' ``included`` lists, not from
+    when a row was last updated, so a row touched later is not listed again. A promotion
+    that closed unmerged carried nothing to the target, so its pull requests are listed
+    again."""
+    promoted: set[int] = set()
+    for row in promotions:
+        if row["lane"] == lane_id and row["state"] == "merged":
+            try:
+                included = json.loads(row["included"] or "[]")
+            except ValueError:
+                included = []
+            if isinstance(included, list):
+                promoted.update(number for number in included if isinstance(number, int))
     return sorted(
         (
             row
@@ -116,7 +151,7 @@ def included_rows(lane_id: str, promotions: list[dict], rows: list[dict]) -> lis
             if row["lane"] == lane_id
             and row["kind"] in ("routed", "base-fix")
             and row["state"] == "merged"
-            and (since is None or row["updated"] > since)
+            and row["number"] not in promoted
         ),
         key=lambda row: row["number"],
     )
@@ -184,30 +219,6 @@ async def branch_tip_or_empty(github: "GitHub", repo: str, branch: str) -> str:
         raise
 
 
-async def recreate_branch(github: "GitHub", repo: str, branch: str, *, old: str, new: str) -> str:
-    """Point ``branch`` at ``new`` by deleting it and creating it again: after a squash or
-    rebase promotion the staging branch shares no history with what landed (spec §10.4,
-    plan D6). The only deletion of a branch that is not a snapshot in the lanes, and only
-    while the branch is still at ``old``; a branch already gone is only created. Each step
-    is read back. Returns the branch's tip afterwards (``""`` when it does not exist)."""
-    tip = await branch_tip_or_empty(github, repo, branch)
-    if tip == old:
-        log.warning(
-            "Lanes %s resets branch %s from %s to %s after a promotion",
-            repo,
-            branch,
-            old[:12],
-            new[:12],
-            extra=log_context("lanes", repo=repo),
-        )
-        await github.delete_branch(repo, branch)
-        tip = await branch_tip_or_empty(github, repo, branch)
-    if not tip:
-        await github.create_branch(repo, branch, new)
-        tip = await branch_tip_or_empty(github, repo, branch)
-    return tip
-
-
 def failure(exc: Exception) -> str:
     if isinstance(exc, GitHubError):
         return f"HTTP {exc.status}"
@@ -249,6 +260,11 @@ class LanePromoter:
                 self.engine.log_once(self.repo, 0, f"lane {lane['id']} {message}", warning=True)
         promotions = await asyncio.to_thread(self.store.lane_promotions, self.repo)
         for lane in self.current.lanes:
+            # What the lane's last promotion left for the operator stays shown until the
+            # next one opens (a refused sync-back, or why the lane paused).
+            own = [row for row in promotions if row["lane"] == lane["id"]]
+            if own and own[-1]["state"] == "merged" and own[-1]["reason"]:
+                self.current.errors.setdefault(lane["id"], own[-1]["reason"])
             paused = lane["paused"] or lane["id"] in self.paused
             self.current.next_promotion[lane["id"]] = next_promotion(
                 {**lane, "paused": paused}, promotions, ahead_by=self.ahead.get(lane["id"]), now=self.now
@@ -259,15 +275,18 @@ class LanePromoter:
 
     async def lane(self, lane: dict, target: str):
         lane_id = lane["id"]
+        if await asyncio.to_thread(self.store.clamp_lane_promotions, self.repo, lane_id, self.now):
+            message = f"lane {lane_id} had a promotion recorded in the future; it counts from now"
+            self.engine.log_once(self.repo, 0, message, warning=True)
         promotions = await asyncio.to_thread(self.store.lane_promotions, self.repo)
         open_ = next((row for row in promotions if row["lane"] == lane_id and row["state"] == "open"), None)
         if open_ is not None:
             await self.settle(lane, target, open_)
-        # A staging branch reset left unfinished holds the lane until it is done.
-        if not await self.finish_reset(lane):
-            return
+        # A queued staging branch reset is done, or pauses the lane, before anything else;
+        # a transient failure raises and holds the lane until the next pass.
+        await self.finish_reset(lane)
         await self.clean_up(lane_id)
-        if open_ is not None:
+        if open_ is not None or lane_id in self.paused:
             return
         pending = self.work["pending"].get(lane_id)
         if pending is not None and await self.resume(lane, target, pending, promotions):
@@ -413,25 +432,17 @@ class LanePromoter:
 
     async def record(self, lane: dict, target: str, pending: dict, number: int, head: str):
         lane_id, branch = lane["id"], pending["branch"]
+        # Both rows in one transaction: an open promotion is never stored untracked.
         await asyncio.to_thread(
-            self.store.add_lane_promotion,
+            self.store.open_lane_promotion,
             self.repo,
             lane=lane_id,
             branch=branch,
             number=number,
             head=pending["sha"],
-            state="open",
             included=pending["included"],
             created=pending["created"],
-        )
-        await asyncio.to_thread(
-            self.store.upsert_lane_pr,
-            self.repo,
-            number,
-            lane=lane_id,
-            kind="promotion",
-            state="waiting",
-            head=head or pending["sha"],
+            pr_head=head or pending["sha"],
             base=target,
             reason=f"opened from {branch}; checks are read at the next pass",
             title=pending["title"],
@@ -487,11 +498,10 @@ class LanePromoter:
                 continue
             pr = {"headRefName": branch, "headRefOid": entry.get("head") or ""}
             try:
-                outcome = await delete_merged_branch(
+                deletion = await delete_branch_outcome(
                     self.github, self.repo, pr, self.current.repository, self.current.bases()
                 )
-                # How ``delete_merged_branch`` reports a read or delete GitHub failed.
-                retry = outcome.startswith(f"branch {branch} kept: GitHub returned")
+                outcome, retry = deletion.message, deletion.outcome == "failed"
             except (RuntimeError, httpx.HTTPError) as exc:
                 outcome, retry = f"branch {branch} kept: deleting it failed ({failure(exc)})", True
             if retry:
@@ -542,9 +552,7 @@ class LanePromoter:
             if exc.status == 409:
                 reason = CONFLICT.format(target=target)
             elif refused(exc):
-                reason = (
-                    f"GitHub refused to merge {target} into {staging} (HTTP {exc.status}); merge it by hand"
-                )
+                reason = SYNC_REFUSED.format(staging=staging, target=target, status=exc.status)
             else:
                 raise
         else:
@@ -558,9 +566,10 @@ class LanePromoter:
 
     async def reset(self, lane: dict, target: str, promotion: dict, head: str):
         """After a squash or rebase promotion, queue the staging branch's reset to the
-        target's tip, but only when nothing would be lost: no pull request open against
-        it (deleting a branch closes them) and nothing merged into it since the snapshot.
-        Otherwise the lane pauses with what the operator has to do."""
+        target's tip when this pass's read shows no pull request open against it and the
+        branch still at the snapshot; :meth:`finish_reset` checks both again with fresh
+        reads just before the write. Otherwise the lane pauses with what the operator has
+        to do."""
         lane_id, staging, method = lane["id"], lane["staging_branch"], lane["promote"]["method"]
         merged = ("merged", f"merged into {target}")
         rows = await asyncio.to_thread(self.store.lane_prs, self.repo)
@@ -573,47 +582,78 @@ class LanePromoter:
         )
         if against:
             numbers = ", ".join(f"#{number}" for number in against)
-            reason = (
-                f"staging branch {staging} must be reset to {target} after a {method} promotion, but pull "
-                f"requests are open against it: {numbers}; reset it by hand, then resume the lane"
-            )
+            reason = RESET_OPEN.format(staging=staging, target=target, method=method, numbers=numbers)
         elif (tip := await self.github.branch_tip(self.repo, staging)) != promotion["head"]:
-            reason = (
-                f"staging branch {staging} has commits the promotion did not include; "
-                f"reset it to {target} by hand, then resume the lane"
-            )
+            reason = RESET_MOVED.format(staging=staging, target=target)
         else:
             new = await self.github.branch_tip(self.repo, target)
-            self.work["reset"][lane_id] = {"branch": staging, "old": tip, "new": new}
+            self.work["reset"][lane_id] = {"branch": staging, "target": target, "old": tip, "new": new}
             await self.settled(lane, promotion, head, "merged", "", merged)
             return
         await self.settled(lane, promotion, head, "merged", reason, merged)
         await self.pause(lane, reason)
 
-    async def finish_reset(self, lane: dict) -> bool:
-        """Carry out a queued reset of the lane's staging branch. False while it is not
-        done, so the lane waits for the next pass."""
+    async def finish_reset(self, lane: dict):
+        """Carry out a queued reset of the lane's staging branch: one forced ref update to
+        the target's tip, the lanes' only non-fast-forward write. It never deletes the
+        branch, so it closes no pull request. Just before it, the branch is read again
+        (still at the snapshot) and its open pull requests listed again (none); after it,
+        the branch is read back. Any check failing, or GitHub refusing the write (branch
+        protection that blocks force pushes), pauses the lane; a transient failure raises
+        and the next pass tries again. GitHub cannot make the update conditional on the
+        old tip, so a merge by someone else between the check and the write is dropped
+        from the branch (its commit stays reachable from its pull request)."""
+        from localci.lane_engine import refused
+
         lane_id = lane["id"]
         entry = self.work["reset"].get(lane_id)
         if entry is None:
-            return True
-        tip = await recreate_branch(
-            self.github, self.repo, entry["branch"], old=entry["old"], new=entry["new"]
-        )
-        if not tip or tip == entry["old"]:
-            return False
+            return
+        staging, old, new = entry["branch"], entry["old"], entry["new"]
+        target = entry.get("target") or new[:12]
+        tip = await self.tip(staging)
+        if tip == new != old:
+            await self.reset_done(lane_id, staging, new)  # An earlier pass's answer was lost.
+            return
+        if not tip:
+            reason = RESET_MISSING.format(staging=staging, target=target)
+        elif tip != old:
+            reason = RESET_MOVED.format(staging=staging, target=target)
+        elif against := sorted(set(await self.github.open_pulls_into(self.repo, staging))):
+            numbers = ", ".join(f"#{number}" for number in against)
+            method = lane["promote"]["method"]
+            reason = RESET_OPEN.format(staging=staging, target=target, method=method, numbers=numbers)
+        else:
+            log.warning(
+                "Lanes %s resets branch %s from %s to %s after a promotion",
+                self.repo,
+                staging,
+                old[:12],
+                new[:12],
+                extra=log_context("lanes", repo=self.repo),
+            )
+            try:
+                await self.github.update_branch(self.repo, staging, new, force=True)
+            except GitHubError as exc:
+                if not refused(exc):
+                    raise
+                reason = RESET_REFUSED.format(staging=staging, target=target, status=exc.status)
+            else:
+                tip = await self.tip(staging)
+                if tip == new:
+                    await self.reset_done(lane_id, staging, new)
+                    return
+                reason = RESET_UNREAD.format(
+                    staging=staging, tip=tip[:12] or "no commit", target=target, new=new[:12]
+                )
         del self.work["reset"][lane_id]
         await self.save()
-        if tip == entry["new"]:
-            message = f"lane {lane_id} reset staging branch {entry['branch']} to {tip[:12]}"
-            self.engine.log_once(self.repo, 0, message)
-        else:
-            message = (
-                f"lane {lane_id} left staging branch {entry['branch']} at {tip[:12]}: someone else "
-                "changed it during the reset"
-            )
-            self.engine.log_once(self.repo, 0, message, warning=True)
-        return True
+        await self.pause(lane, reason)
+
+    async def reset_done(self, lane_id: str, staging: str, tip: str):
+        del self.work["reset"][lane_id]
+        await self.save()
+        self.engine.log_once(self.repo, 0, f"lane {lane_id} reset staging branch {staging} to {tip[:12]}")
 
     async def settled(
         self, lane: dict, promotion: dict, head: str, state: str, reason: str, pr: tuple[str, str]
@@ -633,7 +673,7 @@ class LanePromoter:
         """Pause the lane in the stored repository config: an operator resumes it."""
         lane_id = lane["id"]
         self.paused.add(lane_id)
-        if await asyncio.to_thread(self.store.pause_lane, self.repo, lane_id):
+        if await asyncio.to_thread(self.store.pause_lane, self.repo, lane_id, reason=reason):
             self.current.errors[lane_id] = reason
         else:
             self.current.errors[lane_id] = f"{reason}; pausing the lane failed"

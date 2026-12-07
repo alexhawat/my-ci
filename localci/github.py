@@ -717,3 +717,17 @@ class GitHub:
         """Merge ``head`` into ``base`` on GitHub. None (HTTP 204) when there was nothing to
         merge; HTTP 409 is a conflict."""
         return await self.request("POST", f"repos/{repo}/merges", json={"base": base, "head": head})
+
+    async def update_branch(self, repo: str, branch: str, sha: str, *, force: bool = False):
+        """Point ``branch`` at ``sha``. With ``force`` the move need not be a fast forward;
+        GitHub cannot make it conditional on the branch's current tip."""
+        await self.request(
+            "PATCH",
+            f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": sha, "force": force},
+        )
+
+    async def open_pulls_into(self, repo: str, base: str) -> list[int]:
+        """The numbers of every open pull request whose base is ``base``; never a partial list."""
+        pulls = await self.pages(f"repos/{repo}/pulls?state=open&base={quote(base, safe='')}")
+        return [pr["number"] for pr in pulls if isinstance(pr, dict) and isinstance(pr.get("number"), int)]

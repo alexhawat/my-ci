@@ -28,6 +28,14 @@ DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
 ) ranked ON ranked.id=r.id WHERE ranked.position=1
 ORDER BY r.created DESC,r.rowid DESC LIMIT 100"""
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
+UPSERT_LANE_PR = """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(repo,number) DO UPDATE SET
+        lane=excluded.lane,kind=excluded.kind,state=excluded.state,head=excluded.head,
+        base=excluded.base,reason=excluded.reason,title=excluded.title,author=excluded.author,
+        updated=excluded.updated"""
+INSERT_LANE_PROMOTION = """INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def _on_event_loop() -> bool:
@@ -956,13 +964,7 @@ class Store:
         its fix attempts, the operator's pending request and its last classification."""
         now = time.time()
         self.execute(
-            """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(repo,number) DO UPDATE SET
-                lane=excluded.lane,kind=excluded.kind,state=excluded.state,head=excluded.head,
-                base=excluded.base,reason=excluded.reason,title=excluded.title,author=excluded.author,
-                updated=excluded.updated""",
-            (repo, number, lane, kind, state, head, base, reason, title, author, now, now),
+            UPSERT_LANE_PR, (repo, number, lane, kind, state, head, base, reason, title, author, now, now)
         )
 
     def lane_prs(self, repo: str) -> list[dict]:
@@ -1054,8 +1056,7 @@ class Store:
         finished: float | None = None,
     ):
         self.execute(
-            """INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            INSERT_LANE_PROMOTION,
             (
                 uuid.uuid4().hex,
                 repo,
@@ -1070,6 +1071,57 @@ class Store:
                 finished,
             ),
         )
+
+    def open_lane_promotion(
+        self,
+        repo: str,
+        *,
+        lane: str,
+        branch: str,
+        number: int,
+        head: str,
+        included: list[int],
+        created: float,
+        pr_head: str,
+        base: str,
+        reason: str,
+        title: str,
+    ):
+        """Record an open promotion: its ``lane_promotions`` row and the ``lane_prs`` row
+        that tracks its pull request, in one transaction, so neither is stored alone."""
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                INSERT_LANE_PROMOTION,
+                (
+                    uuid.uuid4().hex,
+                    repo,
+                    lane,
+                    branch,
+                    number,
+                    head,
+                    "open",
+                    json.dumps(included),
+                    "",
+                    created,
+                    None,
+                ),
+            )
+            db.execute(
+                UPSERT_LANE_PR,
+                (repo, number, lane, "promotion", "waiting", pr_head, base, reason, title, "", now, now),
+            )
+
+    def clamp_lane_promotions(self, repo: str, lane: str, now: float) -> int:
+        """Set the creation time of the lane's promotions recorded in the future (a clock
+        that went back) to ``now``, so they hold the next one for one interval at most.
+        Returns how many were changed."""
+        with self.connect() as db:
+            return db.execute(
+                "UPDATE lane_promotions SET created=? WHERE repo=? AND lane=? AND created>?",
+                (now, repo, lane, now),
+            ).rowcount
 
     def finish_lane_promotion(self, promotion_id: str, state: str, reason: str, finished: float):
         self.execute(
