@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.lane_fakes import check, rows, staged
+from tests.lane_fakes import REPO, check, deps_lane, rows, staged
 from tests.lane_fix_support import attempts
 from tests.test_lane_fix import Case, red
 
@@ -130,3 +130,91 @@ def test_a_reported_total_that_overflows_is_unknown():
     line = json.dumps({"type": "step_finish", "part": {"cost": 1e308}})
     assert opencode_cost("\n".join([line] * 3)) is None
     assert math.isfinite(opencode_cost(line) or 0)
+
+
+# ---------------------------------------------------------------- F2 branches a fix may push to
+
+
+def on_branch(name):
+    return lambda shas: [red(1, shas["base"], headRefName=name)]
+
+
+@pytest.mark.parametrize(
+    ("branch", "why"),
+    [
+        ("main", "it is the repository's default branch"),
+        ("dep_test", "it is a lane's staging or target branch"),
+        ("ref_test", "it is a lane's staging or target branch"),
+        ("promote/dep_test-20261208-0000", "it is reserved for my-ci's promotions"),
+        ("lane-sync/dep_test-20261208-0000", "it is reserved for my-ci's promotions"),
+    ],
+)
+def test_no_fix_starts_for_a_head_branch_that_is_not_safe_to_write(tmp_path, branch, why):
+    from tests.lane_fakes import refactor_lane
+
+    case = Case(tmp_path, prs=on_branch(branch))
+    case.store.execute(
+        "UPDATE repos SET config=? WHERE name=?",
+        (
+            json.dumps({"watch_only": True, "lanes": [deps_lane(fix={"enabled": True}), refactor_lane()]}),
+            REPO,
+        ),
+    )
+    case.run()
+    assert case.stub.calls == []
+    assert attempts(case.store) == []
+    assert case.github.writes() == []
+    state, reason = rows(case.store)[1]["state"], rows(case.store)[1]["reason"]
+    assert (state, reason) == (
+        "red",
+        f"checks failing: lint failure; my-ci changes nothing on its head branch {branch}: {why}",
+    )
+
+
+def test_a_branch_behind_the_staging_branch_is_not_updated_when_it_is_the_default_branch(tmp_path):
+    case = Case(tmp_path, prs=lambda shas: [red(1, shas["base"], headRefName="main", baseRefOid="b" * 40)])
+    case.run()
+    assert case.github.writes() == []
+    assert attempts(case.store) == []
+
+
+async def test_push_changes_refuses_a_head_branch_that_is_not_safe_on_its_fresh_read():
+    from localci.lane_fix import UnsafeBranch, accept, push_changes
+    from tests.lane_fakes import STAGING, FixGitHub, head
+    from tests.test_lane_push import fix_lane, tree
+    from tests.test_lane_push import write as change
+
+    for branch, default in (("main", "main"), (STAGING, ""), ("promote/x", ""), ("a..b", "")):
+        github = FixGitHub([staged(1, checks=[check("lint", "FAILURE")], headRefName=branch)])
+        patch = accept([change("src/app.py")], fix_lane(), tree())
+        with pytest.raises(UnsafeBranch) as caught:
+            await push_changes(
+                github, REPO, 1, patch, head=head(1), staging=STAGING, message="m", default=default
+            )
+        assert str(caught.value).endswith("; nothing was pushed"), branch
+        assert github.writes() == [], branch
+
+
+async def test_push_changes_reads_the_default_branch_from_the_pull_request_itself():
+    from localci.lane_fix import UnsafeBranch, accept, push_changes
+    from tests.lane_fakes import STAGING, FixGitHub, head
+    from tests.test_lane_push import fix_lane, tree
+    from tests.test_lane_push import write as change
+
+    github = FixGitHub([staged(1, checks=[check("lint", "FAILURE")], headRefName="trunk")])
+    original = github.request
+
+    async def with_default(method, path, **kwargs):
+        answer = await original(method, path, **kwargs)
+        if method == "GET" and path == "repos/o/r/pulls/1":
+            answer = {
+                **answer,
+                "base": {**answer["base"], "repo": {"full_name": REPO, "default_branch": "trunk"}},
+            }
+        return answer
+
+    github.request = with_default  # type: ignore[method-assign]
+    patch = accept([change("src/app.py")], fix_lane(), tree())
+    with pytest.raises(UnsafeBranch):
+        await push_changes(github, REPO, 1, patch, head=head(1), staging=STAGING, message="m")
+    assert github.writes() == []

@@ -50,12 +50,14 @@ from localci.lane_fix import (
     Fixer,
     HeadMoved,
     Outcome,
+    UnsafeBranch,
     commit_message,
     fix_title,
     pull_changed,
     push_changes,
     push_staging_fix,
     staging_fix_body,
+    unsafe_branch,
 )
 from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
@@ -130,6 +132,28 @@ class Pass:
     green: dict[str, list[dict]] = field(default_factory=dict)
     # Merge requests sent whose outcome is not read yet, by number (see ``merge_pr``).
     merge_requests: dict[str, dict] = field(default_factory=dict)
+
+    def default_branch(self) -> str:
+        return (self.repository.get("defaultBranchRef") or {}).get("name") or ""
+
+    def lane_branches(self) -> set[str]:
+        """Every lane's staging and target branch: never the head a fix or update changes."""
+        default = self.default_branch()
+        return {
+            branch
+            for lane in self.lanes
+            for branch in (lane["staging_branch"], lane["target_branch"] or default)
+        }
+
+    def head_refusal(self, pr: dict) -> str:
+        """Why my-ci must change nothing on the pull request's head branch, or ``""``."""
+        branch = pr.get("headRefName") or ""
+        head_repo = (pr.get("headRepository") or {}).get("nameWithOwner") or ""
+        if pr.get("isCrossRepository") is not False or head_repo.casefold() != self.repo.casefold():
+            why = "it is in another repository"
+        else:
+            why = unsafe_branch(branch, default=self.default_branch(), lanes=self.lane_branches())
+        return f"my-ci changes nothing on its head branch {branch}: {why}" if why else ""
 
     def bases(self) -> set[str]:
         """The base branches of the open pull requests, for the branch-deletion rules."""
@@ -696,6 +720,11 @@ class LaneEngine:
             pr = candidates.get(row["number"])
             if row["state"] != "red" or pr is None or row["number"] in current.routed:
                 continue
+            unsafe = current.head_refusal(pr)
+            if unsafe:
+                # No re-run, update or fix: an update or a fix would change that branch.
+                await self.set_state(name, row["number"], "red", f"{row['reason']}; {unsafe}", warning=True)
+                continue
             lane = lanes[row["lane"]]
             if lane["id"] not in tips:
                 try:
@@ -967,7 +996,7 @@ class LaneEngine:
                 name,
                 attempt,
                 proposal,
-                lambda outcome: self.push_fix(name, lane, number, head, attempt, outcome),
+                lambda outcome: self.push_fix(current, lane, number, head, attempt, outcome),
                 lambda outcome: self.fix_finished(name, number, attempt, outcome),
             ),
         )
@@ -1111,22 +1140,26 @@ class LaneEngine:
         await finished(outcome)
 
     async def push_fix(
-        self, name: str, lane: dict, number: int, head: str, attempt: str, outcome: Outcome
+        self, current: Pass, lane: dict, number: int, head: str, attempt: str, outcome: Outcome
     ) -> Outcome:
         assert outcome.patch is not None
         message = commit_message(lane["id"], outcome.summary, attempt)
         try:
             commit = await push_changes(
                 self.github,
-                name,
+                current.repo,
                 number,
                 outcome.patch,
                 head=head,
                 staging=lane["staging_branch"],
                 message=message,
+                default=current.default_branch(),
+                lanes=current.lane_branches(),
             )
         except HeadMoved as exc:
             return Outcome("head-moved", str(exc))
+        except UnsafeBranch as exc:
+            return Outcome("refused", str(exc))
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
             return Outcome("error", f"pushing the fix failed ({failure(exc)})")
         return Outcome("pushed", outcome.summary, head_after=commit)

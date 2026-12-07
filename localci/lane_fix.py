@@ -20,7 +20,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -33,6 +33,7 @@ from localci.lane_agent import EngineResult as EngineResult
 from localci.lane_agent import FixEngine, Limits
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
+from localci.lanes import valid_branch
 from localci.runner import redact, redaction_values, remove_agent_configuration, sanitize
 
 log = logging.getLogger(__name__)
@@ -65,6 +66,29 @@ class PatchRefused(Exception):
 
 class HeadMoved(Exception):
     """The pull request (or staging branch) changed before the push: nothing was pushed."""
+
+
+class UnsafeBranch(Exception):
+    """The pull request's head branch is one my-ci never pushes to: nothing was pushed."""
+
+
+# Head branches of my-ci's promotion and sync pull requests: never a fix's target.
+RESERVED_HEADS = ("promote/", "lane-sync/")
+
+
+def unsafe_branch(branch: str, *, default: str, lanes: Collection[str]) -> str:
+    """Why my-ci must not change ``branch`` for a fix or a branch update, or ``""``: it is
+    not a plain branch name, it is the repository's default branch, a lane's staging or
+    target branch (``lanes``), or reserved for my-ci's promotions."""
+    if not valid_branch(branch):
+        return "it is not a plain branch name"
+    if branch == default:
+        return "it is the repository's default branch"
+    if branch in lanes:
+        return "it is a lane's staging or target branch"
+    if branch.startswith(RESERVED_HEADS):
+        return "it is reserved for my-ci's promotions"
+    return ""
 
 
 class AcceptedPatch:
@@ -355,14 +379,26 @@ async def write_tree(github, repo: str, patch: AcceptedPatch, base: str) -> str:
 
 
 async def push_changes(
-    github, repo: str, number: int, patch: AcceptedPatch, *, head: str, staging: str, message: str
+    github,
+    repo: str,
+    number: int,
+    patch: AcceptedPatch,
+    *,
+    head: str,
+    staging: str,
+    message: str,
+    default: str = "",
+    lanes: Collection[str] = (),
 ) -> str:
     """Push ``patch`` as one commit whose only parent is ``head`` onto the pull request's own
     head branch, and return the commit. The pull request is read first: closed, a draft, on
     another base, at another head or with its head in another repository raises
     :class:`HeadMoved` before anything is written. The branch moves only as a fast forward;
     GitHub's refusal (HTTP 422 or 409) raises :class:`HeadMoved` and leaves the new commit
-    unreferenced. Any other GitHub error propagates unchanged."""
+    unreferenced. A head branch that is not safe to write (:func:`unsafe_branch`, with the
+    default branch as the fresh read reports it, ``default`` and the staging branch counted
+    too) raises :class:`UnsafeBranch` before anything is written. Any other GitHub error
+    propagates unchanged."""
     if not isinstance(patch, AcceptedPatch):
         raise TypeError("push_changes takes a patch lane_fix.accept returned")
     now = await github.pull(repo, number)
@@ -373,6 +409,10 @@ async def push_changes(
     if ((head_ref.get("repo") or {}).get("full_name") or "").casefold() != repo.casefold():
         raise HeadMoved("its head branch is in another repository; nothing was pushed")
     branch = str(head_ref.get("ref") or "")
+    reported = ((now.get("base") or {}).get("repo") or {}).get("default_branch") or ""
+    why = unsafe_branch(branch, default=default or reported, lanes={staging, reported, *lanes})
+    if why:
+        raise UnsafeBranch(f"my-ci changes nothing on its head branch {branch}: {why}; nothing was pushed")
     tree = await write_tree(github, repo, patch, head)
     commit = await github.create_commit(repo, message, tree, [head])
     try:
