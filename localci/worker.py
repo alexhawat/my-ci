@@ -14,6 +14,7 @@ from pathlib import Path
 
 from localci.auto_merge import AutoMerger
 from localci.controller import Controller
+from localci.lane_engine import LaneEngine
 from localci.log_context import log_context
 from localci.service_logs import retain_logs
 
@@ -64,6 +65,9 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(
                 AutoMerger(controller.store, controller.github, on_merged=controller.wake.set).loop()
             ),
+            # Likewise only this service retargets pull requests for a lane. No fix runner
+            # yet: the fix stage is not active.
+            asyncio.create_task(LaneEngine(controller.store, controller.github, runner_factory=None).loop()),
         ]
         shutdown = asyncio.create_task(stopped.wait())
         try:
