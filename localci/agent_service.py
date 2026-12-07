@@ -9,6 +9,7 @@ from fastapi import HTTPException
 
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.dashboard import enrich_run
+from localci.lane_operations import lane_attempt, lanes_payload, request_lane_pr, request_promotion
 
 FORBIDDEN_KEYS = frozenset(
     {
@@ -185,6 +186,27 @@ class AgentService:
         parsed = RepoConfig(**config)
         persist_repo_config(self.controller, name, parsed)
         return self.public_view({"name": name, "enabled": parsed.enabled, "review": parsed.review})
+
+    def list_lanes(self) -> dict:
+        """The dashboard's ``GET /api/lanes``: lanes, pass results and routed pull requests."""
+        self._need("read")
+        return self.public_view(lanes_payload(self.controller.store))
+
+    def get_lane_attempt(self, attempt_id: str) -> dict:
+        """One lane attempt with its summary and the redacted end of its agent log."""
+        self._need("read")
+        return self.public_view(lane_attempt(self.controller, attempt_id))
+
+    def promote_lane(self, repo: str, lane: str) -> dict:
+        """Ask the worker to promote the lane at its next pass. Pausing, resuming and
+        releasing stay with the dashboard."""
+        self._need("write-runs")
+        return self.public_view(request_promotion(self.controller.store, repo, lane))
+
+    def retry_lane_pr(self, repo: str, lane: str, number: int) -> dict:
+        """Ask the worker to retry a parked pull request of the lane at its next pass."""
+        self._need("write-runs")
+        return self.public_view(request_lane_pr(self.controller.store, repo, lane, number, "retry"))
 
     def _run_summary(self, run: dict) -> dict:
         return {

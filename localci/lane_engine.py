@@ -459,6 +459,7 @@ class LaneEngine:
         ``fixing`` row is left alone while its attempt is in flight (see :meth:`in_flight`)."""
         name = current.repo
         lanes = {lane["id"]: lane for lane in current.lanes if current.active(lane)}
+        await self.requests(name, lanes)
         for lane in lanes.values():
             method = lane["merge"]["method"]
             if not current.repository.get(MERGE_ALLOWED[method]):
@@ -489,6 +490,43 @@ class LaneEngine:
         finally:
             if current.merge_requests != stored:
                 await self.save_merge_requests(current)
+
+    async def requests(self, name: str, lanes: dict[str, dict]):
+        """Apply the operator's requests (spec §5 step 2) on the routed pull requests of the
+        active ``lanes``; a paused lane's wait until it is resumed. ``retry`` takes a parked
+        pull request back to ``waiting`` with its fix attempts reset, so the gate below judges
+        it in this pass; ``release`` stops tracking one that is still in the lane, leaving it
+        on the staging branch. Neither sends anything to GitHub. A request that no longer
+        fits the row's state is dropped."""
+        for row in await asyncio.to_thread(self.store.lane_prs, name):
+            request = row["request"]
+            if not request or row["kind"] != "routed" or row["lane"] not in lanes:
+                continue
+            number = row["number"]
+            if request == "retry" and row["state"] == "parked":
+                await asyncio.to_thread(
+                    self.store.apply_lane_pr_request,
+                    name,
+                    number,
+                    "retry",
+                    "waiting",
+                    "retried by the operator",
+                    attempts=True,
+                )
+                self.log_once(name, number, "retried by the operator")
+            elif request == "release" and row["state"] not in FINISHED:
+                await asyncio.to_thread(
+                    self.store.apply_lane_pr_request,
+                    name,
+                    number,
+                    "release",
+                    "released",
+                    "released by the operator",
+                    attempts=False,
+                )
+                self.log_once(name, number, "released by the operator")
+            else:
+                await asyncio.to_thread(self.store.clear_lane_pr_request, name, number, request)
 
     async def in_flight(self, name: str, number: int) -> bool:
         """Whether a lane attempt on the pull request is in flight: a ``lane_attempts`` row

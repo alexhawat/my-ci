@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel
 
 from localci.agent_service import AgentService
@@ -126,6 +126,48 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
     ):
         audit(token, request, "write", "repo patch")
         return svc.set_repo_review(f"{owner}/{repo}", enabled=body.enabled, review=body.review)
+
+    @router.get("/lanes")
+    def list_lanes(
+        request: Request, svc: AgentService = Depends(service), token: VerifiedToken = Depends(require_token)
+    ):
+        audit(token, request, "read")
+        return svc.list_lanes()
+
+    @router.get("/lanes/attempts/{attempt_id}")
+    def get_lane_attempt(
+        attempt_id: str,
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.get_lane_attempt(attempt_id)
+
+    @router.post("/repos/{owner}/{repo}/lanes/{lane_id}/promote")
+    def promote_lane(
+        owner: str,
+        repo: str,
+        lane_id: str,
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "write", "lane promote")
+        return svc.promote_lane(f"{owner}/{repo}", lane_id)
+
+    @router.post("/repos/{owner}/{repo}/lanes/{lane_id}/prs/{number}/retry")
+    def retry_lane_pr(
+        owner: str,
+        repo: str,
+        lane_id: str,
+        request: Request,
+        number: int = Path(gt=0, le=2**63 - 1),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "write", "lane retry")
+        return svc.retry_lane_pr(f"{owner}/{repo}", lane_id, number)
 
     agent_app = FastAPI(
         title="my-ci Agent API",

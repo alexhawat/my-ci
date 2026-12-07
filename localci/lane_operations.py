@@ -1,0 +1,161 @@
+"""What the dashboard and the agent API may do to a lane: read the lanes and one attempt,
+pause or resume a lane, and record an operator request (retry, release, promote now).
+
+None of these calls GitHub. A request is stored and the execution worker applies it at
+the lane's next pass (``LaneEngine.requests``); pausing changes the lane's ``paused`` flag
+in the repository config through ``persist_repo_config``, like every other setting.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from fastapi import HTTPException
+
+from localci.agent_operations import persist_repo_config
+from localci.lanes import repo_lanes
+from localci.runner import redact, redaction_values
+
+# The end of an attempt's agent log the dashboard shows; the rest stays on disk.
+ATTEMPT_LOG_BYTES = 65_536
+ATTEMPT_LOG_CUT = "[… earlier output omitted; the start of this log is on the worker host]\n"
+# An attempt id names a folder under $LOCALCI_DATA/lanes/: a plain name, never a path.
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# States a routed pull request never leaves (``lane_engine.FINISHED``).
+LEFT_THE_LANE = ("merged", "released")
+STILL_IN_THE_LANE = ("waiting", "red", "fixing", "green", "parked")
+
+
+def lanes_payload(store) -> dict:
+    """``GET /api/lanes``: per repository with lanes, its lanes, the last pass result and
+    the routed pull requests."""
+    results = store.lane_results()
+    repos = []
+    for repo in store.rows("SELECT name,config FROM repos ORDER BY name"):
+        rules = repo_lanes(json.loads(repo["config"]))
+        if not rules:
+            continue
+        prs = [
+            {**{k: v for k, v in row.items() if k != "repo"}, "attempts": []}
+            for row in store.lane_prs(repo["name"])
+        ]
+        paused = {lane["id"] for lane in rules if lane["paused"]}
+        requested = store.lane_promotion_requests(repo["name"])
+        # Attempts and promotions start once their lane stages are active.
+        repos.append(
+            {
+                "name": repo["name"],
+                "lanes": rules,
+                "result": results.get(repo["name"]),
+                "prs": prs,
+                "promotions": [],
+                # Why and when each paused lane was paused, by lane id.
+                "paused_reasons": {
+                    lane: entry
+                    for lane, entry in store.lane_pause_reasons(repo["name"]).items()
+                    if lane in paused
+                },
+                # Per lane: a promote-now request waits for the worker's promote step.
+                "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
+            }
+        )
+    return {"settings": store.lane_settings(), "repos": repos}
+
+
+def lane_config(store, name: str, lane_id: str) -> tuple[dict, dict]:
+    """The repository's saved config and its lane ``lane_id``; 404 for either unknown."""
+    try:
+        config = json.loads(store.repo(name)["config"])
+    except KeyError:
+        raise HTTPException(404, "Unknown repository") from None
+    for lane in repo_lanes(config):
+        if lane["id"] == lane_id:
+            return config, lane
+    raise HTTPException(404, "Unknown lane")
+
+
+def set_lane_paused(controller, name: str, lane_id: str, *, paused: bool) -> dict:
+    """Save the lane's ``paused`` flag; nothing else in the config changes. Idempotent."""
+    config, _ = lane_config(controller.store, name, lane_id)
+    lanes = [{**lane, "paused": paused} if lane.get("id") == lane_id else lane for lane in config["lanes"]]
+    persist_repo_config(controller, name, {**config, "lanes": lanes})
+    return {"lane": lane_id, "paused": paused}
+
+
+def request_promotion(store, name: str, lane_id: str) -> dict:
+    """Store a promote-now request for the lane; the worker's promote step consumes it and
+    opens a promotion when the staging branch is ahead of the target."""
+    _, lane = lane_config(store, name, lane_id)
+    store.request_lane_promotion(name, lane_id)
+    if not lane["promote"]["enabled"]:
+        follows = f"promotion is off for lane {lane_id}; nothing is promoted until it is turned on"
+    elif lane["paused"]:
+        follows = f"lane {lane_id} is paused; the promotion opens after it is resumed"
+    else:
+        follows = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
+    return {"lane": lane_id, "requested": True, "next": follows}
+
+
+def request_lane_pr(store, name: str, lane_id: str, number: int, request: str) -> dict:
+    """Store ``retry`` (a parked pull request) or ``release`` (one still in the lane)."""
+    lane_config(store, name, lane_id)
+    row = next(
+        (
+            row
+            for row in store.lane_prs(name)
+            if row["number"] == number and row["lane"] == lane_id and row["kind"] == "routed"
+        ),
+        None,
+    )
+    if row is None:
+        raise HTTPException(404, "Unknown pull request")
+    if request == "retry":
+        states, refusal = ("parked",), "Only a parked pull request can be retried"
+    else:
+        states, refusal = STILL_IN_THE_LANE, "This pull request has already left the lane"
+    if row["state"] not in states or not store.set_lane_pr_request(name, number, lane_id, request, states):
+        raise HTTPException(409, refusal)
+    return {"lane": lane_id, "number": number, "request": request}
+
+
+def lane_attempt(controller, attempt_id: str) -> dict:
+    """One attempt with its summary and the end of its agent log, redacted with the
+    repository's CI and review credentials. An unknown id, or one that is not a plain
+    name, is 404 and reads no file."""
+    if not ATTEMPT_ID.fullmatch(attempt_id):
+        raise HTTPException(404, "Unknown attempt")
+    row = controller.store.lane_attempt(attempt_id)
+    if row is None:
+        raise HTTPException(404, "Unknown attempt")
+    try:
+        checks = json.loads(row["checks"])
+    except ValueError:
+        checks = []
+    folder = controller.root / "lanes"
+    path = folder / attempt_id / "agent.log"
+    log = ""
+    if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve()):
+        secrets = redaction_values(
+            controller.secrets(row["repo"], "ci"), controller.secrets(row["repo"], "review")
+        )
+        log = bounded_log(path, secrets)
+    return {**row, "checks": checks if isinstance(checks, list) else [], "log": log}
+
+
+def bounded_log(path, secrets: list[str]) -> str:
+    """The redacted end of a log, at most ``ATTEMPT_LOG_BYTES`` plus a marker. When cut,
+    the first partial line is dropped too, so no secret is shown in part."""
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(max(0, size - ATTEMPT_LOG_BYTES))
+        data = stream.read(ATTEMPT_LOG_BYTES)
+    cut = size > ATTEMPT_LOG_BYTES
+    text = redact(data.decode(errors="replace"), secrets)
+    while len(text.encode()) > ATTEMPT_LOG_BYTES:
+        text, cut = text.encode()[-ATTEMPT_LOG_BYTES:].decode(errors="ignore"), True
+    if cut:
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        return ATTEMPT_LOG_CUT + text
+    return text

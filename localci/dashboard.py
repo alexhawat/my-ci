@@ -16,6 +16,11 @@ from pydantic import BaseModel, Field, field_validator
 from localci import github_status, updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
+from localci.lane_operations import (
+    lane_attempt,
+    lanes_payload,
+    request_lane_pr,
+)
 from localci.lanes import LaneSettings, repo_lanes
 from localci.log_context import log_context
 from localci.log_timeline import SQLITE_MAX, parse_cursor, timeline
@@ -654,37 +659,7 @@ def register_dashboard(app, controller, repo_name, get_run):
 
     @app.get("/api/lanes")
     def lanes():
-        results = store.lane_results()
-        repos = []
-        for repo in store.rows("SELECT name,config FROM repos ORDER BY name"):
-            rules = repo_lanes(json.loads(repo["config"]))
-            if not rules:
-                continue
-            prs = [
-                {**{k: v for k, v in row.items() if k != "repo"}, "attempts": []}
-                for row in store.lane_prs(repo["name"])
-            ]
-            paused = {lane["id"] for lane in rules if lane["paused"]}
-            requested = store.lane_promotion_requests(repo["name"])
-            # Attempts and promotions start once their lane stages are active.
-            repos.append(
-                {
-                    "name": repo["name"],
-                    "lanes": rules,
-                    "result": results.get(repo["name"]),
-                    "prs": prs,
-                    "promotions": [],
-                    # Why and when each paused lane was paused, by lane id.
-                    "paused_reasons": {
-                        lane: entry
-                        for lane, entry in store.lane_pause_reasons(repo["name"]).items()
-                        if lane in paused
-                    },
-                    # Per lane: a promote-now request waits for the worker's promote step.
-                    "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
-                }
-            )
-        return {"settings": store.lane_settings(), "repos": repos}
+        return lanes_payload(store)
 
     @app.get("/api/lanes/settings")
     def lane_settings():
@@ -1007,3 +982,18 @@ def register_dashboard(app, controller, repo_name, get_run):
             "daily": [{"day": k, **v} for k, v in sorted(daily.items())],
             "measurement": "CPU time is estimated from Docker samples about every 5 seconds. Peak memory is sampled outer-container usage, including nested CI jobs. Short spikes and controller work are not included. Historical runs before this update have no resource measurements. Daily buckets use UTC.",
         }
+
+    # ------------------------------------------------------------------ lane controls
+    # Requests the worker applies at the lane's next pass; none of these calls GitHub.
+
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/prs/{number}/retry")
+    def retry_lane_pr(owner: str, repo: str, lane_id: str, number: int = Path(gt=0, le=2**63 - 1)):
+        return request_lane_pr(store, repo_name(owner, repo), lane_id, number, "retry")
+
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/prs/{number}/release")
+    def release_lane_pr(owner: str, repo: str, lane_id: str, number: int = Path(gt=0, le=2**63 - 1)):
+        return request_lane_pr(store, repo_name(owner, repo), lane_id, number, "release")
+
+    @app.get("/api/lanes/attempts/{attempt_id}")
+    def get_lane_attempt(attempt_id: str):
+        return lane_attempt(controller, attempt_id)
