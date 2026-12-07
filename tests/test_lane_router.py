@@ -1,0 +1,603 @@
+"""The lane engine's loop and route step (spec §5, §6; plan 0001 D2–D5).
+
+The fake GitHub below subclasses :class:`localci.github.GitHub` and replaces only the
+transport (``request``) and the candidate read, so the engine may use ``retarget``,
+``create_branch`` and ``branch_tip`` or call ``request`` itself: either way every request
+is recorded here and nothing reaches the network or reads a token file.
+"""
+
+import asyncio
+import json
+import logging
+from unittest.mock import AsyncMock
+
+import pytest
+
+from localci.github import AUTO_MERGE_QUERY, GitHub, GitHubError
+from localci.store import Store
+
+REPO = "o/r"
+HEAD, BASE, STAGING_TIP, OTHER = "a" * 40, "b" * 40, "e" * 40, "c" * 40
+STAGING = "dep_test"
+PERMISSION = (
+    "lanes do nothing: the GitHub login my-ci uses cannot write to {repo}. Lanes need write access to "
+    "the repository: Contents and Pull requests: Read and write for a fine-grained token, or the repo "
+    "scope for a classic token. Grant it to that login on the worker host; my-ci does not add "
+    "credentials. GitHub reports {permission} access."
+)
+
+
+def check(name="CI / test", conclusion="SUCCESS", status="COMPLETED"):
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
+
+
+def node(number=1, *, login="dependabot", typename="Bot", labels=(), base="main", **fields):
+    value = {
+        "number": number,
+        "title": f"Bump thing {number}",
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepository": {"nameWithOwner": REPO},
+        "author": {"login": login, "__typename": typename},
+        "baseRefName": base,
+        "baseRefOid": BASE,
+        "headRefName": f"dependabot/pip/thing-{number}",
+        "headRefOid": HEAD,
+        "mergeable": "MERGEABLE",
+        "labels": {"nodes": [{"name": name} for name in labels]},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": HEAD,
+                        "statusCheckRollup": {"contexts": {"totalCount": 1, "nodes": [check()]}},
+                    }
+                }
+            ]
+        },
+    }
+    value.update(fields)
+    return value
+
+
+def repository(**fields):
+    return {
+        "viewerPermission": "WRITE",
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": False,
+        "defaultBranchRef": {"name": "main", "target": {"oid": BASE}},
+        **fields,
+    }
+
+
+class FakeGitHub(GitHub):
+    """GitHub as far as routing needs it: branches, pull request bases and the candidate read."""
+
+    def __init__(self, prs, *, repo=None, branches=None, patch_error=None, ignore_patch=False):
+        super().__init__(token_path=None)  # Never read: request and token are replaced.
+        self.prs = {REPO: prs}
+        self.repos = {REPO: repo or repository()}
+        self.branches = {REPO: dict({"main": BASE, STAGING: STAGING_TIP} if branches is None else branches)}
+        self.patch_error, self.ignore_patch = patch_error, ignore_patch
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self.candidate_reads: list[str] = []
+        self.failing: dict[str, Exception] = {}
+
+    def add_repo(self, name, prs, **fields):
+        self.prs[name] = prs
+        self.repos[name] = repository(**fields)
+        self.branches[name] = {"main": BASE, STAGING: STAGING_TIP}
+
+    async def lane_candidates(self, repo, *, max_pages=20):
+        self.candidate_reads.append(repo)
+        if repo in self.failing:
+            raise self.failing[repo]
+        return self.repos[repo], self.prs[repo]
+
+    auto_merge_candidates = lane_candidates
+
+    def token(self) -> str:
+        raise AssertionError("tests never read a token")
+
+    def writes(self):
+        return [r for r in self.requests if r[0] != "GET"]
+
+    def pr(self, repo, number):
+        return next(p for p in self.prs[repo] if p["number"] == number)
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        body = kwargs.get("json")
+        self.requests.append((method, path, body))
+        parts = path.split("/")
+        repo = "/".join(parts[1:3])
+        rest = "/".join(parts[3:])
+        branches = self.branches.get(repo, {})
+        if method == "GET" and rest.startswith("git/ref/heads/"):
+            branch = rest.removeprefix("git/ref/heads/")
+            if branch not in branches:
+                raise GitHubError(404, method, path)
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": branches[branch], "type": "commit"}}
+        if method == "POST" and rest == "git/refs":
+            branch = body["ref"].removeprefix("refs/heads/")
+            if branch in branches:
+                raise GitHubError(422, method, path)
+            branches[branch] = body["sha"]
+            return {"ref": body["ref"], "object": {"sha": body["sha"], "type": "commit"}}
+        if rest.startswith("pulls/") and rest.count("/") == 1:
+            pr = self.pr(repo, int(rest.split("/")[1]))
+            if method == "PATCH":
+                if self.patch_error:
+                    raise GitHubError(self.patch_error, method, path)
+                if not self.ignore_patch:
+                    pr["baseRefName"] = body["base"]
+            return {
+                "number": pr["number"],
+                "state": "open",
+                "draft": pr["isDraft"],
+                "base": {"ref": pr["baseRefName"], "repo": {"full_name": repo}},
+                "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"], "repo": {"full_name": repo}},
+            }
+        raise AssertionError(f"unexpected request {method} {path}")
+
+
+def lane(**fields) -> dict:
+    return {
+        "id": "deps",
+        "enabled": True,
+        "staging_branch": STAGING,
+        "match": [{"authors": ["dependabot[bot]"]}, {"labels": ["refactor"]}],
+        **fields,
+    }
+
+
+def add_repo(store, name, *, enabled=False, watch_only=True, lanes=None):
+    store.discover(
+        [
+            {
+                "full_name": name,
+                "private": True,
+                "html_url": f"https://github.com/{name}",
+                "default_branch": "main",
+            }
+        ]
+    )
+    config = {"watch_only": watch_only, "lanes": [lane()] if lanes is None else lanes}
+    store.execute(
+        "UPDATE repos SET enabled=?,config=? WHERE name=?", (int(enabled), json.dumps(config), name)
+    )
+
+
+def make_store(tmp_path, **kwargs):
+    store = Store(tmp_path / "localci.db")
+    add_repo(store, REPO, **kwargs)
+    return store
+
+
+def make_engine(store, github, **kwargs):
+    from localci.lane_engine import LaneEngine
+
+    return LaneEngine(store, github, runner_factory=None, **kwargs)
+
+
+def run_pass(store, github, **kwargs):
+    asyncio.run(make_engine(store, github, **kwargs).run_once())
+
+
+def result(store, repo=REPO):
+    return store.lane_results()[repo]
+
+
+def rows(store, repo=REPO):
+    return store.lane_prs(repo)
+
+
+# ---------------------------------------------------------------- the candidate read (D2)
+
+
+def test_the_shared_query_reads_author_and_base_commit():
+    compact = " ".join(AUTO_MERGE_QUERY.split())
+    assert "author { login __typename }" in compact
+    assert "baseRefOid" in compact
+
+
+async def test_lane_candidates_is_the_auto_merge_read(tmp_path):
+    github = GitHub(tmp_path / "token")
+    page = {
+        "repository": {
+            **repository(),
+            "pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": "c1"}, "nodes": [node(1)]},
+        }
+    }
+    github.graphql = AsyncMock(return_value=page)
+    repo, prs = await github.lane_candidates(REPO)
+    assert [p["number"] for p in prs] == [1] and repo == repository()
+    assert github.graphql.await_args.args[0] is AUTO_MERGE_QUERY
+    github.graphql = AsyncMock(
+        return_value={
+            "repository": {
+                **page["repository"],
+                "pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": "c"}, "nodes": [node(1)]},
+            }
+        }
+    )
+    with pytest.raises(RuntimeError) as caught:
+        await github.lane_candidates(REPO, max_pages=2)
+    assert str(caught.value) == "More than 100 open pull requests; refusing a partial list"
+
+
+async def test_retarget_patches_the_base_and_returns_what_github_reads_back(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(side_effect=[{"base": {"ref": "main"}}, {"base": {"ref": STAGING}}])
+    assert await github.retarget(REPO, 7, STAGING) == STAGING
+    assert [(c.args, c.kwargs) for c in github.request.await_args_list] == [
+        (("PATCH", "repos/o/r/pulls/7"), {"json": {"base": STAGING}}),
+        (("GET", "repos/o/r/pulls/7"), {}),
+    ]
+    github.request = AsyncMock(side_effect=GitHubError(422, "PATCH", "repos/o/r/pulls/7"))
+    with pytest.raises(GitHubError) as caught:
+        await github.retarget(REPO, 7, STAGING)
+    assert (
+        caught.value.status == 422
+        and str(caught.value) == "GitHub returned HTTP 422 for PATCH repos/o/r/pulls/7"
+    )
+
+
+async def test_create_branch_posts_a_full_ref(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value={"ref": "refs/heads/dep_test", "object": {"sha": BASE}})
+    await github.create_branch(REPO, STAGING, BASE)
+    github.request.assert_awaited_once_with(
+        "POST", "repos/o/r/git/refs", json={"ref": "refs/heads/dep_test", "sha": BASE}
+    )
+
+
+# ---------------------------------------------------------------- routing
+
+
+@pytest.mark.parametrize(("enabled", "watch_only"), [(False, True), (True, False)])
+def test_done_when_a_matching_pr_is_retargeted_once_and_recorded_waiting(tmp_path, enabled, watch_only):
+    store = make_store(tmp_path, enabled=enabled, watch_only=watch_only)
+    github = FakeGitHub([node(1), node(2, login="someone", typename="User")])
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    # Read back after the write.
+    patch = github.requests.index(("PATCH", "repos/o/r/pulls/1", {"base": STAGING}))
+    assert ("GET", "repos/o/r/pulls/1", None) in github.requests[patch + 1 :]
+    (row,) = rows(store)
+    assert {
+        k: row[k] for k in ("repo", "number", "lane", "kind", "state", "head", "base", "title", "author")
+    } == {
+        "repo": REPO,
+        "number": 1,
+        "lane": "deps",
+        "kind": "routed",
+        "state": "waiting",
+        "head": HEAD,
+        "base": STAGING,
+        "title": "Bump thing 1",
+        "author": "dependabot[bot]",
+    }
+    value = result(store)
+    assert value["error"] == "" and value["permission"] == ""
+    assert value["lanes"]["deps"]["error"] == "" and value["lanes"]["deps"]["counts"] == {"waiting": 1}
+    assert isinstance(value["checked"], float)
+    # Lanes never enqueue a run.
+    assert store.rows("SELECT id FROM runs") == []
+    # A second pass finds the row and writes nothing.
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == []
+    assert [r["state"] for r in rows(store)] == ["waiting"]
+
+
+def test_a_pr_already_on_the_staging_branch_is_recorded_without_a_write(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1, base=STAGING)])
+    run_pass(store, github)
+    assert github.writes() == []
+    (row,) = rows(store)
+    assert row["state"] == "waiting" and row["base"] == STAGING and row["kind"] == "routed"
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [
+        node(1, isDraft=True),
+        node(1, isCrossRepository=True, headRepository={"nameWithOwner": "fork/r"}),
+        node(1, headRepository={"nameWithOwner": "fork/r"}),
+        node(1, headRepository=None),
+        node(1, base="release"),
+        node(1, login="someone", typename="User"),
+        node(1, login="dependabot", typename="User"),
+    ],
+    ids=["draft", "fork", "head-elsewhere", "head-deleted", "third-base", "no-match", "user-named-like-bot"],
+)
+def test_ineligible_prs_get_no_write_and_no_row(tmp_path, pr):
+    store = make_store(tmp_path)
+    github = FakeGitHub([pr])
+    run_pass(store, github)
+    assert github.writes() == []
+    assert rows(store) == []
+
+
+def test_a_label_matcher_routes_any_author(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(3, login="octo-cat", typename="User", labels=("refactor",))])
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/3", {"base": STAGING})]
+    assert rows(store)[0]["author"] == "octo-cat"
+
+
+def test_a_lane_with_an_explicit_target_routes_only_from_that_branch(tmp_path):
+    store = make_store(tmp_path, lanes=[lane(target_branch="develop")])
+    github = FakeGitHub(
+        [node(1), node(2, base="develop")], branches={"main": BASE, "develop": OTHER, STAGING: STAGING_TIP}
+    )
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/2", {"base": STAGING})]
+    assert [r["number"] for r in rows(store)] == [2]
+
+
+def test_a_missing_staging_branch_is_created_once_at_the_target_tip(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1), node(2)], branches={"main": BASE})
+    run_pass(store, github)
+    assert github.writes() == [
+        ("POST", "repos/o/r/git/refs", {"ref": "refs/heads/dep_test", "sha": BASE}),
+        ("PATCH", "repos/o/r/pulls/1", {"base": STAGING}),
+        ("PATCH", "repos/o/r/pulls/2", {"base": STAGING}),
+    ]
+    assert [r["state"] for r in rows(store)] == ["waiting", "waiting"]
+    github.prs[REPO].append(node(3))
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/3", {"base": STAGING})]
+
+
+def test_a_missing_staging_branch_of_an_explicit_target_starts_at_that_targets_tip(tmp_path):
+    store = make_store(tmp_path, lanes=[lane(target_branch="develop")])
+    github = FakeGitHub([node(1, base="develop")], branches={"main": BASE, "develop": OTHER})
+    run_pass(store, github)
+    assert github.writes()[0] == ("POST", "repos/o/r/git/refs", {"ref": "refs/heads/dep_test", "sha": OTHER})
+
+
+def test_without_create_branch_a_missing_staging_branch_is_an_error_and_nothing_is_written(tmp_path):
+    store = make_store(tmp_path, lanes=[lane(create_branch=False)])
+    github = FakeGitHub([node(1)], branches={"main": BASE})
+    run_pass(store, github)
+    assert github.writes() == []
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["error"] == "staging branch dep_test does not exist"
+
+
+def test_no_staging_branch_is_created_when_nothing_matches(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1, login="someone", typename="User")], branches={"main": BASE})
+    run_pass(store, github)
+    assert github.writes() == []
+
+
+@pytest.mark.parametrize("permission", ["READ", "TRIAGE", "NONE", None])
+def test_without_write_permission_nothing_is_sent(tmp_path, caplog, permission):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], repo=repository(viewerPermission=permission), branches={"main": BASE})
+    engine = make_engine(store, github)
+    with caplog.at_level(logging.INFO, logger="localci.lane_engine"):
+        asyncio.run(engine.run_once())
+        asyncio.run(engine.run_once())
+    assert github.writes() == []
+    assert rows(store) == []
+    message = PERMISSION.format(repo=REPO, permission=permission or "NONE")
+    value = result(store)
+    assert value["permission"] == message and value["error"] == message
+    logged = [r for r in caplog.records if r.getMessage().endswith(message)]
+    assert len(logged) == 1 and logged[0].levelno == logging.WARNING
+    assert logged[0].event_tag == "lanes" and logged[0].event_repo == REPO
+
+
+@pytest.mark.parametrize("status", [422, 403, 404])
+def test_a_refused_retarget_records_the_reason_and_no_row(tmp_path, status):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=status)
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {"pr": 1, "reason": f"not routed: GitHub refused to retarget it to dep_test (HTTP {status})"}
+    ]
+
+
+def test_a_retarget_github_does_not_read_back_records_no_row(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], ignore_patch=True)
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {"pr": 1, "reason": "not routed: GitHub still reports base main after the retarget"}
+    ]
+
+
+def test_one_refused_pr_does_not_stop_the_next(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1), node(2)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "PATCH" and path.endswith("/1"):
+            github.requests.append((method, path, kwargs.get("json")))
+            raise GitHubError(422, method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert [r["number"] for r in rows(store)] == [2]
+
+
+def test_a_routed_pr_that_stops_matching_is_released_and_never_retargeted_back(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(3, login="octo-cat", typename="User", labels=("refactor",))])
+    run_pass(store, github)
+    assert rows(store)[0]["state"] == "waiting"
+    github.pr(REPO, 3)["labels"] = {"nodes": []}
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == []
+    (row,) = rows(store)
+    assert row["state"] == "released" and row["reason"] == "no longer matches the lane"
+    # Released stays released, and the label coming back does not route it again.
+    github.pr(REPO, 3)["labels"] = {"nodes": [{"name": "refactor"}]}
+    run_pass(store, github)
+    assert github.writes() == []
+    assert rows(store)[0]["state"] == "released"
+
+
+def test_a_routed_pr_whose_base_was_changed_away_is_released(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    github.pr(REPO, 1)["baseRefName"] = "main"
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == []
+    (row,) = rows(store)
+    assert row["state"] == "released" and row["reason"] == "base changed to main"
+
+
+@pytest.mark.parametrize("change", [{"paused": True}, {"enabled": False}], ids=["paused", "disabled"])
+def test_a_paused_or_disabled_lane_does_nothing(tmp_path, change):
+    store = make_store(tmp_path, lanes=[lane(**change)])
+    github = FakeGitHub([node(1)], branches={"main": BASE})
+    run_pass(store, github)
+    assert github.candidate_reads == [] and github.requests == []
+    assert rows(store) == []
+
+
+def test_a_paused_lane_leaves_its_routed_prs_alone(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    store.execute(
+        "UPDATE repos SET config=? WHERE name=?",
+        (json.dumps({"watch_only": True, "lanes": [lane(paused=True)]}), REPO),
+    )
+    github.pr(REPO, 1)["baseRefName"] = "main"
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.requests == []
+    assert rows(store)[0]["state"] == "waiting"
+
+
+def test_an_unreadable_lane_config_does_nothing(tmp_path):
+    store = make_store(tmp_path, lanes=[lane(match=[{"title_regex": "^Bump"}])])
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert github.candidate_reads == [] and github.requests == []
+
+
+def test_a_repository_neither_run_nor_watched_is_skipped_with_a_message(tmp_path):
+    store = make_store(tmp_path, enabled=False, watch_only=False)
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert github.candidate_reads == [] and github.requests == []
+    assert result(store)["error"] == "my-ci neither runs nor watches o/r; its lanes do nothing until it does"
+
+
+def test_one_repository_raising_does_not_stop_the_next(tmp_path):
+    store = Store(tmp_path / "localci.db")
+    add_repo(store, "o/a")
+    add_repo(store, "o/b")
+    github = FakeGitHub([])
+    github.add_repo("o/a", [node(1, headRepository={"nameWithOwner": "o/a"})])
+    github.add_repo("o/b", [node(1, headRepository={"nameWithOwner": "o/b"})])
+    github.failing["o/a"] = RuntimeError("GitHub GraphQL query failed")
+    run_pass(store, github)
+    assert result(store, "o/a")["error"] == "Could not check pull requests: GitHub GraphQL query failed"
+    assert [r["state"] for r in rows(store, "o/b")] == ["waiting"]
+    assert github.writes() == [("PATCH", "repos/o/b/pulls/1", {"base": STAGING})]
+
+
+def test_an_unexpected_exception_is_named_by_type(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    github.failing[REPO] = KeyError("secret detail")
+    run_pass(store, github)
+    assert result(store)["error"] == "Could not check pull requests: KeyError"
+
+
+# ---------------------------------------------------------------- loop
+
+
+def test_the_interval_is_honoured(tmp_path):
+    store = make_store(tmp_path)
+    now = [1000.0]
+    engine = make_engine(store, FakeGitHub([]), clock=lambda: now[0])
+    engine.run_once = AsyncMock()
+
+    async def ticks():
+        results = []
+        for at in (1000, 1030, 1059.9, 1060, 1100):
+            now[0] = at
+            results.append(await engine.tick())
+        store.save_lane_settings({"interval_seconds": 120})
+        for at in (1170, 1180):
+            now[0] = at
+            results.append(await engine.tick())
+        return results
+
+    assert asyncio.run(ticks()) == [True, False, False, True, False, False, True]
+    assert engine.run_once.await_count == 3
+
+
+def test_loop_survives_a_failed_pass(tmp_path):
+    store = make_store(tmp_path)
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise asyncio.CancelledError
+
+    engine = make_engine(store, FakeGitHub([]), sleep=sleep)
+    engine.tick = AsyncMock(side_effect=[RuntimeError("boom"), False])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(engine.loop())
+    assert sleeps == [1, 1] and engine.tick.await_count == 2
+
+
+def test_the_engine_has_one_method_per_step(tmp_path):
+    engine = make_engine(make_store(tmp_path), FakeGitHub([]))
+    for step in ("route", "track", "act", "merge", "promote"):
+        assert callable(getattr(engine, step)), step
+
+
+def test_worker_runs_the_lane_loop(tmp_path, monkeypatch):
+    from localci import lane_engine, worker
+
+    started = []
+    running = asyncio.Event()
+
+    async def loop(self):
+        started.append(self)
+        running.set()
+        await asyncio.Event().wait()
+
+    async def idle(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(lane_engine.LaneEngine, "loop", loop)
+    monkeypatch.setattr(worker.AutoMerger, "loop", idle)
+    for name in ("monitor", "worker", "heartbeat", "index_legacy_logs"):
+        monkeypatch.setattr(worker.Controller, name, idle)
+
+    async def serve():
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.serve(tmp_path, stop))
+        await asyncio.wait_for(running.wait(), 10)
+        stop.set()
+        await task
+
+    asyncio.run(serve())
+    assert len(started) == 1
+    assert started[0].store is not None and started[0].github is not None
