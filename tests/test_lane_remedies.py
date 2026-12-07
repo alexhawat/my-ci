@@ -910,3 +910,81 @@ async def test_commit_parents_reads_the_git_commit(tmp_path):
     )
     assert await github.commit_parents(REPO, head(2)) == [head(1), STAGING_TIP]
     github.request.assert_awaited_once_with("GET", f"repos/o/r/git/commits/{head(2)}")
+
+
+# ---------------------------------------------------------------- pinned: no answer after sending, partial re-runs
+
+
+def test_a_rerun_that_got_no_answer_is_an_error_and_not_sent_again_for_the_head(tmp_path):
+    """GitHub may have acted on a request whose answer was lost: it counts as the head's one
+    re-run, for this worker and after a restart."""
+    import httpx
+
+    store, github = setup(tmp_path, [flaky_pr()], runs={(head(1), "e2e"): (77, 501)})
+    github.rerun_errors[77] = [httpx.ReadTimeout("no answer")]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "re-running workflow run 77 got no answer (ReadTimeout)"
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"]) == ("error", summary)
+    assert row["finished"] is not None
+    assert state(store, 1) == ("red", f"checks failing: e2e cancelled; {summary}")
+    once(engine)
+    new_pass(store, github)
+    assert github.writes() == [rerun(77)]
+
+
+def test_an_update_that_got_no_answer_is_an_error_and_not_sent_again_for_the_head(tmp_path):
+    import httpx
+
+    store, github = setup(tmp_path, [red_pr(1, baseRefOid=OLD_TIP)])
+    github.update_errors[1] = [httpx.ReadTimeout("no answer")]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "updating the branch got no answer (ReadTimeout)"
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"], row["head_after"]) == ("error", summary, "")
+    assert row["finished"] is not None
+    assert state(store, 1) == ("red", f"checks failing: lint failure; {summary}")
+    once(engine)
+    new_pass(store, github)
+    assert github.writes() == [update(1, head(1))]
+
+
+def two_run_pr():
+    return staged(1, checks=[check(), check("e2e-a", "CANCELLED"), check("e2e-b", "CANCELLED")])
+
+
+TWO_RUNS = {(head(1), "e2e-a"): (77, 501), (head(1), "e2e-b"): (78, 502)}
+
+
+@pytest.mark.parametrize(
+    ("first_run_after", "expected"),
+    [
+        ("SUCCESS", [rerun(77), rerun(78), rerun(78)]),
+        ("CANCELLED", [rerun(77), rerun(78), rerun(77), rerun(78)]),
+    ],
+    ids=["first-run-passed", "first-run-cancelled-again"],
+)
+def test_a_transient_failure_on_the_second_workflow_run_re_runs_what_is_still_interrupted(
+    tmp_path, first_run_after, expected
+):
+    """Re-runs go smallest workflow run first and stop at the first failure. The attempt is
+    ``retry``; once the first run's jobs have finished, the next pass re-runs every workflow
+    run whose job is still interrupted, the first one again if it was interrupted again."""
+    store, github = setup(tmp_path, [two_run_pr()], runs=TWO_RUNS)
+    github.rerun_errors[78] = [GitHubError(502, "POST", RERUN_PATH.format(78))]
+    engine = make_engine(store, github)
+    once(engine)
+    summary = "re-running workflow run 78 failed (HTTP 502); the next pass tries again"
+    [row] = attempts(store)
+    assert (row["outcome"], row["summary"]) == ("retry", summary)
+    assert github.writes() == [rerun(77), rerun(78)]
+    once(engine)  # Workflow run 77's jobs run again: the gate waits, nothing is sent.
+    assert rows(store)[1]["state"] == "waiting"
+    assert github.writes() == [rerun(77), rerun(78)]
+    github.set_checks(1, [check(), check("e2e-a", first_run_after), check("e2e-b", "CANCELLED")])
+    once(engine)
+    assert github.writes() == expected
+    assert [r["outcome"] for r in attempts(store)] == ["retry", "rerun-requested"]
+    assert rows(store)[1]["state"] == "fixing"
