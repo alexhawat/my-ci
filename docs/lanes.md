@@ -87,7 +87,7 @@ With `promote.enabled`, a lane brings its staging branch to the target branch th
 On a pass, a lane opens a promotion when all of these hold (the lane's result shows the time of the next one as `next_promotion`):
 
 - no promotion of the lane is open: a lane has at most one, also across a worker restart;
-- `promote.every_hours` (default 6, 1–168) have passed since the lane's last promotion was opened, whatever became of it (merged, closed, or refused by GitHub), or the lane has none;
+- `promote.every_hours` (default 6, 1–168) have passed since the lane's last promotion was opened, whatever became of it (merged, closed, or refused by GitHub), or the lane has none. An opening time later than the worker's clock (a clock that went back) is counted as the time of the pass that finds it, so it holds the lane for one interval at most;
 - GitHub reports the staging branch ahead of the target (`compare`, `ahead_by > 0`);
 - no base-fix pull request of the lane is being fixed.
 
@@ -98,7 +98,7 @@ The interval is counted from the stored opening time, so a restarted worker neit
 ### What it opens
 
 1. A **snapshot branch** `promote/<staging>-<YYYYMMDD-HHMM>` (UTC) at the staging branch's tip. When that name exists, my-ci tries `-2`, `-3` and so on, and never touches the existing branch.
-2. One pull request from the snapshot branch to the target branch, titled `chore(<lane id>): promote <staging> (<n> pull requests)`. Its body names the snapshot commit and lists the lane's pull requests merged into the staging branch since the lane's last merged promotion, with title and author (at most 60, then how many more). Titles and authors are escaped for Markdown, and authors are written without `@`, so the body mentions nobody.
+2. One pull request from the snapshot branch to the target branch, titled `chore(<lane id>): promote <staging> (<n> pull requests)`. Its body names the snapshot commit and lists the lane's pull requests merged into the staging branch that no merged promotion of the lane carried, with title and author (at most 60, then how many more). Titles and authors are escaped for Markdown, and authors are written without `@`, so the body mentions nobody.
 
 Both are read back from GitHub before the promotion is recorded. When GitHub refuses the pull request (HTTP 422, or 403 or 404 that is not a rate limit), the snapshot branch is deleted and the refusal is recorded; the next promotion waits for the interval or a promote-now. When an answer is lost or GitHub is briefly unavailable, nothing is recorded and the next pass finishes the same promotion: it records the pull request GitHub opened, or opens it from the snapshot branch it created, and never opens a second one.
 
@@ -106,20 +106,24 @@ Both are read back from GitHub before the promotion is recorded. When GitHub ref
 
 ### Gate and merge
 
-The promotion pull request is tracked with the lane's pull requests (`kind: promotion`) and judged by [the same gate](#what-green-means), with three differences: its base is the target branch, **no check is ignored** (`green.ignore_checks` applies to routed pull requests only), and the method checked is `promote.method`. For a repository my-ci runs, my-ci's latest run must be of the promotion's head on the target branch's tip, as for auto-merge.
+The promotion pull request is tracked with the lane's pull requests (`kind: promotion`) and judged by [the same gate](#what-green-means), with three differences: its base is the target branch, **no check is ignored** (`green.ignore_checks` applies to routed pull requests only), and the method checked is `promote.method`. For a repository my-ci runs, the promotion needs my-ci's own run: a `my-ci` result on its head, and my-ci's latest run of that head on the target branch's tip, passed, as for auto-merge. A lane never queues that run. The promotion is opened by the login my-ci uses, so when that login is a bot account, its run is held like any bot-authored pull request until an operator releases it, and the promotion stays `waiting` meanwhile.
 
 **Who merges it.** By default the operator does: a green promotion stays `green` with `ready; waiting for the operator to merge`, and my-ci never merges it. With `promote.auto_merge: true`, my-ci merges it at the head the gate passed with `promote.method`.
 
 ### After it merges or closes
 
-- **Merged with `promote.method: merge` (the default):** my-ci asks GitHub to merge the target branch into the staging branch (`POST merges`), which brings the promotion's merge commit, and anything else that landed on the target, into the staging branch. A conflict (HTTP 409) pauses the lane with `staging branch conflicts with <target>; merge <target> into it by hand`. Another refusal is recorded in the lane's result and not sent again. A server error, rate limit or network error is tried again on the next pass; meanwhile no new promotion opens.
-- **Merged with `squash` or `rebase`:** what landed on the target has none of the staging branch's commits, so the staging branch is **reset to the target's tip**: deleted and created again. This is the only time a lane deletes a branch that is not its own snapshot, and it is logged at warning level with both commits. It happens only when nothing would be lost: no pull request of any kind is open against the staging branch (GitHub closes those when their base is deleted), and the staging branch is still at the promotion's snapshot commit. Otherwise the lane pauses with the reason and you reset the branch yourself, then resume the lane.
+- **Merged with `promote.method: merge` (the default):** my-ci asks GitHub to merge the target branch into the staging branch (`POST merges`), which brings the promotion's merge commit, and anything else that landed on the target, into the staging branch. A conflict (HTTP 409) pauses the lane with `staging branch conflicts with <target>; merge <target> into it by hand`. When GitHub refuses the merge otherwise (HTTP 403, 404 or 422, typically because a rule requires pull requests on the staging branch), the lane's error says `staging branch <staging> could not be brought level with <target> (HTTP <n>)`, names that cause, and says what to do: merge the target into the staging branch through a pull request, or allow my-ci's login to bypass that rule. The refusal is recorded once and not sent again; the error stays in the lane's result until the next promotion opens, which happens as usual. A server error, rate limit or network error is tried again on the next pass; meanwhile no new promotion opens.
+- **Merged with `squash` or `rebase`:** what landed on the target has none of the staging branch's commits, so the staging branch is **reset to the target's tip** with one forced update of the branch (`PATCH git/refs/heads/<staging>` with `force: true`). This is the only change a lane makes to a branch that is not a fast forward, and it is logged at warning level with both commits. The branch is never deleted, so no pull request against it is closed. Just before the update my-ci reads the staging branch again (it must still be at the promotion's snapshot commit) and lists the open pull requests against it again (there must be none); afterwards it reads the branch back. When a check fails, when GitHub reports another commit afterwards, or when GitHub refuses the update, the lane pauses with the reason, and you reset the branch yourself, then resume the lane. A refusal (HTTP 422, or 403 or 404 that is not a rate limit) usually means branch protection blocks force pushes to the staging branch; the reason says so and suggests resetting the branch by hand or switching the promotion method to `merge`. It is not sent again. A server error, rate limit or network error is tried again on the next pass.
+
+  GitHub cannot make the forced update conditional on the staging branch's old tip. A merge into the staging branch by someone other than my-ci in the instant between the check and the update is therefore dropped from the branch; its commit stays reachable from its merged pull request. my-ci itself never merges into a lane's staging branch while it resets it. **Squash or rebase promotion needs a staging branch that lets my-ci's login force-update it; merge-commit promotion, the default, needs neither a force update nor that permission.**
 - **Closed without merging:** recorded as `closed`; the next promotion is due after the interval.
-- **Merged into another branch** (someone changed its base): recorded, with no sync-back or reset.
+- **Merged into another branch** (someone changed its base): recorded as `closed` with `merged into <branch> outside the lane`, with no sync-back or reset.
 
 In every case the snapshot branch is then deleted, under the same rules as a routed pull request's head branch: it is kept when someone pushed to it after the head GitHub reports, or another open pull request targets it.
 
 **Choosing squash or rebase.** With squash or rebase promotion, any lane merge that lands while a promotion is open stops the reset (the staging branch is no longer at the snapshot), so **the lane pauses after that promotion merges** and the branch has to be reset by hand. Promotion with `merge`, the default, has no such step: merging the target back into the staging branch keeps every lane merge, so lanes keep running.
+
+**Pauses.** A lane my-ci pauses stays paused until it is resumed. Saving the repository's settings never changes a stored lane's `paused` flag, so a settings form opened before the pause cannot lift it by being saved; only a new lane takes the `paused` value it is saved with.
 
 ## Auto-merge and lanes
 
@@ -142,7 +146,7 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 |---|---|---|
 | `id` | required | 1 to 31 lowercase letters, digits or hyphens, starting with a letter or digit. Unique in the repository. |
 | `enabled` | `false` | A disabled lane never matches. |
-| `paused` | `false` | A paused lane does nothing. |
+| `paused` | `false` | A paused lane does nothing. Taken from the request only for a new lane: saving keeps an existing lane's stored value (see [Pauses](#after-it-merges-or-closes)). |
 | `staging_branch` | required | Where routed pull requests go. A valid git branch name, at most 100 characters, unique in the repository. Names starting with `promote/` or `lane-fix/` are reserved for my-ci. |
 | `target_branch` | `""` | The branch pull requests are moved away from. Empty means the repository's default branch. Must differ from the staging branch. |
 | `create_branch` | `true` | Create a missing staging branch at the target's tip. |
