@@ -31,6 +31,9 @@ def check(name="CI / test", conclusion="SUCCESS", status="COMPLETED"):
     return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
 
 
+PENDING_CHECK = check(conclusion=None, status="IN_PROGRESS")
+
+
 def node(number=1, *, login="dependabot", typename="Bot", labels=(), base="main", **fields):
     value = {
         "number": number,
@@ -50,7 +53,8 @@ def node(number=1, *, login="dependabot", typename="Bot", labels=(), base="main"
                 {
                     "commit": {
                         "oid": HEAD,
-                        "statusCheckRollup": {"contexts": {"totalCount": 1, "nodes": [check()]}},
+                        # Still running: routing tests must not also merge (plan 0002).
+                        "statusCheckRollup": {"contexts": {"totalCount": 1, "nodes": [PENDING_CHECK]}},
                     }
                 }
             ]
@@ -635,7 +639,8 @@ def test_a_held_lane_beside_an_active_one_releases_nothing_and_claims_nothing(tm
     github.requests.clear()
     run_pass(store, github)
     states = {r["number"]: (r["lane"], r["state"], r["reason"]) for r in rows(store)}
-    assert states[1] == ("deps", "waiting", "")
+    # Tracked on the second pass (plan 0002): its only check is still running.
+    assert states[1] == ("deps", "waiting", "no check has passed yet")
     assert states[2] == ("held", "waiting", "")
     assert all(lane_id != "held" or number == 2 for number, (lane_id, _, _) in states.items())
     if held_first and change == {"paused": True}:
