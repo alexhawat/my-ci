@@ -417,8 +417,8 @@ class GitHub:
         only that read-back says whether the change took."""
         await self.request("PATCH", f"repos/{repo}/pulls/{number}", json={"base": base})
         pr = await self.request("GET", f"repos/{repo}/pulls/{number}")
-        base = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
-        return base if isinstance(base, str) else ""
+        reported = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
+        return reported if isinstance(reported, str) else ""
 
     async def pull(self, repo: str, number: int) -> dict:
         """A pull request as the REST API reports it now."""
