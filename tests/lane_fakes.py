@@ -239,8 +239,275 @@ def lane_result(store, lane_id="deps") -> dict:
     return store.lane_results()[REPO]["lanes"][lane_id]
 
 
+# ---------------------------------------------------------------- promotions (plan 0005)
+
+# 2026-12-07 12:01 UTC: the wall-clock time the promotion tests start at.
+T0 = 1796644860.0
+HOUR = 3600.0
+SNAPSHOT = "promote/dep_test-20261207-1201"
+# The login my-ci's token belongs to in the fake: the author of the pull requests it opens.
+MY_CI = "my-ci-bot"
+# The default branch's tip after a promotion merged into it.
+PROMOTED = "5" * 40
+# The staging branch's tip after GitHub merged the default branch back into it.
+SYNCED = "9" * 40
+FIRST_PROMOTION = 100
+
+
+class WallClock:
+    """The injected wall clock (``time.time`` in production). Tests move it by hand."""
+
+    def __init__(self, now: float = T0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class PromoteGitHub(LaneGitHub):
+    """:class:`LaneGitHub` plus what a promotion needs: ``GET compare/{base}...{head}``,
+    ``POST merges``, ``POST pulls``, and GitHub's side effects of deleting a branch (an
+    open pull request whose head or base it was is closed). ``fail`` injects one error
+    for the next matching request, raised before GitHub acts or, with ``after=True``,
+    after it acted (a lost answer). Every request is still recorded; any other path still
+    fails the test. :class:`LaneGitHub` itself is unchanged."""
+
+    def __init__(self, prs=(), *, ahead=2, ref_exists_status=422, **kwargs):
+        super().__init__(list(prs), **kwargs)
+        # Commits the named branch has that any base lacks, by branch name.
+        self.ahead: dict[str, int] = {STAGING: ahead}
+        self.ref_exists_status = ref_exists_status
+        self.failures: list[tuple[str, str, Exception, bool]] = []
+        self.merges_status = 201
+        self.next_number = FIRST_PROMOTION
+        # Checks on the head of a pull request this fake opens.
+        self.new_checks = [check(conclusion=None, status="IN_PROGRESS")]
+        self.bodies: dict[int, str] = {}
+
+    def fail(self, method: str, prefix: str, exc: Exception, *, after: bool = False):
+        """The next ``method`` request whose path after ``repos/o/r/`` starts with
+        ``prefix`` raises ``exc``: before GitHub acts, or after it acted with ``after``."""
+        self.failures.append((method, prefix, exc, after))
+
+    def promote_branches(self) -> list[str]:
+        return sorted(b for b in self.branches[REPO] if b.startswith("promote/"))
+
+    def open_promotions(self) -> list[dict]:
+        return [pr for pr in self.prs[REPO] if pr["headRefName"].startswith("promote/")]
+
+    def set_checks(self, number: int, checks: list[dict], *, sha: str | None = None):
+        pr = self.pr(REPO, number)
+        if sha:
+            pr["headRefOid"] = sha
+        pr["commits"] = {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": pr["headRefOid"],
+                        "statusCheckRollup": {"contexts": {"totalCount": len(checks), "nodes": checks}},
+                    }
+                }
+            ]
+        }
+
+    def merge_promotion(self, number: int):
+        """Someone merged the promotion pull request on GitHub: the default branch moved."""
+        self.close(number, merged=True)
+        self.branches[REPO]["main"] = PROMOTED
+
+    def tip_name(self, ref: str) -> str:
+        """A branch name for ``ref``, which may be a branch name or a branch's tip."""
+        branches = self.branches[REPO]
+        if ref in branches:
+            return ref
+        return next((name for name, sha in branches.items() if sha == ref), "")
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        rest_path = "/".join(path.split("?")[0].split("/")[3:])
+        failure = next(
+            (f for f in self.failures if f[0] == method and rest_path.startswith(f[1])),
+            None,
+        )
+        if failure is not None:
+            self.failures.remove(failure)
+            if not failure[3]:
+                self.requests.append((method, path, kwargs.get("json")))
+                raise failure[2]
+        result = await self.promote_request(method, path, credential=credential, **kwargs)
+        if failure is not None:
+            raise failure[2]
+        return result
+
+    async def promote_request(self, method, path, *, credential=None, **kwargs):
+        clean = path.split("?")[0]
+        parts = clean.split("/")
+        repo = "/".join(parts[1:3])
+        rest_path = "/".join(parts[3:])
+        body = kwargs.get("json")
+        branches = self.branches.get(repo, {})
+        if method == "GET" and rest_path.startswith("compare/"):
+            self.requests.append((method, path, body))
+            base, _, head_ref = rest_path.removeprefix("compare/").partition("...")
+            if not self.tip_name(base) or not self.tip_name(head_ref):
+                raise GitHubError(404, method, path)
+            ahead = self.ahead.get(self.tip_name(head_ref), 0)
+            return {
+                "status": "ahead" if ahead else "identical",
+                "ahead_by": ahead,
+                "behind_by": 0,
+                "total_commits": ahead,
+                "commits": [],
+            }
+        if method == "POST" and rest_path == "merges":
+            self.requests.append((method, path, body))
+            if body["base"] not in branches or not self.tip_name(body["head"]):
+                raise GitHubError(404, method, path)
+            self.ahead[body["base"]] = 0
+            if self.merges_status == 204:
+                return None
+            branches[body["base"]] = SYNCED
+            return {"sha": SYNCED, "commit": {"message": "Merge main into dep_test"}}
+        if method == "POST" and rest_path == "pulls":
+            self.requests.append((method, path, body))
+            head_branch, base = body["head"], body["base"]
+            if head_branch not in branches or base not in branches:
+                raise GitHubError(422, method, path)
+            if any(p["headRefName"] == head_branch and p["baseRefName"] == base for p in self.prs[repo]):
+                raise GitHubError(422, method, path)
+            number = self.next_number
+            self.next_number += 1
+            pr = staged(
+                number,
+                checks=list(self.new_checks),
+                sha=branches[head_branch],
+                login=MY_CI,
+                typename="User",
+                baseRefName=base,
+                headRefName=head_branch,
+                title=body["title"],
+            )
+            self.prs[repo].append(pr)
+            self.bodies[number] = body.get("body") or ""
+            return {
+                "number": number,
+                "state": "open",
+                "draft": False,
+                "title": body["title"],
+                "user": {"login": MY_CI},
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "base": {"ref": base, "repo": {"full_name": repo}},
+                "head": {"ref": head_branch, "sha": branches[head_branch], "repo": {"full_name": repo}},
+            }
+        if method == "POST" and rest_path == "git/refs":
+            branch = body["ref"].removeprefix("refs/heads/")
+            if branch in branches:
+                self.requests.append((method, path, body))
+                raise GitHubError(self.ref_exists_status, method, path)
+        if method == "DELETE" and rest_path.startswith("git/refs/heads/"):
+            result = await super().request(method, path, credential=credential, **kwargs)
+            branch = rest_path.removeprefix("git/refs/heads/")
+            for pr in list(self.prs[repo]):
+                if branch in (pr["headRefName"], pr["baseRefName"]):
+                    self.close(pr["number"])  # GitHub closes it, unmerged.
+            return result
+        return await super().request(method, path, credential=credential, **kwargs)
+
+
+def promote_lane(**promote) -> dict:
+    """The deps lane with promotion on (every 6 hours, merge, operator merges)."""
+    return deps_lane(promote={"enabled": True, **promote})
+
+
+def merged_row(
+    store, number, *, updated, lane_id="deps", kind="routed", title=None, author="dependabot[bot]"
+):
+    """A lane pull request merged into the staging branch at ``updated`` (wall clock)."""
+    store.upsert_lane_pr(
+        REPO,
+        number,
+        lane=lane_id,
+        state="merged",
+        kind=kind,
+        head=head(number % 10 or 1),
+        base=STAGING,
+        reason=f"merged into {STAGING}",
+        title=f"Bump thing {number}" if title is None else title,
+        author=author,
+    )
+    store.execute(
+        "UPDATE lane_prs SET updated=?, created=? WHERE repo=? AND number=?",
+        (updated, updated - 60, REPO, number),
+    )
+
+
+def seed_promotion(
+    store,
+    *,
+    created,
+    state="merged",
+    number=90,
+    branch="promote/dep_test-20261207-0600",
+    sha=STAGING_TIP,
+    included=(),
+    lane_id="deps",
+    reason="",
+):
+    """A ``lane_promotions`` row as an earlier pass left it (spec §3)."""
+    store.execute(
+        "INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            f"seed-{number}",
+            REPO,
+            lane_id,
+            branch,
+            number,
+            sha,
+            state,
+            json.dumps(list(included)),
+            reason,
+            created,
+            None if state == "open" else created + 60,
+        ),
+    )
+
+
+def promotions(store, state=None) -> list[dict]:
+    rows_ = store.rows("SELECT * FROM lane_promotions WHERE repo=? ORDER BY created", (REPO,))
+    return [row for row in rows_ if state is None or row["state"] == state]
+
+
+def promote_pass(store, github, clock, **kwargs):
+    """One pass of a new engine object, as after a worker restart, on the injected wall clock."""
+    asyncio.run(make_engine(store, github, wall_clock=clock, **kwargs).run_once())
+
+
+def saved_lane(store, lane_id="deps") -> dict:
+    config = json.loads(store.repo(REPO)["config"])
+    return next(item for item in config["lanes"] if item["id"] == lane_id)
+
+
 __all__ = [
     "BASE_MAIN",
+    "FIRST_PROMOTION",
+    "HOUR",
+    "MY_CI",
+    "PROMOTED",
+    "SNAPSHOT",
+    "SYNCED",
+    "T0",
+    "PromoteGitHub",
+    "WallClock",
+    "merged_row",
+    "promote_lane",
+    "promote_pass",
+    "promotions",
+    "saved_lane",
+    "seed_promotion",
     "MERGE_SHA",
     "REFACTOR_STAGING",
     "REPO",
