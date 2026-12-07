@@ -454,3 +454,65 @@ async def test_open_pull_posts_exactly_title_head_base_and_body(tmp_path):
         await github.open_pull(REPO, head=SNAPSHOT, base="main", title="t", body="b")
     assert caught.value.status == 422
     assert str(caught.value) == "GitHub returned HTTP 422 for POST repos/o/r/pulls"
+
+
+# ---------------------------------------------------------------- verifier follow-up
+
+
+def test_a_pr_from_a_lane_fix_branch_is_never_routed(tmp_path):
+    store = make_store(tmp_path, lanes=[promote_lane()])
+    pr = staged(9, baseRefName="main", headRefName="lane-fix/deps-9")  # dependabot[bot], matches
+    github = PromoteGitHub([pr], ahead=0)
+    promote_pass(store, github, WallClock())
+    assert github.writes() == []
+    assert 9 not in rows(store)
+
+
+def test_a_crash_between_the_two_records_leaves_neither_and_the_next_pass_records_both(tmp_path):
+    """The ``lane_promotions`` row and the promotion's ``lane_prs`` row are one write: a
+    failure storing the second leaves no open promotion that is never tracked."""
+    store = due_store(tmp_path)
+    store.execute(
+        "CREATE TRIGGER crash BEFORE INSERT ON lane_prs WHEN NEW.kind='promotion' "
+        "BEGIN SELECT RAISE(ABORT, 'crash'); END"
+    )
+    github = PromoteGitHub()
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert [pr["number"] for pr in github.open_promotions()] == [N]  # opened on GitHub
+    assert promotions(store) == [p for p in promotions(store) if p["number"] == 90]
+    assert N not in rows(store)
+    store.execute("DROP TRIGGER crash")
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert [r for r in github.writes() if r[1] == "repos/o/r/pulls"] == []  # adopted, not reopened
+    assert [p["number"] for p in promotions(store, "open")] == [N]
+    assert (rows(store)[N]["kind"], rows(store)[N]["state"]) == ("promotion", "waiting")
+
+
+def test_a_merged_row_touched_after_its_promotion_is_not_listed_again(tmp_path):
+    """The body lists what no merged promotion carried, whatever later updated the row."""
+    store = make_store(tmp_path, lanes=[promote_lane()])
+    seed_promotion(store, created=T0 - 7 * HOUR, state="merged", number=90, included=[1])
+    merged_row(store, 1, updated=T0 - HOUR)  # promoted by #90, its row touched since
+    merged_row(store, 2, updated=T0 - 2 * HOUR)
+    github = PromoteGitHub()
+    promote_pass(store, github, WallClock())
+    assert sent_bodies(github) == [body([line(2)])]
+    assert json.loads(promotions(store, "open")[0]["included"]) == [2]
+
+
+def test_a_promotion_created_in_the_future_blocks_at_most_one_interval(tmp_path):
+    """Clock skew: a stored ``created`` ahead of the wall clock counts as now, once."""
+    store = make_store(tmp_path, lanes=[promote_lane()])
+    seed_promotion(store, created=T0 + 48 * HOUR, state="merged", number=90)
+    github = PromoteGitHub()
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert lane_result(store)["next_promotion"] == T0 + 6 * HOUR
+    clock.now = T0 + 6 * HOUR
+    promote_pass(store, github, clock)
+    assert github.writes()[0] == ref_post("promote/dep_test-20261207-1801")
+    assert len(promotions(store, "open")) == 1

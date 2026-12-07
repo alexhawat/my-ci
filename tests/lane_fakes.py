@@ -287,6 +287,8 @@ class PromoteGitHub(LaneGitHub):
         # Checks on the head of a pull request this fake opens.
         self.new_checks = [check(conclusion=None, status="IN_PROGRESS")]
         self.bodies: dict[int, str] = {}
+        # A forced ref update GitHub answers 200 for but does not apply.
+        self.ignore_ref_update = False
 
     def fail(self, method: str, prefix: str, exc: Exception, *, after: bool = False):
         """The next ``method`` request whose path after ``repos/o/r/`` starts with
@@ -407,6 +409,26 @@ class PromoteGitHub(LaneGitHub):
             if branch in branches:
                 self.requests.append((method, path, body))
                 raise GitHubError(self.ref_exists_status, method, path)
+        if method == "PATCH" and rest_path.startswith("git/refs/heads/"):
+            # A forced ref update: the branch moves, and no pull request is closed.
+            self.requests.append((method, path, body))
+            branch = rest_path.removeprefix("git/refs/heads/")
+            if branch not in branches:
+                raise GitHubError(422, method, path)
+            if not self.ignore_ref_update:
+                branches[branch] = body["sha"]
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": branches[branch], "type": "commit"}}
+        if method == "GET" and rest_path == "pulls":
+            # ``GET pulls?state=open&base=<branch>``: the open pull requests into that branch.
+            self.requests.append((method, path, body))
+            query = dict(part.split("=", 1) for part in path.partition("?")[2].split("&") if "=" in part)
+            if query.get("page", "1") != "1":
+                return []
+            return [
+                {**rest(pr, merged=False), "state": "open"}
+                for pr in self.prs[repo]
+                if query.get("state") == "open" and pr["baseRefName"] == query.get("base")
+            ]
         if method == "DELETE" and rest_path.startswith("git/refs/heads/"):
             result = await super().request(method, path, credential=credential, **kwargs)
             branch = rest_path.removeprefix("git/refs/heads/")

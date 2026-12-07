@@ -63,6 +63,11 @@ def ref_post(branch, sha):
     return ("POST", "repos/o/r/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
 
+def ref_patch(branch, sha):
+    """A forced update of ``branch`` to ``sha``: the staging reset after squash or rebase."""
+    return ("PATCH", f"repos/o/r/git/refs/heads/{branch}", {"sha": sha, "force": True})
+
+
 def opened(tmp_path, *, prs=(), **promote):
     """A lane whose promotion #100 is open (opened by an earlier pass at T0)."""
     store = make_store(tmp_path, lanes=[promote_lane(**promote)])
@@ -182,7 +187,7 @@ def test_a_squashed_promotion_recreates_the_staging_branch_at_the_target_tip(tmp
     github.merge_promotion(N)
     with caplog.at_level(logging.WARNING, logger="localci"):
         promote_pass(store, github, clock)
-    assert github.writes() == [ref_delete(STAGING), ref_post(STAGING, PROMOTED), ref_delete()]
+    assert github.writes() == [ref_patch(STAGING, PROMOTED), ref_delete()]
     assert github.branches[REPO][STAGING] == PROMOTED
     assert promotion_row(store)["state"] == "merged"
     assert saved_lane(store).get("paused", False) is False
@@ -238,7 +243,7 @@ def test_a_squashed_promotion_never_drops_commits_merged_after_the_snapshot(tmp_
 
 def test_a_failed_recreate_is_finished_on_the_next_pass(tmp_path):
     store, github, clock = opened(tmp_path, method="squash")
-    github.fail("POST", "git/refs", GitHubError(502, "POST", "repos/o/r/git/refs"))
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", GitHubError(502, "PATCH", "repos/o/r/git/refs"))
     github.merge_promotion(N)
     promote_pass(store, github, clock)
     clock.advance(60)
@@ -246,7 +251,8 @@ def test_a_failed_recreate_is_finished_on_the_next_pass(tmp_path):
     clock.advance(60)
     promote_pass(store, github, clock)
     assert github.branches[REPO][STAGING] == PROMOTED
-    assert github.writes().count(ref_delete(STAGING)) == 1
+    assert github.writes().count(ref_patch(STAGING, PROMOTED)) == 2
+    assert ref_delete(STAGING) not in github.writes()
     assert {r[1] for r in github.deletes()} <= {
         f"repos/o/r/git/refs/heads/{STAGING}",
         f"repos/o/r/git/refs/heads/{SNAPSHOT}",
@@ -314,3 +320,202 @@ async def test_merge_branches_posts_base_and_head(tmp_path):
     with pytest.raises(GitHubError) as caught:
         await github.merge_branches(REPO, STAGING, "main")
     assert str(caught.value) == "GitHub returned HTTP 409 for POST repos/o/r/merges"
+
+
+# ---------------------------------------------------------------- verifier follow-up: the staging reset
+
+
+def refused_reset(status):
+    return (
+        f"staging branch {STAGING} could not be reset to main (HTTP {status}): branch protection that "
+        f"blocks force pushes to {STAGING} causes this; reset it to main by hand or switch the lane's "
+        "promotion method to merge, then resume the lane"
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GitHubError(422, "PATCH", f"repos/o/r/git/refs/heads/{STAGING}"),
+        GitHubError(403, "PATCH", f"repos/o/r/git/refs/heads/{STAGING}"),
+        GitHubError(404, "PATCH", f"repos/o/r/git/refs/heads/{STAGING}"),
+    ],
+    ids=["422", "403", "404"],
+)
+def test_a_refused_staging_reset_pauses_the_lane_and_still_deletes_the_snapshot(tmp_path, error):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", error)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_patch(STAGING, PROMOTED), ref_delete()]
+    assert github.branches[REPO][STAGING] == STAGING_TIP
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == refused_reset(error.status)
+    assert promotion_row(store)["state"] == "merged"
+    # Never sent again: the paused lane sends nothing at all.
+    github.requests.clear()
+    clock.advance(7 * HOUR)
+    promote_pass(store, github, clock)
+    assert github.requests == []
+
+
+def test_the_reset_never_deletes_the_staging_branch_or_closes_its_pull_requests(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert ref_delete(STAGING) not in github.writes()
+    assert STAGING in github.branches[REPO]
+    assert ("GET", f"repos/o/r/pulls?state=open&base={STAGING}&per_page=100&page=1", None) in github.requests
+
+
+def test_the_reset_re_lists_pull_requests_against_the_staging_branch_just_before_the_write(tmp_path):
+    """A pull request opened against the staging branch after this pass's candidate read
+    (Dependabot with ``target-branch``, say) still stops the reset."""
+    store, github, clock = opened(tmp_path, method="squash")
+    github.merge_promotion(N)
+    candidates = github.lane_candidates
+    late = node(5, login="octo-cat", typename="User", base=STAGING)
+
+    async def read_then_open(repo, **kwargs):
+        value = await candidates(repo, **kwargs)
+        if late not in github.prs[REPO]:
+            github.prs[REPO].append(late)
+        return value
+
+    github.lane_candidates = read_then_open
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete()]
+    assert github.branches[REPO][STAGING] == STAGING_TIP
+    message = (
+        f"staging branch {STAGING} must be reset to main after a squash promotion, but pull requests "
+        "are open against it: #5; reset it by hand, then resume the lane"
+    )
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+
+
+def test_a_staging_tip_that_moved_before_a_retried_reset_pauses_the_lane(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", GitHubError(502, "PATCH", "repos/o/r/git/refs"))
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store).get("paused", False) is False
+    github.branches[REPO][STAGING] = "7" * 40  # a merge landed before the retry
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert all(r[0] != "PATCH" for r in github.writes())
+    assert github.branches[REPO][STAGING] == "7" * 40
+    message = (
+        f"staging branch {STAGING} has commits the promotion did not include; "
+        "reset it to main by hand, then resume the lane"
+    )
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+
+
+def test_a_reset_github_does_not_read_back_pauses_the_lane(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.ignore_ref_update = True
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_patch(STAGING, PROMOTED), ref_delete()]
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == (
+        f"staging branch {STAGING} is at {STAGING_TIP[:12]} after my-ci reset it to main "
+        f"({PROMOTED[:12]}); check it by hand, then resume the lane"
+    )
+
+
+async def test_update_branch_sends_a_forced_ref_update(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value={"ref": f"refs/heads/{STAGING}", "object": {"sha": PROMOTED}})
+    await github.update_branch(REPO, STAGING, PROMOTED, force=True)
+    github.request.assert_awaited_once_with(
+        "PATCH", f"repos/o/r/git/refs/heads/{STAGING}", json={"sha": PROMOTED, "force": True}
+    )
+
+
+async def test_open_pulls_into_lists_the_open_pull_requests_into_a_branch(tmp_path):
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value=[{"number": 3}, {"number": 1}])
+    assert await github.open_pulls_into(REPO, STAGING) == [3, 1]
+    github.request.assert_awaited_once_with(
+        "GET", f"repos/o/r/pulls?state=open&base={STAGING}&per_page=100&page=1"
+    )
+
+
+# ---------------------------------------------------------------- verifier follow-up: sync-back refused
+
+
+def refused_sync(status):
+    return (
+        f"staging branch {STAGING} could not be brought level with main (HTTP {status}): a rule that "
+        f"requires pull requests on {STAGING} causes this; merge main into {STAGING} through a pull "
+        "request, or allow my-ci's login to bypass that rule"
+    )
+
+
+@pytest.mark.parametrize("status", [403, 404, 422])
+def test_a_refused_sync_back_is_explained_not_resent_and_the_next_promotion_still_opens(tmp_path, status):
+    store, github, clock = opened(tmp_path)
+    github.fail("POST", "merges", GitHubError(status, "POST", "repos/o/r/merges"))
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [SYNC, ref_delete()]
+    row = promotion_row(store)
+    assert (row["state"], row["reason"]) == ("merged", refused_sync(status))
+    assert lane_result(store)["error"] == refused_sync(status)
+    assert saved_lane(store).get("paused", False) is False
+    # Still shown on the next pass, and not sent again.
+    github.requests.clear()
+    clock.advance(HOUR)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert lane_result(store)["error"] == refused_sync(status)
+    # A later lane merge, then the interval: the next promotion opens as usual.
+    github.branches[REPO][STAGING] = "7" * 40
+    merged_row(store, 3, updated=clock.now)
+    clock.now = T0 + 6 * HOUR
+    promote_pass(store, github, clock)
+    assert github.writes()[0] == ref_post("promote/dep_test-20261207-1801", "7" * 40)
+    assert len(promotions(store, "open")) == 1
+    assert lane_result(store)["error"] == ""
+
+
+# ---------------------------------------------------------------- verifier follow-up: other endings
+
+
+def test_a_promotion_merged_into_another_branch_is_released_without_sync_or_reset(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    github.pr(REPO, N)["baseRefName"] = "release"
+    github.close(N, merged=True)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete()]
+    reason = "merged into release outside the lane"
+    row = promotion_row(store)
+    assert (row["state"], row["reason"]) == ("closed", reason)
+    assert (rows(store)[N]["state"], rows(store)[N]["reason"]) == ("released", reason)
+    assert github.branches[REPO][STAGING] == STAGING_TIP
+    assert saved_lane(store).get("paused", False) is False
+
+
+def test_snapshot_clean_up_retries_on_a_failed_outcome_whatever_its_wording(tmp_path, monkeypatch):
+    """The retry is decided by the deletion's outcome, not by the words describing it."""
+    from localci import auto_merge, lane_promote
+
+    store, github, clock = opened(tmp_path)
+    github.merge_promotion(N)
+    real = auto_merge.delete_branch_outcome
+    answers = [auto_merge.BranchDeletion("failed", "reworded: GitHub said no")]
+
+    async def flaky(*args):
+        return answers.pop(0) if answers else await real(*args)
+
+    monkeypatch.setattr(lane_promote, "delete_branch_outcome", flaky)
+    promote_pass(store, github, clock)
+    assert SNAPSHOT in github.branches[REPO]
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.promote_branches() == []
+    assert github.writes().count(SYNC) == 1

@@ -7,12 +7,14 @@ otherwise a green promotion waits for the operator.
 """
 
 import copy
+import json
 
 import pytest
 
 from localci.auto_merge import merge_error
 from localci.github import GitHubError
 from tests.lane_fakes import (
+    BASE_MAIN,
     FIRST_PROMOTION,
     HOUR,
     REPO,
@@ -30,6 +32,7 @@ from tests.lane_fakes import (
     repository,
     rows,
     state,
+    status,
 )
 from tests.lane_fakes import deps_lane as base_lane
 
@@ -153,3 +156,50 @@ def test_a_refused_auto_merge_keeps_the_promotion_open(tmp_path):
     assert state(store, N) == ("green", merge_error(error, REPO))
     assert promotions(store, "open")[0]["number"] == N
     assert SNAPSHOT in github.branches[REPO]
+
+
+# ---------------------------------------------------------------- verifier follow-up: a repository my-ci runs
+
+
+def run_promotion(store, *, base, head=STAGING_TIP):
+    """my-ci's own run of the promotion pull request, passed."""
+    pr = {
+        "number": N,
+        "title": "chore(deps): promote dep_test (1 pull request)",
+        "state": "open",
+        "draft": False,
+        "head": {"sha": head, "ref": SNAPSHOT, "repo": {"full_name": REPO}},
+        "base": {"sha": base, "ref": "main", "repo": {"full_name": REPO}},
+        "user": {"login": "my-ci-bot"},
+    }
+    rid = store.enqueue(REPO, pr, {})
+    store.execute(
+        "UPDATE runs SET state='success',steps=? WHERE id=?",
+        (json.dumps([{"name": "CI", "state": "success"}]), rid),
+    )
+
+
+def test_a_promotion_on_a_repository_my_ci_runs_needs_its_own_run_on_the_target_tip(tmp_path):
+    store = make_store(tmp_path, lanes=[lane()], enabled=True, watch_only=False)
+    merged_row(store, 1, updated=T0 - HOUR)
+    github = PromoteGitHub()
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert [p["number"] for p in promotions(store, "open")] == [N]
+    github.set_checks(N, [check(), status()])
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert state(store, N) == ("waiting", "my-ci has not run this pull request yet")
+    run_promotion(store, base="a" * 40)  # an older tip of the target branch
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert state(store, N) == (
+        "waiting",
+        f"my-ci has not finished a run of head {STAGING_TIP[:7]} on base {BASE_MAIN[:7]} yet",
+    )
+    run_promotion(store, base=BASE_MAIN)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert state(store, N) == ("green", READY)
+    assert github.writes() == []
