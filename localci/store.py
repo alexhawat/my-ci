@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+from localci.lanes import LaneSettings
 from localci.results import aggregate
 
 ACTIVE = ("queued", "running")
@@ -17,7 +18,7 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 PR_PAUSED = "pr_paused"
 PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
@@ -141,6 +142,35 @@ class Store:
                 );
                 INSERT OR IGNORE INTO run_usage(run_id,repo,created,duration_seconds,state)
                     SELECT id,repo,created,MAX(0,COALESCE(finished-started,0)),state FROM runs WHERE started IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS lane_prs (
+                    repo TEXT NOT NULL, number INTEGER NOT NULL, lane TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'routed',
+                    state TEXT NOT NULL,
+                    head TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '',
+                    klass TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    fix_attempts INTEGER NOT NULL DEFAULT 0,
+                    request TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+                    created REAL NOT NULL, updated REAL NOT NULL,
+                    PRIMARY KEY (repo, number)
+                );
+                CREATE TABLE IF NOT EXISTS lane_attempts (
+                    id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, lane TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    head_before TEXT NOT NULL, head_after TEXT NOT NULL DEFAULT '',
+                    klass TEXT NOT NULL DEFAULT '', checks TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT 'running',
+                    cost_usd REAL NOT NULL DEFAULT 0, started REAL NOT NULL, finished REAL
+                );
+                CREATE INDEX IF NOT EXISTS lane_attempts_pr ON lane_attempts(repo, number, started);
+                CREATE TABLE IF NOT EXISTS lane_promotions (
+                    id TEXT PRIMARY KEY, repo TEXT NOT NULL, lane TEXT NOT NULL,
+                    branch TEXT NOT NULL, number INTEGER, head TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    included TEXT NOT NULL DEFAULT '[]',
+                    reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL
+                );
             """)
             if "end_reason" not in {r[1] for r in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''")
@@ -842,6 +872,67 @@ class Store:
             row["key"].split(":", 1)[1]: json.loads(row["value"])
             for row in self.rows("SELECT key,value FROM settings WHERE substr(key,1,18)='auto_merge_result:'")
         }
+
+    def lane_settings(self) -> dict:
+        """Global lane options; the lanes themselves live in each repository's config."""
+        rows = self.rows("SELECT value FROM settings WHERE key='lanes'")
+        return {"interval_seconds": 60, **(json.loads(rows[0]["value"]) if rows else {})}
+
+    def save_lane_settings(self, value: dict):
+        """Raises pydantic's ValidationError, and stores nothing, for an out-of-range value."""
+        self.execute(
+            "INSERT INTO settings VALUES('lanes',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(LaneSettings.model_validate(value).model_dump()),),
+        )
+
+    def record_lane_result(self, repo: str, value: dict):
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lane_result:{repo}", json.dumps(value)),
+        )
+
+    def lane_results(self) -> dict[str, dict]:
+        """The last lane pass per repository."""
+        return {
+            row["key"].split(":", 1)[1]: json.loads(row["value"])
+            for row in self.rows("SELECT key,value FROM settings WHERE substr(key,1,12)='lane_result:'")
+        }
+
+    def upsert_lane_pr(
+        self,
+        repo: str,
+        number: int,
+        *,
+        lane: str,
+        state: str,
+        kind: str = "routed",
+        head: str = "",
+        base: str = "",
+        reason: str = "",
+        title: str = "",
+        author: str = "",
+    ):
+        """Record a pull request a lane tracks. An update keeps when it was first recorded,
+        its fix attempts, the operator's pending request and its last classification."""
+        now = time.time()
+        self.execute(
+            """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(repo,number) DO UPDATE SET
+                lane=excluded.lane,kind=excluded.kind,state=excluded.state,head=excluded.head,
+                base=excluded.base,reason=excluded.reason,title=excluded.title,author=excluded.author,
+                updated=excluded.updated""",
+            (repo, number, lane, kind, state, head, base, reason, title, author, now, now),
+        )
+
+    def lane_prs(self, repo: str) -> list[dict]:
+        return self.rows("SELECT * FROM lane_prs WHERE repo=? ORDER BY number", (repo,))
+
+    def set_lane_pr_state(self, repo: str, number: int, state: str, reason: str = ""):
+        self.execute(
+            "UPDATE lane_prs SET state=?,reason=?,updated=? WHERE repo=? AND number=?",
+            (state, reason, time.time(), repo, number),
+        )
 
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:

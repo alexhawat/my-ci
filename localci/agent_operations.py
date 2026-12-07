@@ -83,6 +83,9 @@ def persist_repo_config(controller, name: str, config) -> None:
         if "auto_merge" not in config.model_fields_set:
             # A client that does not know about auto-merge must not switch it off.
             saved["auto_merge"] = current.get("auto_merge", saved["auto_merge"])
+        if "lanes" not in config.model_fields_set:
+            # Nor may one that does not know about lanes remove them.
+            saved["lanes"] = current.get("lanes", [])
         if not active["mergecraft"] and (
             config.review_key_updates or saved["review_pipeline"] != current.get("review_pipeline", [])
         ):
