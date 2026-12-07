@@ -153,7 +153,12 @@ jobs:
           APPEAR_BUDGET_SECONDS: "300"
         run: |
           set -uo pipefail
-          jq_verify="[.check_runs[]? | select(.name | startswith(\"${CI_JOB_PREFIX}\"))]"
+          # Only GitHub Actions jobs count as CI: any App with `checks: write`
+          # can post a check run under the same name prefix.
+          # shellcheck disable=SC2016 # $prefix is a jq variable, not a shell one.
+          jq_verify='[.check_runs[]? | select((.app.slug // "") == "github-actions" and (.name | startswith($prefix)))]'
+          jq_failed="${jq_verify} | map(select(.conclusion != \"success\" and .conclusion != \"neutral\" and .conclusion != \"skipped\"))"
+          ci() { printf '%s' "${runs}" | jq -r --arg prefix "${CI_JOB_PREFIX}" "$1"; }
           started="$(date +%s)"
           state="timeout"
           failed_count=0
@@ -165,16 +170,21 @@ jobs:
             elapsed=$(( now - started ))
 
             if runs="$(gh api --paginate "/repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null | jq -s '{check_runs: [.[].check_runs[]?]}')" ; then
-              total="$(printf '%s' "${runs}" | jq "${jq_verify} | length")"
-              pending="$(printf '%s' "${runs}" | jq "${jq_verify} | map(select(.status != \"completed\")) | length")"
+              total="$(ci "${jq_verify} | length")"
+              pending="$(ci "${jq_verify} | map(select(.status != \"completed\")) | length")"
 
               if [ "${total}" -gt 0 ] && [ "${pending}" -eq 0 ]; then
                 state="complete"
-                failed_count="$(printf '%s' "${runs}" | jq "${jq_verify} | map(select(.conclusion != \"success\" and .conclusion != \"neutral\" and .conclusion != \"skipped\")) | length")"
-                failed_names="$(printf '%s' "${runs}" | jq -r "${jq_verify} | map(select(.conclusion != \"success\" and .conclusion != \"neutral\" and .conclusion != \"skipped\") | .name) | join(\", \")")"
+                failed_count="$(ci "${jq_failed} | length")"
+                # Job names come from the PR's own CI workflow, so they are
+                # PR-authored text. Keep a plain character set and a short length:
+                # they are written to GITHUB_OUTPUT one line per key and placed in
+                # the reviewer's prompt, where a newline or long text could add
+                # outputs or instructions.
+                failed_names="$(ci "${jq_failed} | map(.name | gsub(\"[^A-Za-z0-9 ()._:/,+-]\"; \"\") | .[:80]) | join(\", \") | .[:400]")"
                 # Any failing job carries the check_suite id the reviewer needs
                 # for get_check_suite_logs().
-                check_suite_id="$(printf '%s' "${runs}" | jq -r "${jq_verify} | map(select(.conclusion != \"success\" and .conclusion != \"neutral\" and .conclusion != \"skipped\") | .check_suite.id) | first // \"\"")"
+                check_suite_id="$(ci "${jq_failed} | map(.check_suite.id) | first // \"\"")"
                 break
               fi
 
