@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
+from localci import github_status
 from localci.agent_api import register_agent_api
 from localci.agent_dashboard import register_agent_dashboard
 from localci.agent_mcp import build_mcp_app
@@ -207,6 +208,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         pr_data = {}
         for row in controller.store.rows("SELECT repo,data FROM prs"):
             pr_data.setdefault(row["repo"], []).append(json.loads(row["data"]))
+        status_feed = github_status.snapshot(controller.store)
         repos = []
         for repo in controller.store.rows("SELECT * FROM repos ORDER BY enabled DESC,name COLLATE NOCASE"):
             data = json.loads(repo.pop("data"))
@@ -230,6 +232,13 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 }
                 for p in pr_data.get(repo["name"], [])
             ]
+            repo["github_incident_notes"] = github_status.related(
+                status_feed,
+                github_status.API_COMPONENTS,
+                "Repository sync failed"
+                if repo["error"] and (repo["enabled"] or repo["config"].get("watch_only"))
+                else "",
+            )
             repos.append(repo)
         runs = controller.store.rows("SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 100")
         # Deduplicate before limiting so a busy PR cannot hide other PRs' latest runs.
@@ -261,6 +270,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 session = session_from_request(request, auth.config, auth.store)
             dashboard_auth = {"enabled": True, "session": session is not None}
         return {
+            "github_status": status_feed,
             "login": worker["login"],
             "repos": repos,
             "runs": runs,

@@ -41,6 +41,7 @@ query($owner: String!, $name: String!, $cursor: String) {
                       name
                       status
                       conclusion
+                      completedAt
                       detailsUrl
                       checkSuite { workflowRun { workflow { name } } }
                     }
