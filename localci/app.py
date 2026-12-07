@@ -29,6 +29,7 @@ from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
 from localci.github import GitHubError, app_jwt
+from localci.lanes import MAX_LANES, LaneConfig, validate_lanes
 from localci.log_context import log_context
 from localci.policy import (
     WORKFLOW_PATH_HELP,
@@ -74,6 +75,9 @@ class RepoConfig(BaseModel):
     publish_workflow_review: bool = False
     # Merge PRs carrying a label once they are green (localci.auto_merge). Off by default.
     auto_merge: AutoMergeConfig = Field(default_factory=AutoMergeConfig)
+    # Retarget matching PRs to a staging branch (localci.lanes). Works on watched-only repos.
+    lanes: list[LaneConfig] = Field(default_factory=list, max_length=MAX_LANES)
+    _lanes = field_validator("lanes")(validate_lanes)
 
     @field_validator("workflows")
     @classmethod

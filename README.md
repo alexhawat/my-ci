@@ -11,6 +11,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 - Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
 - Optionally auto-merges labelled PRs per repository once every check, my-ci's own result and its review have passed (see [Auto-merge](#auto-merge)).
+- Optionally collects matching PRs (by author or label) on a staging branch per repository, also on watched-only repositories (see [Merge lanes](#merge-lanes)).
 - Runs selected Linux GitHub Actions workflows with pinned `act` compatibility fixes, from `.github/workflows/`, any other YAML file in the repository, or a file you upload or paste.
 - Supports matrices, parallel jobs, PostgreSQL services, browser tests, and artifacts.
 - Runs optional mergeCraft AI review alongside CI. In Repositories → Configure → mergeCraft, enable **Run CI workflows only after mergeCraft passes** to gate new attempts. Under Workflows & limits, you can also require earlier selected workflows to pass before later workflows run.
@@ -328,6 +329,10 @@ Each pass merges at most one pull request per repository. A merge moves the defa
 Each decision is logged by the worker with the `auto-merge` tag (a merge with the `merge` tag), as `not merged: <reason>` or as the merge; an unchanged refusal is logged once. Find them under **Logs**. The repository card and its Configure dialog show the result of the last pass for each labelled pull request.
 
 Auto-merge uses the GitHub login my-ci already reports with; it needs no new credential. That login needs write access to the repository: **Contents: Read and write** for a fine-grained token, or the `repo` scope for a classic token (what `gh auth login` grants by default). If it lacks that access, the dashboard shows which permission is missing, and no merge is attempted until it is granted on the worker host. my-ci does not change the login itself.
+
+### Merge lanes
+
+A lane is a per-repository rule that moves matching pull requests, for example every pull request from `dependabot[bot]` or every one labelled `refactor`, onto a staging branch such as `dep_test`. **A lane retargets pull requests:** the execution worker changes a matching pull request's base from the lane's target branch (by default the default branch) to the staging branch, creates the staging branch at the target's tip when it is missing, and records the pull request only after GitHub reads the new base back. Lanes work on watched-only repositories, never queue a run and never lift the hold on bot pull requests. The login my-ci uses needs **Contents** and **Pull requests: Read and write** (or the `repo` scope). Checking, fixing, merging into the staging branch and promotion are stored with a lane but not active yet. Rules, permissions and the API are in [docs/lanes.md](docs/lanes.md).
 
 ### Watching a repository
 

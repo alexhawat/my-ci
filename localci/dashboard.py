@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from localci import updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
+from localci.lanes import LaneSettings, repo_lanes
 from localci.log_context import log_context
 from localci.log_timeline import SQLITE_MAX, parse_cursor, timeline
 from localci.policy import (
@@ -624,6 +625,40 @@ def register_dashboard(app, controller, repo_name, get_run):
         # The worker reads it every second; the next pass starts on the new interval.
         store.save_auto_merge_settings(value.model_dump())
         return auto_merge()
+
+    @app.get("/api/lanes")
+    def lanes():
+        results = store.lane_results()
+        repos = []
+        for repo in store.rows("SELECT name,config FROM repos ORDER BY name"):
+            rules = repo_lanes(json.loads(repo["config"]))
+            if not rules:
+                continue
+            prs = [
+                {**{k: v for k, v in row.items() if k != "repo"}, "attempts": []}
+                for row in store.lane_prs(repo["name"])
+            ]
+            # Attempts and promotions start once their lane stages are active.
+            repos.append(
+                {
+                    "name": repo["name"],
+                    "lanes": rules,
+                    "result": results.get(repo["name"]),
+                    "prs": prs,
+                    "promotions": [],
+                }
+            )
+        return {"settings": store.lane_settings(), "repos": repos}
+
+    @app.get("/api/lanes/settings")
+    def lane_settings():
+        return store.lane_settings()
+
+    @app.put("/api/lanes/settings")
+    def save_lane_settings(value: LaneSettings):
+        # The worker reads it every second; the next pass starts on the new interval.
+        store.save_lane_settings(value.model_dump())
+        return store.lane_settings()
 
     latest: dict = {}
 

@@ -58,7 +58,8 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 
 
-# What the auto-merge gate reads for each open PR (see localci.auto_merge).
+# What the auto-merge gate (localci.auto_merge) and the lanes (localci.lane_engine) read
+# for each open PR: one read per repository per pass serves both.
 AUTO_MERGE_QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -72,10 +73,12 @@ query($owner: String!, $name: String!, $cursor: String) {
       nodes {
         number
         title
+        author { login __typename }
         isDraft
         isCrossRepository
         headRepository { nameWithOwner }
         baseRefName
+        baseRefOid
         headRefName
         headRefOid
         mergeable
@@ -89,7 +92,11 @@ query($owner: String!, $name: String!, $cursor: String) {
                   totalCount
                   nodes {
                     __typename
-                    ... on CheckRun { name status conclusion }
+                    ... on CheckRun {
+                      name
+                      status
+                      conclusion
+                    }
                     ... on StatusContext { context state }
                   }
                 }
@@ -401,6 +408,25 @@ class GitHub:
                 return {k: v for k, v in repository.items() if k != "pullRequests"}, prs
             cursor = info.get("endCursor")
         raise RuntimeError(f"More than {max_pages * 50} open pull requests; refusing a partial list")
+
+    # The lanes read the same pull requests as auto-merge, in the same single request.
+    lane_candidates = auto_merge_candidates
+
+    async def retarget(self, repo: str, number: int, base: str) -> str:
+        """Change a PR's base branch, then return the base GitHub reports afterwards:
+        only that read-back says whether the change took."""
+        await self.request("PATCH", f"repos/{repo}/pulls/{number}", json={"base": base})
+        pr = await self.request("GET", f"repos/{repo}/pulls/{number}")
+        reported = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
+        return reported if isinstance(reported, str) else ""
+
+    async def pull(self, repo: str, number: int) -> dict:
+        """A pull request as the REST API reports it now."""
+        pr = await self.request("GET", f"repos/{repo}/pulls/{number}")
+        return pr if isinstance(pr, dict) else {}
+
+    async def create_branch(self, repo: str, branch: str, sha: str):
+        await self.request("POST", f"repos/{repo}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": sha})
 
     async def delete_branch(self, repo: str, branch: str):
         await self.request("DELETE", f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}")

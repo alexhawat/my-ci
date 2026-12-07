@@ -814,3 +814,184 @@ def test_pr_pause_preserves_pending_github_control_until_retry_and_cleanup(clien
     assert http.post(resume).json()["github_actions_pending"] is False
     assert http.post(resume).json()["github_actions"] is None
     assert [call.kwargs["paused"] for call in remote.await_args_list] == [True, True, False, False]
+
+
+# ---------------------------------------------------------------- lanes (plan 0001, spec §2, §11)
+
+
+def lane_rule(**fields):
+    return {
+        "id": "deps",
+        "enabled": True,
+        "staging_branch": "dep_test",
+        "match": [{"authors": ["dependabot[bot]"]}, {"labels": ["refactor"]}],
+        **fields,
+    }
+
+
+def saved_config(c):
+    return json.loads(c.store.repo("o/r")["config"])
+
+
+def test_repo_config_round_trips_lanes_and_keeps_them_for_clients_that_omit_them(client):
+    http, c = client
+    response = http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [lane_rule()]})
+    assert response.status_code == 200
+    (stored,) = saved_config(c)["lanes"]
+    assert stored["id"] == "deps" and stored["staging_branch"] == "dep_test"
+    assert stored["target_branch"] == "" and stored["create_branch"] is True and stored["paused"] is False
+    assert stored["match"][1] == {"authors": [], "labels": ["refactor"], "title_regex": "", "head_prefix": ""}
+    assert stored["fix"]["deny_paths"] == [".github/workflows/"]
+    # Watch-only plus lanes: accepted, and nothing runs locally.
+    assert c.store.repo("o/r")["enabled"] == 0 and saved_config(c)["watch_only"] is True
+    # A client that does not send lanes (today's repository dialog) keeps them.
+    assert http.put("/api/repos/o/r", json={"watch_only": True}).status_code == 200
+    assert saved_config(c)["lanes"] == [stored]
+    # An explicit empty list removes them.
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": []}).status_code == 200
+    assert saved_config(c)["lanes"] == []
+
+
+@pytest.mark.parametrize(
+    ("lanes", "message"),
+    [
+        (
+            [lane_rule(match=[{"title_regex": "^Bump "}])],
+            "Title and branch name are written by the pull request's author; add an author or a label",
+        ),
+        (
+            [lane_rule(match=[{}])],
+            "A matcher needs at least one of authors, labels, title_regex or head_prefix",
+        ),
+        ([lane_rule(), lane_rule(staging_branch="other")], "Two lanes use the id deps"),
+        ([lane_rule(), lane_rule(id="refactors")], "Two lanes use the staging branch dep_test"),
+        (
+            [lane_rule(staging_branch="main", target_branch="main")],
+            "The staging branch must differ from the target branch",
+        ),
+        (
+            [lane_rule(staging_branch="promote/x")],
+            "Staging branch names starting with promote/ or lane-fix/ are reserved for my-ci",
+        ),
+        (
+            [lane_rule(match=[{"authors": ["a"], "title_regex": "("}])],
+            "title_regex is not a valid regular expression",
+        ),
+        ([lane_rule(fix={"max_attempts": 6})], "Input should be less than or equal to 5"),
+        (
+            [lane_rule(id=f"l{n}", staging_branch=f"s{n}") for n in range(5)],
+            "List should have at most 4 items after validation, not 5",
+        ),
+    ],
+)
+def test_repo_config_refuses_invalid_lanes_with_422(client, lanes, message):
+    http, c = client
+    response = http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes})
+    assert response.status_code == 422
+    assert [error["msg"].removeprefix("Value error, ") for error in response.json()["detail"]] == [message]
+    assert "lanes" not in saved_config(c)
+
+
+def test_lanes_api_shape(client):
+    http, c = client
+    assert http.get("/api/lanes").json() == {"settings": {"interval_seconds": 60}, "repos": []}
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [lane_rule()]}).status_code == 200
+    c.store.upsert_lane_pr(
+        "o/r",
+        4,
+        lane="deps",
+        state="waiting",
+        head="a" * 40,
+        base="dep_test",
+        title="Bump <x>",
+        author="dependabot[bot]",
+    )
+    pass_result = {
+        "checked": 5.0,
+        "error": "",
+        "permission": "",
+        "lanes": {"deps": {"error": "", "counts": {"waiting": 1}, "next_promotion": None, "decisions": []}},
+    }
+    c.store.record_lane_result("o/r", pass_result)
+    value = http.get("/api/lanes").json()
+    assert value["settings"] == {"interval_seconds": 60}
+    (repo,) = value["repos"]
+    assert set(repo) == {"name", "lanes", "result", "prs", "promotions"}
+    assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
+    assert repo["lanes"] == saved_config(c)["lanes"]
+    (routed,) = repo["prs"]
+    assert routed == {
+        "number": 4,
+        "lane": "deps",
+        "kind": "routed",
+        "state": "waiting",
+        "reason": "",
+        "klass": "",
+        "fix_attempts": 0,
+        "request": "",
+        "head": "a" * 40,
+        "base": "dep_test",
+        "title": "Bump <x>",
+        "author": "dependabot[bot]",
+        "created": routed["created"],
+        "updated": routed["updated"],
+        "attempts": [],
+    }
+    assert isinstance(routed["created"], float)
+
+
+def test_lanes_api_lists_only_repositories_with_lanes_and_no_result_as_null(client):
+    http, c = client
+    c.store.discover(
+        [
+            {
+                "full_name": "o/s",
+                "private": True,
+                "html_url": "https://github.com/o/s",
+                "default_branch": "main",
+            }
+        ]
+    )
+    assert http.put("/api/repos/o/s", json={"watch_only": True, "lanes": [lane_rule()]}).status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["name"] == "o/s" and repo["result"] is None and repo["prs"] == []
+
+
+def test_lane_settings_api(client):
+    http, c = client
+    assert http.get("/api/lanes/settings").json() == {"interval_seconds": 60}
+    for bad in (29, 3601):
+        response = http.put("/api/lanes/settings", json={"interval_seconds": bad})
+        assert response.status_code == 422
+    assert http.put("/api/lanes/settings", json={"interval_seconds": 120}).json() == {"interval_seconds": 120}
+    assert c.store.lane_settings() == {"interval_seconds": 120}
+    assert http.get("/api/lanes/settings").json() == {"interval_seconds": 120}
+    # The same protections as the neighbouring write routes.
+    assert (
+        http.put(
+            "/api/lanes/settings", json={"interval_seconds": 90}, headers={"Origin": "https://evil.test"}
+        ).status_code
+        == 403
+    )
+    assert http.get("/api/lanes", headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert http.get("/api/lanes/settings", headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert c.store.lane_settings() == {"interval_seconds": 120}
+
+
+def test_lanes_api_skips_a_stored_config_that_is_not_an_object(client):
+    http, c = client
+    c.store.discover(
+        [
+            {
+                "full_name": "a/broken",
+                "private": True,
+                "html_url": "https://github.com/a/broken",
+                "default_branch": "main",
+            }
+        ]
+    )
+    c.store.execute("UPDATE repos SET config='null' WHERE name='a/broken'")
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [lane_rule()]}).status_code == 200
+    response = http.get("/api/lanes")
+    assert response.status_code == 200
+    assert [repo["name"] for repo in response.json()["repos"]] == ["o/r"]
