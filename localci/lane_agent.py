@@ -25,7 +25,6 @@ import shutil
 import signal
 import stat
 import tarfile
-import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -343,7 +342,10 @@ class OpenCodeEngine:
             if spent[0] >= limits.usd:
                 raise BudgetReached
 
-        private = Path(tempfile.mkdtemp(prefix="localci-lane-fix-"))
+        # Beside work/control/out in the attempt's directory, never inside them: a crash
+        # leaves it where the worker's start and pruning remove it.
+        private = work.parent / "private"
+        private.mkdir(mode=0o700)
         env_file = private / "env"
         try:
             env_file.write_text(docker_env_file({**env, **OPENCODE_ENV}), encoding="utf-8")

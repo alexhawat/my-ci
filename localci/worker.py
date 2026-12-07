@@ -17,7 +17,7 @@ from localci.auto_merge import AutoMerger
 from localci.controller import Controller
 from localci.lane_agent import OpenCodeEngine, run_command
 from localci.lane_engine import LaneEngine
-from localci.lane_fix import Fixer
+from localci.lane_fix import Fixer, sweep_attempts
 from localci.log_context import log_context
 from localci.service_logs import retain_logs
 
@@ -54,6 +54,8 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             retain_logs(root, "worker")
         log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
         controller = Controller(root)
+        # No fix runs yet: remove what a crashed one left, its decrypted env file included.
+        await asyncio.to_thread(sweep_attempts, root)
         stopped = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
         if stop is None:
@@ -111,7 +113,11 @@ def lane_fixer(controller: Controller) -> Fixer:
         run_command, image=os.environ.get("LOCALCI_REVIEW_IMAGE", ""), cpus=2, memory_gb=4
     )
     return Fixer(
-        root=controller.root, engine=engine, secrets=controller.secrets, token=controller.github.token
+        root=controller.root,
+        engine=engine,
+        secrets=controller.secrets,
+        token=controller.github.token,
+        ready=controller.containers_swept.wait,
     )
 
 

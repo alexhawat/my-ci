@@ -694,3 +694,88 @@ def test_agent_text_loses_bidi_zero_width_and_control_characters():
     for text in texts:
         assert not any(char in text for char in HIDDEN), repr(text)
     assert texts[0] == "fix(deps): Fix lint\n\nThe import was unused.\n\nMy-CI-Lane-Attempt: abc"
+
+
+# ---------------------------------------------------------------- F11 crash leftovers
+
+
+def test_the_env_file_lives_in_the_attempts_own_directory_and_goes(tmp_path):
+    docker = RecordingDocker()
+    _, work, _, _ = engine_run(tmp_path, docker)
+    [(create, _)] = [call for call in docker.calls if call[0][:2] == ("docker", "create")]
+    env_file = Path(create[create.index("--env-file") + 1])
+    assert env_file.parent == work.parent / "private"
+    assert not env_file.parent.exists()
+
+
+def leftovers(root: Path, attempt: str) -> Path:
+    directory = root / "lanes" / attempt
+    for name in ("work", "control", "out", "private"):
+        (directory / name).mkdir(parents=True)
+        (directory / name / "file").write_text("left by a crash\n")
+    (directory / "agent.log").write_text("log\n")
+    return directory
+
+
+def test_starting_the_worker_removes_what_a_crashed_attempt_left(tmp_path):
+    from localci.lane_fix import sweep_attempts
+
+    directory = leftovers(tmp_path, "a" * 32)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("not the worker's\n")
+    (tmp_path / "lanes" / ("b" * 32)).symlink_to(outside)
+    sweep_attempts(tmp_path)
+    assert sorted(path.name for path in directory.iterdir()) == ["agent.log"]
+    assert (outside / "keep").exists()
+
+
+def test_prune_removes_a_finished_attempts_scratch_and_leaves_a_running_one(tmp_path, monkeypatch):
+    from localci.controller import Controller
+
+    monkeypatch.setenv("LOCALCI_TOKEN_FILE", str(tmp_path / "no-token"))
+    controller = Controller(tmp_path / "data")
+    finished = leftovers(tmp_path / "data", "f" * 32)
+    running = leftovers(tmp_path / "data", "e" * 32)
+    for attempt, done in (("f" * 32, time.time() - 60), ("e" * 32, None)):
+        controller.store.execute(
+            """INSERT INTO lane_attempts(id,repo,number,lane,kind,head_before,outcome,started,finished)
+            VALUES(?,?,1,'deps','fix',?,'running',?,?)""",
+            (attempt, REPO, "9" * 40, time.time() - 120, done),
+        )
+    controller.prune()
+    assert sorted(path.name for path in finished.iterdir()) == ["agent.log"]
+    assert (running / "work" / "file").exists()
+
+
+def test_a_fix_waits_until_the_worker_has_removed_old_containers(tmp_path):
+    from localci.lane_fix import Fixer
+
+    order: list[str] = []
+    ready = asyncio.Event()
+
+    async def wait_ready():
+        order.append("waited")
+        await ready.wait()
+
+    case = Case(tmp_path)
+    case.fixer = Fixer(
+        root=case.root,
+        engine=case.stub,
+        secrets=case.fixer.secrets,
+        token=case.fixer.token,
+        clone_url=case.fixer.clone_url,
+        ready=wait_ready,
+    )
+    case.restart()
+
+    async def go():
+        await case.engine.run_once()
+        await asyncio.sleep(0.2)
+        started_before = len(case.stub.calls)
+        ready.set()
+        await case.engine.drain()
+        return started_before
+
+    assert asyncio.run(go()) == 0
+    assert order == ["waited"] and len(case.stub.calls) == 1

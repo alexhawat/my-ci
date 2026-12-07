@@ -659,6 +659,31 @@ def read_summary(out: Path, secrets: list[str]) -> str:
     return text.encode()[:SUMMARY_BYTES].decode(errors="ignore").strip()
 
 
+# What an attempt's directory holds only while it runs (the env file is in ``private``).
+SCRATCH = ("work", "control", "out", "private")
+
+
+def remove_scratch(directory: Path):
+    """Remove what a fix attempt held only while it ran, keeping its log and result."""
+    for name in SCRATCH:
+        shutil.rmtree(directory / name, ignore_errors=True)
+
+
+def attempt_directories(root: Path) -> list[Path]:
+    """The attempts' directories under ``$LOCALCI_DATA/lanes``: real directories only."""
+    lanes = root / "lanes"
+    if lanes.is_symlink() or not lanes.is_dir():
+        return []
+    return [path for path in lanes.iterdir() if path.is_dir() and not path.is_symlink()]
+
+
+def sweep_attempts(root: Path):
+    """At the worker's start no attempt runs: remove every attempt's scratch, the
+    decrypted env file of one a crash interrupted included."""
+    for directory in attempt_directories(root):
+        remove_scratch(directory)
+
+
 def github_clone_url(repo: str) -> str:
     return f"https://github.com/{repo}.git"
 
@@ -679,6 +704,7 @@ class Fixer:
         secrets: Callable[[str, str], dict[str, str]],
         token: Callable[[], str],
         clone_url: Callable[[str], str] = github_clone_url,
+        ready: Callable[[], Awaitable[object]] | None = None,
     ):
         self.root, self.engine, self.secrets, self.token, self.clone_url = (
             root,
@@ -687,6 +713,9 @@ class Fixer:
             token,
             clone_url,
         )
+        # Awaited before an attempt starts: the worker's own start-up removes leftover
+        # containers by their label, which must not take a new fix's container.
+        self.ready = ready
 
     def credentials(self, repo: str) -> dict[str, str]:
         """What the fix container may hold: the repository's review-scope credentials."""
@@ -716,6 +745,8 @@ class Fixer:
         directory = self.directory(attempt)
         work, control, out = directory / "work", directory / "control", directory / "out"
         secrets = await asyncio.to_thread(self.redaction, repo)
+        if self.ready is not None:
+            await self.ready()
         try:
             try:
                 manifest = await prepare_workspace(
@@ -750,8 +781,7 @@ class Fixer:
             await asyncio.to_thread((directory / "result.json").write_text, reported)
             return await self.judge(result, work, out, manifest, lane, secrets)
         finally:
-            for path in (work, control, out):
-                await asyncio.to_thread(shutil.rmtree, path, True)
+            await asyncio.to_thread(remove_scratch, directory)
 
     async def judge(
         self,
