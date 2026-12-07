@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from unittest.mock import AsyncMock
@@ -64,6 +65,43 @@ def test_reports_show_phase_failures_and_redacted_review_details(tmp_path):
         assert "Tailscale access required" in body and run["head"] in body
         assert "fixture-private-value" not in body
     assert "src/test" in comment_body(run, "review", result["review"], "https://private.test")
+
+
+def test_review_trail_when_evidence_digest_matches_runtime(tmp_path):
+    store, run = completed(tmp_path, review_state="success")
+    store.execute(
+        "UPDATE runs SET steps=? WHERE id=?",
+        (
+            json.dumps(
+                [
+                    {"name": "ci.yml", "state": "success"},
+                    {"name": "mergeCraft", "state": "success", "non_blocking_findings": 0},
+                ]
+            ),
+            run["id"],
+        ),
+    )
+    store.finish(run["id"], "success", "passed")
+    run = store.rows("SELECT * FROM runs")[0]
+    directory = tmp_path / "artifacts" / run["id"]
+    directory.mkdir(parents=True)
+    directory.joinpath("mergecraft.json").write_text('{"findings":[]}')
+    evidence = directory / "mergecraft-evidence.json"
+    evidence.write_text('{"schema_version":"1.21.0","findings":[]}')
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    directory.joinpath("mergecraft-runtime.json").write_text(
+        json.dumps(
+            {
+                "repo": run["repo"],
+                "head": run["head"],
+                "base": run["base"],
+                "run_id": run["id"],
+                "evidence_sha256": digest,
+            }
+        )
+    )
+    review = reports(run, tmp_path, store, [])["review"]
+    assert review["review_trail"] == {"verified": True, "digest": digest[:7]}
 
 
 @pytest.mark.parametrize("payload", ["{", '{"findings": null}', '{"findings":[{"evidence":null}]}'])
