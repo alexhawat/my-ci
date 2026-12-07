@@ -2,7 +2,7 @@
 
 A **lane** is a per-repository rule that collects matching pull requests on a staging branch instead of the main branch. For example, a lane can take every pull request opened by `dependabot[bot]`, and every pull request labelled `refactor`, and move them onto a branch named `dep_test`.
 
-**A lane retargets pull requests.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. Nothing else about a lane acts yet: checking, fixing, merging into the staging branch and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
+**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). Fixing a red pull request and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
 
 **Lanes work on watched-only repositories.** A repository needs to be either run locally or watched (**Repositories → Configure → Watch**). A lane never queues a run, and never lifts the hold on pull requests opened by bots.
 
@@ -21,6 +21,59 @@ A routed pull request that stops matching (for example, its label was removed), 
 A lane whose staging branch is its target branch routes nothing. When the target is left empty, the target is the repository's default branch, so a staging branch named like the default branch is refused when the lane runs.
 
 A paused lane does nothing and leaves its routed pull requests as they are. A disabled lane never matches. A routed pull request stays with its own lane as long as that lane's matchers hold, even when a lane listed above it matches it too. A paused lane still counts for "first lane that matches", so a new pull request that a paused lane matches is not routed by a lane listed below it.
+
+## States
+
+On each pass after the one that routed it, my-ci gives every routed pull request of an enabled, unpaused lane a state and a reason, decided from that pass's read of the open pull requests. A pull request routed in a pass is first judged on the next pass: the read that routed it was made before its base changed, and GitHub works out its checks and mergeability again for the new base.
+
+| State | Meaning |
+|---|---|
+| `waiting` | Not decided yet: a draft, checks still pending, no check passed yet, more than 100 checks, GitHub has not worked out whether it can merge (`UNKNOWN`), my-ci's own run is missing, or the lane's merge method is not allowed. The reason says which. |
+| `red` | A check the lane requires failed (reason `checks failing: ` and the failing checks), or GitHub reports a conflict (`GitHub reports it CONFLICTING`). my-ci does nothing more with it yet; see [What is not active yet](#what-is-not-active-yet). |
+| `green` | It passes the gate below. It is merged on this pass, or the reason says why not: another pull request of the lane was merged first, or GitHub refused or has not finished the merge. |
+| `merged` | GitHub reads it back as merged into the staging branch. |
+| `released` | It stopped matching, someone changed its base away from the staging branch, it was closed, or it was merged into another branch outside the lane. |
+
+A routed pull request that is no longer open is read once more from GitHub: merged into the staging branch is `merged`, closed is `released` with the reason `closed`. If that read fails, nothing changes and the next pass reads it again. `merged` and `released` pull requests are not read again.
+
+A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`. (`parked`, `fixing` and fix attempts belong to the fix stage, which is not active yet.)
+
+### What green means
+
+A routed pull request is `green` when all of these hold, tested in this order (the reason is the first that fails):
+
+1. It targets the lane's staging branch.
+2. It is not a draft, and comes from the same repository.
+3. The repository allows the lane's merge method (`merge`, `squash` or `rebase`). When it does not, the lane shows `the repository does not allow <method> merges` as its error and every routed pull request of the lane waits with that reason.
+4. GitHub reports the head commit and its checks, and lists all of them (at most 100).
+5. For a repository my-ci runs (not only watches): a `my-ci` result is on the head.
+6. At least one check that is not ignored succeeded, and every check that is not ignored succeeded, was skipped or was neutral.
+7. For a repository my-ci runs: my-ci's latest run of the pull request is of this head on the staging branch's current tip, and passed, with its mergeCraft review passing the repository's current threshold when my-ci reviews the repository. This is auto-merge's rule, with the staging branch in place of the default branch.
+8. GitHub reports it `MERGEABLE`.
+
+This is the gate auto-merge uses, without its default-branch and label tests, and with the lane's `ignore_checks`. A lane never queues a run: on a repository my-ci runs, my-ci's own run must come from its usual triggers.
+
+### Ignoring checks
+
+`green.ignore_checks` lists check and status names, matched exactly, that the lane does not require. A failing or pending ignored check does not hold the merge, but:
+
+- ignored checks still count towards the 100-check limit;
+- at least one check that is not ignored must succeed, so **a pull request whose every check is ignored never merges** (`no check has passed yet`);
+- on a repository my-ci runs, my-ci's own result is still required even if `my-ci` is listed: a `my-ci` result must be on the head, and my-ci's latest run of the head on the staging tip must have passed.
+
+## Merging into the staging branch
+
+On each pass, for each lane, my-ci merges the `green` pull requests in the order GitHub lists them (oldest first), **one merge per lane per pass**:
+
+- The merge request names the head commit the gate passed and the lane's merge method. GitHub refuses it (HTTP 409) when the head moved since; the pull request stays `green` with that reason and the next pass decides again on the new head.
+- A pull request counts as `merged` only when GitHub reads it back as merged. A merge queue may accept the request and merge later: the reason is then `merge requested; GitHub says OPEN`, and a later pass records the merge once GitHub reports it.
+- When GitHub refuses the merge (for example HTTP 405 for branch protection), the reason says why, the pull request stays `green`, and the lane's next green pull request may be merged in the same pass, since nothing landed. A server error, rate limit or network error is not remembered: the next pass tries again.
+- Once a merge request has gone through (or its answer was lost), the lane's other green pull requests wait with `#<n> merged first; checking again next interval`: the staging branch moved, so their checks and mergeability are worked out again.
+- After a merge, the head branch is deleted when `merge.delete_branch` is on (the default), under auto-merge's rules: never the default branch, never a branch another open pull request targets, and never a branch someone pushed to after the merged head.
+
+my-ci merges only into a lane's staging branch. The target branch is reached only through promotion, which is not active yet.
+
+## Auto-merge and lanes
 
 Auto-merge only merges pull requests that target the default branch, but it decides from its own read: a pull request that carries the auto-merge label and matches a lane can be merged into the staging branch if the lane retargets it between that read and the merge, so do not give a lane's pull requests the auto-merge label.
 
@@ -46,7 +99,9 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 | `target_branch` | `""` | The branch pull requests are moved away from. Empty means the repository's default branch. Must differ from the staging branch. |
 | `create_branch` | `true` | Create a missing staging branch at the target's tip. |
 | `match` | required | 1 to 8 matchers. A pull request matches the lane when **any** matcher holds. |
-| `green`, `merge`, `fix`, `promote` | see below | Stored and validated; not active yet. |
+| `green` | `ignore_checks: []` (at most 30) | Check and status names a routed pull request does not need to pass; see [Ignoring checks](#ignoring-checks). |
+| `merge` | `method: "squash"` (`merge`, `squash` or `rebase`), `delete_branch: true` | How a green pull request is merged into the staging branch, and whether its head branch is deleted afterwards. |
+| `fix`, `promote` | see below | Stored and validated; not active yet. |
 
 A pull request that no lane has routed yet is taken by the first enabled lane, paused or not, in the order the lanes are listed, that matches it.
 
@@ -71,7 +126,7 @@ Lanes use the GitHub login my-ci already reports with; they need no new credenti
 
 Each decision is logged by the worker with the `lanes` tag; an unchanged message is logged once. Find them under **Logs**.
 
-- `GET /api/lanes` lists every repository that has lanes: its lanes, the result of the last pass (per lane: an error, the routed pull requests counted by state, and the pull requests that were not routed, with the reason), and the routed pull requests.
+- `GET /api/lanes` lists every repository that has lanes: its lanes, the result of the last pass (per lane: an error, the routed pull requests counted by state, the pull requests that were not routed with the reason, and each merge request with its outcome and, after a merge, what happened to the head branch), and the routed pull requests with their state and reason.
 - `GET /api/lanes/settings` and `PUT /api/lanes/settings` read and set `interval_seconds`.
 
 ## What is not active yet
@@ -80,9 +135,7 @@ These sections are accepted and stored so that saved lanes keep their settings, 
 
 | Section | Fields and defaults | Planned behaviour |
 |---|---|---|
-| `green` | `ignore_checks: []` (at most 30) | Check names a routed pull request does not need to pass. |
-| `merge` | `method: "squash"` (`merge`, `squash` or `rebase`), `delete_branch: true` | Merge a green pull request into the staging branch. |
 | `fix` | `enabled: false`, `max_attempts: 3` (1–5), `max_usd_per_attempt: 2.0` (0.1–5), `daily_usd: 10.0` (0–100), `deny_paths: [".github/workflows/"]`, `max_files: 30` (1–100), `max_bytes: 200000` (1–1000000), `base_wide_threshold: 3` (2–20) | Diagnose a red pull request and let an agent propose a fix. |
 | `promote` | `enabled: false`, `every_hours: 6` (1–168), `method: "merge"` (`merge`, `squash` or `rebase`), `auto_merge: false` | Open a pull request from the staging branch to the target branch. |
 
-Until then, routed pull requests stay `waiting` on the staging branch, and you merge and promote them yourself.
+Until then, a `red` pull request stays `red` until its checks change, and you fix it and promote the staging branch yourself.

@@ -958,6 +958,18 @@ class Store:
             (state, reason, time.time(), repo, number),
         )
 
+    def lane_attempt_head(self, repo: str, number: int, head: str) -> bool:
+        """Whether a lane attempt on this pull request produced ``head``."""
+        return bool(
+            self.rows(
+                "SELECT 1 FROM lane_attempts WHERE repo=? AND number=? AND head_after=? LIMIT 1",
+                (repo, number, head),
+            )
+        )
+
+    def reset_lane_pr_attempts(self, repo: str, number: int):
+        self.execute("UPDATE lane_prs SET fix_attempts=0 WHERE repo=? AND number=?", (repo, number))
+
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")

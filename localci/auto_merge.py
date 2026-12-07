@@ -30,6 +30,12 @@ DEFAULT_LABEL = "execution-files"
 DEFAULT_INTERVAL = 60
 PASSING = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 WRITE_PERMISSIONS = {"ADMIN", "MAINTAIN", "WRITE"}
+# The repository field that says whether GitHub allows each merge method.
+MERGE_ALLOWED = {
+    "merge": "mergeCommitAllowed",
+    "squash": "squashMergeAllowed",
+    "rebase": "rebaseMergeAllowed",
+}
 # How strict a mergeCraft failure threshold is: a review that passed a stricter threshold
 # also passes a looser one, never the other way round.
 THRESHOLD_STRICTNESS = {"major": 0, "minor": 1, "trivial": 2}
@@ -200,8 +206,7 @@ def head_refusal(
     refusal = origin_refusal(pr, repo=repo)
     if refusal:
         return refusal
-    allowed = {"merge": "mergeCommitAllowed", "squash": "squashMergeAllowed", "rebase": "rebaseMergeAllowed"}
-    if not repository.get(allowed[method]):
+    if not repository.get(MERGE_ALLOWED[method]):
         return f"the repository does not allow {method} merges"
     head = pr.get("headRefOid") or ""
     commits = (pr.get("commits") or {}).get("nodes") or []

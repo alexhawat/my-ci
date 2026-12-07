@@ -1,10 +1,11 @@
-"""Run the lanes: route matching pull requests to each lane's staging branch.
+"""Run the lanes: route matching pull requests to each lane's staging branch, follow
+their checks, and merge the green ones there.
 
 The execution worker runs :meth:`LaneEngine.loop`, so exactly one process acts for a lane.
 Every interval it reads the open pull requests of each repository that has an enabled,
 unpaused lane, once, and runs the steps of a pass in order: ``route``, ``track``, ``act``,
-``merge``, ``promote``. Only ``route`` acts so far; the other steps are placeholders the
-later lane stages fill in.
+``merge``, ``promote``. ``act`` and ``promote`` are placeholders the later lane stages
+fill in.
 
 A lane works on a repository my-ci only watches. It never queues a run, never lifts the
 hold on bot-authored pull requests and never holds ``Controller.lock``. Every change it
@@ -20,9 +21,17 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from localci.auto_merge import WRITE_PERMISSIONS
+import httpx
+
+from localci.auto_merge import (
+    MERGE_ALLOWED,
+    WRITE_PERMISSIONS,
+    delete_merged_branch,
+    local_refusal,
+    merge_error,
+)
 from localci.github import GitHubError
-from localci.lanes import author_login, lane_for, matches, repo_lanes
+from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
 
 log = logging.getLogger(__name__)
@@ -36,6 +45,8 @@ MISSING_PERMISSION = (
 UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until it does"
 # A retarget GitHub refused is sent again only for a new head, a changed lane, or after this.
 RETRY_REFUSED_AFTER = 24 * 3600
+# States a routed pull request never leaves.
+FINISHED = {"merged", "released"}
 
 
 def refused(exc: GitHubError) -> bool:
@@ -55,10 +66,17 @@ class Pass:
     repository: dict
     prs: list[dict]
     lanes: list[dict]
+    # The repository's saved config, and whether my-ci runs it here (not only watches it).
+    config: dict = field(default_factory=dict)
+    runs_here: bool = False
     errors: dict[str, str] = field(default_factory=dict)
     decisions: dict[str, list[dict]] = field(default_factory=dict)
     # Remembered refused retargets of the pull requests still open, by number.
     refusals: dict[str, dict] = field(default_factory=dict)
+    # Pull requests routed in this pass: their candidate read predates the retarget.
+    routed: set[int] = field(default_factory=set)
+    # Per lane, the pull requests ``track`` found green in this pass, in candidate order.
+    green: dict[str, list[dict]] = field(default_factory=dict)
 
     def active(self, lane: dict) -> bool:
         return lane["enabled"] and not lane["paused"]
@@ -76,12 +94,15 @@ class LaneEngine:
         github,
         runner_factory,
         *,
+        on_merged: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store, self.github = store, github
         # Starts fix containers; the fix stage is not active yet, so nothing calls it.
         self.runner_factory = runner_factory
+        # Called once per pull request GitHub reads back as merged.
+        self.on_merged = on_merged
         self.clock, self.sleep = clock, sleep
         self.last_started: float | None = None
         # The last message logged per PR (0: the repository), so a repeat is logged once.
@@ -107,14 +128,17 @@ class LaneEngine:
         return True
 
     async def run_once(self):
-        repos = await asyncio.to_thread(self.store.rows, "SELECT name,config FROM repos ORDER BY name")
+        repos = await asyncio.to_thread(
+            self.store.rows, "SELECT name,enabled,config FROM repos ORDER BY name"
+        )
         watched = {repo["name"] for repo in await asyncio.to_thread(self.store.watched_repos)}
         for repo in repos:
             name = repo["name"]
             try:
-                lanes = repo_lanes(json.loads(repo["config"]))
+                config = json.loads(repo["config"])
             except ValueError:
                 continue  # Unreadable config: no lanes.
+            lanes = repo_lanes(config)
             if not any(lane["enabled"] and not lane["paused"] for lane in lanes):
                 continue
             if name not in watched:
@@ -123,7 +147,9 @@ class LaneEngine:
                 result = {"error": message, "permission": "", "lanes": {}}
             else:
                 try:
-                    result = await self.repository(name, lanes)
+                    result = await self.repository(
+                        name, lanes, config=config, runs_here=bool(repo["enabled"])
+                    )
                 except Exception as exc:
                     log.warning(
                         "Lanes could not check %s",
@@ -139,9 +165,9 @@ class LaneEngine:
                     }
             await asyncio.to_thread(self.store.record_lane_result, name, {**result, "checked": time.time()})
 
-    async def repository(self, name: str, lanes: list[dict]) -> dict:
+    async def repository(self, name: str, lanes: list[dict], *, config: dict, runs_here: bool) -> dict:
         repository, prs = await self.github.lane_candidates(name)
-        current = Pass(name, repository, prs, lanes)
+        current = Pass(name, repository, prs, lanes, config=config, runs_here=runs_here)
         permission = repository.get("viewerPermission") or "NONE"
         if permission not in WRITE_PERMISSIONS:
             message = MISSING_PERMISSION.format(repo=name, permission=permission)
@@ -224,7 +250,7 @@ class LaneEngine:
                 continue  # No lane, or one that is paused, disabled or cannot route.
             if base == lane["staging_branch"]:
                 # The author, or Dependabot's target-branch, already put it there.
-                await self.routed(name, pr, lane)
+                await self.routed(current, pr, lane)
             elif base == targets[lane["id"]]:
                 refused = self.remembered(current, lane, pr)
                 if refused:
@@ -320,7 +346,7 @@ class LaneEngine:
             self.remember(current, lane, pr, self.not_routed(current, lane, number, reason))
             return
         current.refusals.pop(str(number), None)
-        await self.routed(name, pr, lane)
+        await self.routed(current, pr, lane)
 
     @staticmethod
     def changed(now: dict, pr: dict, target: str) -> str:
@@ -365,8 +391,9 @@ class LaneEngine:
             return str(refusal.get("reason") or "")
         return ""
 
-    async def routed(self, name: str, pr: dict, lane: dict):
-        number = pr["number"]
+    async def routed(self, current: Pass, pr: dict, lane: dict):
+        name, number = current.repo, pr["number"]
+        current.routed.add(number)
         await asyncio.to_thread(
             self.store.upsert_lane_pr,
             name,
@@ -385,13 +412,191 @@ class LaneEngine:
         self.log_once(name, number, f"released: {reason}")
 
     async def track(self, current: Pass):
-        """Follow each routed pull request's checks (not active yet)."""
+        """Give each routed pull request of an active lane a state and a reason (spec §4):
+        from the gate while it is open, from GitHub's own record once it is not."""
+        name = current.repo
+        lanes = {lane["id"]: lane for lane in current.lanes if current.active(lane)}
+        for lane in lanes.values():
+            method = lane["merge"]["method"]
+            if not current.repository.get(MERGE_ALLOWED[method]):
+                current.errors.setdefault(lane["id"], f"the repository does not allow {method} merges")
+        rows = {
+            row["number"]: row
+            for row in await asyncio.to_thread(self.store.lane_prs, name)
+            if row["kind"] == "routed"
+            and row["state"] not in FINISHED
+            and row["lane"] in lanes
+            and row["number"] not in current.routed
+        }
+        tips: dict[str, str] = {}
+        for pr in current.prs:
+            row = rows.pop(pr["number"], None)
+            if row is not None:
+                await self.track_open(current, lanes[row["lane"]], row, pr, tips)
+        for row in rows.values():  # No longer open.
+            await self.track_closed(current, row)
+
+    async def track_open(self, current: Pass, lane: dict, row: dict, pr: dict, tips: dict[str, str]):
+        name, number = current.repo, pr["number"]
+        head = pr.get("headRefOid") or ""
+        # A head no lane attempt made: someone else changed the pull request (spec §4).
+        pushed = head != row["head"] and not await asyncio.to_thread(
+            self.store.lane_attempt_head, name, number, head
+        )
+        if pushed:
+            await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
+        method = lane["merge"]["method"]
+        if row["state"] == "parked" and not pushed:
+            state, reason = "parked", row["reason"]
+        elif not current.repository.get(MERGE_ALLOWED[method]):
+            state, reason = "waiting", f"the repository does not allow {method} merges"
+        else:
+            local = None
+            if current.runs_here:
+                staging = lane["staging_branch"]
+                if staging not in tips:
+                    tips[staging] = await self.github.branch_tip(name, staging)
+                local = local_refusal(
+                    await self.latest_run(name, number),
+                    head=head,
+                    base=tips[staging],
+                    review=bool(current.config.get("review")),
+                    threshold=current.config.get("review_failure_threshold") or "major",
+                )
+            refusal = lane_refusal(
+                pr,
+                lane,
+                repo=name,
+                repository=current.repository,
+                local=local,
+                require_my_ci=current.runs_here,
+            )
+            state, reason = lane_state(pr, lane, refusal)
+        await asyncio.to_thread(
+            self.store.upsert_lane_pr,
+            name,
+            number,
+            lane=lane["id"],
+            state=state,
+            head=head,
+            base=lane["staging_branch"],
+            reason=reason,
+            title=pr.get("title") or "",
+            author=author_login(pr),
+        )
+        if state == "green":
+            current.green.setdefault(lane["id"], []).append(pr)
+        self.log_once(name, number, f"{state}: {reason}")
+
+    async def latest_run(self, name: str, number: int) -> dict | None:
+        """my-ci's latest run of the pull request, chosen as auto-merge chooses it."""
+        rows = await asyncio.to_thread(
+            self.store.rows,
+            "SELECT head,base,state,steps FROM runs WHERE repo=? AND pr=? ORDER BY created DESC,rowid DESC LIMIT 1",
+            (name, number),
+        )
+        return rows[0] if rows else None
+
+    async def track_closed(self, current: Pass, row: dict):
+        """Record what became of a routed pull request that is no longer open. A failed
+        read changes nothing; the next pass reads it again."""
+        name, number = current.repo, row["number"]
+        try:
+            now = await self.github.pull(name, number)
+        except (GitHubError, httpx.HTTPError) as exc:
+            detail = f"HTTP {exc.status}" if isinstance(exc, GitHubError) else type(exc).__name__
+            self.log_once(name, number, f"could not read it now that it is not open ({detail})", warning=True)
+            return
+        base = (now.get("base") or {}).get("ref") or ""
+        if now.get("merged"):
+            if base == row["base"]:
+                await self.set_state(name, number, "merged", f"merged into {base}")
+            else:
+                await self.set_state(
+                    name, number, "released", f"merged into {base or 'an unknown branch'} outside the lane"
+                )
+        elif now.get("state") == "closed":
+            await self.set_state(name, number, "released", "closed")
 
     async def act(self, current: Pass):
         """Diagnose a red pull request and apply a remedy (not active yet)."""
 
     async def merge(self, current: Pass):
-        """Merge a green pull request into the staging branch (not active yet)."""
+        """Merge the first green pull request of each lane into its staging branch. After a
+        merge request whose outcome is not a GitHub refusal, the staging branch may have
+        moved, so the lane's other green pull requests wait for the next pass (spec §1.1)."""
+        name = current.repo
+        lanes = {lane["id"]: lane for lane in current.lanes}
+        bases = {pr.get("baseRefName") or "" for pr in current.prs}
+        for lane_id, prs in current.green.items():
+            requested = None
+            for pr in prs:
+                if requested is not None:
+                    reason = f"#{requested} merged first; checking again next interval"
+                    await self.set_state(name, pr["number"], "green", reason)
+                elif await self.merge_pr(current, lanes[lane_id], pr, bases):
+                    requested = pr["number"]
+
+    async def merge_pr(self, current: Pass, lane: dict, pr: dict, bases: set[str]) -> bool:
+        """Merge one green pull request at the head the gate passed. It counts as merged
+        only when GitHub reads it back as merged. Returns whether the request may have
+        changed the staging branch, that is, whether GitHub did not refuse it."""
+        name, number, staging = current.repo, pr["number"], lane["staging_branch"]
+        head = pr.get("headRefOid") or ""
+        decision = {"pr": number, "title": pr.get("title") or "", "head": head, "merged": False}
+        current.decisions.setdefault(lane["id"], []).append(decision)
+        try:
+            await self.github.merge(name, number, head, lane["merge"]["method"])
+        except GitHubError as exc:
+            # Refused, or failed before GitHub acted: nothing landed, and nothing is
+            # remembered, so the next pass decides again.
+            decision["reason"] = merge_error(exc, name)
+            await self.set_state(name, number, "green", decision["reason"], warning=True)
+            return False
+        except (RuntimeError, httpx.HTTPError, OSError) as exc:
+            # The outcome is unknown: GitHub's own state below decides.
+            self.log_once(name, number, f"merge request got no answer ({type(exc).__name__})", warning=True)
+        try:
+            after = await self.github.pull(name, number)
+        except (GitHubError, httpx.HTTPError) as exc:
+            detail = f"HTTP {exc.status}" if isinstance(exc, GitHubError) else type(exc).__name__
+            decision["reason"] = (
+                f"merge requested; reading it back failed ({detail}); checking again next interval"
+            )
+            await self.set_state(name, number, "green", decision["reason"], warning=True)
+            return True
+        if not after.get("merged"):
+            # A merge queue accepts the request without merging; only GitHub's state counts.
+            decision["reason"] = (
+                f"merge requested; GitHub says {str(after.get('state') or 'unknown').upper()}"
+            )
+            await self.set_state(name, number, "green", decision["reason"])
+            return True
+        decision.update(
+            merged=True, reason=f"merged into {staging}", merge=after.get("merge_commit_sha") or ""
+        )
+        await self.set_state(name, number, "merged", decision["reason"])
+        log.info(
+            "Lanes merged %s #%s into %s at head %s",
+            name,
+            number,
+            staging,
+            head[:12],
+            extra=log_context("merge", repo=name, pr=number, merge=decision["merge"]),
+        )
+        await asyncio.to_thread(
+            self.store.execute, "DELETE FROM prs WHERE repo=? AND number=?", (name, number)
+        )
+        await asyncio.to_thread(self.store.record_dashboard_pr_status, name, number, True)
+        if lane["merge"]["delete_branch"]:
+            decision["branch"] = await delete_merged_branch(self.github, name, pr, current.repository, bases)
+        if self.on_merged:
+            self.on_merged()
+        return True
+
+    async def set_state(self, name: str, number: int, state: str, reason: str, *, warning: bool = False):
+        await asyncio.to_thread(self.store.set_lane_pr_state, name, number, state, reason)
+        self.log_once(name, number, f"{state}: {reason}", warning=warning)
 
     async def promote(self, current: Pass):
         """Open the promotion pull request into the target branch (not active yet)."""

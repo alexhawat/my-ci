@@ -3,8 +3,9 @@
 A lane is a per-repository rule saved with the repository's settings. Its matchers pick
 open pull requests by author and label (title and branch name only beside one of those:
 the pull request's author writes them), and :class:`localci.lane_engine.LaneEngine`
-retargets them to the lane's staging branch. The ``green``, ``merge``, ``fix`` and
-``promote`` sections are stored and validated here but not acted on yet.
+retargets them to the lane's staging branch, judges them with :func:`lane_refusal` and
+merges the green ones there. The ``fix`` and ``promote`` sections are stored and
+validated here but not acted on yet.
 """
 
 import re
@@ -12,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from localci.auto_merge import head_refusal, normalize_prefix
+from localci.auto_merge import PASSING, check_outcomes, head_refusal, normalize_prefix
 
 MAX_LANES = 4
 RESERVED_PREFIXES = ("promote/", "lane-fix/")
@@ -271,3 +272,26 @@ def lane_refusal(
         local=local,
         require_my_ci=require_my_ci,
     )
+
+
+def lane_state(pr: dict, lane: dict, refusal: str | None) -> tuple[str, str]:
+    """The state and reason of a routed pull request, from :func:`lane_refusal`'s answer.
+    ``red`` only when a check the lane requires failed, or GitHub reports a conflict;
+    anything still unknown (a draft, pending checks, an incomplete list) is ``waiting``."""
+    if refusal is None:
+        return "green", "ready to merge"
+    if refusal == "GitHub reports it CONFLICTING":
+        return "red", refusal
+    if refusal.startswith("checks pending or failing: "):
+        ignore = set(lane["green"]["ignore_checks"])
+        outcomes, _ = check_outcomes(pr)
+        failing = sorted(
+            {
+                f"{name or '?'} {outcome.lower()}"
+                for name, outcome in outcomes
+                if name not in ignore and outcome not in PASSING and outcome != "PENDING"
+            }
+        )
+        if failing:
+            return "red", "checks failing: " + ", ".join(failing)
+    return "waiting", refusal
