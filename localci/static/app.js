@@ -16,7 +16,7 @@ import * as prLinks from './pr-link.mjs';
 import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
-import {laneView} from './lanes.mjs';
+import {laneView, ruleSentence} from './lanes.mjs';
 import {mergecraftPrSummary} from './mergecraft-ui.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
@@ -195,6 +195,7 @@ function lanePanel(lane) {
     laneButton('resume', 'Resume', `Resume lane ${lane.id} in ${lane.repo}`, data) :
     laneButton('pause', 'Pause', `Pause lane ${lane.id} in ${lane.repo}`, data));
   if (lane.canPromote && pending?.kind !== 'promote') controls.push(laneButton('promote', 'Promote now', `Promote lane ${lane.id} in ${lane.repo} now`, data));
+  controls.push(`<button type="button" class="button" data-lane-edit="${esc(lane.repo)}" data-lane-edit-id="${esc(lane.id)}" aria-label="Edit lane rules for ${esc(lane.repo)}">Edit rules</button>`);
   const groups = lane.groups.map(group => `<section class="lane-group" data-state="${esc(group.state)}" aria-label="${esc(group.label)}: ${group.count}">` +
     `<h4><span class="state-label ${laneStateClass[group.state] || ''}">${esc(group.label)}</span> <span class="lane-count">${group.count}</span></h4>` +
     `<ul class="lane-prs">${group.prs.map(pr => lanePrRow(pr, lane)).join('')}</ul></section>`).join('');
@@ -214,7 +215,7 @@ function renderLanes() {
   else if (!lanesPayload) $('lanes-status').textContent = 'Loading lanes…';
   else if (!$('lanes-status').dataset.action) $('lanes-status').textContent = '';
   const html = repos.map(repo => `<section class="lane-repo" aria-label="Lanes of ${esc(repo.name)}"><div class="work-heading"><h2>${esc(repo.name)}</h2>` +
-    `<button type="button" class="button" data-lane-edit="${esc(repo.name)}" aria-label="Edit lane rules for ${esc(repo.name)}">Edit lane rules</button></div>` +
+    '</div>' +
     repo.lanes.map(lanePanel).join('') + '</section>').join('');
   updatePanel($('lanes-list'), html || (lanesPayload ? '<div class="empty"><strong>No lanes yet</strong>Add one in Repositories → Configure → Lanes. A lane moves matching pull requests to a staging branch and merges the green ones there.</div>' : ''));
 }
@@ -297,8 +298,10 @@ function showLaneSection() {
   section.focus({preventScroll:true});
   section.scrollIntoView({block:'start'});
 }
-async function editLaneRules(repo) {
+async function editLaneRules(repo, id) {
   const loaded = configure(repo);
+  const index = laneDraft.findIndex(lane => lane.id === id);
+  if (index >= 0) { laneEditing = index; renderLaneRules(); renderLaneEditor(); }
   showLaneSection();
   await loaded;
 }
@@ -306,7 +309,7 @@ $('lanes').addEventListener('click', event => {
   const action = event.target.closest('[data-lane-action]'), edit = event.target.closest('[data-lane-edit]');
   const attempt = event.target.closest('[data-lane-attempt]'), close = event.target.closest('[data-lane-inspector-close]');
   if (action) laneAction(action).catch(error => notice(error.message));
-  if (edit) editLaneRules(edit.dataset.laneEdit).catch(error => notice(error.message));
+  if (edit) editLaneRules(edit.dataset.laneEdit, edit.dataset.laneEditId).catch(error => notice(error.message));
   if (attempt) openLaneAttempt(attempt.dataset.laneAttempt).catch(error => notice(error.message));
   if (close) {
     laneAttemptId = ''; laneAttemptRequest++;
@@ -863,6 +866,7 @@ async function configure(name) {
   variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
   $('add-workflow').open=false;for(const id of ['add-path','add-name','add-yaml','add-file'])$(id).value='';$('add-workflow-result').textContent='';
   pipeline.reset(r.config.review_pipeline);$('base-credentials').open=false;
+  resetLanes(r);
   renderSecrets();credentialChoices();showLocalSettings();draftBase=Object.fromEntries(Object.entries(readDraft()).map(([key,value])=>[key,JSON.stringify(value)]));updateDraft();$('settings').showModal();
   await loadWorkflowChoices(r.config.workflows||[]);
 }
@@ -907,6 +911,7 @@ function readDraft() {
     Variables:[...$('variable-rows').querySelectorAll('input')].map(el=>el.value),
     mergeCraft:[...values(['repo-publish-workflow-review','repo-ci-requires-review','repo-review','repo-review-threshold','repo-review-token-ceiling','repo-review-timeout']),pipe.review_pipeline,Object.keys(pipe.review_key_updates)],
     Automation:values(['repo-auto-merge','repo-auto-merge-label','repo-auto-merge-prefix','repo-auto-merge-method','repo-auto-merge-delete-branch','repo-hosted-pause']),
+    Lanes:laneDraft,
   };
 }
 function changedGroups() {
@@ -1474,6 +1479,7 @@ $('settings-form').addEventListener('submit',async event=>{
       review_timeout:Number($('repo-review-timeout').value)*60,
       review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),
       job_parallelism:Number($('repo-parallel').value),
+      lanes:laneDraft,
       ...(mergecraft()&&mode==='run'?pipeline.payload():{}),
     };
     await api(`/repos/${repo.name}`,{method:'PUT',body:JSON.stringify(config)});
@@ -1484,7 +1490,7 @@ $('settings-form').addEventListener('submit',async event=>{
       run:'Settings saved. New attempts use this configuration.',
     };
     notice(result[mode]);await refresh();
-  } catch(error){notice(error.message);}
+  } catch(error){if(!showLaneErrors(error.detail))notice(error.message);}
   finally {savingRepo=false;button.disabled=false;}
 });
 $('secret-choice').addEventListener('change',credentialHelp);$('workflow-options').addEventListener('change',credentialChoices);
@@ -1695,6 +1701,229 @@ $('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];i
 $('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
+// ------------------------------------------------------------------ Lane rules editor
+// The repository dialog's Lanes section edits the draft's lanes directly; Save repository
+// settings sends them with the rest of the configuration, and the server's refusal is
+// shown beside the field it names.
+let laneDraft = [], laneStored = [], laneEditing = null;
+const newLane = () => ({id:'', enabled:false, paused:false, staging_branch:'', target_branch:'', create_branch:true,
+  match:[{authors:[], labels:[], title_regex:'', head_prefix:''}], green:{ignore_checks:[]}, merge:{method:'squash', delete_branch:true},
+  fix:{enabled:false, max_attempts:3, max_usd_per_attempt:2, daily_usd:10, deny_paths:['.github/workflows/'], max_files:30, max_bytes:200000, base_wide_threshold:3},
+  promote:{enabled:false, every_hours:6, method:'merge', auto_merge:false}});
+// Each editor field: its id, where it lives in a lane, and how its value is read.
+const laneFields = [
+  ['lane-id', ['id'], 'text'], ['lane-staging', ['staging_branch'], 'text'], ['lane-target', ['target_branch'], 'text'],
+  ['lane-enabled', ['enabled'], 'check'], ['lane-create-branch', ['create_branch'], 'check'],
+  ['lane-merge-method', ['merge', 'method'], 'text'], ['lane-ignore-checks', ['green', 'ignore_checks'], 'lines'], ['lane-merge-delete', ['merge', 'delete_branch'], 'check'],
+  ['lane-fix-enabled', ['fix', 'enabled'], 'check'], ['lane-fix-attempts', ['fix', 'max_attempts'], 'number'],
+  ['lane-promote-enabled', ['promote', 'enabled'], 'check'], ['lane-promote-hours', ['promote', 'every_hours'], 'number'],
+  ['lane-promote-method', ['promote', 'method'], 'text'], ['lane-promote-auto', ['promote', 'auto_merge'], 'check'],
+  ['lane-fix-usd', ['fix', 'max_usd_per_attempt'], 'number'], ['lane-fix-daily', ['fix', 'daily_usd'], 'number'],
+  ['lane-fix-files', ['fix', 'max_files'], 'number'], ['lane-fix-bytes', ['fix', 'max_bytes'], 'number'],
+  ['lane-fix-base-wide', ['fix', 'base_wide_threshold'], 'number'], ['lane-deny-paths', ['fix', 'deny_paths'], 'lines'],
+];
+const matcherFields = [['authors', 'Authors', 'lane-match-authors'], ['labels', 'Labels', 'lane-match-labels'],
+  ['title_regex', 'Title pattern', 'lane-match-title'], ['head_prefix', 'Branch prefix', 'lane-match-prefix']];
+const methodNames = {merge:'a merge commit', squash:'squash', rebase:'rebase'};
+const fieldValue = (lane, path) => path.reduce((value, key) => value?.[key], lane);
+function setFieldValue(lane, path, value) {
+  let target = lane;
+  for (const key of path.slice(0, -1)) target = target[key] ??= {};
+  target[path.at(-1)] = value;
+}
+function resetLanes(repo) {
+  laneStored = structuredClone(repo.config.lanes || []);
+  laneDraft = structuredClone(laneStored);
+  laneEditing = null;
+  clearLaneErrors();
+  renderLaneRules();
+  renderLaneEditor();
+}
+function renderLaneRules() {
+  const branch = selectedRepo?.default_branch || '';
+  const removed = laneStored.filter(old => !laneDraft.some(lane => lane.id === old.id)).map(lane => lane.id);
+  $('lane-rules').innerHTML = laneDraft.map((lane, index) => {
+    const status = !lane.enabled ? 'Off' : lane.paused ? 'Paused' : 'On';
+    const name = lane.id || '(new)';
+    return `<li class="lane-rule-item${index === laneEditing ? ' selected' : ''}"><div class="row-copy"><strong>Lane ${esc(name)}</strong> <span class="lane-switch" data-switch="${status === 'On' ? 'active' : status.toLowerCase()}">${status}</span>` +
+      `<p class="lane-rule">${esc(ruleSentence(lane, branch))}</p></div><button type="button" class="button" data-lane-rule="${index}" aria-label="Edit lane ${esc(name)}"${index === laneEditing ? ' aria-pressed="true"' : ''}>Edit</button></li>`;
+  }).join('') + removed.map(id => `<li class="lane-rule-item"><p class="lane-rule">Lane ${esc(id)} will be removed when you save: its routed pull requests are released at the worker's next pass and stay on their staging branch.</p></li>`).join('') ||
+    '<li class="muted">No lanes in this repository.</li>';
+  $('lane-add').disabled = laneDraft.length >= 4;
+  $('lane-add').title = laneDraft.length >= 4 ? 'A repository has at most four lanes' : '';
+}
+function renderMatchers(lane) {
+  $('lane-matchers').innerHTML = lane.match.map((match, j) => `<fieldset class="lane-matcher" data-matcher="${j}"><legend>Matcher ${j + 1}</legend><div class="field-grid">` +
+    matcherFields.map(([key, label, name]) => {
+      const value = Array.isArray(match[key]) ? match[key].join(', ') : match[key] || '';
+      return `<label>${label}<input id="lane-match-${j}-${key}" name="${name}" data-match-field="${key}" value="${esc(value)}" spellcheck="false" autocomplete="off"></label>`;
+    }).join('') + `</div><p class="field-error" id="lane-match-${j}-error" hidden></p>` +
+    (lane.match.length > 1 ? `<button type="button" class="text-button" data-remove-matcher="${j}">Remove matcher ${j + 1}</button>` : '') + '</fieldset>').join('');
+}
+function renderLaneEditor() {
+  const lane = laneDraft[laneEditing];
+  $('lane-editor').hidden = !lane;
+  // Hidden fields must not block Save with the browser's own range checks.
+  for (const field of $('lane-editor').querySelectorAll('input,select,textarea')) field.disabled = !lane;
+  if (!lane) return;
+  $('lane-editor-title').textContent = 'Lane ' + (lane.id || '(new)');
+  $('lane-target').placeholder = 'Empty: ' + (selectedRepo?.default_branch ? 'the default branch, ' + selectedRepo.default_branch : 'the default branch');
+  for (const [id, path, kind] of laneFields) {
+    const value = fieldValue(lane, path);
+    if (kind === 'check') $(id).checked = !!value;
+    else if (kind === 'lines') $(id).value = (value || []).join('\n');
+    else $(id).value = value ?? '';
+  }
+  renderMatchers(lane);
+  renderLaneEffect();
+}
+function readLaneField(id) {
+  const [, path, kind] = laneFields.find(field => field[0] === id);
+  const el = $(id);
+  const value = kind === 'check' ? el.checked : kind === 'lines' ? el.value.split('\n').map(v => v.trim()).filter(Boolean) :
+    kind === 'number' ? (el.value.trim() !== '' && Number.isFinite(Number(el.value)) ? Number(el.value) : el.value) : el.value.trim();
+  setFieldValue(laneDraft[laneEditing], path, value);
+}
+function readMatcherField(input) {
+  const j = Number(input.closest('[data-matcher]').dataset.matcher), key = input.dataset.matchField;
+  const match = laneDraft[laneEditing].match[j];
+  if (key === 'authors') match.authors = input.value.split(/[\s,]+/).filter(Boolean);
+  else if (key === 'labels') match.labels = input.value.split(',').map(v => v.trim()).filter(Boolean);
+  else match[key] = input.value; // A pattern's spaces are part of it.
+}
+function renderLaneEffect() {
+  const lane = laneDraft[laneEditing];
+  if (!lane) return;
+  const mode = repositoryMode(), branch = selectedRepo?.default_branch || '';
+  const target = lane.target_branch || branch || 'the default branch', staging = lane.staging_branch || 'its staging branch';
+  const who = (lane.match || []).some(m => m.authors?.length || m.labels?.length || m.title_regex || m.head_prefix);
+  const lines = [];
+  if (!lane.enabled) lines.push('This lane is off: saving it routes, merges and promotes nothing until you turn it on.');
+  else if (lane.paused) lines.push('This lane is paused: nothing is routed, fixed, merged or promoted until you resume it on the Lanes screen.');
+  if (mode === 'off') lines.push('This repository is off. Lanes act only on repositories my-ci runs or watches, so choose Watch or Run local checks for this lane to work.');
+  lines.push(`When saved, every open pull request ${who ? 'that matches a matcher' : '(once a matcher is filled in)'} and targets ${target} is retargeted to ${staging}: the worker changes its base branch on GitHub` +
+    (lane.create_branch ? `, creating ${staging} at ${target}'s tip if it is missing.` : `; ${staging} must already exist.`) +
+    ` This applies to watched-only repositories as well as to ones that run checks here. Pull requests already based on ${staging} are tracked as they are; drafts and forks are left alone.`);
+  lines.push(`Green pull requests are merged into ${staging} with ${methodNames[lane.merge?.method] || lane.merge?.method}, one per pass, at the commit that was checked.` +
+    (lane.promote?.enabled ? ` Every ${lane.promote.every_hours} hour${lane.promote.every_hours === 1 ? '' : 's'} a promotion pull request from a snapshot of ${staging} to ${target} opens when ${staging} is ahead${lane.promote.auto_merge ? ' and is merged once it is green' : '; you merge it'}.` : ` Nothing is promoted to ${target}.`));
+  if (lane.promote?.enabled && lane.promote.method !== 'merge')
+    lines.push(`Promotion by ${lane.promote.method}: after a promotion merges, ${staging} no longer shares history with ${target}, so my-ci resets ${staging} to ${target}'s tip. If a lane merge landed on ${staging} while the promotion was open, the lane pauses after that promotion merges instead, until you bring the branches together by hand. Promoting with a merge commit avoids this.`);
+  if (lane.fix?.enabled && !(lane.fix.deny_paths || []).some(path => path.replace(/^\/+/, '').startsWith('.github/workflows')))
+    lines.push('Fixes may change workflow files: with .github/workflows/ removed from the denied paths, an agent fix can change what the checks run. That is your decision to make.');
+  $('lane-effect').innerHTML = lines.map(line => `<p>${esc(line)}</p>`).join('');
+}
+function clearLaneErrors() {
+  for (const id of ['lane-list-error', 'lane-editor-error']) { $(id).hidden = true; $(id).textContent = ''; }
+  for (const field of $('lane-settings').querySelectorAll('[aria-invalid]')) {
+    field.removeAttribute('aria-invalid');
+    const ids = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && !id.endsWith('-error'));
+    if (ids.length) field.setAttribute('aria-describedby', ids.join(' ')); else field.removeAttribute('aria-describedby');
+  }
+  for (const message of $('lane-settings').querySelectorAll('.lane-matcher .field-error')) { message.hidden = true; message.textContent = ''; }
+  for (const message of $('lane-settings').querySelectorAll('.field-error[data-for]')) message.remove();
+}
+function markLaneField(field, message) {
+  field.setAttribute('aria-invalid', 'true');
+  const ids = new Set((field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+  ids.add(message.id);
+  field.setAttribute('aria-describedby', [...ids].join(' '));
+}
+// FastAPI's 422 names the refused value by its path in the body: show it at that field.
+function showLaneErrors(detail) {
+  if (!Array.isArray(detail)) return false;
+  const refusals = detail.filter(item => item?.loc?.[0] === 'body' && item.loc[1] === 'lanes');
+  if (!refusals.length) return false;
+  clearLaneErrors();
+  let first = null;
+  for (const item of refusals) {
+    const text = String(item.msg || 'Refused').replace(/^Value error, /, '');
+    const [, , index, ...path] = item.loc;
+    if (typeof index !== 'number' || !laneDraft[index]) {
+      $('lane-list-error').textContent = text; $('lane-list-error').hidden = false; first ??= $('lane-list-error'); continue;
+    }
+    if (laneEditing !== index) { laneEditing = index; renderLaneRules(); renderLaneEditor(); }
+    if (path[0] === 'match' && typeof path[1] === 'number' && $('lane-match-' + path[1] + '-error')) {
+      const message = $('lane-match-' + path[1] + '-error');
+      message.textContent = text; message.hidden = false;
+      const inputs = [...message.closest('fieldset').querySelectorAll('input')];
+      const named = inputs.filter(input => input.dataset.matchField === path[2]);
+      const filled = inputs.filter(input => input.value.trim());
+      for (const input of named.length ? named : filled.length ? filled : inputs.slice(0, 1)) markLaneField(input, message);
+      first ??= (named[0] || filled[0] || inputs[0]);
+      continue;
+    }
+    const field = laneFields.find(([, fieldPath]) => fieldPath.join('.') === path.filter(key => typeof key === 'string').join('.'));
+    if (field) {
+      const message = document.createElement('p');
+      message.className = 'field-error'; message.id = field[0] + '-error'; message.dataset.for = field[0]; message.textContent = text;
+      $(field[0]).closest('label').after(message);
+      markLaneField($(field[0]), message);
+      if (field[0].startsWith('lane-fix-') && $(field[0]).closest('#lane-advanced')) $('lane-advanced').open = true;
+      first ??= $(field[0]);
+    } else {
+      $('lane-editor-error').textContent = text; $('lane-editor-error').hidden = false; first ??= $('lane-editor-error');
+    }
+  }
+  $('settings-error').textContent = 'Check the lane rules: the worker refused ' + (refusals.length === 1 ? 'one value' : refusals.length + ' values') + ', shown beside the field.';
+  first?.scrollIntoView({block:'center'});
+  if (first?.matches('input,select,textarea')) first.focus({preventScroll:true});
+  return true;
+}
+function laneChanged() { renderLaneRules(); renderLaneEffect(); updateDraft(); }
+$('lane-add').addEventListener('click', () => {
+  if (laneDraft.length >= 4) return;
+  laneDraft.push(newLane()); laneEditing = laneDraft.length - 1;
+  renderLaneRules(); renderLaneEditor(); updateDraft();
+  $('lane-id').focus();
+});
+$('lane-rules').addEventListener('click', event => {
+  const button = event.target.closest('[data-lane-rule]');
+  if (!button) return;
+  laneEditing = Number(button.dataset.laneRule);
+  renderLaneRules(); renderLaneEditor();
+  $('lane-editor').scrollIntoView({block:'start'});
+  $('lane-id').focus({preventScroll:true});
+});
+$('lane-editor').addEventListener('input', event => {
+  if (laneEditing === null) return;
+  const target = event.target;
+  if (target.dataset.matchField) readMatcherField(target);
+  else if (laneFields.some(field => field[0] === target.id)) readLaneField(target.id);
+  else return;
+  if (target.getAttribute('aria-invalid')) clearLaneErrors();
+  if (target.id === 'lane-id') $('lane-editor-title').textContent = 'Lane ' + (laneDraft[laneEditing].id || '(new)');
+  laneChanged();
+});
+$('lane-editor').addEventListener('change', event => {
+  if (laneEditing !== null && laneFields.some(field => field[0] === event.target.id)) { readLaneField(event.target.id); laneChanged(); }
+});
+$('lane-editor').addEventListener('click', event => {
+  const remove = event.target.closest('[data-remove-matcher]');
+  if (remove) {
+    laneDraft[laneEditing].match.splice(Number(remove.dataset.removeMatcher), 1);
+    clearLaneErrors(); renderMatchers(laneDraft[laneEditing]); laneChanged();
+    $('lane-add-matcher').focus();
+  }
+});
+$('lane-add-matcher').addEventListener('click', () => {
+  const lane = laneDraft[laneEditing];
+  if (!lane || lane.match.length >= 8) return;
+  lane.match.push({authors:[], labels:[], title_regex:'', head_prefix:''});
+  renderMatchers(lane); laneChanged();
+  $('lane-match-' + (lane.match.length - 1) + '-authors').focus();
+});
+$('lane-done').addEventListener('click', () => {
+  const index = laneEditing;
+  laneEditing = null; clearLaneErrors(); renderLaneRules(); renderLaneEditor();
+  $('lane-rules').querySelector(`[data-lane-rule="${index}"]`)?.focus();
+});
+$('lane-remove').addEventListener('click', () => {
+  if (laneEditing === null) return;
+  laneDraft.splice(laneEditing, 1);
+  laneEditing = null; clearLaneErrors(); renderLaneRules(); renderLaneEditor(); updateDraft();
+  $('lane-add').focus();
+});
+for (const radio of document.querySelectorAll('input[name=repo-mode]')) radio.addEventListener('change', renderLaneEffect);
 // Logical run and view navigation. Only investigation filters enter history state.
 const filterIds = {
   overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],

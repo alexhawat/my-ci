@@ -225,6 +225,43 @@ Each decision is logged by the worker with the `lanes` tag; an unchanged message
 - `GET /api/lanes/settings` and `PUT /api/lanes/settings` read and set `interval_seconds`.
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` asks for a promotion at the next pass (see [When a promotion opens](#when-a-promotion-opens)).
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/pause` and `…/resume` pause and resume a lane (see [Pausing and resuming a lane](#pausing-and-resuming-a-lane)).
+- `GET /api/lanes/attempts/{id}` returns one attempt with its summary, outcome, cost and the end of its agent log (at most 64 KiB, from `$LOCALCI_DATA/lanes/<id>/agent.log`), with the repository's CI and review credentials redacted.
+
+## Walk-through: the Lanes screen and the rules editor
+
+This walk-through sets up the example lane for a repository `example/atlas` whose default branch is `main`: Dependabot pull requests and pull requests labelled `refactor` go to `dep_test`, green ones merge there with squash, and `dep_test` is promoted to `main` every 6 hours.
+
+1. **Watch or run the repository.** In **Manage → Repositories**, choose **Configure** on `example/atlas` and pick **Watch** or **Run local checks**. Lanes do nothing on a repository that is off.
+2. **Add the lane.** In the same dialog, open the **Lanes** section and choose **Add lane**. Fill in:
+   - **Lane id** `deps`, **Staging branch** `dep_test`, **Target branch** empty (the default branch, `main`); turn **Lane on** on and keep **Create the staging branch** on.
+   - **Matcher 1**: **Authors** `dependabot[bot]`. Choose **Add matcher**; **Matcher 2**: **Labels** `refactor`. A pull request joins the lane when any one matcher holds.
+   - **Merge method** Squash, **Delete the pull request's branch after merging** on, **Checks not required**: `mergecraft review` and `mergecraft-approval`, one per line.
+   - **Fix red pull requests with an agent** on with 3 attempts, and **Promote the staging branch** on, every 6 hours, by merge commit. The cost, size and path limits of fixes are under **Advanced fix limits**.
+
+   The box under the fields says what saving will do: which open pull requests are retargeted from `main` to `dep_test` (on watched-only repositories too), how green ones merge and when promotions open. With promotion by squash or rebase it also explains the consequence: after a promotion merges, `dep_test` is reset to `main`, and if a lane merge landed on `dep_test` while the promotion was open, the lane pauses after that promotion merges until the branches are brought together by hand; promoting with a merge commit avoids this. When `.github/workflows/` is taken out of the denied paths, it says that fixes may then change workflow files.
+3. **Save repository settings.** The lane is saved with the rest of the repository's settings. When the dashboard refuses a value, the message appears beside the field it concerns, for example "Title and branch name are written by the pull request's author; add an author or a label" beside a matcher that only has a title pattern, and nothing is saved.
+4. **Watch it work.** Open **Lanes** in the main navigation. Each lane shows its rule as a sentence ("Pull requests by dependabot[bot], or labelled refactor, go to dep_test; promoted to main every 6 hours; fixing on, 3 attempts"), when it next promotes, and its routed pull requests grouped by state (`Waiting`, `Red`, `Fixing`, `Green`, `Merged`, `Parked`, `Released`), each with its reason. A fixing pull request reads, for example, `fixing 2/3`: two of its three fix attempts used. When the lane cannot act, for example because the login lacks write access, the reason is the first thing in its panel. **Edit rules** opens the lane in the repository dialog.
+5. **Act on it.** Every control first says what it will do and to what; cancelling sends nothing.
+   - **Pause** a lane: nothing is routed, fixed, merged or promoted while it is paused, and its pull requests keep their states. **Resume** undoes it.
+   - **Retry** a parked pull request: its fix attempts start again from 0 and it leaves `Parked` at the lane's next pass, where it is judged again.
+   - **Release** a pull request: it stays on `dep_test` as its base, but my-ci stops tracking it; it is not merged, fixed or moved back.
+   - **Promote now** (shown once the lane reports its next promotion time): the next pass opens a promotion from a snapshot of `dep_test` to `main` if `dep_test` is ahead, skipping only the wait.
+
+   These are requests: the dashboard stores them and never calls GitHub. The screen shows "requested; applies at the next pass" until the lanes payload shows the change, so nothing reads as done before the worker has done it.
+6. **Read an attempt.** When a lane has made attempts on a pull request, its panel lists them; **View attempt** shows the summary, outcome, class, cost, the heads before and after, and the end of the agent log as plain text.
+
+## Operator requests
+
+| Route | Does | Refused with |
+|---|---|---|
+| `POST /api/repos/{owner}/{repo}/lanes/{id}/pause`, `/resume` | Sets the lane's `paused` in the repository's settings; answers `{"lane", "paused"}`. Idempotent. | 404 `Unknown lane` or `Unknown repository` |
+| `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` | Stores a promote-now request; asking twice is one request. | 404 as above |
+| `POST /api/repos/{owner}/{repo}/lanes/{id}/prs/{number}/retry` | Sets the routed pull request's `request` to `retry`. | 409 `Only a parked pull request can be retried`; 404 `Unknown pull request` (no such pull request in that lane) |
+| `POST /api/repos/{owner}/{repo}/lanes/{id}/prs/{number}/release` | Sets the routed pull request's `request` to `release`. | 409 `This pull request has already left the lane` (merged or released); 404 as above |
+
+They use the dashboard's login and Origin check like its other write routes. None calls GitHub. At the start of the next pass of an enabled, unpaused lane, the worker applies the requests, before routing and tracking: `retry` resets the fix attempts to 0 and moves a still-parked pull request to `waiting`, so it is judged in the same pass; `release` makes a pull request still in the lane `released` with the reason `released by the operator`, without merging, retargeting or any other write. A request that no longer fits the pull request's state is dropped. A paused lane's requests wait until it is resumed. `GET /api/lanes` shows a pending request in each routed pull request's `request` field.
+
+Agent tokens can read the lanes and attempts (`read`) and ask for a promotion or a retry (`write-runs`) over the agent API and MCP; pausing, resuming and releasing are dashboard-only. See [Agent access](agent-access.md#merge-lanes).
 
 ## What is not active yet
 

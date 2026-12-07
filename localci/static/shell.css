@@ -158,3 +158,14 @@ svg.timing-bar{display:block;width:100%}
   .lane-pr{grid-template-columns:1fr}.lane-pr .button-row{justify-content:flex-start;margin-top:4px}
   .lane-head .button-row{width:100%}
 }
+/* The repository dialog's Lanes section. */
+#lane-settings{border-top:1px solid var(--line);margin-top:22px;padding-top:6px}
+.lane-rules{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}
+.lane-rule-item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.lane-rule-item.selected{box-shadow:inset 3px 0 var(--green);background:var(--soft)}.lane-rule-item .lane-rule{margin-top:4px;font-size:13px}
+.lane-editor{margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:8px;background:var(--detail-bg)}.lane-editor h4{margin:18px 0 6px}.lane-editor h4:first-child{margin-top:0}
+.lane-matcher{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:4px 12px 10px;min-width:0}.lane-matcher legend{font-size:12px;font-weight:600;padding:0 4px}.lane-matcher .field-grid{margin:8px 0}
+.field-error{margin:6px 0 0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+#lane-settings [aria-invalid=true]{border-color:var(--failure-text)}
+#lane-effect p{margin:0 0 6px}#lane-effect p:last-child{margin:0}
+@media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}}
