@@ -850,3 +850,71 @@ def test_a_read_back_that_fails_after_the_retarget_is_not_called_a_refusal(tmp_p
     run_pass(store, github)
     assert github.writes() == []
     assert [(r["state"], r["base"]) for r in rows(store)] == [("waiting", STAGING)]
+
+
+# ---------------------------------------------------------------- WV: behaviours not covered before
+
+
+def test_a_staging_branch_named_like_the_default_branch_routes_nothing(tmp_path):
+    store = make_store(tmp_path, lanes=[lane(staging_branch="main")])
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert github.writes() == [] and rows(store) == []
+    assert result(store)["lanes"]["deps"]["error"] == (
+        "staging branch main is the target branch; the staging branch must differ from it"
+    )
+
+
+def test_no_default_branch_routes_nothing(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], repo=repository(defaultBranchRef=None))
+    run_pass(store, github)
+    assert github.writes() == [] and rows(store) == []
+    assert result(store)["lanes"]["deps"]["error"] == "GitHub reported no default branch; nothing is routed"
+
+
+@pytest.mark.parametrize("appears", [True, False], ids=["found-on-read-back", "not-found"])
+def test_a_refused_branch_creation_is_decided_by_the_read_back(tmp_path, appears):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], branches={"main": BASE})
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "POST" and path == "repos/o/r/git/refs":
+            github.requests.append((method, path, kwargs.get("json")))
+            if appears:  # Someone else created it meanwhile.
+                github.branches[REPO][STAGING] = STAGING_TIP
+            raise GitHubError(422, method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    post = ("POST", "repos/o/r/git/refs", {"ref": "refs/heads/dep_test", "sha": BASE})
+    if appears:
+        assert github.writes() == [post, ("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+        assert [r["state"] for r in rows(store)] == ["waiting"]
+        assert result(store)["lanes"]["deps"]["error"] == ""
+    else:
+        assert github.writes() == [post]
+        assert rows(store) == []
+        assert result(store)["lanes"]["deps"]["error"] == (
+            "GitHub refused to create staging branch dep_test (HTTP 422)"
+        )
+
+
+def test_a_non_404_on_the_branch_check_fails_the_repository_closed(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "repos/o/r/git/ref/heads/dep_test":
+            raise GitHubError(500, method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert github.writes() == [] and rows(store) == []
+    assert result(store)["error"] == (
+        "Could not check pull requests: GitHub returned HTTP 500 for GET repos/o/r/git/ref/heads/dep_test"
+    )
