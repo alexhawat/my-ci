@@ -21,7 +21,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from localci.github import CHECK_NAME, GitHubError
+from localci.github import CHECK_NAME, GitHub, GitHubError
 from localci.log_context import log_context
 
 log = logging.getLogger(__name__)
@@ -30,6 +30,12 @@ DEFAULT_LABEL = "execution-files"
 DEFAULT_INTERVAL = 60
 PASSING = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 WRITE_PERMISSIONS = {"ADMIN", "MAINTAIN", "WRITE"}
+# The repository field that says whether GitHub allows each merge method.
+MERGE_ALLOWED = {
+    "merge": "mergeCommitAllowed",
+    "squash": "squashMergeAllowed",
+    "rebase": "rebaseMergeAllowed",
+}
 # How strict a mergeCraft failure threshold is: a review that passed a stricter threshold
 # also passes a looser one, never the other way round.
 THRESHOLD_STRICTNESS = {"major": 0, "minor": 1, "trivial": 2}
@@ -153,11 +159,9 @@ def merge_refusal(
     that runs checks on this worker; ``require_my_ci`` then also asks for the published
     ``my-ci`` result on the head."""
     default = ((repository.get("defaultBranchRef") or {}).get("name")) or ""
-    head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner")) or ""
-    if pr.get("isDraft"):
-        return "draft"
-    if pr.get("isCrossRepository") is not False or head_repo.casefold() != repo.casefold():
-        return "not a same-repository pull request"
+    refusal = origin_refusal(pr, repo=repo)
+    if refusal:
+        return refusal
     if not default or pr.get("baseRefName") != default:
         return (
             f"targets {pr.get('baseRefName') or 'an unknown branch'}, not the default branch {default or '?'}"
@@ -165,9 +169,45 @@ def merge_refusal(
     labels = {(label or {}).get("name") for label in (pr.get("labels") or {}).get("nodes") or []}
     if config["label"] not in labels:
         return f"no {config['label']} label"
-    allowed = {"merge": "mergeCommitAllowed", "squash": "squashMergeAllowed", "rebase": "rebaseMergeAllowed"}
-    if not repository.get(allowed[config["method"]]):
-        return f"the repository does not allow {config['method']} merges"
+    return head_refusal(
+        pr,
+        repo=repo,
+        repository=repository,
+        method=config["method"],
+        local=local,
+        require_my_ci=require_my_ci,
+    )
+
+
+def origin_refusal(pr: dict, *, repo: str) -> str | None:
+    """Why the PR is not one either loop acts on: a draft, or a head outside the repository."""
+    head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner")) or ""
+    if pr.get("isDraft"):
+        return "draft"
+    if pr.get("isCrossRepository") is not False or head_repo.casefold() != repo.casefold():
+        return "not a same-repository pull request"
+    return None
+
+
+def head_refusal(
+    pr: dict,
+    *,
+    repo: str,
+    repository: dict,
+    method: str,
+    ignore: frozenset[str] = frozenset(),
+    local: str | None = None,
+    require_my_ci: bool = False,
+) -> str | None:
+    """Why the PR's head may not be merged with ``method``, wherever it points: the part
+    of the gate auto-merge and the lanes share. Checks named in ``ignore`` are not
+    required, but still count towards the complete list, and a ``my-ci`` result is still
+    required on the head with ``require_my_ci`` even when ``my-ci`` is ignored."""
+    refusal = origin_refusal(pr, repo=repo)
+    if refusal:
+        return refusal
+    if not repository.get(MERGE_ALLOWED[method]):
+        return f"the repository does not allow {method} merges"
     head = pr.get("headRefOid") or ""
     commits = (pr.get("commits") or {}).get("nodes") or []
     checked = ((commits[0] or {}).get("commit") or {}).get("oid") if commits else None
@@ -178,6 +218,7 @@ def merge_refusal(
         return "more than 100 checks on the head; cannot confirm them all"
     if require_my_ci and CHECK_NAME not in {name for name, _ in outcomes}:
         return f"no {CHECK_NAME} result on head {head[:7]} yet"
+    outcomes = [(name, outcome) for name, outcome in outcomes if name not in ignore]
     if not any(outcome == "SUCCESS" for _, outcome in outcomes):
         return "no check has passed yet"
     waiting = sorted(
@@ -396,28 +437,7 @@ class AutoMerger:
         return decision
 
     async def delete_branch(self, name: str, pr: dict, repository: dict, bases: set) -> str:
-        """Delete the merged head branch, unless it is the default branch, another open PR
-        targets it, or someone pushed to it after the merged head."""
-        branch = pr.get("headRefName") or ""
-        if not branch or branch == (repository.get("defaultBranchRef") or {}).get("name"):
-            return "branch kept: it is the default branch"
-        if branch in bases:
-            return f"branch {branch} kept: another open pull request targets it"
-        try:
-            tip = await self.github.branch_tip(name, branch)
-        except GitHubError as exc:
-            if exc.status == 404:
-                return f"branch {branch} already deleted"
-            return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
-        if tip != pr.get("headRefOid"):
-            return f"branch {branch} kept: it moved past the merged head"
-        try:
-            await self.github.delete_branch(name, branch)
-        except GitHubError as exc:
-            if exc.status in (404, 422):
-                return f"branch {branch} already deleted"
-            return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
-        return f"branch {branch} deleted"
+        return await delete_merged_branch(self.github, name, pr, repository, bases)
 
     def refuse(self, name: str, decision: dict, reason: str, *, warning: bool = False) -> dict:
         decision["reason"] = f"not merged: {reason}"
@@ -435,3 +455,29 @@ class AutoMerger:
             message,
             extra=log_context("auto-merge", repo=name, pr=number or None),
         )
+
+
+async def delete_merged_branch(github: GitHub, repo: str, pr: dict, repository: dict, bases: set[str]) -> str:
+    """Delete a merged pull request's head branch, unless it is the default branch,
+    another open PR targets it (``bases``: the bases of the open PRs), or someone pushed to
+    it after the merged head. Returns what happened, in words."""
+    branch = pr.get("headRefName") or ""
+    if not branch or branch == (repository.get("defaultBranchRef") or {}).get("name"):
+        return "branch kept: it is the default branch"
+    if branch in bases:
+        return f"branch {branch} kept: another open pull request targets it"
+    try:
+        tip = await github.branch_tip(repo, branch)
+    except GitHubError as exc:
+        if exc.status == 404:
+            return f"branch {branch} already deleted"
+        return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
+    if tip != pr.get("headRefOid"):
+        return f"branch {branch} kept: it moved past the merged head"
+    try:
+        await github.delete_branch(repo, branch)
+    except GitHubError as exc:
+        if exc.status in (404, 422):
+            return f"branch {branch} already deleted"
+        return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
+    return f"branch {branch} deleted"
