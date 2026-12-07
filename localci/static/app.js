@@ -331,7 +331,7 @@ function renderPullRequests(prs) {
       branch:esc(pr.branch || '—') + ' → ' + esc(pr.base_branch || '—') + '<small>' + esc(pr.head?.slice(0,8)) + '</small>',
       local:esc(localEvidence(pr)) + '<small>' + esc(pr.ci_eligibility || '') + '</small>' + (pr.sync_error ? '<small>Sync needs attention</small>' : ''),
       mergecraft:`${badge(mcBadge)}<small>${esc(mc.line)}</small>`,
-      checks:esc(checks), github:esc(github) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
+      checks:esc(checks), github:esc(github) + incidentNotes(pr) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
       updated:esc(date(Date.parse(pr.updated)/1000)), created:esc(date(Date.parse(pr.created)/1000)),
       head:esc(pr.head || '—'), review:esc(pr.github?.review_decision || '—'),
       actions:`<button type="button" class="text-button" data-pull="${key}" data-focus="details:${key}" data-inspect-pr>View details</button>` +
@@ -354,7 +354,7 @@ function renderPullRequests(prs) {
   updatePanel(panel, '<div class="evidence-top"><span class="evidence-kicker">Pull request evidence</span>' + prLinks.prLink(p.repo,p.number) + '</div>' +
     '<h2 tabindex="-1" class="pr-evidence-title">' + esc(p.title || 'Pull request #' + p.number) + '</h2><p class="evidence-meta">' + esc(p.branch) + ' → ' + esc(p.base_branch) + ' · ' + esc(p.head?.slice(0,8)) + '</p>' +
     '<dl>' + fact('State',esc(status)) + (p.state === 'open' ? fact('Merge readiness',readinessBadge(p)) : '') + fact('Local checks',esc(localEvidence(p)) + (r?.checks_summary ? '<br>' + esc(r.checks_summary) : '') + localLink) +
-    fact('External GitHub checks',esc(remote) + reportedChecks(p)) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
+    fact('External GitHub checks',esc(remote) + incidentNotes(p) + reportedChecks(p)) + fact('Branch rules and review',esc(githubNotes(gb || {}).join(' · ') || 'No decision reported')) +
     fact('Scheduling',esc(p.ci_eligibility)) + auto + '</dl>' +
     '<details data-disclosure="revision:' + key + '"><summary>Revision and dates</summary><dl>' + fact('Head','<code>' + esc(p.head) + '</code>') +
     fact('Author',esc(p.author || 'Unknown')) + fact('Opened',esc(date(Date.parse(p.created)/1000))) + fact('Updated',esc(date(Date.parse(p.updated)/1000))) + '</dl></details>' +
@@ -490,7 +490,7 @@ function repoTable(repos) {
     const mode = effectiveMode(repo);
     const auto = automationState(mode,repo.config.auto_merge?.enabled);
     const cells = {
-      name:esc(repo.name) + (repo.error ? '<small>' + esc(repo.error) + '</small>' : ''), mode:esc(modeLabels[mode]),
+      name:esc(repo.name) + incidentNotes(repo) + (repo.error ? '<small>' + esc(repo.error) + '</small>' : ''), mode:esc(modeLabels[mode]),
       visibility:repo.private ? 'Private' : 'Public', description:esc(repo.description || '—'),
       auto:esc(auto) + (auto !== 'Off' ? '<small>' + esc(autoMergeSummary(repo.auto_merge_result)) + '</small>' : ''),
       actions:`<button class="button" data-repo="${esc(repo.name)}" aria-label="Configure ${esc(repo.name)}">Configure</button>`,
@@ -581,7 +581,20 @@ function filterRuns() {
   $('history-order').value = historySort.key;
   $('history-direction').textContent = historySort.direction === 'desc' ? 'Descending ↓' : 'Ascending ↑';
 }
+function incidentNotes(record) {
+  return (record.github_incident_notes || []).map(note=>'<small>'+esc(note)+'</small>').join('');
+}
+function renderIncidents(feed) {
+  const panel=$('github-incidents');
+  panel.hidden=!feed || (!feed.incidents.length && !feed.stale);
+  if(panel.hidden)return;
+  const age=feed.checked ? 'Last checked '+date(feed.checked) : 'Awaiting first successful check';
+  const heading=feed.stale ? 'GitHub Status · current status unavailable' : 'GitHub incidents';
+  const rows=feed.incidents.map(item=>`<li><a href="https://www.githubstatus.com/incidents/${encodeURIComponent(item.id)}" target="_blank" rel="noreferrer">${esc(item.name)}</a> · ${esc(item.status)} · ${esc(item.components.join(', '))}</li>`);
+  updatePanel(panel,'<strong>'+heading+'</strong> · '+esc(age)+(rows.length?'<ul>'+rows.join('')+'</ul>':''));
+}
 function render() {
+  renderIncidents(state.github_status);
   const enabled=state.repos.filter(r=>r.enabled), watched=state.repos.filter(watchOnly), done=state.runs.filter(r=>['success','failure','error','blocked'].includes(r.state));
   $('host-label').textContent=state.host || 'Worker'; titlePage();
   const health = state.worker?.online;
