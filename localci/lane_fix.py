@@ -22,7 +22,7 @@ import shutil
 import stat
 import subprocess
 import unicodedata
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -36,7 +36,13 @@ from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
 from localci.lanes import unsafe_branch
-from localci.runner import redact, redaction_values, remove_agent_configuration, sanitize
+from localci.runner import (
+    MIN_SECRET_FRAGMENT,
+    redact,
+    redaction_values,
+    remove_agent_configuration,
+    sanitize,
+)
 
 log = logging.getLogger(__name__)
 
@@ -142,17 +148,45 @@ def utf8(data: bytes) -> bool:
     return True
 
 
-def patch_refusal(changes: list[Change], lane: dict, head_tree: dict[str, tuple[str, str]]) -> str | None:
+def credentials(secrets: Sequence[str]) -> list[str]:
+    """The stored values long enough to look for: the shortest fragment redaction ever
+    removes, so a short or blank value cannot make every change look like a credential."""
+    return [value for value in secrets if len(value.strip()) >= MIN_SECRET_FRAGMENT]
+
+
+def holds_credential(text: str, values: list[str]) -> bool:
+    """Whether ``text`` holds one of ``values`` in any form ``runner.redact`` removes
+    (raw, JSON- and URL-escaped, base64 alone, embedded or wrapped, a line of a multi-line
+    value); a string merely shaped like a GitHub token does not count here."""
+    return bool(values) and redact(text, values) != redact(text, [])
+
+
+def patch_refusal(
+    changes: list[Change],
+    lane: dict,
+    head_tree: dict[str, tuple[str, str]],
+    *,
+    secrets: Sequence[str] = (),
+) -> str | None:
     """Why the change set must not be pushed, or ``None``. Pure. ``lane`` is the lane as
     ``repo_lanes`` returns it; ``head_tree`` maps each path of the head the agent was given
-    to ``(mode, blob id)``. The rules are tried in order, each over every change, and the
-    first that matches refuses the whole set (spec §9.3)."""
+    to ``(mode, blob id)``; ``secrets`` are the repository's stored CI and review values.
+    The rules are tried in order, each over every change, and the first that matches
+    refuses the whole set (spec §9.3; the credential rule follows the path rules). No
+    message ever holds a credential."""
     fix = lane["fix"]
     if not changes:
         return NO_CHANGE
     for change in changes:
         if unsafe_path(change.path, head_tree):
             return f"refused {json.dumps(change.path)}: not a plain relative path inside the checkout"
+    values = credentials(secrets)
+    for change in changes:
+        if holds_credential(change.path, values):
+            return "refused: a changed path holds a stored credential"
+    for change in changes:
+        if change.action == "write" and holds_credential(change.data.decode(errors="replace"), values):
+            return f"refused {change.path}: its new content holds a stored credential"
     for change in changes:
         if change.action != "write":
             continue
@@ -180,10 +214,16 @@ def patch_refusal(changes: list[Change], lane: dict, head_tree: dict[str, tuple[
     return None
 
 
-def accept(changes: list[Change], lane: dict, head_tree: dict[str, tuple[str, str]]) -> AcceptedPatch:
+def accept(
+    changes: list[Change],
+    lane: dict,
+    head_tree: dict[str, tuple[str, str]],
+    *,
+    secrets: Sequence[str] = (),
+) -> AcceptedPatch:
     """The change set as an :class:`AcceptedPatch`, or :class:`PatchRefused` with the
     guard's message. The patch keeps its own copy of the changes."""
-    refusal = patch_refusal(changes, lane, head_tree)
+    refusal = patch_refusal(changes, lane, head_tree, secrets=secrets)
     if refusal is not None:
         raise PatchRefused(refusal)
     return AcceptedPatch._accepted(tuple(changes))
@@ -625,9 +665,9 @@ class Outcome:
     number: int = 0
 
 
-def read_summary(out: Path, secrets: list[str]) -> str:
-    """The agent's ``summary.md``: a regular file only (never through a link), sanitised and
-    without hidden characters, then cut to 2 KB. Nothing else in ``out`` is read."""
+def raw_summary(out: Path) -> str:
+    """The first 64 KB of the agent's ``summary.md`` as it wrote it: a regular file only,
+    never through a link. Nothing else in ``out`` is read."""
     try:
         fd = os.open(out / "summary.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -635,8 +675,13 @@ def read_summary(out: Path, secrets: list[str]) -> str:
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             return ""
-        data = handle.read(LOG_BYTES)
-    text = visible(sanitize(data.decode(errors="replace"), secrets))
+        return handle.read(LOG_BYTES).decode(errors="replace")
+
+
+def read_summary(out: Path, secrets: list[str]) -> str:
+    """The agent's ``summary.md`` (:func:`raw_summary`), sanitised and without hidden
+    characters, then cut to 2 KB."""
+    text = visible(sanitize(raw_summary(out), secrets))
     return text.encode()[:SUMMARY_BYTES].decode(errors="ignore").strip()
 
 
@@ -781,10 +826,12 @@ class Fixer:
             )
         if result.exit_code:
             return Outcome("error", f"the fix agent exited with code {result.exit_code}")
+        if holds_credential(await asyncio.to_thread(raw_summary, out), credentials(secrets)):
+            return Outcome("refused", "refused: the agent's summary holds a stored credential")
         summary = await asyncio.to_thread(read_summary, out, secrets)
         try:
             changes = await asyncio.to_thread(collect_changes, work, manifest)
-            patch = accept(changes, lane, manifest)
+            patch = accept(changes, lane, manifest, secrets=secrets)
         except OSError as exc:
             return Outcome("error", f"reading the agent's changes failed ({type(exc).__name__})")
         except PatchRefused as exc:

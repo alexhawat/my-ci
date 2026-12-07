@@ -70,6 +70,7 @@ from localci.lanes import (
     unsafe_head,
 )
 from localci.log_context import log_context
+from localci.runner import redact
 
 log = logging.getLogger(__name__)
 
@@ -917,8 +918,9 @@ class LaneEngine:
     async def push_base_fix(
         self, name: str, lane: dict, tip: str, attempt: str, numbers: list[int], outcome: Outcome
     ) -> Outcome:
-        assert outcome.patch is not None
+        assert outcome.patch is not None and self.fixer is not None
         staging = lane["staging_branch"]
+        secrets = await asyncio.to_thread(self.fixer.redaction, name)
         try:
             commit, pull = await push_staging_fix(
                 self.github,
@@ -927,9 +929,9 @@ class LaneEngine:
                 tip=tip,
                 staging=staging,
                 branch=f"lane-fix/{lane['id']}-{attempt[:8]}",
-                message=commit_message(lane["id"], outcome.summary, attempt),
-                title=f"fix({lane['id']}): {fix_title(outcome.summary)}",
-                body=staging_fix_body(staging, numbers, outcome.summary, attempt),
+                message=redact(commit_message(lane["id"], outcome.summary, attempt), secrets),
+                title=redact(f"fix({lane['id']}): {fix_title(outcome.summary)}", secrets),
+                body=redact(staging_fix_body(staging, numbers, outcome.summary, attempt), secrets),
             )
         except HeadMoved as exc:
             return Outcome("head-moved", str(exc))
@@ -1161,7 +1163,10 @@ class LaneEngine:
         self, current: Pass, lane: dict, number: int, head: str, attempt: str, outcome: Outcome
     ) -> Outcome:
         assert outcome.patch is not None
-        message = commit_message(lane["id"], outcome.summary, attempt)
+        assert self.fixer is not None
+        # The summary was redacted when read; agent text is redacted again on its way out.
+        secrets = await asyncio.to_thread(self.fixer.redaction, current.repo)
+        message = redact(commit_message(lane["id"], outcome.summary, attempt), secrets)
         try:
             commit = await push_changes(
                 self.github,

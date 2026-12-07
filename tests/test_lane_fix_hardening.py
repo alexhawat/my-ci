@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from tests.lane_fakes import REPO, check, deps_lane, rows, staged
-from tests.lane_fix_support import attempts, make_origin
+from tests.lane_fix_support import attempts, make_origin, write
 from tests.test_lane_fix import Case, red
 
 
@@ -872,3 +872,75 @@ def test_the_shared_predicate_allows_a_kinds_own_prefix_only():
     )
     assert unsafe_branch("promote/dep_test-1", default="main", lanes=set(), allowed=("promote/",)) == ""
     assert unsafe_branch("lane-sync/x", default="main", lanes=set(), allowed=("promote/",)) != ""
+
+
+# ---------------------------------------------------------------- N2 stored credentials are never pushed
+
+
+SECRET = "review-key-FAKE-not-a-real-key-0001"
+
+
+def guard(changes, secrets):
+    from localci.lane_fix import patch_refusal
+    from tests.test_lane_patch_guard import fix_lane, head_tree
+
+    return patch_refusal(changes, fix_lane(), head_tree(), secrets=secrets)
+
+
+def test_a_file_holding_a_stored_credential_is_refused_without_echoing_it():
+    from tests.test_lane_patch_guard import write as change
+
+    message = guard([change("src/app.py", f"KEY = '{SECRET}'\n".encode())], [SECRET])
+    assert message == "refused src/app.py: its new content holds a stored credential"
+    assert SECRET not in message
+
+
+def test_an_encoded_credential_is_refused_too():
+    import base64
+
+    from tests.test_lane_patch_guard import write as change
+
+    encoded = base64.b64encode(f"user:{SECRET}".encode())
+    assert guard([change("src/app.py", b"AUTH = '" + encoded + b"'\n")], [SECRET]) == (
+        "refused src/app.py: its new content holds a stored credential"
+    )
+    secret = "p@ss word/FAKE-0001"
+    assert guard([change("src/b.py", b"url = 'https://u:p%40ss%20word%2FFAKE-0001@host'\n")], [secret]) == (
+        "refused src/b.py: its new content holds a stored credential"
+    )
+
+
+def test_a_path_holding_a_stored_credential_is_refused_without_echoing_it():
+    from tests.test_lane_patch_guard import write as change
+
+    message = guard([change(f"src/{SECRET}.py")], [SECRET])
+    assert message == "refused: a changed path holds a stored credential"
+
+
+def test_a_short_stored_value_does_not_refuse_every_change():
+    from tests.test_lane_patch_guard import write as change
+
+    assert guard([change("src/app.py", b"abc = 1\n")], ["abc", "", "  "]) is None
+
+
+def test_the_agent_writing_the_review_key_into_a_file_pushes_nothing(tmp_path):
+    from tests.lane_fix_support import REVIEW_VALUE
+
+    case = Case(tmp_path, edit=write("src/app.py", f"KEY = '{REVIEW_VALUE}'\n".encode()))
+    case.run()
+    assert case.github.writes() == []
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["summary"]) == (
+        "refused",
+        "refused src/app.py: its new content holds a stored credential",
+    )
+    assert REVIEW_VALUE not in json.dumps(rows(case.store)[1])
+
+
+def test_a_summary_holding_a_stored_credential_pushes_nothing(tmp_path):
+    from tests.lane_fix_support import REVIEW_VALUE
+
+    case = Case(tmp_path, summary=f"Fix lint\n\nused {REVIEW_VALUE}\n")
+    case.run()
+    assert case.github.writes() == []
+    assert case.attempt()["summary"] == "refused: the agent's summary holds a stored credential"
