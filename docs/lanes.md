@@ -95,23 +95,31 @@ The attempts are stored, so a restarted worker does not repeat them. A new head 
 
 ## Fixing with an agent
 
+**Keep `fix.enabled` off until you have run [the live check](#before-turning-fixing-on-the-live-check) once.** The fix container has only been tested against a stand-in for the agent; the live check confirms what a real run does.
+
 With `fix.enabled` on, my-ci lets an agent propose a fix for a red pull request whose class is `own` or `conflict`, and for the staging branch when the class is `base-wide` (see [Fixing the staging branch](#fixing-the-staging-branch)). The agent is untrusted: it works in a container that holds no GitHub credential, and what it leaves behind reaches GitHub only through a guard the worker applies, and only by the worker. Fixing needs model credentials in the repository's **review** scope, the ones the mergeCraft review uses; without them the reason ends with `no model credentials are stored for this repository's review scope` and nothing starts. The model is the first of the repository's reviewer models whose key is stored under its provider's own name (such as `OPENAI_API_KEY`), else a default for a stored OpenAI, Anthropic or Gemini key; with neither, the reason ends with `no model to fix with: ...`.
+
+**Use a dedicated model key with a spend limit set at the provider.** The fix container holds the review-scope key and can reach the network (the CLI must reach the provider). The agent is given no shell and no web tools, but a prompt injection in a job log or a diff that defeated those restrictions could send the key out, and my-ci's own cost limits (below) are counted by the worker, not enforced by the provider. Store a key for this repository's review scope that is used for nothing else and that the provider caps; never one shared with anything else.
 
 ### What an attempt does
 
-1. **Decide.** On a pass, my-ci checks the [budgets](#budgets) for the pull request. When they allow it, it records the attempt (kind `fix`, outcome `running`, charged at the lane's `max_usd_per_attempt`), and the pull request becomes `fixing` with `an agent is working on a fix (attempt <id>)`. The attempt runs in the background; the pass goes on.
-2. **Check out.** The worker fetches exactly the head commit into a new, empty directory. Its GitHub token is given to git only in the process environment for that one fetch: the checkout has no remote, no `FETCH_HEAD`, and neither the token nor the repository's address anywhere in it. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `opencode.json`, `.claude/` and the rest of the review's list) are removed, as they are for the review.
-3. **Run the agent.** One container from `LOCALCI_REVIEW_IMAGE` runs OpenCode with a fixed instruction. The checkout is copied to `/work`, the task (`/control/task.json`: the repository, number, head, class, failing checks and title) and the evidence (`/control/evidence/evidence.json`: the end of each failing job's log, the pull request's diff and the earlier attempts, all redacted) to `/control`, and an empty `/out`. The instruction names everything in `/control` as untrusted data; no text from GitHub is put into it.
-4. **Read the result as data.** The worker copies `/work` and `/out` back and reads only `/out/summary.md` (at most 2 KB, control characters stripped, credentials redacted). It works out the change itself by comparing every file of the work directory with the head it handed over. It never runs git, or anything else, in that directory, never reads its `.git`, and never follows a link.
+1. **Decide.** On a pass, my-ci checks that the pull request's head branch is one it may write to and the [budgets](#budgets). When they allow it, it records the attempt (kind `fix`, outcome `running`, charged the lane's `max_usd_per_attempt`), and the pull request becomes `fixing` with `an agent is working on a fix (attempt <id>)`. The attempt runs in the background; the pass goes on.
+2. **Check out.** The worker fetches exactly the head commit into a new, empty directory, its GitHub token given to git only in the process environment for that one fetch, never on a command line or in a file. It then writes every file of the head itself, byte for byte as git stores it: no `.gitattributes` line-ending, `ident`, encoding or filter conversion and no hook runs, so a file the agent does not touch never differs from the head. Submodules are not written. The checkout has no remote, no `FETCH_HEAD`, and neither the token nor the repository's address anywhere in it. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `opencode.json`, `.claude/` and the rest of the review's list) are removed, as they are for the review.
+3. **Run the agent.** One container from `LOCALCI_REVIEW_IMAGE` runs OpenCode with a fixed instruction. The checkout goes to `/work`, the task (`/control/task.json`: the repository, number, head, class, failing checks and title) and the evidence (`/control/evidence/evidence.json`: the end of each failing job's log, the pull request's diff and the earlier attempts, all redacted) to `/control`, and an empty `/out`, as one archive. The instruction names everything in `/control` as untrusted data and says the agent can only read, search and edit files; no text from GitHub is put into it.
+4. **Read the result as data.** The worker takes `/work` and `/out/summary.md` back as archive streams it caps (below), and unpacks them itself: nothing is written through a link or outside the attempt's directory, and a device, FIFO, socket or hard link becomes an entry the guard refuses. It reads only `/out/summary.md` (at most 2 KB, hidden and control characters stripped, credentials redacted). It works out the change itself by comparing every file of the work directory with the files it wrote in step 2. It never runs git, or anything else, in that directory, never reads its `.git`, and never follows a link.
 5. **Guard.** The [guard](#the-guard) accepts the whole change set or refuses it. Nothing is pushed unless it accepts.
-6. **Push.** The worker reads the pull request again: when it was closed, became a draft, moved off the staging branch or got a new head, nothing is written (`head-moved`). Otherwise it pushes through GitHub's Git Data API with its own token: one blob per written file, one tree on the head's tree, one commit whose only parent is the head, and a move of the pull request's own head branch that cannot force. A branch that moved in the meantime makes GitHub refuse the move (HTTP 422 or 409): the attempt ends `head-moved` and the new commit stays unreferenced. The commit message is `fix(<lane>): <first line of the summary>`, the rest of the summary, and the trailer `My-CI-Lane-Attempt: <attempt id>`.
-7. **Judge.** The pull request becomes `fixing` with `pushed a fix (<commit>); waiting for its checks`. The commit is pushed with my-ci's login, so the repository's workflows run on it as on any push. my-ci recognises the new head as its own, so it does not reset the pull request's fix attempts; the next pass judges it from its checks like any head.
+6. **Push.** The worker reads the pull request again: when it was closed, became a draft, moved off the staging branch or got a new head, nothing is written (`head-moved`); when its head branch is not one my-ci may write to, nothing is written either. Otherwise it pushes through GitHub's Git Data API with its own token: one blob per written file, one tree on the head's tree, one commit whose only parent is the head, and a move of the pull request's own head branch that cannot force. The new commit is recorded with the attempt before the branch is moved, so a lost answer cannot make it look like someone else's push. A branch that moved in the meantime makes GitHub refuse the move (HTTP 422 or 409): the attempt ends `head-moved` and the new commit stays unreferenced. The commit message is `fix(<lane>): <first line of the summary>`, the rest of the summary, and the trailer `My-CI-Lane-Attempt: <attempt id>`.
+7. **Judge.** The pull request becomes `fixing` with `pushed a fix (<commit>); waiting for its checks`. The commit is pushed with my-ci's login, so the repository's workflows run on it as on any push; on a repository my-ci runs, its own CI then runs the agent's change like any change of the pull request's author (see the README on what PR code can do on the host). my-ci recognises the new head as its own, so it does not reset the pull request's fix attempts; the next pass judges it from its checks like any head.
+
+### Head branches my-ci never changes
+
+A routed pull request whose head branch is the repository's default branch, a lane's staging or target branch, a `promote/` or `lane-sync/` branch, not a plain branch name, or in another repository gets no re-run, branch update or fix: it stays `red` with `my-ci changes nothing on its head branch <name>: <why>`. It is still tracked, and merged into the staging branch when it is green. The push checks the branch again, on its fresh read of the pull request and with the default branch GitHub reports there.
 
 ### What the container gets, and never gets
 
-It gets the checkout, the task and evidence files, the repository's review-scope credentials and two OpenCode settings (`OPENCODE_CONFIG`, `OPENCODE_DISABLE_PROJECT_CONFIG`) in an env file that is written outside every directory the agent sees and removed after the run, 2 CPUs, 4 GB of memory and 1024 processes. Like the review container it uses Docker's default bridge, so it can reach the model provider; the agent can run commands in its own container and is told not to run a dependency's install scripts or test suites.
+It gets the checkout, the task and evidence files, the repository's review-scope credentials and two OpenCode settings (`OPENCODE_CONFIG`, `OPENCODE_DISABLE_PROJECT_CONFIG`), 2 CPUs, 4 GB of memory and 1024 processes. The credentials are in an env file in the attempt's own directory, beside (never inside) what the agent sees, removed after the run, and removed when the worker starts if a crash left it. The container runs as the review image's unprivileged `mergecraft` user (`--user=mergecraft`), with every capability dropped (`--cap-drop=ALL`) and no way to gain privileges (`--security-opt=no-new-privileges`). The agent's OpenCode configuration denies every tool by default, as the review's does, and allows only reading, searching and editing files: `{"*": "deny", "read", "glob", "grep", "list", "edit": "allow", "execute", "webfetch", "websearch": "deny"}`, with at most 40 model steps. Like the review container it uses Docker's default bridge: the CLI needs outbound access to the model provider, and nothing in the container limits which hosts it reaches.
 
-It never gets the GitHub token, the repository's CI-scope secrets, the Docker socket, a mount of the host, extra capabilities or devices, privileged mode or the host's network. The container is removed when the attempt ends, however it ends, and the attempt's directories with it.
+It never gets the GitHub token, the repository's CI-scope secrets, the Docker socket, a mount of the host, capabilities, devices, privileged mode or the host's network. The container is removed when the attempt ends, however it ends, and the attempt's directories with it.
 
 ### What the fixer never does
 
@@ -123,11 +131,13 @@ The worker's list of changed paths is refused as a whole by the first of these r
 
 1. Nothing changed: `the agent changed no file` (outcome `no-change`).
 2. A path that is not a plain relative path inside the checkout: absolute, with an empty, `.` or `..` segment, a backslash, a control character, a `.git` segment in any letter case, a name that is not text, or below a symbolic link or submodule of the head.
-3. A symbolic link, a submodule, or a file mode other than `100644` and `100755`; or a mode change of an existing file (a new executable file is allowed).
+3. A symbolic link, a submodule, a device, FIFO or socket, or a file mode other than `100644` and `100755`; or a mode change of an existing file (a new executable file is allowed).
 4. A path under one of `deny_paths` (default `.github/workflows/`), in any letter case, whether written or deleted: so a file cannot be moved into or out of the workflows either.
 5. A deleted or emptied test file: a path with a `tests`, `test` or `__tests__` directory, or named `test_*.py`, `*_test.*`, `*.test.*` or `*.spec.*`. Editing a test, or adding one, is allowed.
 6. More than `max_files` changed paths (deletions count), or more than `max_bytes` of new content in all.
 7. New content that is not UTF-8 text: a fix cannot change a binary file.
+
+Before the rules, the worker stops reading as soon as the agent left more than any lane allows: more than 100 changed paths, a changed file or changes over 1 000 000 bytes, or a work directory that grew by more than 16 MiB or 1000 entries over what went in. Each is a refusal too.
 
 A refusal ends the attempt with outcome `refused` and parks the pull request with `fix refused: <the rule's message>`.
 
@@ -137,25 +147,27 @@ A refusal ends the attempt with outcome `refused` and parks the pull request wit
 
 ### Budgets
 
-The worker enforces every limit itself; none is left to the model provider or the CLI.
+Every attempt that may have started a container is charged the lane's full `max_usd_per_attempt` and uses up one of the pull request's attempts, whatever it ended with and whatever the agent reported: nothing the container prints, exits with or leaves behind can lower either. An attempt that never started one (its head could not be fetched, or its evidence read) is charged nothing and does not count.
 
-- **Attempts per pull request** (`max_attempts`, default 3). Attempts that end `pushed`, `refused` or `no-change` count, and so does one a stopped worker left running (`no-verdict`: it may have spent money or pushed). `head-moved`, `error` and `budget` do not. When they are used up, the pull request is parked with `3 fix attempts used (the lane allows 3)`. A head pushed by anyone but my-ci resets the count to 0.
-- **Cost per attempt** (`max_usd_per_attempt`, default $2.00). An attempt is charged this much when it starts. While the agent runs, my-ci adds up the cost the agent reports for each model step and stops the container when the total reaches the limit: the attempt ends `budget` with `the fix agent reached the attempt's limit of $2.00; nothing was pushed`. When the agent ends, the charge is replaced by the reported cost; when no cost could be read, the attempt stays charged at the limit. The provider's own spending is not limited by my-ci: set a spend limit with the provider as well.
-- **Wall clock**: 20 minutes. The container is removed and the attempt ends `error` with `the fix agent did not finish within 20 minutes`.
+- **Attempts per pull request** (`max_attempts`, default 3). When they are used up, the pull request is parked with `3 fix attempts used (the lane allows 3)`. A head pushed by anyone but my-ci resets the count to 0. An attempt a stopped worker left running is closed as `no-verdict` and counts.
 - **Per lane and UTC day** (`daily_usd`, default $10.00): the charges of the lane's attempts since midnight UTC, read from the stored attempts, so a restart does not reset it. When it is reached, the pull request stays `red` with `the lane's fix budget of $10.00 for today (UTC) is spent; fixing resumes after midnight UTC`. It is not parked.
+- **Wall clock**: 20 minutes per attempt. The container is removed and the attempt ends `error` with `the fix agent did not finish within 20 minutes`.
+- **Cost meter**: while the agent runs, my-ci adds up the cost the agent reports for each model step and removes the container once the total reaches `max_usd_per_attempt` (outcome `budget`, `the fix agent reached the attempt's limit of $2.00; nothing was pushed`). The reported total is kept beside the attempt's log for you to read (`result.json`); it is never used to lower a charge. A step the CLI does not report, or reports in a line the meter cannot read, is not counted by the meter.
 - **Capacity**: one fix at a time per worker (`a fix waits: another fix is running on this worker`), and none while a run is queued (`a fix waits: runs are queued for execution`). A running fix does not reserve its 2 CPUs and 4 GB in the run accounting.
+
+**What this bounds.** With the defaults ($2.00 per attempt, $10.00 per lane per day, 3 attempts per pull request), a lane starts at most 5 attempts per UTC day, and a pull request at most 3 until someone else pushes to it: at most 5 × 20 = 100 minutes of agent time per lane per day, charged as $10.00. Those are runs and charges as my-ci counts them. The money actually spent is bounded only by the provider: an attempt can spend more than its charge in 20 minutes when the meter cannot see the cost, so the real dollar bound is the spend limit on the dedicated key.
 
 ### How attempts end
 
-| Outcome | When | The pull request | Counts |
-|---|---|---|---|
-| `pushed` | The guard accepted the change and GitHub took the fast forward. `head_after` is the new commit, the summary is the agent's. | `fixing`: `pushed a fix (<commit>); waiting for its checks` | yes |
-| `refused` | The guard refused the change. | `parked`: `fix refused: <rule>` | yes |
-| `no-change` | The agent changed nothing. | `red`: `the agent changed no file` | yes |
-| `head-moved` | The pull request (or, for a fix of the staging branch, the staging branch) changed before the push, or GitHub refused the fast forward. Nothing was pushed. | `red` with the reason | no |
-| `budget` | The reported cost reached the attempt's limit. Nothing was pushed. | `red` with the reason | no |
-| `error` | The agent timed out, failed, exited with a non-zero code, the worker stopped (`the worker stopped before the fix finished`), or pushing failed (`pushing the fix failed (HTTP 500)`). | `red` with the reason | no |
-| `no-verdict` | A worker that stopped left it running; the next worker closes it. Its cost stays as charged. | judged again | yes |
+| Outcome | When | The pull request |
+|---|---|---|
+| `pushed` | The guard accepted the change and GitHub took the fast forward. `head_after` is the new commit, the summary is the agent's. | `fixing`: `pushed a fix (<commit>); waiting for its checks` |
+| `refused` | The guard refused the change, the agent left too much to take back, or the head branch is not one my-ci may write to. | `parked`: `fix refused: <rule>` |
+| `no-change` | The agent changed nothing. | `red`: `the agent changed no file` |
+| `head-moved` | The pull request (or, for a fix of the staging branch, the staging branch) changed before the push, or GitHub refused the fast forward. Nothing was pushed. | `red` with the reason |
+| `budget` | The reported cost reached the attempt's limit. Nothing was pushed. | `red` with the reason |
+| `error` | The agent timed out, failed, exited with a non-zero code, the worker stopped (`the worker stopped before the fix finished`), pushing failed (`pushing the fix failed (HTTP 500)`), or the head could not be fetched (`preparing the fix failed: ...`, the only error that does not count). | `red` with the reason |
+| `no-verdict` | A worker that stopped left it running; the next worker closes it. | judged again |
 
 ### What parks a pull request
 
@@ -166,30 +178,32 @@ A `parked` pull request needs a person: the guard refused its fix, or its fix at
 When a lane's red pull requests are `base-wide` (the same check fails on the staging branch or on several of them), the staging branch needs the fix, once:
 
 - One attempt runs on the staging branch's tip (kind `base-fix`), with the evidence of the first of those pull requests. While it runs, each of them is `red` with `a fix of the staging branch <name> is running`.
-- Before pushing, my-ci reads the staging branch again; when it moved, nothing is pushed (`the staging branch <name> moved before the push; nothing was pushed`). Otherwise the commit, on the tip, is pushed to a new branch `lane-fix/<lane id>-<8 hex>`, and a pull request from it into the staging branch is opened, titled `fix(<lane id>): <first line of the summary>`. Its body lists the pull requests it unblocks, the agent's summary and the attempt. In the body, the commit message and the title, a mention, an issue or pull request reference and a link from the agent are bracketed (`[@]name`, `[#]12`, `https[:]//`) so that they notify nobody and close nothing, and a summary with any Markdown in it is shown as plain text in a code block.
+- Before pushing, my-ci reads the staging branch again; when it moved, nothing is pushed (`the staging branch <name> moved before the push; nothing was pushed`). Otherwise the commit, on the tip, is pushed to a new branch `lane-fix/<lane id>-<8 hex>`, and a pull request from it into the staging branch is opened, titled `fix(<lane id>): <first line of the summary>`. Its body lists the pull requests it unblocks, the agent's summary and the attempt. In the body, the commit message and the title, hidden characters (bidi overrides, zero-width and control characters) are dropped, and a mention, an issue or pull request reference and a link from the agent are bracketed (`[@]name`, `[#]12`, `https[:]//`) so that they notify nobody and close nothing; a summary with any Markdown in it is shown as plain text in a code block.
 - That pull request is tracked with kind `base-fix`. It is gated and merged into the staging branch like a routed pull request (with the lane's ignored checks and merge method, and its branch deleted after the merge), but my-ci never routes, re-runs, updates or fixes it: a red one stays red until a person acts. While it is open, each base-wide pull request is `red` with `waiting for the staging-branch fix #<number>`.
 - At most one fix of the staging branch is open or running per lane, also across a restart of the worker.
 - Once it is merged, a base-wide pull request that is behind the staging branch gets its branch update (class `stale`), once per head and within the 3-update limit, so it picks up the fix.
-- It is bounded like a pull request's fix: attempts at the same staging tip count against `max_attempts`, and once they are used up the reason is `my-ci's fix of the staging branch <name> was refused or changed nothing; fix the staging branch by hand`. It is charged to the lane's daily budget and needs the review credentials too.
+- It is bounded like a pull request's fix: started attempts at the same staging tip count against `max_attempts`, and once they are used up the reason is `my-ci's fix of the staging branch <name> was refused or changed nothing; fix the staging branch by hand`. It is charged to the lane's daily budget and needs the review credentials too.
 
 ### How to read an attempt
 
-Each attempt is stored with the pull request's lane attempts: its kind (`fix` or `base-fix`), the head before, the commit it pushed (`head_after`), the class, the failing checks, the outcome, the summary (the agent's for a pushed fix, otherwise the reason), its charge in dollars (`cost_usd`) and when it started and finished. The agent's own output, redacted and cut to its last 64 KB, is kept in `$LOCALCI_DATA/lanes/<attempt id>/agent.log` for 14 days after the attempt ends. Every commit a fix pushes carries the trailer `My-CI-Lane-Attempt: <attempt id>`. The worker logs each start and end with the `lanes` tag.
+Each attempt is stored with the pull request's lane attempts: its kind (`fix` or `base-fix`), the head before, the commit it made (`head_after`), the class, the failing checks, the outcome, the summary (the agent's for a pushed fix, otherwise the reason), its charge in dollars (`cost_usd`) and when it started and finished. The agent's own output, redacted and cut to its last 64 KB, is kept in `$LOCALCI_DATA/lanes/<attempt id>/agent.log`, and the cost it reported in `result.json` beside it, for 14 days after the attempt ends. Every commit a fix pushes carries the trailer `My-CI-Lane-Attempt: <attempt id>`. The worker logs each start and end with the `lanes` tag.
 
 ### Before turning fixing on: the live check
 
-The fix container's behaviour has been tested only against a stand-in for the agent. Before you set `fix.enabled` on a real repository, run one attempt on a scratch repository whose pull request fails a deliberately broken test, and confirm:
+Run one attempt on a scratch repository whose pull request fails a deliberately broken test, with a dedicated, provider-capped model key, and confirm:
 
-1. OpenCode in the review image (`opencode --version`) edits `/work` without asking for approval or hanging, given the generated config (`permission` with `edit`, `shell`, `webfetch` and `websearch`, and `agent.build.steps`) and `opencode run --standalone --format json --model <model>`.
-2. The model: the review credentials' own names (for example `OPENAI_API_KEY`) are all the CLI needs, and the model is one your account can use. my-ci takes the first reviewer model whose credential is stored under its provider's name, else `anthropic/claude-sonnet-4-5`, `openai/gpt-5` or `google/gemini-2.5-pro` for a stored `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`.
-3. Cost: each model step is reported as a `step_finish` event with `part.cost` in dollars, and the attempt's `cost_usd` matches what the provider bills within a few cents. With a provider that reports no cost, the attempt stays charged at its limit.
-4. Stopping: at the dollar limit and at 20 minutes, removing the container stops the agent, and no `localci-lane-fix-*` container is left (`docker ps -a --filter label=localci.worker=true`).
-5. Files: the image's user can write `/work` and `/out` after they are copied in, and copying `/work` back keeps symbolic links and executable bits (the guard needs to see both).
-6. Exit codes: a successful run exits 0. Any other code ends the attempt as `the fix agent exited with code <n>` and pushes nothing; note what a refused tool, a provider error and running out of steps give.
-7. Isolation: inside the container, `env`, `/work/.git/config` and the file system hold no GitHub token and no CI secret.
-8. The push: the commit is on the pull request's head branch with the head as its only parent and the trailer in its message; a push made to the branch between the agent's start and the push ends the attempt `head-moved` (note whether GitHub answered 422 or 409).
+1. OpenCode in the review image (`opencode --version`) edits `/work` without asking for approval or hanging, given the generated config and `opencode run --standalone --format json --model <model>`.
+2. **The permission keys really deny what they should:** with the generated config the agent cannot run a shell command (`execute`, and that OpenCode has no other name such as `bash` that `"*": "deny"` misses), cannot fetch or search the web, and can read, search and edit files. Ask it to run `id` and to fetch a URL, and see both refused.
+3. **Which hosts the container can reach**, given that it uses the default bridge, and that you accept that a defeated tool restriction could send the dedicated key there.
+4. The model: the review credentials' own names (for example `OPENAI_API_KEY`) are all the CLI needs, and the model is one your account can use (`anthropic/claude-sonnet-4-5`, `openai/gpt-5` or `google/gemini-2.5-pro` by default).
+5. **Cost:** each model step is reported as a `step_finish` event with `part.cost` in dollars, and those lines reach the meter intact through `docker start -a` with stdout and stderr interleaved (`--print-logs`). The reported total in `result.json` is for display; it should match what the provider bills within a few cents.
+6. Stopping: at the dollar limit and at 20 minutes, removing the container stops the agent, and no `localci-lane-fix-*` container is left (`docker ps -a --filter label=localci.worker=true`).
+7. **The container's user:** it runs as `mergecraft`, and that user can write `/work` and `/out` after the inputs archive is copied in with `docker cp - <name>:/` (directories and files are world-writable in it, owned by root); copying `/work` back keeps symbolic links and executable bits.
+8. Exit codes: a successful run exits 0. Any other code ends the attempt as `the fix agent exited with code <n>` and pushes nothing; note what a refused tool, a provider error and running out of steps give.
+9. Isolation: inside the container, `env`, `/work/.git/config` and the file system hold no GitHub token and no CI secret.
+10. The push: the commit is on the pull request's head branch with the head as its only parent and the trailer in its message; a push made to the branch between the agent's start and the push ends the attempt `head-moved` (note whether GitHub answered 422 or 409).
 
-Keep the attempt's row, its cost and the commit as the record.
+Keep the attempt's row, its `result.json`, the provider's bill for it and the commit as the record. Only then turn `fix.enabled` on.
 
 ## Merging into the staging branch
 
@@ -258,8 +272,8 @@ A matcher needs at least one field. A pull request's author writes its title and
 |---|---|---|
 | `enabled` | `false` | Let an agent fix red pull requests of the lane (see [Fixing with an agent](#fixing-with-an-agent)). |
 | `max_attempts` | `3` (1–5) | Fix attempts per pull request until it is parked, and per staging tip for a fix of the staging branch. |
-| `max_usd_per_attempt` | `2.0` (0.1–5) | The dollars one attempt may spend, metered by my-ci. |
-| `daily_usd` | `10.0` (0–100) | The dollars the lane's attempts may spend per UTC day. |
+| `max_usd_per_attempt` | `2.0` (0.1–5) | What every started attempt is charged; the cost meter stops the agent when its reported cost reaches it. |
+| `daily_usd` | `10.0` (0–100) | The charges the lane's attempts may reach per UTC day (5 attempts with the defaults). |
 | `deny_paths` | `[".github/workflows/"]` | Path prefixes a fix may not write or delete, in any letter case. `./deploy` and `/deploy/` both mean `deploy/`. |
 | `max_files` | `30` (1–100) | The most paths one fix may change. |
 | `max_bytes` | `200000` (1–1000000) | The most bytes of new content one fix may write in all. |
