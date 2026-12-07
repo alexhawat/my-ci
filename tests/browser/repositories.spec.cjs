@@ -133,3 +133,24 @@ test('repository can require a passing mergeCraft review before CI', async ({pag
   await expect(settings).toBeHidden();
   expect(payload).toMatchObject({review:true,ci_requires_review:true});
 });
+
+test('repository backup CI loads its grace period and saves the primary workflow',async({page})=>{
+  const fixture=makeFixture(), repo=fixture.state.repos[0];
+  Object.assign(repo.config,{backup_workflow:'ci.yml',backup_delay_minutes:7});
+  let saved;
+  await openDashboard(page,{fixture,setup:async page=>{
+    await page.route('**/api/repos/example/atlas',route=>{
+      saved=route.request().postDataJSON();return route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,'example/atlas');
+  await settings.getByText('Backup CI for GitHub Actions',{exact:true}).click();
+  const workflow=settings.getByLabel('Hosted workflow filename');
+  await expect(workflow).toHaveValue('ci.yml');
+  await expect(settings.getByLabel('Grace period (minutes)')).toHaveValue('7');
+  await workflow.fill('checks.yml');
+  await expect(settings.locator('#repo-draft')).toContainText('Backup CI');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).not.toBeVisible();
+  expect(saved).toMatchObject({backup_workflow:'checks.yml',backup_delay_minutes:7});
+});

@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from cryptography.fernet import Fernet
 
-from localci import updater
+from localci import backup_ci, updater
 from localci.github import GitHub
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
@@ -178,6 +178,12 @@ class Controller:
                     config = json.loads(repo["config"])
                     for pr in prs:
                         if eligible(pr, repo["name"]):
+                            if workflow := config.get("backup_workflow"):
+                                state = await backup_ci.hosted_state(self.github, repo["name"], workflow, pr)
+                                if not await asyncio.to_thread(
+                                    backup_ci.observe, self.store, repo["name"], pr, config, state
+                                ):
+                                    continue
                             # Bot PRs run privileged CI only after an operator starts them,
                             # unless the repository allows it when the run is enqueued.
                             await asyncio.to_thread(

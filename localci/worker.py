@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from localci import github_status
 from localci.auto_merge import AutoMerger
 from localci.controller import Controller
 from localci.lane_engine import LaneEngine
@@ -60,6 +61,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(controller.monitor()),
             asyncio.create_task(controller.worker()),
             asyncio.create_task(controller.heartbeat()),
+            asyncio.create_task(github_status.monitor(controller.store)),
             asyncio.create_task(controller.index_legacy_logs()),
             # Only this exclusive service merges, so two processes can never race a merge.
             asyncio.create_task(
