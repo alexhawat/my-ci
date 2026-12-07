@@ -12,7 +12,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 - Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
 - Optionally auto-merges labelled PRs per repository once every check, my-ci's own result and its review have passed (see [Auto-merge](#auto-merge)).
-- Optionally collects matching PRs (by author or label) on a staging branch per repository, also on watched-only repositories (see [Merge lanes](#merge-lanes)).
+- Optionally collects matching PRs (by author or label) on a staging branch per repository and merges the green ones there, also on watched-only repositories (see [Merge lanes](#merge-lanes)).
 - Runs selected Linux GitHub Actions workflows with pinned `act` compatibility fixes, from `.github/workflows/`, any other YAML file in the repository, or a file you upload or paste.
 - Supports matrices, parallel jobs, PostgreSQL services, browser tests, and artifacts.
 - Runs optional mergeCraft AI review alongside CI. In Repositories → Configure → mergeCraft, enable **Run CI workflows only after mergeCraft passes** to gate new attempts. Under Workflows & limits, you can also require earlier selected workflows to pass before later workflows run.
@@ -58,7 +58,7 @@ MYCI_SETUP_TARGET=local MYCI_SETUP_URL=https://ci.example.com MYCI_TAILSCALE_LOG
   ./setup.sh --yes --dry-run
 ```
 
-The **`fly`** target is **EXPERIMENTAL** (no host Docker socket on Fly Machines). **`--accept-experimental`** is required with `--yes`. Optional GitHub webhooks stay off by default; polling remains authoritative.
+The **`fly`** target is **EXPERIMENTAL** (no host Docker socket on Fly Machines). **`--accept-experimental`** is required with `--yes`. Optional GitHub webhooks stay off by default: the receiving endpoint is not implemented yet (see `docs/setup.md`), so polling remains authoritative.
 
 `myci doctor` re-runs preflight and health checks after you deploy.
 
@@ -334,7 +334,7 @@ Auto-merge uses the GitHub login my-ci already reports with; it needs no new cre
 
 ### Merge lanes
 
-A lane is a per-repository rule that moves matching pull requests, for example every pull request from `dependabot[bot]` or every one labelled `refactor`, onto a staging branch such as `dep_test`. **A lane retargets pull requests:** the execution worker changes a matching pull request's base from the lane's target branch (by default the default branch) to the staging branch, creates the staging branch at the target's tip when it is missing, and records the pull request only after GitHub reads the new base back. Lanes work on watched-only repositories, never queue a run and never lift the hold on bot pull requests. The login my-ci uses needs **Contents** and **Pull requests: Read and write** (or the `repo` scope). Checking, fixing, merging into the staging branch and promotion are stored with a lane but not active yet. Rules, permissions and the API are in [docs/lanes.md](docs/lanes.md).
+A lane is a per-repository rule that moves matching pull requests, for example every pull request from `dependabot[bot]` or every one labelled `refactor`, onto a staging branch such as `dep_test`. **A lane retargets pull requests:** the execution worker changes a matching pull request's base from the lane's target branch (by default the default branch) to the staging branch, creates the staging branch at the target's tip when it is missing, and records the pull request only after GitHub reads the new base back. Lanes work on watched-only repositories, never queue a run and never lift the hold on bot pull requests. The login my-ci uses needs **Contents** and **Pull requests: Read and write** (or the `repo` scope). Each routed pull request is then tracked as `waiting`, `red`, `green`, `merged` or `released` with a reason, and a green one is merged into the staging branch at the head that was checked, one merge per lane per pass, counted only once GitHub reads it back as merged. Lanes do not support a merge queue on the staging branch yet. A lane's `green.ignore_checks` names checks it does not require. Fixing and promotion are stored with a lane but not active yet. Rules, permissions and the API are in [docs/lanes.md](docs/lanes.md).
 
 ### Watching a repository
 

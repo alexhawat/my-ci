@@ -20,7 +20,7 @@ class TailscaleTarget(DeployTarget):
             )
             lines.append(
                 f"Tailscale Funnel exposes the dashboard on port {port} with a public HTTPS URL "
-                "(required for GitHub webhooks)."
+                "(public internet exposure; polling does not need it)."
             )
         else:
             plan.run(
@@ -28,7 +28,7 @@ class TailscaleTarget(DeployTarget):
             )
             lines.append(
                 f"Tailscale Serve exposes the dashboard on your tailnet at port {port} "
-                "(private; webhooks still need Funnel or polling)."
+                "(private; polling needs no inbound access)."
             )
         lines.append("Tailscale ACLs were not modified.")
         return lines
