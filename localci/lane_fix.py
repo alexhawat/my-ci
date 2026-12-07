@@ -35,7 +35,7 @@ from localci.lane_agent import EngineResult as EngineResult
 from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
-from localci.lanes import valid_branch
+from localci.lanes import unsafe_branch
 from localci.runner import redact, redaction_values, remove_agent_configuration, sanitize
 
 log = logging.getLogger(__name__)
@@ -73,25 +73,6 @@ class HeadMoved(Exception):
 
 class UnsafeBranch(Exception):
     """The pull request's head branch is one my-ci never pushes to: nothing was pushed."""
-
-
-# Head branches of my-ci's promotion and sync pull requests: never a fix's target.
-RESERVED_HEADS = ("promote/", "lane-sync/")
-
-
-def unsafe_branch(branch: str, *, default: str, lanes: Collection[str]) -> str:
-    """Why my-ci must not change ``branch`` for a fix or a branch update, or ``""``: it is
-    not a plain branch name, it is the repository's default branch, a lane's staging or
-    target branch (``lanes``), or reserved for my-ci's promotions."""
-    if not valid_branch(branch):
-        return "it is not a plain branch name"
-    if branch == default:
-        return "it is the repository's default branch"
-    if branch in lanes:
-        return "it is a lane's staging or target branch"
-    if branch.startswith(RESERVED_HEADS):
-        return "it is reserved for my-ci's promotions"
-    return ""
 
 
 class AcceptedPatch:

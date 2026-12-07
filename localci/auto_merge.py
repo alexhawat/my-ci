@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import Literal
 
 import httpx
@@ -457,13 +457,24 @@ class AutoMerger:
         )
 
 
-async def delete_merged_branch(github: GitHub, repo: str, pr: dict, repository: dict, bases: set[str]) -> str:
-    """Delete a merged pull request's head branch, unless it is the default branch,
-    another open PR targets it (``bases``: the bases of the open PRs), or someone pushed to
-    it after the merged head. Returns what happened, in words."""
+async def delete_merged_branch(
+    github: GitHub,
+    repo: str,
+    pr: dict,
+    repository: dict,
+    bases: set[str],
+    *,
+    protected: Collection[str] = frozenset(),
+) -> str:
+    """Delete a merged pull request's head branch, unless it is the default branch, one of
+    ``protected`` (the lanes pass their staging and target branches), another open PR
+    targets it (``bases``: the bases of the open PRs), or someone pushed to it after the
+    merged head. Returns what happened, in words."""
     branch = pr.get("headRefName") or ""
     if not branch or branch == (repository.get("defaultBranchRef") or {}).get("name"):
         return "branch kept: it is the default branch"
+    if branch in protected:
+        return f"branch {branch} kept: it is a lane's staging or target branch"
     if branch in bases:
         return f"branch {branch} kept: another open pull request targets it"
     try:

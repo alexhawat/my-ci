@@ -57,9 +57,18 @@ from localci.lane_fix import (
     push_changes,
     push_staging_fix,
     staging_fix_body,
-    unsafe_branch,
 )
-from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
+from localci.lanes import (
+    author_login,
+    lane_branches,
+    lane_for,
+    lane_refusal,
+    lane_state,
+    matches,
+    repo_lanes,
+    unsafe_branch,
+    unsafe_head,
+)
 from localci.log_context import log_context
 
 log = logging.getLogger(__name__)
@@ -137,23 +146,14 @@ class Pass:
         return (self.repository.get("defaultBranchRef") or {}).get("name") or ""
 
     def lane_branches(self) -> set[str]:
-        """Every lane's staging and target branch: never the head a fix or update changes."""
-        default = self.default_branch()
-        return {
-            branch
-            for lane in self.lanes
-            for branch in (lane["staging_branch"], lane["target_branch"] or default)
-        }
+        """Every lane's staging and target branch: never a head a lane adopts or changes."""
+        return lane_branches(self.lanes, self.default_branch())
 
-    def head_refusal(self, pr: dict) -> str:
-        """Why my-ci must change nothing on the pull request's head branch, or ``""``."""
-        branch = pr.get("headRefName") or ""
-        head_repo = (pr.get("headRepository") or {}).get("nameWithOwner") or ""
-        if pr.get("isCrossRepository") is not False or head_repo.casefold() != self.repo.casefold():
-            why = "it is in another repository"
-        else:
-            why = unsafe_branch(branch, default=self.default_branch(), lanes=self.lane_branches())
-        return f"my-ci changes nothing on its head branch {branch}: {why}" if why else ""
+    def head_refusal(self, pr: dict, kind: str = "routed") -> str:
+        """Why a lane must leave the pull request's head branch alone (``lanes.unsafe_head``)."""
+        return unsafe_head(
+            pr, repo=self.repo, default=self.default_branch(), lanes=self.lane_branches(), kind=kind
+        )
 
     def bases(self) -> set[str]:
         """The base branches of the open pull requests, for the branch-deletion rules."""
@@ -357,6 +357,11 @@ class LaneEngine:
             lane = lane_for(pr, current.lanes)
             if lane is None or lane["id"] not in targets:
                 continue  # No lane, or one that is paused, disabled or cannot route.
+            unsafe = current.head_refusal(pr)
+            if unsafe:
+                # A lane would merge it and delete its head branch: never adopt it.
+                self.not_routed(current, lane, number, unsafe)
+                continue
             if base == lane["staging_branch"]:
                 # The author, or Dependabot's target-branch, already put it there.
                 await self.routed(current, pr, lane)
@@ -607,8 +612,12 @@ class LaneEngine:
         if pushed:
             await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
         method = lane["merge"]["method"]
+        unsafe = current.head_refusal(pr, row["kind"])
         if row["state"] == "parked" and not pushed:
             state, reason = "parked", row["reason"]
+        elif unsafe:
+            # Routed before lanes refused such heads: never merged, so never deleted.
+            state, reason = "waiting", f"not merged: {unsafe}"
         elif not current.repository.get(MERGE_ALLOWED[method]):
             state, reason = "waiting", f"the repository does not allow {method} merges"
         else:
@@ -1510,10 +1519,19 @@ class LaneEngine:
             self.store.execute, "DELETE FROM prs WHERE repo=? AND number=?", (name, number)
         )
         await asyncio.to_thread(self.store.record_dashboard_pr_status, name, number, True)
-        if delete and lane["merge"]["delete_branch"]:
+        branch = pr.get("headRefName") or ""
+        unsafe = unsafe_branch(branch, default=current.default_branch(), lanes=current.lane_branches())
+        if delete and lane["merge"]["delete_branch"] and unsafe:
+            decision["branch"] = f"branch {branch} kept: {unsafe}"
+        elif delete and lane["merge"]["delete_branch"]:
             try:
                 decision["branch"] = await delete_merged_branch(
-                    self.github, name, pr, current.repository, current.bases()
+                    self.github,
+                    name,
+                    pr,
+                    current.repository,
+                    current.bases(),
+                    protected=current.lane_branches(),
                 )
             except Exception as exc:
                 decision["branch"] = (

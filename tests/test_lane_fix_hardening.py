@@ -168,8 +168,8 @@ def test_no_fix_starts_for_a_head_branch_that_is_not_safe_to_write(tmp_path, bra
     assert case.github.writes() == []
     state, reason = rows(case.store)[1]["state"], rows(case.store)[1]["reason"]
     assert (state, reason) == (
-        "red",
-        f"checks failing: lint failure; my-ci changes nothing on its head branch {branch}: {why}",
+        "waiting",
+        f"not merged: my-ci changes nothing on its head branch {branch}: {why}",
     )
 
 
@@ -788,3 +788,87 @@ def test_the_stored_summary_loses_hidden_characters_too(tmp_path):
     out.mkdir()
     (out / "summary.md").write_text(f"Fix{HIDDEN} lint\n")
     assert read_summary(out, []) == "Fix lint"
+
+
+# ================================================================ second review round
+
+
+# ---------------------------------------------------------------- N1 unsafe heads: route, merge, delete
+
+
+def lane_with_unsafe_head(tmp_path, head_branch, **deps_fields):
+    from tests.lane_fakes import LaneGitHub, lane, make_store
+
+    store = make_store(
+        tmp_path,
+        lanes=[
+            deps_lane(**deps_fields),
+            lane(id="b", staging_branch="dep_test2", match=[{"labels": ["other"]}]),
+        ],
+    )
+    github = LaneGitHub(
+        [staged(9, headRefName=head_branch)],
+        branches={"main": "b" * 40, "dep_test": "a" * 40, "dep_test2": "9" * 40, "develop": "9" * 40},
+    )
+    return store, github
+
+
+@pytest.mark.parametrize(
+    ("head_branch", "fields", "why"),
+    [
+        ("dep_test2", {}, "it is a lane's staging or target branch"),
+        ("develop", {"target_branch": "develop"}, "it is a lane's staging or target branch"),
+        ("main", {}, "it is the repository's default branch"),
+    ],
+    ids=["other-lanes-staging", "non-default-target", "default"],
+)
+def test_a_pr_with_an_unsafe_head_is_never_routed_merged_or_its_branch_deleted(
+    tmp_path, head_branch, fields, why
+):
+    from tests.lane_fakes import lane_result, run_pass
+
+    store, github = lane_with_unsafe_head(tmp_path, head_branch, **fields)
+    for _ in range(3):
+        run_pass(store, github)
+    assert 9 not in rows(store)
+    assert not any(r[0] in ("PUT", "DELETE") for r in github.requests)
+    reasons = [d["reason"] for d in lane_result(store)["decisions"] if d["pr"] == 9]
+    assert reasons == [f"not routed: my-ci changes nothing on its head branch {head_branch}: {why}"]
+
+
+def test_a_routed_row_with_an_unsafe_head_from_before_is_never_merged(tmp_path):
+    from tests.lane_fakes import run_pass, seed
+
+    store, github = lane_with_unsafe_head(tmp_path, "dep_test2")
+    seed(store, 9)
+    run_pass(store, github)
+    assert not any(r[0] in ("PUT", "DELETE") for r in github.requests)
+    row = rows(store)[9]
+    assert (row["state"], row["reason"]) == (
+        "waiting",
+        "not merged: my-ci changes nothing on its head branch dep_test2: it is a lane's staging or target branch",
+    )
+
+
+async def test_the_shared_deletion_keeps_a_branch_it_is_told_to_protect():
+    from localci.auto_merge import delete_merged_branch
+    from tests.lane_fakes import LaneGitHub, head, repository
+
+    github = LaneGitHub(
+        [staged(9, headRefName="dep_test2")], branches={"main": "b" * 40, "dep_test2": head(9)}
+    )
+    pr = {"headRefName": "dep_test2", "headRefOid": head(9)}
+    note = await delete_merged_branch(github, REPO, pr, repository(), set(), protected={"dep_test2"})
+    assert note == "branch dep_test2 kept: it is a lane's staging or target branch"
+    assert github.requests == []
+
+
+def test_the_shared_predicate_allows_a_kinds_own_prefix_only():
+    from localci.lanes import unsafe_branch
+
+    assert (
+        unsafe_branch("promote/dep_test-1", default="main", lanes=set())
+        == "it is reserved for my-ci's promotions"
+    )
+    assert unsafe_branch("promote/dep_test-1", default="main", lanes=set(), allowed=("promote/",)) == ""
+    assert unsafe_branch("lane-sync/x", default="main", lanes=set(), allowed=("promote/",)) != ""
