@@ -676,3 +676,177 @@ def test_the_shared_query_reads_no_workflow_run_ids():
     compact = " ".join(AUTO_MERGE_QUERY.split())
     assert "databaseId" not in compact
     assert "workflowRun" not in compact
+
+
+def patches(github):
+    return [r for r in github.requests if r[0] == "PATCH"]
+
+
+REFUSED = "not routed: GitHub refused to retarget it to dep_test (HTTP 422)"
+
+
+def test_a_refused_retarget_is_not_sent_again_for_the_same_head(tmp_path):
+    """L3: the refusal is remembered in the store by pull request and head, so a later
+    pass, even by a restarted worker, sends nothing and still reports the reason."""
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    run_pass(store, github)  # A new engine: what the first pass learned is in the store.
+    assert patches(github) == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    assert result(store)["lanes"]["deps"]["decisions"] == [{"pr": 1, "reason": REFUSED}]
+    assert rows(store) == []
+
+
+def test_a_retarget_github_does_not_read_back_is_not_sent_again_for_the_same_head(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], ignore_patch=True)
+    run_pass(store, github)
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.requests == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {"pr": 1, "reason": "not routed: GitHub still reports base main after the retarget"}
+    ]
+
+
+def test_a_refused_retarget_is_retried_for_a_new_head(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    github.pr(REPO, 1)["headRefOid"] = OTHER
+    github.patch_error = None
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+    assert [(r["state"], r["head"]) for r in rows(store)] == [("waiting", OTHER)]
+    assert result(store)["lanes"]["deps"]["decisions"] == []
+
+
+def test_a_refused_retarget_is_retried_when_the_lane_changes(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    configure(store, [lane(match=[{"authors": ["dependabot[bot]"]}])])
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+
+
+def test_a_refused_retarget_is_retried_after_a_day(tmp_path, monkeypatch):
+    from localci import lane_engine
+
+    now = [1_000_000.0]
+    monkeypatch.setattr(lane_engine.time, "time", lambda: now[0])
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    now[0] += lane_engine.RETRY_REFUSED_AFTER - 1
+    run_pass(store, github)
+    assert len(patches(github)) == 1
+    now[0] += 2
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+
+
+def test_a_remembered_refusal_is_forgotten_once_the_pr_is_gone(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)], patch_error=422)
+    run_pass(store, github)
+    github.prs[REPO] = []
+    run_pass(store, github)
+    github.prs[REPO] = [node(1)]
+    run_pass(store, github)
+    assert len(patches(github)) == 2
+
+
+def reread(github, number, **changes):
+    """Make the read just before the PATCH report the pull request changed."""
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        response = await original(method, path, **kwargs)
+        if method == "GET" and path == f"repos/{REPO}/pulls/{number}" and not patches(github):
+            for key, value in changes.items():
+                if key == "base":
+                    response["base"]["ref"] = value
+                elif key == "head":
+                    response["head"]["sha"] = value
+                else:
+                    response[key] = value
+        return response
+
+    github.request = request
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"base": "release"}, "not routed: its base changed to release before the retarget"),
+        ({"draft": True}, "not routed: it became a draft before the retarget"),
+        ({"state": "closed"}, "not routed: it was closed before the retarget"),
+        ({"head": OTHER}, "not routed: its head moved before the retarget"),
+    ],
+    ids=["base", "draft", "closed", "head"],
+)
+def test_the_pr_is_read_again_just_before_the_retarget(tmp_path, changes, reason):
+    """L4: the PATCH is sent only when the pull request still targets the lane's target,
+    is open, is not a draft and has the head the decision was made for."""
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    reread(github, 1, **changes)
+    run_pass(store, github)
+    assert ("GET", "repos/o/r/pulls/1", None) in github.requests
+    assert github.writes() == []
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [{"pr": 1, "reason": reason}]
+    # Not remembered as a refusal: the next pass decides again from a fresh read.
+    github.request = FakeGitHub.request.__get__(github)
+    run_pass(store, github)
+    assert github.writes() == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+
+
+def test_the_read_before_the_retarget_failing_sends_nothing(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "repos/o/r/pulls/1":
+            github.requests.append((method, path, None))
+            raise GitHubError(502, method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert github.writes() == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {"pr": 1, "reason": "not routed: reading it before the retarget failed (HTTP 502)"}
+    ]
+
+
+def test_a_read_back_that_fails_after_the_retarget_is_not_called_a_refusal(tmp_path):
+    """Nit: the PATCH went through; only the read-back failed. The next pass finds the
+    pull request on the staging branch and records it without a write."""
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if method == "GET" and path == "repos/o/r/pulls/1" and patches(github):
+            github.requests.append((method, path, None))
+            raise GitHubError(502, method, path)
+        return await original(method, path, **kwargs)
+
+    github.request = request
+    run_pass(store, github)
+    assert patches(github) == [("PATCH", "repos/o/r/pulls/1", {"base": STAGING})]
+    assert rows(store) == []
+    assert result(store)["lanes"]["deps"]["decisions"] == [
+        {
+            "pr": 1,
+            "reason": "not routed: GitHub took the retarget to dep_test but could not read it back (HTTP 502)",
+        }
+    ]
+    github.request = original
+    github.requests.clear()
+    run_pass(store, github)
+    assert github.writes() == []
+    assert [(r["state"], r["base"]) for r in rows(store)] == [("waiting", STAGING)]

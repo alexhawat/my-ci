@@ -420,6 +420,11 @@ class GitHub:
         base = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
         return base if isinstance(base, str) else ""
 
+    async def pull(self, repo: str, number: int) -> dict:
+        """A pull request as the REST API reports it now."""
+        pr = await self.request("GET", f"repos/{repo}/pulls/{number}")
+        return pr if isinstance(pr, dict) else {}
+
     async def create_branch(self, repo: str, branch: str, sha: str):
         await self.request("POST", f"repos/{repo}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": sha})
 

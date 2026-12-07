@@ -900,6 +900,22 @@ class Store:
             for row in self.rows("SELECT key,value FROM settings WHERE substr(key,1,12)='lane_result:'")
         }
 
+    def lane_refusals(self, repo: str) -> dict[str, dict]:
+        """Retargets GitHub refused, by pull request number, so a refusal is not re-sent
+        every pass (see ``LaneEngine.retarget``)."""
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_refusals:{repo}",))
+        value = json.loads(rows[0]["value"]) if rows else {}
+        return value if isinstance(value, dict) else {}
+
+    def save_lane_refusals(self, repo: str, value: dict[str, dict]):
+        if not value:
+            self.execute("DELETE FROM settings WHERE key=?", (f"lane_refusals:{repo}",))
+            return
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lane_refusals:{repo}", json.dumps(value)),
+        )
+
     def upsert_lane_pr(
         self,
         repo: str,

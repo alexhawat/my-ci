@@ -12,6 +12,7 @@ asks GitHub for is read back, and only what GitHub reports afterwards is recorde
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -33,6 +34,8 @@ MISSING_PERMISSION = (
     "credentials. GitHub reports {permission} access."
 )
 UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until it does"
+# A retarget GitHub refused is sent again only for a new head, a changed lane, or after this.
+RETRY_REFUSED_AFTER = 24 * 3600
 
 
 @dataclass
@@ -46,6 +49,8 @@ class Pass:
     lanes: list[dict]
     errors: dict[str, str] = field(default_factory=dict)
     decisions: dict[str, list[dict]] = field(default_factory=dict)
+    # Remembered refused retargets of the pull requests still open, by number.
+    refusals: dict[str, dict] = field(default_factory=dict)
 
     def active(self, lane: dict) -> bool:
         return lane["enabled"] and not lane["paused"]
@@ -169,6 +174,19 @@ class LaneEngine:
                 )
             else:
                 targets[lane["id"]] = target
+        stored = await asyncio.to_thread(self.store.lane_refusals, name)
+        open_prs = {str(pr["number"]) for pr in current.prs}
+        current.refusals = {number: value for number, value in stored.items() if number in open_prs}
+        try:
+            await self.route_prs(current, known, lanes, targets)
+        finally:
+            if current.refusals != stored:
+                await asyncio.to_thread(self.store.save_lane_refusals, name, current.refusals)
+
+    async def route_prs(
+        self, current: Pass, known: dict[int, dict], lanes: dict[str, dict], targets: dict[str, str]
+    ):
+        name = current.repo
         moves: dict[str, list[dict]] = {}
         for pr in current.prs:
             number, base = pr["number"], pr.get("baseRefName") or ""
@@ -200,13 +218,17 @@ class LaneEngine:
                 # The author, or Dependabot's target-branch, already put it there.
                 await self.routed(name, pr, lane)
             elif base == targets[lane["id"]]:
-                moves.setdefault(lane["id"], []).append(pr)
+                refused = self.remembered(current, lane, pr)
+                if refused:
+                    current.refuse(lane, number, refused)
+                else:
+                    moves.setdefault(lane["id"], []).append(pr)
         for lane_id, prs in moves.items():
             lane = lanes[lane_id]
             if not await self.staging_branch(current, lane, targets[lane_id]):
                 continue
             for pr in prs:
-                await self.retarget(current, lane, pr)
+                await self.retarget(current, lane, pr, targets[lane_id])
 
     async def staging_branch(self, current: Pass, lane: dict, target: str) -> bool:
         """Whether the lane's staging branch exists, creating it at the target's tip when
@@ -247,19 +269,84 @@ class LaneEngine:
             raise
         return True
 
-    async def retarget(self, current: Pass, lane: dict, pr: dict):
+    async def retarget(self, current: Pass, lane: dict, pr: dict, target: str):
+        """Move the pull request's base to the staging branch. It is read again first, so a
+        pull request moved, drafted, closed or pushed since the candidate read is left
+        alone. A refusal is remembered (see :meth:`remembered`)."""
         name, number, staging = current.repo, pr["number"], lane["staging_branch"]
+        try:
+            now = await self.github.pull(name, number)
+        except GitHubError as exc:
+            self.not_routed(
+                current, lane, number, f"reading it before the retarget failed (HTTP {exc.status})"
+            )
+            return
+        changed = self.changed(now, pr, target)
+        if changed:
+            self.not_routed(current, lane, number, f"{changed} before the retarget")
+            return
         try:
             reported = await self.github.retarget(name, number, staging)
         except GitHubError as exc:
-            reason = f"not routed: GitHub refused to retarget it to {staging} (HTTP {exc.status})"
-            self.log_once(name, number, current.refuse(lane, number, reason)["reason"], warning=True)
+            if exc.method != "PATCH":
+                # The base change went through; the next pass finds it on the staging branch.
+                reason = (
+                    f"GitHub took the retarget to {staging} but could not read it back (HTTP {exc.status})"
+                )
+                self.not_routed(current, lane, number, reason)
+                return
+            reason = f"GitHub refused to retarget it to {staging} (HTTP {exc.status})"
+            self.remember(current, lane, pr, self.not_routed(current, lane, number, reason))
             return
         if reported != staging:
-            reason = f"not routed: GitHub still reports base {reported or 'unknown'} after the retarget"
-            self.log_once(name, number, current.refuse(lane, number, reason)["reason"], warning=True)
+            reason = f"GitHub still reports base {reported or 'unknown'} after the retarget"
+            self.remember(current, lane, pr, self.not_routed(current, lane, number, reason))
             return
+        current.refusals.pop(str(number), None)
         await self.routed(name, pr, lane)
+
+    @staticmethod
+    def changed(now: dict, pr: dict, target: str) -> str:
+        """Why the pull request read just now no longer fits the decision, or ``""``."""
+        base = (now.get("base") or {}).get("ref") or ""
+        if now.get("state") != "open":
+            return "it was closed"
+        if now.get("draft") is not False:
+            return "it became a draft"
+        if base != target:
+            return f"its base changed to {base or 'an unknown branch'}"
+        if (now.get("head") or {}).get("sha") != pr.get("headRefOid"):
+            return "its head moved"
+        return ""
+
+    def not_routed(self, current: Pass, lane: dict, number: int, why: str) -> str:
+        reason = current.refuse(lane, number, f"not routed: {why}")["reason"]
+        self.log_once(current.repo, number, reason, warning=True)
+        return reason
+
+    def remember(self, current: Pass, lane: dict, pr: dict, reason: str):
+        current.refusals[str(pr["number"])] = {
+            "head": pr.get("headRefOid") or "",
+            "lane": lane["id"],
+            "config": fingerprint(lane),
+            "at": time.time(),
+            "reason": reason,
+        }
+
+    def remembered(self, current: Pass, lane: dict, pr: dict) -> str:
+        """The reason GitHub refused this retarget before, while it still holds: the same
+        head, the same lane rule and less than ``RETRY_REFUSED_AFTER`` ago. Stored, so a
+        restarted worker does not send it again either."""
+        refusal = current.refusals.get(str(pr["number"])) or {}
+        if (
+            refusal.get("head") == (pr.get("headRefOid") or "")
+            and refusal.get("lane") == lane["id"]
+            and refusal.get("config") == fingerprint(lane)
+            and isinstance(refusal.get("at"), int | float)
+            and 0 <= time.time() - refusal["at"] < RETRY_REFUSED_AFTER
+        ):
+            return str(refusal.get("reason") or "")
+        return ""
 
     async def routed(self, name: str, pr: dict, lane: dict):
         number = pr["number"]
@@ -303,3 +390,8 @@ class LaneEngine:
             message,
             extra=log_context("lanes", repo=name, pr=number or None),
         )
+
+
+def fingerprint(lane: dict) -> str:
+    """Changes whenever anything in the lane's rule changes."""
+    return hashlib.sha256(json.dumps(lane, sort_keys=True).encode()).hexdigest()[:16]

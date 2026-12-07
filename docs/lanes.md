@@ -8,9 +8,9 @@ A **lane** is a per-repository rule that collects matching pull requests on a st
 
 ## How routing works
 
-The execution worker checks every repository that has an enabled lane that is not paused. It does so every **lane interval** (default 60 seconds, 30–3600). On each pass it reads the repository's open pull requests from GitHub once, in the same request auto-merge uses. Then, for each open pull request that is not a draft, comes from the same repository (not a fork), matches a lane, and has not been routed before:
+The execution worker checks every repository that has an enabled lane that is not paused. It does so every **lane interval** (default 60 seconds, 30–3600). On each pass it reads the repository's open pull requests from GitHub once, with the same query auto-merge uses (auto-merge makes its own read, so a repository using both is read twice per interval). Then, for each open pull request that is not a draft, comes from the same repository (not a fork), matches a lane, and has not been routed before:
 
-- If it targets the lane's target branch, my-ci asks GitHub to change its base to the staging branch, then reads the pull request back. It records the pull request as `waiting` only when GitHub reports the new base. A refused change (for example HTTP 422) is recorded as `not routed` with the HTTP status. It is retried on the next pass.
+- If it targets the lane's target branch, my-ci first reads the pull request again and sends nothing if it has since moved to another base, become a draft, been closed or received a new head. Otherwise it asks GitHub to change its base to the staging branch, then reads the pull request back. It records the pull request as `waiting` only when GitHub reports the new base. A refused change (for example HTTP 422), or one GitHub does not report afterwards, is recorded as `not routed` with the reason and is not sent again until the pull request gets a new head, the lane's rule changes, or 24 hours have passed; the reason stays in the lane's result meanwhile. When the change went through but the read-back failed, the reason says so, and the next pass records the pull request without sending anything.
 - If it already targets the staging branch (its author, or Dependabot's `target-branch`, put it there), it is recorded as `waiting`, and nothing is sent to GitHub.
 - If it targets any other branch, it is left alone.
 
@@ -20,7 +20,9 @@ A routed pull request that stops matching (for example, its label was removed), 
 
 A lane whose staging branch is its target branch routes nothing. When the target is left empty, the target is the repository's default branch, so a staging branch named like the default branch is refused when the lane runs.
 
-A paused lane does nothing and leaves its routed pull requests as they are. A disabled lane never matches.
+A paused lane does nothing and leaves its routed pull requests as they are. A disabled lane never matches. A routed pull request stays with its own lane as long as that lane's matchers hold, even when a lane listed above it matches it too. A paused lane still counts for "first lane that matches", so a new pull request that a paused lane matches is not routed by a lane listed below it.
+
+Auto-merge only merges pull requests that target the default branch, but it decides from its own read: a pull request that carries the auto-merge label and matches a lane can be merged into the staging branch if the lane retargets it between that read and the merge, so do not give a lane's pull requests the auto-merge label.
 
 ## Rule fields
 
@@ -46,7 +48,7 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 | `match` | required | 1 to 8 matchers. A pull request matches the lane when **any** matcher holds. |
 | `green`, `merge`, `fix`, `promote` | see below | Stored and validated; not active yet. |
 
-A pull request is taken by the first enabled lane, in the order the lanes are listed, that matches it.
+A pull request that no lane has routed yet is taken by the first enabled lane, paused or not, in the order the lanes are listed, that matches it.
 
 ### Matchers
 
