@@ -623,3 +623,29 @@ async def test_output_past_the_cap_ends_the_command(tmp_path):
     with pytest.raises(RuntimeError) as caught:
         await run_command("sh", "-c", f"head -c {OUTPUT_LIMIT + 10} /dev/zero; sleep 30", max_seconds=30)
     assert str(caught.value) == f"sh wrote more than {OUTPUT_LIMIT} bytes"
+
+
+# ---------------------------------------------------------------- F8 a lost answer to the ref move
+
+
+def test_a_ref_move_whose_answer_is_lost_still_leaves_the_head_known_as_my_cis(tmp_path):
+    import httpx
+
+    case = Case(tmp_path)
+    original = case.github.request
+
+    async def lost(method, path, **kwargs):
+        answer = await original(method, path, **kwargs)
+        if method == "PATCH" and "/git/refs/heads/" in path:
+            raise httpx.ReadTimeout("the answer was lost")
+        return answer
+
+    case.github.request = lost  # type: ignore[method-assign]
+    case.run()
+    [commit] = case.github.made_commits
+    assert case.github.pr(REPO, 1)["headRefOid"] == commit  # GitHub did move it
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["head_after"]) == ("error", commit)
+    case.run()
+    row = rows(case.store)[1]
+    assert (row["head"], row["fix_attempts"]) == (commit, 1)  # not taken for someone else's push

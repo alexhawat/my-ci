@@ -21,7 +21,7 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -475,6 +475,7 @@ async def push_changes(
     message: str,
     default: str = "",
     lanes: Collection[str] = (),
+    on_commit: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Push ``patch`` as one commit whose only parent is ``head`` onto the pull request's own
     head branch, and return the commit. The pull request is read first: closed, a draft, on
@@ -483,8 +484,8 @@ async def push_changes(
     GitHub's refusal (HTTP 422 or 409) raises :class:`HeadMoved` and leaves the new commit
     unreferenced. A head branch that is not safe to write (:func:`unsafe_branch`, with the
     default branch as the fresh read reports it, ``default`` and the staging branch counted
-    too) raises :class:`UnsafeBranch` before anything is written. Any other GitHub error
-    propagates unchanged."""
+    too) raises :class:`UnsafeBranch` before anything is written. ``on_commit`` is told the
+    new commit before the branch is moved. Any other GitHub error propagates unchanged."""
     if not isinstance(patch, AcceptedPatch):
         raise TypeError("push_changes takes a patch lane_fix.accept returned")
     now = await github.pull(repo, number)
@@ -501,6 +502,9 @@ async def push_changes(
         raise UnsafeBranch(f"my-ci changes nothing on its head branch {branch}: {why}; nothing was pushed")
     tree = await write_tree(github, repo, patch, head)
     commit = await github.create_commit(repo, message, tree, [head])
+    if on_commit is not None:
+        # Before the move: if its answer is lost, the head it made is still known.
+        await on_commit(commit)
     try:
         await github.update_ref(repo, branch, commit)
     except GitHubError as exc:

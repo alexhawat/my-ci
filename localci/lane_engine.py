@@ -1155,6 +1155,7 @@ class LaneEngine:
                 message=message,
                 default=current.default_branch(),
                 lanes=current.lane_branches(),
+                on_commit=lambda commit: self.attempt_made(attempt, commit),
             )
         except HeadMoved as exc:
             return Outcome("head-moved", str(exc))
@@ -1185,21 +1186,33 @@ class LaneEngine:
         )
         self.log_once(name, number, f"fix attempt {attempt} ended {outcome.outcome}: {outcome.summary}")
 
+    async def attempt_made(self, attempt: str, commit: str):
+        """Record the commit a running fix attempt is about to move a branch to, so that
+        the head is known as my-ci's even if the answer to the move is lost."""
+        await asyncio.to_thread(
+            self.store.execute,
+            "UPDATE lane_attempts SET head_after=? WHERE id=? AND outcome='running'",
+            (commit, attempt),
+        )
+
     async def attempt_finished(self, attempt: str, outcome: Outcome, number: int | None = None) -> bool:
         """Record the end of a running fix attempt; whether it was still running. An unknown
         cost stays charged at the ceiling it started with."""
         found = await asyncio.to_thread(
-            self.store.rows, "SELECT outcome,cost_usd FROM lane_attempts WHERE id=?", (attempt,)
+            self.store.rows, "SELECT outcome,cost_usd,head_after FROM lane_attempts WHERE id=?", (attempt,)
         )
         if not found or found[0]["outcome"] != "running":
             return False
+        # A commit recorded before a move whose outcome is unknown stays recorded; one
+        # GitHub refused to move the branch to did not land.
+        head_after = outcome.head_after or ("" if outcome.outcome == "head-moved" else found[0]["head_after"])
         # A started attempt stays charged at its ceiling; one that never started cost nothing.
         cost = found[0]["cost_usd"] if outcome.started else 0.0
         await asyncio.to_thread(
             self.store.execute,
             """UPDATE lane_attempts SET outcome=?,summary=?,head_after=?,cost_usd=?,finished=?,
             number=COALESCE(?,number) WHERE id=?""",
-            (outcome.outcome, outcome.summary, outcome.head_after, cost, time.time(), number, attempt),
+            (outcome.outcome, outcome.summary, head_after, cost, time.time(), number, attempt),
         )
         return True
 
