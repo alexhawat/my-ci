@@ -169,3 +169,13 @@ svg.timing-bar{display:block;width:100%}
 #lane-settings [aria-invalid=true]{border-color:var(--failure-text)}
 #lane-effect p{margin:0 0 6px}#lane-effect p:last-child{margin:0}
 @media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}}
+/* With dashboard login on, Sign out joins the bar. It stays on one line, and the bar
+   makes room for it where it is tight: the word "Theme" is hidden visually (the select
+   keeps it as its label), and at the narrowest widths the brand shows its logo only (the
+   link keeps its accessible name). */
+#logout-dashboard{white-space:nowrap;flex:none;color:#d7e5d9}#logout-dashboard:hover{color:#c6f0d5}
+@media(max-width:480px),(min-width:761px) and (max-width:1100px){
+  .bar-inner:has(#logout-dashboard:not([hidden])) .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+}
+@media(min-width:961px) and (max-width:1100px){.bar-inner:has(#logout-dashboard:not([hidden])){gap:16px}}
+@media(max-width:400px),(min-width:761px) and (max-width:820px){.bar-inner:has(#logout-dashboard:not([hidden])) .brand{font-size:0;gap:0}}

@@ -326,3 +326,66 @@ test('editing a lane in the dialog saves every field of the rule, the advanced o
   expect(saves).toHaveLength(1);
   expect(saves[0].lanes).toEqual([exampleLane({fix: {...exampleLane().fix, max_attempts: 2}})]);
 });
+
+// ------------------------------------------------------------ app bar with dashboard login
+test('the signed-in app bar fits with Sign out on one line and every link shown from 761 to 960 px', async ({page}) => {
+  const fixture = makeLanesFixture();
+  fixture.state.dashboard_auth = {enabled: true, session: true};
+  // 961 and 1100: just past the range, where the links grow back to their full size.
+  for (const width of [761, 768, 900, 960, 961, 1100]) {
+    await page.setViewportSize({width, height: 800});
+    await openDashboard(page, {fixture, query: '?view=lanes'});
+    const signOut = page.locator('#logout-dashboard');
+    await expect(signOut).toBeVisible();
+    await expect(row(page, 151)).toBeVisible();
+    const bar = await page.evaluate(() => {
+      const inner = document.querySelector('.bar-inner'), box = inner.getBoundingClientRect();
+      const right = box.right - parseFloat(getComputedStyle(inner).paddingRight);
+      const parts = [...inner.children].filter(el => el.getClientRects().length).map(el => {
+        const r = el.getBoundingClientRect();
+        return {name: el.id || el.className || el.localName, left: r.left, right: r.right};
+      });
+      const lines = node => { const range = document.createRange(); range.selectNodeContents(node); return range.getClientRects().length; };
+      const links = [...document.querySelectorAll('#primary-nav > a, #admin-menu > summary')];
+      return {
+        scroll: document.documentElement.scrollWidth, right, parts,
+        signOutLines: lines(document.getElementById('logout-dashboard')),
+        links: links.map(link => ({view: link.dataset.view || 'manage', visible: link.getClientRects().length > 0,
+          top: Math.round(link.getBoundingClientRect().top), lines: lines(link)})),
+        theme: document.getElementById('theme').getClientRects().length > 0,
+      };
+    });
+    expect(bar.scroll, `${width}: page width`).toBeLessThanOrEqual(width);
+    for (const part of bar.parts) expect(part.right, `${width}: ${part.name} inside the bar`).toBeLessThanOrEqual(bar.right + 0.5);
+    expect(bar.signOutLines, `${width}: Sign out on one line`).toBe(1);
+    expect(bar.links.map(link => link.view)).toEqual(['overview', 'prs', 'lanes', 'runs', 'logs', 'manage']);
+    for (const link of bar.links) {
+      expect(link.visible, `${width}: ${link.view} shown`).toBe(true);
+      expect(link.lines, `${width}: ${link.view} on one line`).toBe(1);
+    }
+    expect(new Set(bar.links.map(link => link.top)).size, `${width}: links on one row`).toBe(1);
+    expect(bar.theme, `${width}: theme select shown`).toBe(true);
+  }
+  expect(writes(fixture)).toEqual([]);
+});
+
+test('the signed-in app bar fits on a phone with Sign out on one line', async ({page}) => {
+  const fixture = makeLanesFixture();
+  fixture.state.dashboard_auth = {enabled: true, session: true};
+  for (const width of [320, 375, 390]) {
+    await page.setViewportSize({width, height: 800});
+    await openDashboard(page, {fixture, query: '?view=lanes'});
+    await expect(page.locator('#logout-dashboard')).toBeVisible();
+    await expect(page.locator('#menu-toggle')).toBeVisible();
+    const bar = await page.evaluate(() => {
+      const button = document.getElementById('logout-dashboard'), range = document.createRange();
+      range.selectNodeContents(button);
+      return {scroll: document.documentElement.scrollWidth, lines: range.getClientRects().length,
+        help: document.querySelector('.bar-inner > .help-toggle').getBoundingClientRect().right};
+    });
+    expect(bar.scroll, `${width}: page width`).toBeLessThanOrEqual(width);
+    expect(bar.help, `${width}: help button inside the viewport`).toBeLessThanOrEqual(width);
+    expect(bar.lines, `${width}: Sign out on one line`).toBe(1);
+  }
+  expect(writes(fixture)).toEqual([]);
+});
