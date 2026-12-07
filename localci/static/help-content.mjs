@@ -262,6 +262,16 @@ const headings = {
   'GitHub connection':'Identifies the worker’s reporting connection and its most recent GitHub sync.',
   'Workspace summary':'Expand aggregate repository, result and connection information for this worker.',
 };
+// What each group of the Lanes screen means, one sentence each.
+export const laneStateHelp = {
+  waiting:'Its checks are still running or have not reported yet, so the lane cannot judge it.',
+  red:'A required check failed, so the lane does not merge it until the checks pass again.',
+  fixing:'An agent is working on a fix for its failing checks right now.',
+  green:'Every required check passed, so the lane merges it into the staging branch, one per pass.',
+  merged:'It was merged into the staging branch and has left the lane.',
+  parked:'Its fix attempts are used up, so the lane leaves it alone until you retry or release it.',
+  released:'The lane stopped tracking it; it stays on the staging branch as its base.',
+};
 function plainLabel(el) {
   const explicit = el.getAttribute('aria-label');
   if (explicit) return explicit;
@@ -286,6 +296,9 @@ export function helpFor(el) {
   const context = dialogs[el.closest('dialog')?.id] || views[view];
   if (el.dataset.helpDetail) return [el.dataset.helpTitle,el.dataset.helpDetail];
   if (el.hasAttribute('data-help-toggle')) return ['Inspect help','Turn on Help, then tap or select an item to read what it does. Choose Help again or press Escape to leave.'];
+  const laneGroup = el.closest('.lane-group');
+  if (laneGroup && el.closest('h4') && laneStateHelp[laneGroup.dataset.state])
+    return [laneGroup.querySelector('h4 .state-label')?.textContent.trim() || 'Lane state',laneStateHelp[laneGroup.dataset.state]];
   if (el.classList.contains('worker-health')) return ['Execution worker','Shows whether the worker is reporting in. Open execution settings to inspect its capacity.'];
   if (el.dataset.view) return [label || 'Open view',views[el.dataset.view]];
   if (el.closest('.column-menu')) {

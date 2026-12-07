@@ -129,7 +129,9 @@ async function loadPRs() {
 // success from its POST: the screen says "requested; applies at the next pass" until the
 // payload shows the change (plan D5).
 let lanesPayload = null, lanesError = '', lanesRequest = 0, laneAttemptId = '', laneAttemptRequest = 0;
-const lanePending = new Map(), laneBusy = new Set();
+// lanePending: a request the payload does not show yet. laneRefusals: a refused request,
+// shown in its row or lane panel until that row or lane changes or the operator dismisses it.
+const lanePending = new Map(), laneBusy = new Set(), laneRefusals = new Map();
 const laneStateClass = {waiting:'status-queued', red:'status-failure', fixing:'status-running', green:'status-success', merged:'status-success', parked:'status-blocked'};
 const repoPath = name => name.split('/').map(encodeURIComponent).join('/');
 const laneKey = (repo, id, number = '') => repo + '\n' + id + '\n' + number;
@@ -139,8 +141,9 @@ async function loadLanes() {
     const data = await api('/lanes');
     if (request !== lanesRequest) return;
     lanesPayload = data; lanesError = '';
-    // A pull request's request is in the payload itself from the first read after the POST.
-    for (const [key, item] of lanePending) if (item.kind === 'pr' && item.seq < request) lanePending.delete(key);
+    // A pull request's request, and a promote-now request, are in the payload itself from
+    // the first read after the POST.
+    for (const [key, item] of lanePending) if (item.seq !== undefined && item.seq < request) lanePending.delete(key);
   } catch (error) {
     if (request === lanesRequest) lanesError = error.message;
   }
@@ -148,14 +151,33 @@ async function loadLanes() {
 }
 function settleLanePending() {
   for (const [key, item] of lanePending) {
-    if (item.kind === 'pr') continue;
+    if (item.kind !== 'pause') continue;
     const repo = lanesPayload?.repos?.find(r => r.name === item.repo);
     const lane = repo?.lanes?.find(l => l.id === item.id);
-    if (!lane) { lanePending.delete(key); continue; }
-    if (item.kind === 'pause' && lane.paused === item.want) lanePending.delete(key);
-    if (item.kind === 'promote' && ((repo.result?.checked ?? null) !== item.checked ||
-        JSON.stringify(repo.promotions || []) !== item.promotions)) lanePending.delete(key);
+    if (!lane || lane.paused === item.want) lanePending.delete(key);
   }
+  for (const [key, item] of laneRefusals) if (laneSignature(item) !== item.signature) laneRefusals.delete(key);
+}
+// What a refusal is about: the pull request's row or the lane as the payload shows it.
+// When that changes, the refusal no longer describes the screen and is cleared.
+function laneSignature({repo, id, number}) {
+  const entry = lanesPayload?.repos?.find(r => r.name === repo);
+  const lane = entry?.lanes?.find(l => l.id === id);
+  if (!lane) return null;
+  if (number) {
+    const row = entry.prs?.find(pr => String(pr.number) === String(number) && pr.lane === id);
+    return row ? JSON.stringify([row.state, row.request, row.reason, row.fix_attempts]) : null;
+  }
+  return JSON.stringify([lane.enabled, lane.paused, lane.promote?.enabled, !!entry.promote_requested?.[id],
+    entry.result?.lanes?.[id]?.next_promotion ?? null]);
+}
+const promoteRequested = lane => !!lanesPayload?.repos?.find(r => r.name === lane.repo)?.promote_requested?.[lane.id];
+function laneRefusal(repo, id, number = '') {
+  const refusal = laneRefusals.get(laneKey(repo, id, number));
+  if (!refusal) return '';
+  const what = number ? `${repo} #${number}` : `lane ${id} in ${repo}`;
+  return `<div class="lane-refusal"><p role="status">${esc(refusal.text)}</p>` +
+    `<button type="button" class="text-button" data-lane-dismiss="${esc(laneKey(repo, id, number))}" aria-label="Dismiss the message for ${esc(what)}">Dismiss</button></div>`;
 }
 function laneButton(action, label, name, data) {
   const attributes = Object.entries(data).map(([key, value]) => ` data-${key}="${esc(value)}"`).join('');
@@ -173,7 +195,7 @@ function lanePrRow(pr, lane) {
   const kind = pr.kind && pr.kind !== 'routed' ? `<span class="lane-kind">${esc(pr.kind)}</span> ` : '';
   return `<li class="lane-pr" data-number="${esc(pr.number)}"><div class="row-copy"><strong class="lane-pr-title">${kind}${esc(pr.title || 'Pull request #' + pr.number)}</strong>` +
     `<div class="row-meta">${meta}</div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p>` +
-    (pending ? `<p class="lane-request" role="status">${esc(pending)}</p>` : '') + '</div>' +
+    (pending ? `<p class="lane-request" role="status">${esc(pending)}</p>` : '') + laneRefusal(pr.repo, lane.id, pr.number) + '</div>' +
     (buttons.length ? `<div class="button-row">${buttons.join('')}</div>` : '') + '</li>';
 }
 function laneAttempts(lane) {
@@ -188,32 +210,33 @@ function laneAttempts(lane) {
 const laneCost = value => value == null ? '—' : '$' + Number(value).toFixed(2);
 function lanePanel(lane) {
   const data = {'lane-repo':lane.repo, 'lane-id':lane.id};
-  const pending = lanePending.get(laneKey(lane.repo, lane.id));
+  const pausing = lanePending.get(laneKey(lane.repo, lane.id, 'pause'));
+  const promoting = lanePending.has(laneKey(lane.repo, lane.id, 'promote')) || promoteRequested(lane);
+  const pending = [pausing?.text, promoting && 'Promotion requested; applies at the next pass'].filter(Boolean);
   const switchText = !lane.enabled ? 'Off' : lane.paused ? 'Paused' : 'Active';
   const controls = [];
-  if (!pending || pending.kind !== 'pause') controls.push(lane.paused ?
+  // An Off lane does nothing, so there is nothing to pause; Edit rules turns it on.
+  if (lane.enabled && !pausing) controls.push(lane.paused ?
     laneButton('resume', 'Resume', `Resume lane ${lane.id} in ${lane.repo}`, data) :
     laneButton('pause', 'Pause', `Pause lane ${lane.id} in ${lane.repo}`, data));
-  if (lane.canPromote && pending?.kind !== 'promote') controls.push(laneButton('promote', 'Promote now', `Promote lane ${lane.id} in ${lane.repo} now`, data));
+  if (lane.canPromote && !promoting) controls.push(laneButton('promote', 'Promote now', `Promote lane ${lane.id} in ${lane.repo} now`, data));
   controls.push(`<button type="button" class="button" data-lane-edit="${esc(lane.repo)}" data-lane-edit-id="${esc(lane.id)}" aria-label="Edit lane rules for ${esc(lane.repo)}">Edit rules</button>`);
   const groups = lane.groups.map(group => `<section class="lane-group" data-state="${esc(group.state)}" aria-label="${esc(group.label)}: ${group.count}">` +
     `<h4><span class="state-label ${laneStateClass[group.state] || ''}">${esc(group.label)}</span> <span class="lane-count">${group.count}</span></h4>` +
     `<ul class="lane-prs">${group.prs.map(pr => lanePrRow(pr, lane)).join('')}</ul></section>`).join('');
   return `<article class="lane-panel" data-repo="${esc(lane.repo)}" data-lane="${esc(lane.id)}" aria-label="Lane ${esc(lane.id)} in ${esc(lane.repo)}">` +
     lane.notices.map(text => `<p class="lane-notice">${esc(text)}</p>`).join('') +
-    `<div class="lane-head"><div class="row-copy"><h3>Lane ${esc(lane.id)} <span class="lane-switch" data-switch="${switchText.toLowerCase()}">${switchText}</span></h3>` +
+    `<div class="lane-head"><div class="row-copy"><h3 tabindex="-1" data-lane-heading="${esc(lane.repo)}/${esc(lane.id)}">Lane ${esc(lane.id)} <span class="lane-switch" data-switch="${switchText.toLowerCase()}">${switchText}</span></h3>` +
     `<p class="lane-rule">${esc(lane.sentence)}</p><p class="lane-next-promotion">${esc(lane.nextPromotion)}</p></div>` +
     (controls.length ? `<div class="button-row">${controls.join('')}</div>` : '') + '</div>' +
-    (pending ? `<p class="lane-request" role="status">${esc(pending.text)}</p>` : '') +
+    pending.map(text => `<p class="lane-request" role="status">${esc(text)}</p>`).join('') + laneRefusal(lane.repo, lane.id) +
     (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
 }
 function renderLanes() {
   settleLanePending();
   const defaultBranches = Object.fromEntries(state.repos.map(repo => [repo.name, repo.default_branch || '']));
   const repos = laneView(lanesPayload || {repos:[]}, {defaultBranches});
-  if (lanesError) $('lanes-status').textContent = 'Could not load the lanes: ' + lanesError;
-  else if (!lanesPayload) $('lanes-status').textContent = 'Loading lanes…';
-  else if (!$('lanes-status').dataset.action) $('lanes-status').textContent = '';
+  $('lanes-status').textContent = lanesError ? 'Could not load the lanes: ' + lanesError : lanesPayload ? '' : 'Loading lanes…';
   const html = repos.map(repo => `<section class="lane-repo" aria-label="Lanes of ${esc(repo.name)}"><div class="work-heading"><h2>${esc(repo.name)}</h2>` +
     '</div>' +
     repo.lanes.map(lanePanel).join('') + '</section>').join('');
@@ -233,40 +256,57 @@ function laneMax(lane) {
   const rule = lanesPayload.repos.find(repo => repo.name === lane.repo)?.lanes.find(item => item.id === lane.id);
   return rule?.fix?.max_attempts ?? 'the lane limit';
 }
+// Focus after a lane control: the control itself while it is still shown, otherwise its
+// pull request's link or the lane's heading. Only when focus was lost to the list or the
+// page, so a reader who moved on keeps their place.
+function laneFocus({repo, id, number = '', selector = ''}) {
+  const list = $('lanes-list'), active = document.activeElement;
+  if (active && active !== document.body && active !== list) return;
+  const control = selector && list.querySelector(selector);
+  const panel = [...list.querySelectorAll('.lane-panel')].find(item => item.dataset.repo === repo && item.dataset.lane === id);
+  const row = !number ? null : panel?.querySelector(`.lane-pr[data-number="${CSS.escape(String(number))}"]`);
+  const target = control && !control.disabled ? control : row?.querySelector('a[href]') || panel?.querySelector('[data-lane-heading]');
+  target?.focus({preventScroll:true});
+}
 async function laneAction(button) {
   const {laneAction:action, laneRepo:repo, laneId:id, laneNumber:number = ''} = button.dataset;
   const lane = laneView(lanesPayload || {repos:[]}, {defaultBranches:Object.fromEntries(state.repos.map(r => [r.name, r.default_branch || '']))})
     .find(item => item.name === repo)?.lanes.find(item => item.id === id);
   if (!lane) return;
+  const place = {repo, id, number, selector:controlSelector(button)};
   const pr = number ? lane.groups.flatMap(group => group.prs).find(item => String(item.number) === number) : null;
   const [title, explanation] = laneConfirmation(action, lane, pr);
-  if (!await confirmAction(title, explanation)) return;
+  // Release is the one lane request that cannot be taken back.
+  if (!await confirmAction(title, explanation, {danger:action === 'release'})) { laneFocus(place); return; }
   const busy = laneKey(repo, id, number) + action;
   if (laneBusy.has(busy)) return;
   laneBusy.add(busy);
   renderLanes();
+  laneFocus(place);
   const path = `/repos/${repoPath(repo)}/lanes/${encodeURIComponent(id)}/` + (number ? `prs/${encodeURIComponent(number)}/` : '') + action;
+  const refusalKey = laneKey(repo, id, number);
   try {
     await api(path, {method:'POST'});
-    delete $('lanes-status').dataset.action;
+    laneRefusals.delete(refusalKey);
     const label = {retry:'Retry', release:'Release', pause:'Pause', resume:'Resume', promote:'Promotion'}[action];
     const text = label + ' requested; applies at the next pass';
     if (number) lanePending.set(laneKey(repo, id, number), {kind:'pr', text, seq:lanesRequest});
-    else if (action === 'promote') {
-      const entry = lanesPayload.repos.find(r => r.name === repo);
-      lanePending.set(laneKey(repo, id), {kind:'promote', repo, id, text, checked:entry?.result?.checked ?? null, promotions:JSON.stringify(entry?.promotions || [])});
-    } else lanePending.set(laneKey(repo, id), {kind:'pause', repo, id, want:action === 'pause', text});
+    else if (action === 'promote') lanePending.set(laneKey(repo, id, 'promote'), {kind:'promote', text, seq:lanesRequest});
+    else lanePending.set(laneKey(repo, id, 'pause'), {kind:'pause', repo, id, want:action === 'pause', text});
   } catch (error) {
-    $('lanes-status').dataset.action = 'failed';
-    $('lanes-status').textContent = `${title} for ${number ? repo + ' #' + number : 'lane ' + id + ' in ' + repo} was not recorded: ${error.message}`;
+    const item = {repo, id, number, selector:place.selector, text:`${title} was not recorded: ${error.message}`};
+    laneRefusals.set(refusalKey, {...item, signature:laneSignature(item)});
   } finally {
     laneBusy.delete(busy);
   }
   renderLanes();
+  laneFocus(place);
   await loadLanes();
+  laneFocus(place);
 }
+let laneAttemptOpener = '';
 async function openLaneAttempt(id) {
-  laneAttemptId = id;
+  laneAttemptId = laneAttemptOpener = id;
   const request = ++laneAttemptRequest, panel = $('lane-inspector');
   panel.hidden = false;
   updatePanel(panel, '<p class="muted" role="status">Loading the attempt…</p>');
@@ -308,13 +348,22 @@ async function editLaneRules(repo, id) {
 $('lanes').addEventListener('click', event => {
   const action = event.target.closest('[data-lane-action]'), edit = event.target.closest('[data-lane-edit]');
   const attempt = event.target.closest('[data-lane-attempt]'), close = event.target.closest('[data-lane-inspector-close]');
+  const dismiss = event.target.closest('[data-lane-dismiss]');
+  if (dismiss) {
+    const refusal = laneRefusals.get(dismiss.dataset.laneDismiss);
+    laneRefusals.delete(dismiss.dataset.laneDismiss);
+    renderLanes();
+    if (refusal) laneFocus(refusal);
+  }
   if (action) laneAction(action).catch(error => notice(error.message));
   if (edit) editLaneRules(edit.dataset.laneEdit, edit.dataset.laneEditId).catch(error => notice(error.message));
   if (attempt) openLaneAttempt(attempt.dataset.laneAttempt).catch(error => notice(error.message));
   if (close) {
     laneAttemptId = ''; laneAttemptRequest++;
     $('lane-inspector').hidden = true;
-    $('lanes').querySelector('[data-lane-attempt]')?.focus();
+    // Back to the button that opened it; the first attempt only if that one is gone.
+    const opener = laneAttemptOpener && $('lanes').querySelector(`[data-lane-attempt="${CSS.escape(laneAttemptOpener)}"]`);
+    (opener || $('lanes').querySelector('[data-lane-attempt]'))?.focus();
   }
 });
 function mergeUnavailable(p) {

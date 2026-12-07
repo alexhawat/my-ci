@@ -462,3 +462,210 @@ test('saving an edited lane sends the lanes, and the lane keeps the pause it has
   await expect(panel(page).locator('.lane-switch')).toHaveText('Paused');
   await expect(panel(page).locator('.lane-rule')).toContainText('fixing on, 2 attempts');
 });
+
+// ------------------------------------------------- a refusal is shown where it belongs (F4)
+test('a refused Retry is shown in its row, announced, and cleared when the row changes', async ({page}) => {
+  const fixture = makeLanesFixture();
+  const parked = lanePrs(fixture).find(pr => pr.number === 155);
+  await page.clock.install();
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}/lanes/deps/prs/155/retry`, route =>
+      route.fulfill({status: 409, json: {detail: 'Only a parked pull request can be retried'}}));
+  }});
+  const retry = row(page, 155).getByRole('button', {name: `Retry for ${REPO} #155`, exact: true});
+  await retry.click();
+  await page.locator('#confirmation-accept').click();
+  const refusal = row(page, 155).locator('.lane-refusal');
+  await expect(refusal).toContainText('Only a parked pull request can be retried');
+  await expect(refusal.locator('[role="status"]')).toContainText('Only a parked pull request can be retried');
+  await expect(page.locator('#lanes-status')).toHaveText('');
+  await expect(row(page, 151).locator('.lane-refusal')).toHaveCount(0);
+  const contrast = await page.evaluate(lowestContrast, `#lanes .lane-pr[data-number="155"] .lane-refusal`);
+  expect(contrast.ratio, `refusal contrast "${contrast.sample}"`).toBeGreaterThanOrEqual(4.5);
+  // A poll that does not change the row keeps it; a change to the row clears it.
+  await page.clock.runFor(5100);
+  await expect(refusal).toHaveCount(1);
+  Object.assign(parked, {state: 'waiting', fix_attempts: 0, reason: 'checks pending or failing: unit pending'});
+  await expect.poll(async () => {
+    await page.clock.runFor(5100);
+    return row(page, 155).locator('.lane-refusal').count();
+  }).toBe(0);
+  expect(writes(fixture).map(r => r.method + ' ' + r.path)).toEqual([`POST /api/repos/${REPO}/lanes/deps/prs/155/retry`]);
+});
+
+test('a refusal can be dismissed, and a refused lane control reports in its lane panel', async ({page}) => {
+  const fixture = makeLanesFixture();
+  fixture.lanes.repos[0].result.lanes.deps.next_promotion = Date.now() / 1000 + 3600;
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}/lanes/deps/prs/151/release`, route =>
+      route.fulfill({status: 409, json: {detail: 'This pull request has already left the lane'}}));
+    await page.route(`**/api/repos/${REPO}/lanes/deps/promote`, route =>
+      route.fulfill({status: 409, json: {detail: 'Promotion is off for lane deps'}}));
+  }});
+  await row(page, 151).getByRole('button', {name: `Release for ${REPO} #151`, exact: true}).click();
+  await page.locator('#confirmation-accept').click();
+  const refusal = row(page, 151).locator('.lane-refusal');
+  await expect(refusal).toContainText('This pull request has already left the lane');
+  await refusal.getByRole('button', {name: `Dismiss the message for ${REPO} #151`, exact: true}).click();
+  await expect(row(page, 151).locator('.lane-refusal')).toHaveCount(0);
+  const focused = await page.evaluate(() => document.activeElement?.id || document.activeElement?.localName);
+  expect(['lanes-list', 'body']).not.toContain(focused);
+  await panel(page).getByRole('button', {name: `Promote lane deps in ${REPO} now`, exact: true}).click();
+  await page.locator('#confirmation-accept').click();
+  const laneRefusal = panel(page).locator(':scope > .lane-refusal');
+  await expect(laneRefusal).toContainText('Promotion is off for lane deps');
+  await expect(laneRefusal.locator('[role="status"]')).toHaveCount(1);
+  await expect(page.locator('#lanes-status')).toHaveText('');
+  await expect(panel(page)).not.toContainText(PENDING);
+});
+
+// ------------------------------------------------------------------ focus (F3, F5)
+test('after a confirmed or cancelled request, focus stays on the row or lane, never the list', async ({page}) => {
+  const fixture = makeLanesFixture();
+  fixture.lanes.repos[0].result.lanes.deps.next_promotion = Date.now() / 1000 + 3600;
+  fixture.lanes.repos[0].promote_requested = {deps: false};
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}/lanes/deps/prs/*/*`, route => {
+      const [, number, action] = new URL(route.request().url()).pathname.match(/prs\/(\d+)\/(\w+)$/);
+      lanePrs(fixture).find(pr => pr.number === Number(number)).request = action;
+      return route.fulfill({json: {lane: 'deps', number: Number(number), request: action}});
+    });
+    await page.route(`**/api/repos/${REPO}/lanes/deps/pause`, route => route.fulfill({json: {lane: 'deps', paused: true}}));
+    await page.route(`**/api/repos/${REPO}/lanes/deps/promote`, route => {
+      fixture.lanes.repos[0].promote_requested = {deps: true};
+      return route.fulfill({json: {lane: 'deps', requested: true}});
+    });
+  }});
+  const retry = row(page, 155).getByRole('button', {name: `Retry for ${REPO} #155`, exact: true});
+  await retry.click();
+  await page.locator('#confirmation-cancel').click();
+  await expect(retry).toBeFocused();
+  await retry.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(row(page, 155)).toContainText(PENDING);
+  await expect(row(page, 155).getByRole('link', {name: `${REPO} #155`, exact: true})).toBeFocused();
+  await row(page, 151).getByRole('button', {name: `Release for ${REPO} #151`, exact: true}).click();
+  await page.locator('#confirmation-accept').click();
+  await expect(row(page, 151)).toContainText(PENDING);
+  await expect(row(page, 151).getByRole('link', {name: `${REPO} #151`, exact: true})).toBeFocused();
+  const heading = panel(page).locator('h3');
+  await panel(page).getByRole('button', {name: `Pause lane deps in ${REPO}`, exact: true}).click();
+  await page.locator('#confirmation-accept').click();
+  await expect(panel(page).locator(':scope > .lane-request')).toContainText(PENDING);
+  await expect(heading).toBeFocused();
+  // The lane is paused now (Promote now is gone); resume it in the payload and promote.
+  fixture.lanes.repos[0].lanes[0].paused = false;
+  await page.evaluate(() => document.querySelector('#primary-nav a[data-view="lanes"]').click());
+  const promote = panel(page).getByRole('button', {name: `Promote lane deps in ${REPO} now`, exact: true});
+  await promote.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(panel(page)).toContainText('Promotion ' + PENDING);
+  await expect(heading).toBeFocused();
+});
+
+test('closing the attempt inspector returns focus to the button that opened it', async ({page}) => {
+  const now = Date.now() / 1000;
+  const attempt = (id, number) => ({id, repo: REPO, number, lane: 'deps', kind: 'fix', outcome: 'failed', klass: '',
+    cost_usd: 0.42, started: now - 600, finished: now - 300, head_before: 'a'.repeat(40), head_after: '', checks: [], summary: 'tried'});
+  const fixture = makeLanesFixture({prs: [
+    lanePr(153, 'fixing', {fix_attempts: 1, attempts: [attempt('att-153', 153)]}),
+    lanePr(155, 'parked', {fix_attempts: 3, attempts: [attempt('att-155a', 155), attempt('att-155b', 155)]}),
+  ]});
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route('**/api/lanes/attempts/*', route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop();
+      const number = Number(id.slice(4, 7));
+      return route.fulfill({json: {...attempt(id, number), log: 'log of ' + id}});
+    });
+  }});
+  await panel(page).locator('.lane-attempts > summary').click();
+  const opener = panel(page).getByRole('button', {name: `View fix attempt on ${REPO} #155`}).nth(1);
+  await opener.click();
+  await expect(page.locator('#lane-inspector')).toContainText('log of att-155b');
+  await page.locator('#lane-inspector').getByRole('button', {name: 'Close attempt', exact: true}).click();
+  await expect(page.locator('#lane-inspector')).toBeHidden();
+  await expect(page.locator('#lanes [data-lane-attempt="att-155b"]')).toBeFocused();
+});
+
+// ------------------------------------------- Promote now stays requested until consumed (F6)
+test('Promote now reads as requested until the payload shows the request was consumed', async ({page}) => {
+  const fixture = makeLanesFixture();
+  const repo = fixture.lanes.repos[0];
+  repo.result.lanes.deps.next_promotion = Date.now() / 1000 + 3600;
+  repo.promote_requested = {deps: false};
+  await page.clock.install();
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}/lanes/deps/promote`, route => {
+      repo.promote_requested = {deps: true};
+      return route.fulfill({json: {lane: 'deps', requested: true}});
+    });
+  }});
+  await panel(page).getByRole('button', {name: `Promote lane deps in ${REPO} now`, exact: true}).click();
+  await page.locator('#confirmation-accept').click();
+  await expect(panel(page)).toContainText('Promotion ' + PENDING);
+  await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
+  // A pass that has not consumed it (its result changes, the request is still there).
+  repo.result = {...repo.result, checked: repo.result.checked + 60};
+  lanePrs(fixture).find(pr => pr.number === 154).reason = 'merge requested; a later pass';
+  await expect.poll(async () => {
+    await page.clock.runFor(5100);
+    return row(page, 154).textContent();
+  }).toContain('a later pass');
+  await expect(panel(page)).toContainText('Promotion ' + PENDING);
+  await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
+  // The worker consumed it.
+  repo.promote_requested = {deps: false};
+  await expect.poll(async () => {
+    await page.clock.runFor(5100);
+    return panel(page).getByRole('button', {name: `Promote lane deps in ${REPO} now`, exact: true}).count();
+  }).toBe(1);
+  await expect(panel(page)).not.toContainText(PENDING);
+  expect(writes(fixture).map(r => r.method + ' ' + r.path)).toEqual([`POST /api/repos/${REPO}/lanes/deps/promote`]);
+});
+
+test('a lane whose promotion is off never offers Promote now', async ({page}) => {
+  const fixture = makeLanesFixture({lane: exampleLane({promote: {enabled: false, every_hours: 6, method: 'merge', auto_merge: false}})});
+  fixture.lanes.repos[0].result.lanes.deps.next_promotion = Date.now() / 1000 + 3600;
+  await openLanes(page, {fixture});
+  await expect(panel(page).locator('.lane-next-promotion')).toHaveText('No promotion configured');
+  await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
+});
+
+// --------------------------------------------------------------- small things (F8-F10)
+test('an Off lane shows its state and Edit rules, and no Pause', async ({page}) => {
+  const fixture = makeLanesFixture({lane: exampleLane({enabled: false})});
+  await openLanes(page, {fixture});
+  await expect(panel(page).locator('.lane-switch')).toHaveText('Off');
+  await expect(panel(page).getByRole('button', {name: /^(Pause|Resume) lane /})).toHaveCount(0);
+  await expect(panel(page).getByRole('button', {name: `Edit lane rules for ${REPO}`, exact: true})).toBeVisible();
+});
+
+test('each group heading explains its state in one sentence', async ({page, isMobile}) => {
+  await openLanes(page);
+  const help = page.locator('.bar-inner [data-help-toggle]'), tip = page.getByRole('tooltip');
+  const meanings = {
+    waiting: /checks/i, red: /failed/i, fixing: /agent/i, green: /merge/i, parked: /retry or release/i,
+  };
+  if (isMobile) await help.tap();
+  for (const [state, meaning] of Object.entries(meanings)) {
+    const heading = group(page, state).locator('h4 .state-label');
+    await heading.scrollIntoViewIfNeeded();
+    if (isMobile) await heading.tap(); else await heading.hover();
+    await expect(tip.locator('span')).toContainText(meaning);
+    const text = await tip.locator('span').textContent();
+    expect(text.trim().split(/(?<=\.)\s/).length, `${state}: one sentence`).toBe(1);
+    if (!isMobile) { await page.keyboard.press('Escape'); await page.mouse.move(0, 0); }
+  }
+});
+
+test('Retry is confirmed with a plain button; Release keeps the danger styling', async ({page}) => {
+  await openLanes(page);
+  const accept = page.locator('#confirmation-accept');
+  await row(page, 155).getByRole('button', {name: `Retry for ${REPO} #155`, exact: true}).click();
+  await expect(accept).toHaveText('Retry');
+  await expect(accept).not.toHaveClass(/\bdanger\b/);
+  await page.locator('#confirmation-cancel').click();
+  await row(page, 151).getByRole('button', {name: `Release for ${REPO} #151`, exact: true}).click();
+  await expect(accept).toHaveClass(/\bdanger\b/);
+  await page.locator('#confirmation-cancel').click();
+});

@@ -342,3 +342,9 @@ test('promotion on, but no time reported yet', () => {
   assert.equal(nextPromotionText(promoting({next_promotion: null}), NOW), 'Next promotion time not known yet');
   assert.equal(nextPromotionText(promoting({next_promotion: undefined}), NOW), 'Next promotion time not known yet');
 });
+
+test('an Off lane promotes nothing, and says so rather than waiting for a time', () => {
+  const off = promoting({enabled: false, next_promotion: null});
+  assert.equal(nextPromotionText(off, NOW), 'Lane off: nothing is promoted until it is turned on');
+  assert.equal(nextPromotionText({...off, paused: true}, NOW), 'Lane paused: nothing is promoted while it is paused');
+});

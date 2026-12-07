@@ -152,6 +152,11 @@ svg.timing-bar{display:block;width:100%}
 .lane-reason{margin:3px 0 0;font-size:12px;line-height:1.5;color:var(--secondary);overflow-wrap:anywhere}.lane-reason .state-label{white-space:normal}
 .lane-pr .button-row{justify-content:flex-end}.lane-pr .button-row .button{white-space:nowrap}
 .lane-empty{margin:14px 0 0}
+.lane-refusal{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;margin:8px 0 0}
+.lane-refusal p{margin:0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+.lane-refusal .text-button{padding:0;text-decoration:underline;text-underline-offset:2px}
+.lane-panel>.lane-refusal{margin:10px 0 0}
+.lane-head h3[tabindex]{width:fit-content;max-width:100%}.lane-head h3[tabindex]:focus{outline:none}.lane-head h3[tabindex]:focus-visible{outline:2px solid var(--green);outline-offset:4px;border-radius:4px}
 .lane-attempts{margin-top:16px}.lane-attempts td,.lane-attempts th{padding:9px 12px}
 #lane-inspector{margin:18px 0}.lane-log{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--log-bg);color:var(--log-text);border:1px solid var(--line);border-radius:6px;padding:14px;max-height:46vh;overflow:auto;font:11px/1.7 var(--mono)}
 @media(max-width:760px){

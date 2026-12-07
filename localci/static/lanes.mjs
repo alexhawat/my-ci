@@ -42,6 +42,7 @@ export function ruleSentence(lane, defaultBranch = '') {
 
 export function nextPromotionText(lane, now) {
   if (lane.paused) return 'Lane paused: nothing is promoted while it is paused';
+  if (lane.enabled === false) return 'Lane off: nothing is promoted until it is turned on';
   if (!lane.promote?.enabled) return 'No promotion configured';
   const open = (lane.promotions || []).find(promotion => promotion.state === 'open');
   if (open) return `Promotion open (#${open.number})`;
