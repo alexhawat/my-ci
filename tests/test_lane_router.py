@@ -1087,3 +1087,24 @@ def test_an_unreadable_read_before_the_retarget_sends_nothing_and_says_so(tmp_pa
         {"pr": 1, "reason": "not routed: reading it before the retarget returned no readable pull request"}
     ]
     assert store.lane_refusals(REPO) == {}
+
+
+# ---------------------------------------------------------------- WV follow-up L5: a reason from the start
+
+
+ROUTED = f"routed to {STAGING}; checks are read at the next pass"
+
+
+def test_a_pr_routed_by_a_retarget_has_a_reason_in_words_at_once(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1)])
+    run_pass(store, github)
+    assert [(r["state"], r["reason"]) for r in rows(store)] == [("waiting", ROUTED)]
+
+
+def test_a_pr_already_on_the_staging_branch_has_a_reason_in_words_at_once(tmp_path):
+    store = make_store(tmp_path)
+    github = FakeGitHub([node(1, base=STAGING)])
+    run_pass(store, github)
+    assert github.writes() == []
+    assert [(r["state"], r["reason"]) for r in rows(store)] == [("waiting", ROUTED)]

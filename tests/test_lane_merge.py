@@ -459,3 +459,135 @@ def test_the_worker_wakes_the_controller_after_a_lane_merge(tmp_path, monkeypatc
     (engine,) = started
     assert callable(engine.on_merged)
     assert getattr(engine.on_merged, "__name__", "") == "set"
+
+
+# ---------------------------------------------------------------- WV follow-ups: L1, L4, N1
+
+
+def test_a_merge_whose_read_back_failed_gets_the_merge_bookkeeping_when_found_merged(tmp_path):
+    """L1: the merge request went out and GitHub merged, but the read-back failed. The
+    next pass (a new engine, as after a restart) finds it merged and does what a merge
+    read back at once does: deletes the head branch, removes the open-PR row, records the
+    dashboard status and wakes the controller, exactly once."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1)
+    store.replace_prs(REPO, [{"number": 1}])
+    github = LaneGitHub([staged(1)])
+    github.read_back_errors[1] = GitHubError(502, "GET", "repos/o/r/pulls/1")
+    woken = []
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert github.merges() == [put(1)]
+    assert state(store, 1)[0] == "green"
+    assert woken == [] and github.deletes() == []
+
+    del github.read_back_errors[1]
+    github.requests.clear()
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert github.merges() == []
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert github.deletes() == [delete(1)]
+    assert store.rows("SELECT number FROM prs WHERE repo=?", (REPO,)) == []
+    assert merged_status(store, 1) == 1
+    assert woken == [True]
+    assert merge_decision(store, 1)["branch"] == "branch dependabot/pip/thing-1 deleted"
+
+    github.requests.clear()
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert github.requests == [] and woken == [True]
+
+
+def test_a_pr_merged_by_someone_else_gets_no_lane_bookkeeping(tmp_path):
+    """L1 only covers the lane's own merge request: a pull request a person merged into
+    the staging branch is recorded ``merged``, and its branch is not the lane's to delete."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="green", reason="ready to merge")
+    github = LaneGitHub([staged(1)])
+    github.close(1, merged=True)
+    woken = []
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert github.deletes() == [] and woken == []
+
+
+def test_a_merge_request_github_refused_leaves_no_marker_behind(tmp_path):
+    """L1: the marker that a merge request went out is dropped when GitHub refuses it, so
+    a later merge by someone else gets no lane bookkeeping."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1)
+    github = LaneGitHub([staged(1)])
+    github.merge_errors[1] = [GitHubError(405, "PUT", "repos/o/r/pulls/1/merge")]
+    run_pass(store, github)
+    assert state(store, 1)[0] == "green"
+    github.close(1, merged=True)
+    woken = []
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert github.deletes() == [] and woken == []
+
+
+class RebasedGitHub(LaneGitHub):
+    """Someone changes the base of #1 to ``main`` between the candidate read and the merge."""
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        if method == "PUT" and path == "repos/o/r/pulls/1/merge":
+            pr = self.pr(REPO, 1)
+            self.prs[REPO][self.prs[REPO].index(pr)] = {**pr, "baseRefName": "main"}
+        return await super().request(method, path, credential=credential, **kwargs)
+
+
+def test_a_merge_github_reads_back_into_another_base_is_released_not_merged(tmp_path):
+    """L4: the read-back must show the staging branch as the base before ``merged``."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1)
+    github = RebasedGitHub([staged(1)])
+    run_pass(store, github)
+    assert github.merges() == [put(1)]
+    assert state(store, 1) == ("released", "merged into main outside the lane")
+    assert github.deletes() == []
+    assert ("GET", "repos/o/r/git/ref/heads/dependabot/pip/thing-1", None) not in github.requests
+    assert merge_decision(store, 1)["merged"] is False
+    assert merged_status(store, 1) == 1
+
+
+def test_a_lost_read_back_of_a_merge_into_another_base_is_released_later(tmp_path):
+    """L1 with L4: the next pass records the truth and deletes nothing."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1)
+    github = RebasedGitHub([staged(1)])
+    github.read_back_errors[1] = GitHubError(502, "GET", "repos/o/r/pulls/1")
+    run_pass(store, github)
+    assert state(store, 1)[0] == "green"
+    del github.read_back_errors[1]
+    run_pass(store, github)
+    assert state(store, 1) == ("released", "merged into main outside the lane")
+    assert github.deletes() == []
+
+
+class BrokenTipGitHub(LaneGitHub):
+    """Reading the head branch of #1 raises something that is not a GitHub answer."""
+
+    async def branch_tip(self, repo, branch):
+        if branch == "dependabot/pip/thing-1":
+            raise RuntimeError("GitHub did not report a commit for the branch")
+        return await super().branch_tip(repo, branch)
+
+
+def test_an_error_deleting_the_branch_after_a_merge_does_not_fail_the_pass(tmp_path):
+    """N1: the merge stands, the bookkeeping runs, the error is in the lane's decisions,
+    and the repository's other lane still merges in the same pass."""
+    store = make_store(tmp_path, lanes=[deps_lane(), refactor_lane()])
+    seed(store, 1)
+    seed(store, 3, lane_id="refactor", base=REFACTOR_STAGING)
+    store.replace_prs(REPO, [{"number": 1}, {"number": 3}])
+    github = BrokenTipGitHub([staged(1), refactor_pr(3)])
+    woken = []
+    asyncio.run(make_engine(store, github, on_merged=lambda: woken.append(True)).run_once())
+    assert github.merges() == [put(1), put(3)]
+    assert state(store, 1) == ("merged", "merged into dep_test")
+    assert state(store, 3) == ("merged", f"merged into {REFACTOR_STAGING}")
+    assert store.lane_results()[REPO]["error"] == ""
+    assert merge_decision(store, 1)["branch"] == (
+        "branch dependabot/pip/thing-1 kept: deleting it failed (RuntimeError)"
+    )
+    assert merged_status(store, 1) == 1
+    assert woken == [True, True]

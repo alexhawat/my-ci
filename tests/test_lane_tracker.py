@@ -458,3 +458,122 @@ def test_a_watched_only_repository_needs_no_my_ci_result(tmp_path):
     store, github = tracked(tmp_path, staged(1, checks=[check()]))
     assert state(store, 1) == ("green", "ready to merge")
     assert store.rows("SELECT id FROM runs") == []
+
+
+# ---------------------------------------------------------------- WV follow-up M1: ``fixing`` rows
+
+FIXING = "fix attempt running"
+
+
+def open_attempt(store, number, *, kind="fix", started=None, finished=None, head_after=""):
+    """An attempt row as the fix stage writes it (spec §3): open while ``finished`` is NULL."""
+    import time
+
+    store.execute(
+        """INSERT INTO lane_attempts(id,repo,number,lane,kind,head_before,head_after,outcome,started,finished)
+        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (
+            f"open-{number}-{kind}-{started}",
+            REPO,
+            number,
+            "deps",
+            kind,
+            head(number),
+            head_after,
+            "running" if finished is None else "pushed",
+            time.time() if started is None else started,
+            finished,
+        ),
+    )
+
+
+def engine_pass(store, github, *, before=None):
+    """One full pass with an engine created first, so attempts ``before`` adds after it
+    count as this worker's own."""
+    import asyncio
+
+    from tests.lane_fakes import make_engine
+
+    engine = make_engine(store, github)
+    if before:
+        before()
+    asyncio.run(engine.run_once())
+
+
+@pytest.mark.parametrize(
+    "checks", [[check()], [check(), check("lint", "FAILURE")]], ids=["would-be-green", "would-be-red"]
+)
+def test_a_fixing_pr_with_an_attempt_in_flight_keeps_its_state_and_is_never_merged(tmp_path, checks):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="fixing", reason=FIXING, fix_attempts=1)
+    github = LaneGitHub([staged(1, checks=checks)])
+    engine_pass(store, github, before=lambda: open_attempt(store, 1))
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["head"]) == ("fixing", FIXING, 1, head(1))
+    assert github.writes() == []
+
+
+def test_a_fixing_pr_with_an_attempt_in_flight_is_not_released_when_it_closes(tmp_path):
+    """The attempt ends first (its push re-reads the pull request, spec §9.4); the pass
+    after it records the close."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="fixing", reason=FIXING)
+    github = LaneGitHub([staged(1)])
+    github.close(1)
+    engine_pass(store, github, before=lambda: open_attempt(store, 1))
+    assert state(store, 1) == ("fixing", FIXING)
+    assert ("GET", "repos/o/r/pulls/1", None) not in github.requests
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        {"finished": 1.0},  # ended
+        {"started": 1.0},  # left open by a worker that stopped long ago
+    ],
+    ids=["finished", "stale"],
+)
+def test_a_fixing_pr_with_no_attempt_in_flight_is_judged_again(tmp_path, attempt):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="fixing", reason=FIXING)
+    github = LaneGitHub([staged(1)])
+    engine_pass(store, github, before=lambda: open_attempt(store, 1, **attempt))
+    assert state(store, 1) == ("merged", "merged into dep_test")
+
+
+def test_an_attempt_left_open_by_an_earlier_worker_is_not_in_flight(tmp_path):
+    """Opened a minute ago, but before this worker's lane engine started: a restarted
+    worker runs no attempt it did not start, so the row is not stranded."""
+    import time
+
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="fixing", reason=FIXING)
+    open_attempt(store, 1, started=time.time() - 60)
+    github = LaneGitHub([staged(1, checks=[check(), check("lint", "FAILURE")])])
+    engine_pass(store, github)
+    assert state(store, 1) == ("red", "checks failing: lint failure")
+
+
+def test_an_attempt_on_another_pr_does_not_hold_a_fixing_row(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="fixing", reason=FIXING)
+    github = LaneGitHub([staged(1, checks=[check(), check("lint", "FAILURE")])])
+    engine_pass(store, github, before=lambda: open_attempt(store, 2))
+    assert state(store, 1) == ("red", "checks failing: lint failure")
+
+
+@pytest.mark.parametrize("kind", ["fix", "update", "base-fix"])
+def test_a_head_my_ci_made_neither_resets_attempts_nor_unparks(tmp_path, kind):
+    """Any attempt kind that records the new head in ``head_after`` (a branch update too)."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="parked", sha="c" * 40, reason="fix budget spent", fix_attempts=2)
+    open_attempt(store, 1, kind=kind, started=1.0, finished=2.0, head_after=head(1))
+    github = LaneGitHub([staged(1)])
+    track_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["head"]) == (
+        "parked",
+        "fix budget spent",
+        2,
+        head(1),
+    )
