@@ -9,7 +9,11 @@ runs. The classes are tested in the order of spec §8.1, and the first that hold
 
 from dataclasses import dataclass
 
+import httpx
+
 from localci.auto_merge import PASSING, check_outcomes
+from localci.github import GitHubError
+from localci.runner import redact
 
 # Conclusions that say a job did not get to finish, rather than that it failed.
 # Only these are ever re-run: a plain failure is never retried by a lane.
@@ -17,6 +21,15 @@ INTERRUPTED = frozenset({"CANCELLED", "TIMED_OUT", "STARTUP_FAILURE"})
 # An attempt with this outcome did nothing: GitHub failed transiently, so the remedy is
 # tried again. Every other outcome counts towards "one re-run and one update per head".
 RETRY = "retry"
+
+# Bounds of the evidence for a fix (spec §8.3).
+EVIDENCE_JOBS = 6
+LOG_LINES = 200
+LOG_BYTES = 20_000
+LOGS_BYTES = 60_000
+DIFF_BYTES = 200_000
+LOG_CUT = "[earlier output cut]\n"
+LOG_GONE = "log no longer available"
 
 
 @dataclass(frozen=True)
@@ -148,3 +161,65 @@ def classify(
     if pr.get("baseRefOid") != staging["oid"] and not attempted(history, "update", head):
         return Diagnosis("stale", names, "update")
     return Diagnosis("own", names, "fix")
+
+
+async def failure_evidence(
+    github, repo: str, pr: dict, checks: list[dict], *, secrets: list[str], attempts: list[dict]
+) -> dict:
+    """What a fix starts from (spec §8.3): for the first six failing ``checks`` (as
+    ``GitHub.check_runs`` returns them) the end of the job's log, the pull request's diff,
+    and the earlier ``attempts`` on it. Bounded: the last 200 lines of each log, at most
+    20 000 bytes of each and 60 000 bytes of all of them, keeping the end; at most 200 000
+    bytes of the diff, keeping the start. Every text from GitHub passes ``runner.redact``
+    with ``secrets`` (``runner.redaction_values`` of the repository's CI and review
+    credentials) before it is cut, kept or returned. A cut is marked."""
+    jobs, budget = [], LOGS_BYTES
+    for check in checks[:EVIDENCE_JOBS]:
+        log, text = await job_log(github, repo, check)
+        if log is not None:
+            tail = "\n".join(redact(log, secrets).splitlines()[-LOG_LINES:]).encode()
+            keep = min(LOG_BYTES, budget)
+            text = tail.decode()
+            if len(tail) > keep:
+                text = LOG_CUT + tail[len(tail) - keep :].decode(errors="ignore")
+            budget -= len(text.removeprefix(LOG_CUT).encode())
+        jobs.append(
+            {
+                "name": redact(check["name"], secrets),
+                "conclusion": check["outcome"],
+                "job_id": check["job_id"],
+                "log": text,
+            }
+        )
+    try:
+        diff = redact(await github.pull_diff(repo, pr["number"]), secrets).encode()
+    except GitHubError as exc:
+        text = f"diff could not be read (HTTP {exc.status})"
+    except (httpx.HTTPError, OSError, RuntimeError) as exc:
+        text = f"diff could not be read ({type(exc).__name__})"
+    else:
+        text = diff.decode()
+        if len(diff) > DIFF_BYTES:
+            text = diff[:DIFF_BYTES].decode(errors="ignore") + f"\n[diff cut at {DIFF_BYTES} bytes]"
+    return {
+        "checks": jobs,
+        "diff": text,
+        "attempts": [
+            {"kind": item["kind"], "outcome": item["outcome"], "summary": redact(item["summary"], secrets)}
+            for item in attempts
+        ],
+    }
+
+
+async def job_log(github, repo: str, check: dict) -> tuple[str | None, str]:
+    """A failing check's whole job log as GitHub serves it, or ``None`` and a note saying
+    why there is none."""
+    if check["job_id"] is None:
+        return None, "no log: not a GitHub Actions job"
+    try:
+        log = await github.job_log_tail(repo, check["job_id"])
+    except GitHubError as exc:
+        return None, f"log could not be read (HTTP {exc.status})"
+    except (httpx.HTTPError, OSError, RuntimeError) as exc:
+        return None, f"log could not be read ({type(exc).__name__})"
+    return log, LOG_GONE

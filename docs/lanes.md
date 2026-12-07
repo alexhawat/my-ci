@@ -2,7 +2,7 @@
 
 A **lane** is a per-repository rule that collects matching pull requests on a staging branch instead of the main branch. For example, a lane can take every pull request opened by `dependabot[bot]`, and every pull request labelled `refactor`, and move them onto a branch named `dep_test`.
 
-**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). Fixing a red pull request and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
+**A lane retargets pull requests and merges the green ones.** When a matching pull request targets the lane's target branch, my-ci changes that pull request's base branch to the staging branch on GitHub. It then follows each routed pull request's checks and merges it into the staging branch once they pass (see [States](#states) and [Merging into the staging branch](#merging-into-the-staging-branch)). A red pull request is diagnosed: my-ci says why it is red, re-runs jobs that were interrupted and updates a branch that is behind the staging branch, at most once each per head (see [Diagnosing a red pull request](#diagnosing-a-red-pull-request)). Fixing a red pull request with an agent and promoting the staging branch are stored with the lane but **not active yet** (see [What is not active yet](#what-is-not-active-yet)).
 
 **Lanes work on watched-only repositories.** A repository needs to be either run locally or watched (**Repositories → Configure → Watch**). A lane never queues a run, and never lifts the hold on pull requests opened by bots.
 
@@ -29,14 +29,15 @@ On each pass after the one that routed it, my-ci gives every routed pull request
 | State | Meaning |
 |---|---|
 | `waiting` | Not decided yet: a draft, checks still pending, no check passed yet, more than 100 checks, GitHub has not worked out whether it can merge (`UNKNOWN`), my-ci's own run is missing, or the lane's merge method is not allowed. The reason says which. |
-| `red` | A check the lane requires failed (reason `checks failing: ` and the failing checks), or GitHub reports a conflict (`GitHub reports it CONFLICTING`). my-ci does nothing more with it yet; see [What is not active yet](#what-is-not-active-yet). |
+| `red` | A check the lane requires failed (reason `checks failing: ` and the failing checks), or GitHub reports a conflict (`GitHub reports it CONFLICTING`). The rest of the reason is the diagnosis; see [Diagnosing a red pull request](#diagnosing-a-red-pull-request). |
+| `fixing` | my-ci re-ran its interrupted jobs or updated its branch, and the checks of that head have not finished yet. |
 | `green` | It passes the gate below. It is merged on this pass, or the reason says why not: another pull request of the lane was merged first, or GitHub refused or has not finished the merge. |
 | `merged` | GitHub reads it back as merged into the staging branch. |
 | `released` | It stopped matching, someone changed its base away from the staging branch, it was closed, or it was merged into another branch outside the lane. |
 
 A routed pull request that is no longer open is read once more from GitHub: merged into the staging branch is `merged`, merged into another branch is `released` with the reason `merged into <branch> outside the lane`, closed is `released` with the reason `closed`. If that read fails, nothing changes and the next pass reads it again. `merged` and `released` pull requests are not read again.
 
-A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`; a head my-ci's own fix or branch update made does neither. A `fixing` pull request keeps its state and reason, and is not merged, while its fix attempt is running: an attempt this worker started less than an hour ago that has not finished. An attempt left unfinished by a worker that stopped does not hold it; the pull request is judged again. (`parked`, `fixing` and fix attempts belong to the fix stage, which is not active yet.)
+A new head that someone other than my-ci pushed resets the pull request's fix attempts to 0 and takes it out of `parked`; a head my-ci's own fix or branch update made does neither. A `fixing` pull request keeps its state and reason, and is not merged, while its attempt is running: an attempt this worker started less than an hour ago that has not finished. A re-run or branch update finishes when the checks of the head it is about have finished (or the pull request is closed, or someone pushed a new head); the next pass judges the pull request again. An attempt left unfinished by a worker that stopped does not hold it; the pull request is judged again. (`parked` and fix attempts belong to the fix stage, which is not active yet.)
 
 ### What green means
 
@@ -60,6 +61,34 @@ This is the gate auto-merge uses, without its default-branch and label tests, an
 - ignored checks still count towards the 100-check limit;
 - at least one check that is not ignored must succeed, so **a pull request whose every check is ignored never merges** (`no check has passed yet`);
 - on a repository my-ci runs, my-ci's own result is still required even if `my-ci` is listed: a `my-ci` result must be on the head, and my-ci's latest run of the head on the staging tip must have passed.
+
+## Diagnosing a red pull request
+
+On each pass, after giving every routed pull request its state, my-ci diagnoses each `red` one of an enabled, unpaused lane. It gives the pull request one class, stores it (`klass` in `GET /api/lanes`), and adds what follows to the reason after `; `. The classes are tested in this order, and the first that holds wins. Checks named in `green.ignore_checks` take part in none of them.
+
+| Class | When | What my-ci does |
+|---|---|---|
+| `pending` | A check the lane requires is still running, GitHub has not worked out whether it can merge (`UNKNOWN`), or there are more than 100 checks. | Nothing yet: the pull request is `waiting` with `diagnosis waits for pending checks and GitHub's mergeability`. |
+| `conflict` | GitHub reports it `CONFLICTING`. | Nothing: updating the branch cannot solve a conflict. It stays `red` with `no automatic fix: fixing is off for this lane`. |
+| `base-wide` | A failing check also fails on the staging branch's own tip, or on at least `fix.base_wide_threshold` (default 3) of the lane's open routed pull requests, this one included, or on all of them when there are two or more but fewer than the threshold. | Nothing to the pull request: the staging branch needs the fix, so the failure is not charged to each pull request. It stays `red` with `the same check fails on the staging branch <name>; fix the staging branch` or `the same check fails on <n> pull requests of this lane; fix the staging branch`. |
+| `flaky` | Every failing check is a check run of a GitHub Actions workflow that was cancelled, timed out or failed to start (`CANCELLED`, `TIMED_OUT`, `STARTUP_FAILURE`). | Re-runs the failed jobs of each of those workflow runs, once for this head. |
+| `stale` | Its base commit is not the staging branch's current tip. | Updates the pull request's branch from the staging branch, once for this head. |
+| `own` | Otherwise: the failure is the pull request's own. | Nothing: it stays `red` with `no automatic fix: fixing is off for this lane`. |
+
+**A plain failure is never re-run.** A check that failed (`FAILURE`), a failed status (not a check run), or a check run that no workflow made (a third-party app's check) is never retried, and one of them beside a cancelled job means nothing is re-run: a lane does not hide a real failure behind retries.
+
+**At most one re-run and one branch update per head.** Before either, my-ci reads the pull request again and sends nothing when it was closed, became a draft, moved off the staging branch or got a new head since the pass's read (`its head moved before the re-run; the next pass decides again`). It records the attempt before sending the request, and its outcome after:
+
+- Re-run: `POST repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs` for each distinct workflow run, smallest id first. The pull request becomes `fixing` with `re-running failed jobs (workflow run <id>)`.
+- Branch update: `PUT repos/{repo}/pulls/{n}/update-branch` naming the head it was decided for (`expected_head_sha`), so GitHub refuses it (HTTP 422) when the head moved. my-ci reads the pull request back and records the new head as its own, so the update does not reset fix attempts. The pull request becomes `fixing` with `updating the branch from <staging branch>`.
+- A refusal (HTTP 422, or HTTP 403 or 404 that is not a rate limit), and a request that got no answer at all, use up that head's one attempt: GitHub may have acted. The pull request stays `red`, and the reason says what GitHub answered, for example `GitHub refused to re-run workflow run 77 (HTTP 403)`.
+- A transient failure (a server error, HTTP 429, a rate-limited HTTP 403, or no connection to GitHub) does not count: the reason ends with `the next pass tries again`, and it does.
+
+The attempts are stored, so a restarted worker does not repeat them. A new head pushed by anyone gets its own re-run and update. A pull request whose re-run or update did not help is diagnosed again with those remedies used up, usually as `own`.
+
+**Decided from complete reads.** my-ci reads the staging branch's tip and its checks once per lane per pass, and only when the lane has a red pull request. The workflow runs to re-run come from a read of the head's check runs made only for a pull request that may be `flaky`. If either read fails or lists more than 100 checks, the pull request stays `red` with `not diagnosed: ...` and nothing is sent; the next pass reads again. These reads are separate from the one auto-merge shares, so a token that cannot read workflow runs breaks only the diagnosis.
+
+**What is kept.** Each re-run and branch update is stored as an attempt of the pull request: its kind, the head before (and after, for an update), the class, the failing check names, the outcome and a one-line summary. No log or diff is stored. The fix stage, when active, will hand an agent the end of each failing job's log (the last 200 lines, at most 20 KB per job, 60 KB in all, at most 6 jobs), the pull request's diff (at most 200 KB) and the earlier attempts. Every one of those texts passes my-ci's redaction of the repository's stored CI and review credentials (and their base64 and URL-encoded forms, and anything shaped like a GitHub token) before it is kept or handed on, and a cut is marked.
 
 ## Merging into the staging branch
 
@@ -104,7 +133,8 @@ Lanes are saved with the repository's settings (`PUT /api/repos/{owner}/{repo}`,
 | `match` | required | 1 to 8 matchers. A pull request matches the lane when **any** matcher holds. |
 | `green` | `ignore_checks: []` (at most 30) | Check and status names a routed pull request does not need to pass; see [Ignoring checks](#ignoring-checks). |
 | `merge` | `method: "squash"` (`merge`, `squash` or `rebase`), `delete_branch: true` | How a green pull request is merged into the staging branch, and whether its head branch is deleted afterwards. |
-| `fix`, `promote` | see below | Stored and validated; not active yet. |
+| `fix` | see below | `base_wide_threshold` is used by the [diagnosis](#diagnosing-a-red-pull-request); the rest is stored and validated, not active yet. |
+| `promote` | see below | Stored and validated; not active yet. |
 
 A pull request that no lane has routed yet is taken by the first enabled lane, paused or not, in the order the lanes are listed, that matches it.
 
@@ -123,7 +153,7 @@ A matcher needs at least one field. A pull request's author writes its title and
 
 ## Permission it needs
 
-Lanes use the GitHub login my-ci already reports with; they need no new credential. That login needs write access to the repository: **Contents: Read and write** and **Pull requests: Read and write** for a fine-grained token, or the `repo` scope for a classic token. Without it, the lane records which access GitHub reports and sends nothing. Grant it to that login on the worker host; my-ci does not add credentials. Retargeting is never attempted for a pull request from a fork.
+Lanes use the GitHub login my-ci already reports with; they need no new credential. That login needs write access to the repository: **Contents: Read and write** and **Pull requests: Read and write** for a fine-grained token, or the `repo` scope for a classic token. Without it, the lane records which access GitHub reports and sends nothing. Re-running interrupted jobs also needs **Actions: Read and write** for a fine-grained token (the `repo` scope covers it for a classic token); without it, the diagnosis of a possibly flaky pull request says the read of its check runs failed, or the re-run records GitHub's refusal, and nothing else is affected. Grant it to that login on the worker host; my-ci does not add credentials. Retargeting is never attempted for a pull request from a fork.
 
 ## Results and settings
 
@@ -138,7 +168,7 @@ These sections are accepted and stored so that saved lanes keep their settings, 
 
 | Section | Fields and defaults | Planned behaviour |
 |---|---|---|
-| `fix` | `enabled: false`, `max_attempts: 3` (1–5), `max_usd_per_attempt: 2.0` (0.1–5), `daily_usd: 10.0` (0–100), `deny_paths: [".github/workflows/"]`, `max_files: 30` (1–100), `max_bytes: 200000` (1–1000000), `base_wide_threshold: 3` (2–20) | Diagnose a red pull request and let an agent propose a fix. |
+| `fix` | `enabled: false`, `max_attempts: 3` (1–5), `max_usd_per_attempt: 2.0` (0.1–5), `daily_usd: 10.0` (0–100), `deny_paths: [".github/workflows/"]`, `max_files: 30` (1–100), `max_bytes: 200000` (1–1000000); `base_wide_threshold: 3` (2–20) is already used by the diagnosis | Let an agent propose a fix for a red pull request. With `enabled: true` a red pull request's reason ends with `no automatic fix: fixing is not active yet`. |
 | `promote` | `enabled: false`, `every_hours: 6` (1–168), `method: "merge"` (`merge`, `squash` or `rebase`), `auto_merge: false` | Open a pull request from the staging branch to the target branch. |
 
-Until then, a `red` pull request stays `red` until its checks change, and you fix it and promote the staging branch yourself.
+Until then, a `red` pull request that a re-run or branch update does not help stays `red` until its checks change, and you fix it, or the staging branch, and promote the staging branch yourself.

@@ -4,8 +4,8 @@ their checks, and merge the green ones there.
 The execution worker runs :meth:`LaneEngine.loop`, so exactly one process acts for a lane.
 Every interval it reads the open pull requests of each repository that has an enabled,
 unpaused lane, once, and runs the steps of a pass in order: ``route``, ``track``, ``act``,
-``merge``, ``promote``. ``act`` and ``promote`` are placeholders the later lane stages
-fill in.
+``merge``, ``promote``. ``act`` diagnoses red pull requests and applies the remedies that
+need no agent; fixing and ``promote`` are placeholders the later lane stages fill in.
 
 A lane works on a repository my-ci only watches. It never queues a run, never lifts the
 hold on bot-authored pull requests and never holds ``Controller.lock``. Every change it
@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import time
+import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from localci.auto_merge import (
     merge_error,
 )
 from localci.github import GitHubError
+from localci.lane_diagnose import Diagnosis, classify, required, rerunnable
 from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
 from localci.log_context import log_context
 
@@ -50,6 +52,17 @@ FINISHED = {"merged", "released"}
 # An attempt open longer than this is not in flight: the fix container's wall-clock limit
 # (spec §9.1) is 20 minutes, so its worker stopped tending it.
 ATTEMPT_IN_FLIGHT_FOR = 3600
+# What ``act`` adds to the reason of a red pull request it cannot help without an agent.
+NO_FIX = "no automatic fix: fixing is off for this lane"
+NO_FIXER = "no automatic fix: fixing is not active yet"
+PENDING_NOTE = "diagnosis waits for pending checks and GitHub's mergeability"
+
+
+def failure(exc: Exception) -> str:
+    """A failed read in words, without GitHub's or the network's own text."""
+    if isinstance(exc, GitHubError):
+        return f"HTTP {exc.status}"
+    return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
 
 
 def refused(exc: GitHubError) -> bool:
@@ -576,7 +589,231 @@ class LaneEngine:
             await self.set_state(name, number, "released", "closed")
 
     async def act(self, current: Pass):
-        """Diagnose a red pull request and apply a remedy (not active yet)."""
+        """Diagnose each red routed pull request of an active lane (spec §8.1), store its
+        class and say in its reason what follows, and apply at most one remedy that needs no
+        agent (§8.2): re-run interrupted jobs, or update a branch that is behind the staging
+        branch, each at most once per head. An attempt this worker started stays open, and
+        its pull request ``fixing``, until its checks have finished (:meth:`settle`); the
+        next ``track`` judges it then."""
+        name = current.repo
+        lanes = {lane["id"]: lane for lane in current.lanes if current.active(lane)}
+        candidates = {pr["number"]: pr for pr in current.prs}
+        rows = [
+            row
+            for row in await asyncio.to_thread(self.store.lane_prs, name)
+            if row["kind"] == "routed" and row["lane"] in lanes and row["state"] not in FINISHED
+        ]
+        for row in rows:
+            if row["state"] == "fixing":
+                await self.settle(name, lanes[row["lane"]], row, candidates.get(row["number"]))
+        # The staging tip's checks, read once per lane per pass, or why they are unreadable.
+        tips: dict[str, dict | str] = {}
+        for row in rows:
+            pr = candidates.get(row["number"])
+            if row["state"] != "red" or pr is None or row["number"] in current.routed:
+                continue
+            lane = lanes[row["lane"]]
+            if lane["id"] not in tips:
+                try:
+                    tips[lane["id"]] = await self.github.branch_checks(name, lane["staging_branch"])
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    tips[lane["id"]] = failure(exc)
+            tip = tips[lane["id"]]
+            if isinstance(tip, str):
+                why = f"not diagnosed: reading the staging branch's checks failed ({tip})"
+                await self.set_state(name, row["number"], "red", f"{row['reason']}; {why}", warning=True)
+                continue
+            peers = [
+                candidates[other["number"]]
+                for other in rows
+                if other["lane"] == lane["id"]
+                and other["number"] != row["number"]
+                and other["number"] in candidates
+                and other["number"] not in current.routed
+            ]
+            history = await self.attempts(name, row["number"])
+            diagnosis = classify(pr, lane, peers=peers, staging=tip, history=history)
+            if diagnosis.klass in ("stale", "own") and rerunnable(pr, lane, history):
+                # Only the lane's own read of the head carries the workflow runs to re-run.
+                try:
+                    runs = await self.github.check_runs(name, pr.get("headRefOid") or "")
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    why = f"not diagnosed: reading the head's check runs failed ({failure(exc)})"
+                    await self.set_state(name, row["number"], "red", f"{row['reason']}; {why}", warning=True)
+                    continue
+                diagnosis = classify(pr, lane, peers=peers, staging=tip, history=history, runs=runs)
+            await self.diagnosed(name, lane, row, pr, diagnosis)
+
+    async def attempts(self, name: str, number: int) -> list[dict]:
+        return await asyncio.to_thread(
+            self.store.rows,
+            "SELECT * FROM lane_attempts WHERE repo=? AND number=? ORDER BY started,rowid",
+            (name, number),
+        )
+
+    async def diagnosed(self, name: str, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis):
+        """Record the class and what follows from it; apply the remedy that needs no agent."""
+        number, staging = row["number"], lane["staging_branch"]
+        if diagnosis.remedy in ("rerun", "update"):
+            await self.remedy(name, lane, row, pr, diagnosis)
+            return
+        state = "red"
+        if diagnosis.klass == "pending":
+            state, note = "waiting", PENDING_NOTE
+        elif diagnosis.klass == "base-wide":
+            where = (
+                f"the staging branch {staging}"
+                if diagnosis.on_staging
+                else f"{diagnosis.shared} pull requests of this lane"
+            )
+            note = f"the same check fails on {where}; fix the staging branch"
+        else:
+            note = NO_FIXER if lane["fix"]["enabled"] else NO_FIX
+        await self.set_diagnosis(name, number, state, f"{row['reason']}; {note}", diagnosis.klass)
+
+    async def remedy(self, name: str, lane: dict, row: dict, pr: dict, diagnosis: Diagnosis):
+        """Re-run the interrupted workflow runs, or update the branch, for the head they
+        were decided for. The pull request is read again first, and nothing is sent when it
+        changed. The attempt is recorded before the request and its outcome after: a
+        refusal, or a request that got no answer, counts as this head's one attempt; a
+        transient failure (``retry``) is tried again next pass."""
+        number, staging = row["number"], lane["staging_branch"]
+        head = pr.get("headRefOid") or ""
+        rerun = diagnosis.remedy == "rerun"
+        what = "re-run" if rerun else "branch update"
+        try:
+            now = await self.github.pull(name, number)
+        except (GitHubError, httpx.HTTPError) as exc:
+            why = f"reading it before the {what} failed ({failure(exc)}); the next pass tries again"
+            await self.set_diagnosis(name, number, "red", f"{row['reason']}; {why}", diagnosis.klass)
+            return
+        changed = self.changed(now, pr, staging)
+        if changed:
+            why = f"{changed} before the {what}; the next pass decides again"
+            await self.set_diagnosis(name, number, "red", f"{row['reason']}; {why}", diagnosis.klass)
+            return
+        attempt = uuid.uuid4().hex
+        await asyncio.to_thread(
+            self.store.execute,
+            """INSERT INTO lane_attempts(id,repo,number,lane,kind,head_before,klass,checks,outcome,cost_usd,started)
+            VALUES(?,?,?,?,?,?,?,?,'running',0,?)""",
+            (
+                attempt,
+                name,
+                number,
+                lane["id"],
+                diagnosis.remedy,
+                head,
+                diagnosis.klass,
+                json.dumps(list(diagnosis.checks)),
+                time.time(),
+            ),
+        )
+        if rerun:
+            (outcome, summary), head_after = await self.rerun(name, diagnosis.run_ids), ""
+        else:
+            outcome, summary, head_after = await self.update(name, number, head, staging)
+        started = outcome in ("rerun-requested", "updated")
+        # A started remedy stays open until its checks finish (see ``settle``).
+        await asyncio.to_thread(
+            self.store.execute,
+            "UPDATE lane_attempts SET outcome=?,summary=?,head_after=?,finished=? WHERE id=?",
+            (outcome, summary, head_after, None if started else time.time(), attempt),
+        )
+        if started:
+            await self.set_diagnosis(name, number, "fixing", summary, diagnosis.klass)
+        else:
+            await self.set_diagnosis(
+                name, number, "red", f"{row['reason']}; {summary}", diagnosis.klass, warning=True
+            )
+
+    async def rerun(self, name: str, run_ids: tuple[int, ...]) -> tuple[str, str]:
+        """Ask GitHub to re-run the failed jobs of each workflow run: the outcome and summary."""
+        for run_id in run_ids:
+            try:
+                await self.github.rerun_failed_jobs(name, run_id)
+            except GitHubError as exc:
+                if refused(exc):
+                    return "error", f"GitHub refused to re-run workflow run {run_id} (HTTP {exc.status})"
+                return (
+                    "retry",
+                    f"re-running workflow run {run_id} failed (HTTP {exc.status}); the next pass tries again",
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # Nothing reached GitHub.
+                return (
+                    "retry",
+                    f"re-running workflow run {run_id} failed ({type(exc).__name__}); the next pass tries again",
+                )
+            except (RuntimeError, httpx.HTTPError, OSError) as exc:
+                # GitHub may have acted: the re-run is not sent again for this head.
+                return "error", f"re-running workflow run {run_id} got no answer ({type(exc).__name__})"
+        runs = "workflow run" + ("s" if len(run_ids) > 1 else "")
+        return "rerun-requested", f"re-running failed jobs ({runs} {', '.join(map(str, run_ids))})"
+
+    async def update(self, name: str, number: int, head: str, staging: str) -> tuple[str, str, str]:
+        """Ask GitHub to update the branch from the staging branch at ``head``, then read the
+        pull request back: the outcome, summary and the new head when GitHub reports one
+        (it may make it later; ``settle`` reads it then)."""
+        try:
+            await self.github.update_branch(name, number, head)
+        except GitHubError as exc:
+            if exc.status == 422:
+                return "head-moved", "GitHub refused to update the branch (HTTP 422)", ""
+            if refused(exc):
+                return "error", f"GitHub refused to update the branch (HTTP {exc.status})", ""
+            return "retry", f"updating the branch failed (HTTP {exc.status}); the next pass tries again", ""
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            return (
+                "retry",
+                f"updating the branch failed ({type(exc).__name__}); the next pass tries again",
+                "",
+            )
+        except (RuntimeError, httpx.HTTPError, OSError) as exc:
+            return "error", f"updating the branch got no answer ({type(exc).__name__})", ""
+        try:
+            after = await self.github.pull(name, number)
+        except (GitHubError, httpx.HTTPError):
+            after = {}
+        sha = (after.get("head") or {}).get("sha") or ""
+        return "updated", f"updating the branch from {staging}", sha if sha != head else ""
+
+    async def settle(self, name: str, lane: dict, row: dict, pr: dict | None):
+        """End this worker's open re-run or update on a ``fixing`` pull request once there is
+        a verdict to judge: the pull request is no longer open, its head moved on, or the
+        head the remedy is about has no pending check the lane requires. An update's new
+        head is recorded in ``head_after`` as soon as it is read, so ``track`` never takes
+        it for someone else's push."""
+        since = max(self.started_at, time.time() - ATTEMPT_IN_FLIGHT_FOR)
+        found = await asyncio.to_thread(
+            self.store.rows,
+            """SELECT * FROM lane_attempts WHERE repo=? AND number=? AND finished IS NULL
+            AND started>=? AND kind IN ('rerun','update') ORDER BY started DESC LIMIT 1""",
+            (name, row["number"], since),
+        )
+        if not found:
+            return
+        attempt = found[0]
+        if pr is not None:
+            head = pr.get("headRefOid") or ""
+            expected = attempt["head_after"] or attempt["head_before"]
+            if attempt["kind"] == "update" and not attempt["head_after"]:
+                if head == attempt["head_before"]:
+                    return  # GitHub has not made the new head yet.
+                expected = head
+                await asyncio.to_thread(
+                    self.store.execute,
+                    "UPDATE lane_attempts SET head_after=? WHERE id=?",
+                    (head, attempt["id"]),
+                )
+            if head == expected:
+                checks, complete = required(pr, lane)
+                if not complete or any(outcome == "PENDING" for _, _, outcome in checks):
+                    return
+        await asyncio.to_thread(
+            self.store.execute, "UPDATE lane_attempts SET finished=? WHERE id=?", (time.time(), attempt["id"])
+        )
+        self.log_once(name, row["number"], f"the {attempt['kind']} attempt ended; judged again next pass")
 
     async def merge(self, current: Pass):
         """Merge the first green pull request of each lane into its staging branch. After a
@@ -683,6 +920,16 @@ class LaneEngine:
     async def set_state(self, name: str, number: int, state: str, reason: str, *, warning: bool = False):
         await asyncio.to_thread(self.store.set_lane_pr_state, name, number, state, reason)
         self.log_once(name, number, f"{state}: {reason}", warning=warning)
+
+    async def set_diagnosis(
+        self, name: str, number: int, state: str, reason: str, klass: str, *, warning: bool = False
+    ):
+        await asyncio.to_thread(
+            self.store.execute,
+            "UPDATE lane_prs SET state=?,reason=?,klass=?,updated=? WHERE repo=? AND number=?",
+            (state, reason, klass, time.time(), name, number),
+        )
+        self.log_once(name, number, f"{state} ({klass}): {reason}", warning=warning)
 
     async def promote(self, current: Pass):
         """Open the promotion pull request into the target branch (not active yet)."""
