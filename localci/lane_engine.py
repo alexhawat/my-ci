@@ -103,6 +103,9 @@ WAIT_FIX = "a fix waits: another fix is running on this worker"
 WAIT_QUEUE = "a fix waits: runs are queued for execution"
 STOPPED = "the worker stopped before the fix finished"
 CRASHED = "the worker that ran it stopped before it finished"
+# An attempt that could not start (its head unfetchable, its evidence unreadable) is not
+# tried again for the same head sooner than this.
+START_RETRY_AFTER = 3600
 
 
 def failure(exc: Exception) -> str:
@@ -880,6 +883,9 @@ class LaneEngine:
                 f"my-ci's fix of the staging branch {staging} was refused or changed nothing; "
                 "fix the staging branch by hand"
             )
+        backoff = await self.start_backoff(name, lane, "base-fix", tip)
+        if backoff:
+            return backoff
         env = await asyncio.to_thread(self.fixer.credentials, name)
         model = fix_model(current.config, env)
         why = await self.fix_held(name, lane, env, model)
@@ -986,6 +992,10 @@ class LaneEngine:
             reason = f"{used} fix attempts used (the lane allows {allowed})"
             await self.set_diagnosis(name, number, "parked", reason, diagnosis.klass, warning=True)
             return
+        why = await self.start_backoff(name, lane, "fix", pr.get("headRefOid") or "", number)
+        if why:
+            await self.set_diagnosis(name, number, "red", f"{row['reason']}; {why}", diagnosis.klass)
+            return
         env = await asyncio.to_thread(self.fixer.credentials, name)
         model = fix_model(current.config, env)
         why = await self.fix_held(name, lane, env, model)
@@ -1019,6 +1029,27 @@ class LaneEngine:
                 lambda outcome: self.push_fix(current, lane, number, head, attempt, outcome),
                 lambda outcome: self.fix_finished(name, number, attempt, outcome),
             ),
+        )
+
+    async def start_backoff(
+        self, name: str, lane: dict, kind: str, head: str, number: int | None = None
+    ) -> str:
+        """Why no attempt starts for ``head`` now, or ``""``: one for the same head could not
+        start (it was charged nothing) less than ``START_RETRY_AFTER`` ago. Read from the
+        stored attempts, so a restart does not retry sooner."""
+        found = await asyncio.to_thread(
+            self.store.rows,
+            """SELECT summary,started FROM lane_attempts WHERE repo=? AND lane=? AND kind=?
+            AND head_before=? AND (? IS NULL OR number=?) AND outcome='error' AND cost_usd=0
+            AND finished IS NOT NULL AND started>=? ORDER BY started DESC LIMIT 1""",
+            (name, lane["id"], kind, head, number, number, time.time() - START_RETRY_AFTER),
+        )
+        if not found:
+            return ""
+        again = time.strftime("%H:%M", time.gmtime(found[0]["started"] + START_RETRY_AFTER))
+        return (
+            f"a fix waits: the last attempt for this head could not start ({found[0]['summary']}); "
+            f"it is tried again after {again} UTC"
         )
 
     async def fix_held(self, name: str, lane: dict, env: dict[str, str], model: str) -> str:

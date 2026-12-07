@@ -949,3 +949,28 @@ def test_the_agent_may_read_control_and_out_but_no_other_outside_directory(tmp_p
     _, _, control, _ = engine_run(tmp_path, RecordingDocker())
     permission = json.loads((control / "opencode.json").read_text())["permission"]
     assert permission["external_directory"] == {"*": "deny", "/control/**": "allow", "/out/**": "allow"}
+
+
+# ---------------------------------------------------------------- N4 an attempt that cannot start backs off
+
+
+def test_an_attempt_that_cannot_start_is_tried_again_only_after_an_hour_for_the_same_head(tmp_path):
+    case = Case(tmp_path, prs=lambda shas: [red(1, "9" * 40)])  # a head the origin does not have
+    case.run(3)
+    case.restart()
+    case.run()
+    [attempt] = attempts(case.store, kind="fix")
+    assert attempt["cost_usd"] == 0.0
+    reason = rows(case.store)[1]["reason"]
+    assert reason.startswith(
+        "checks failing: lint failure; a fix waits: the last attempt for this head could not start ("
+    )
+    case.store.execute("UPDATE lane_attempts SET started=started-3700")
+    case.run()
+    assert len(attempts(case.store, kind="fix")) == 2
+
+
+def test_the_fix_fetch_is_bounded_well_below_ten_minutes():
+    from localci import lane_fix
+
+    assert lane_fix.FETCH_SECONDS <= 180

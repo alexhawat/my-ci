@@ -56,6 +56,9 @@ TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*")
 MAX_CHANGED = 100
 MAX_CONTENT = 1_000_000
 GIT_SECONDS = 600
+# The fetch of the head for a fix: a repository too large to fetch in this long is not
+# fixed, and the worker's one fix slot is not held for it.
+FETCH_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -334,7 +337,7 @@ def git_env(token: str = "") -> dict[str, str]:
     return env
 
 
-async def git(*args: str, token: str = "") -> tuple[int, bytes]:
+async def git(*args: str, token: str = "", seconds: int = GIT_SECONDS) -> tuple[int, bytes]:
     """Run the worker's own git; its exit code and output. Never used in a directory the
     agent has had."""
     proc = await asyncio.create_subprocess_exec(
@@ -346,7 +349,7 @@ async def git(*args: str, token: str = "") -> tuple[int, bytes]:
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        output, _ = await asyncio.wait_for(proc.communicate(), GIT_SECONDS)
+        output, _ = await asyncio.wait_for(proc.communicate(), seconds)
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -438,7 +441,18 @@ async def prepare_workspace(work: Path, *, url: str, head: str, token: str) -> d
     work.mkdir(parents=True)
     code, _ = await git("init", "-q", "--template=", str(work))
     if not code:
-        code, _ = await git("-C", str(work), "fetch", "-q", "--no-tags", "--depth=1", url, head, token=token)
+        code, _ = await git(
+            "-C",
+            str(work),
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--depth=1",
+            url,
+            head,
+            token=token,
+            seconds=FETCH_SECONDS,
+        )
     if not code:
         code, listing = await git("-C", str(work), "ls-tree", "-r", "-z", "--full-tree", head)
     if code:
