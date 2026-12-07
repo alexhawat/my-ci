@@ -1479,7 +1479,9 @@ $('settings-form').addEventListener('submit',async event=>{
       review_timeout:Number($('repo-review-timeout').value)*60,
       review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),
       job_parallelism:Number($('repo-parallel').value),
-      lanes:laneDraft,
+      // Lanes only when edited here: the dashboard keeps the stored lanes when they are
+      // left out, so a dialog opened earlier cannot send back a stale copy of them.
+      ...(changedGroups().includes('Lanes')?{lanes:laneDraft}:{}),
       ...(mergecraft()&&mode==='run'?pipeline.payload():{}),
     };
     await api(`/repos/${repo.name}`,{method:'PUT',body:JSON.stringify(config)});

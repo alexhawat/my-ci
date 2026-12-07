@@ -389,3 +389,76 @@ test('the signed-in app bar fits on a phone with Sign out on one line', async ({
   }
   expect(writes(fixture)).toEqual([]);
 });
+
+// ------------------------------------------- the dialog never sends a stale pause (F1)
+// The dashboard keeps each saved lane's stored `paused` (only pause and resume change it).
+// These handlers answer a PUT the same way, so the screen after Save shows what the real
+// dashboard would store.
+function savesLikeTheDashboard(fixture, saves) {
+  return async page => page.route(`**/api/repos/${REPO}`, route => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    const body = route.request().postDataJSON();
+    saves.push(body);
+    const repo = fixture.state.repos[0];
+    if ('lanes' in body) {
+      const stored = Object.fromEntries(repo.config.lanes.map(lane => [lane.id, lane.paused]));
+      repo.config.lanes = body.lanes.map(lane => lane.id in stored ? {...lane, paused: stored[lane.id]} : lane);
+      fixture.lanes.repos[0].lanes = repo.config.lanes;
+    }
+    return route.fulfill({json: {ok: true}});
+  });
+}
+
+function pauseUnderneath(fixture) {
+  // The worker, another tab or another operator pauses the lane while the dialog is open.
+  const repo = fixture.state.repos[0];
+  repo.config.lanes = repo.config.lanes.map(lane => ({...lane, paused: true}));
+  fixture.lanes.repos[0].lanes = repo.config.lanes;
+}
+
+test('saving the dialog without touching Lanes sends no lanes, so a pause made meanwhile stays', async ({page}) => {
+  const fixture = makeLanesFixture(), saves = [];
+  await page.clock.install();
+  await openLanes(page, {fixture, setup: savesLikeTheDashboard(fixture, saves)});
+  await panel(page).getByRole('button', {name: `Edit lane rules for ${REPO}`, exact: true}).click();
+  const settings = page.locator('#settings');
+  await expect(settings).toBeVisible();
+  pauseUnderneath(fixture);
+  await page.clock.runFor(5100);
+  await settings.locator('#repo-timeout').fill('100');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves).toHaveLength(1);
+  expect(saves[0].timeout).toBe(6000);
+  expect('lanes' in saves[0], 'an untouched Lanes section is not sent').toBe(false);
+  await expect.poll(async () => {
+    await page.clock.runFor(5100);
+    return panel(page).getByRole('button', {name: `Resume lane deps in ${REPO}`, exact: true}).count();
+  }).toBe(1);
+  await expect(panel(page).locator('.lane-switch')).toHaveText('Paused');
+  expect(writes(fixture).map(r => r.method + ' ' + r.path)).toEqual([`PUT /api/repos/${REPO}`]);
+});
+
+test('saving an edited lane sends the lanes, and the lane keeps the pause it has on the server', async ({page}) => {
+  const fixture = makeLanesFixture(), saves = [];
+  await page.clock.install();
+  await openLanes(page, {fixture, setup: savesLikeTheDashboard(fixture, saves)});
+  await panel(page).getByRole('button', {name: `Edit lane rules for ${REPO}`, exact: true}).click();
+  const settings = page.locator('#settings'), section = settings.locator('#lane-settings');
+  await expect(settings).toBeVisible();
+  pauseUnderneath(fixture);
+  await page.clock.runFor(5100);
+  await section.getByLabel('Fix attempts per pull request', {exact: true}).fill('2');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves).toHaveLength(1);
+  // The edit is sent; the dialog's copy of `paused` is whatever it loaded.
+  expect(saves[0].lanes).toHaveLength(1);
+  expect(saves[0].lanes[0].fix.max_attempts).toBe(2);
+  await expect.poll(async () => {
+    await page.clock.runFor(5100);
+    return panel(page).getByRole('button', {name: `Resume lane deps in ${REPO}`, exact: true}).count();
+  }).toBe(1);
+  await expect(panel(page).locator('.lane-switch')).toHaveText('Paused');
+  await expect(panel(page).locator('.lane-rule')).toContainText('fixing on, 2 attempts');
+});
