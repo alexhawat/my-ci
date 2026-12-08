@@ -175,6 +175,15 @@ def effective_review_config(
     )
 
 
+def reviewer_name(index: int) -> str:
+    """How a local pipeline names the reviewer of chain ``index`` (friend spec §3.2).
+
+    The config builder and the audit trail both derive their names here, so the roster a
+    save writes and the ``changed`` names it records cannot drift apart.
+    """
+    return "reviewer" if index == 0 else f"reviewer-{index + 1}"
+
+
 def apply_review_pipeline(
     config: dict, chains: list, secret_names: Collection[str], secrets: Mapping[str, str] | None
 ) -> ReviewPipeline:
@@ -203,7 +212,7 @@ def apply_review_pipeline(
     previous: str | None = None
     for index, chain in enumerate(chains):
         models = [slot["model"] for slot in chain]
-        name = "reviewer" if index == 0 else f"reviewer-{index + 1}"
+        name = reviewer_name(index)
         if name in roster:
             blockers.append(
                 Blocker(

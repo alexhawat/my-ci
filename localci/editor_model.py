@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 from pydantic_core import PydanticUndefined
 
 from localci.app import RepoConfig
+from localci.review_config import reviewer_name
 from localci.review_pipeline import ReviewChain, validate_pipeline
 
 # The eight stored keys a review run reads and a save may replace (spec §2).
@@ -68,11 +69,11 @@ class MyCiSettings(BaseModel):
 class MyCiPipeline(RootModel[list[ReviewChain]]):
     """The operator's reviewer chains: at most 16 chains of 1–3 slots (friend spec §3.2).
 
-    An empty pipeline is how my-ci says "no local reviewers"; it is built with
-    :meth:`model_construct` by :func:`pipeline_from_config`, not sent by a client.
+    An empty pipeline is how my-ci says "no local reviewers" and it is what the load
+    route answers for that state (``"pipeline": []``), so it is a valid pipeline here too.
     """
 
-    root: list[ReviewChain] = Field(min_length=1, max_length=16)
+    root: list[ReviewChain] = Field(default_factory=list, max_length=16)
 
     @model_validator(mode="after")
     def _positions_differ(self) -> MyCiPipeline:
@@ -125,10 +126,7 @@ def settings_from_config(config: RepoConfig | dict) -> MyCiSettings:
 
 def pipeline_from_config(config: RepoConfig | dict) -> MyCiPipeline:
     """The friend model of the stored reviewer chains; empty for no pipeline."""
-    chains = _config_value(config, "review_pipeline") or []
-    if not chains:
-        return MyCiPipeline.model_construct(root=[])
-    return MyCiPipeline.model_validate(chains)
+    return MyCiPipeline.model_validate(_config_value(config, "review_pipeline") or [])
 
 
 def review_keys(settings: MyCiSettings, pipeline: MyCiPipeline) -> dict:
@@ -155,18 +153,13 @@ def review_revision(config: RepoConfig | dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-def _reviewer_name(index: int) -> str:
-    """How ``configure_pipeline`` names the reviewer of chain ``index``."""
-    return "reviewer" if index == 0 else f"reviewer-{index + 1}"
-
-
 def _changed_reviewers(before: list, after: list) -> list[str]:
     names: list[str] = []
     for index in range(max(len(before), len(after))):
         old = before[index] if index < len(before) else None
         new = after[index] if index < len(after) else None
         if old != new:
-            names.append(_reviewer_name(index))
+            names.append(reviewer_name(index))
     return names
 
 

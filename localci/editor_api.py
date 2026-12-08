@@ -230,10 +230,27 @@ async def _base_file(controller, name: str, branch: str) -> tuple[str | None, di
 
     A 404 means the repository has no base file; an oversized, non-UTF-8 or otherwise
     unreadable file keeps its identity in the answer and puts the reason in ``error``
-    (D10).  The file is read at the tip commit, never at the branch name, so the answer
-    is about the bytes that were actually read.
+    (D10).  A branch tip read that fails is reported the same way: nothing is present and
+    ``error`` carries the reason.  The file is read at the tip commit, never at the branch
+    name, so the answer is about the bytes that were actually read.
     """
-    commit = await controller.github.branch_tip(name, branch)
+    try:
+        commit = await controller.github.branch_tip(name, branch)
+    except Exception as exc:  # A tip read that fails in any way is reported, never raised (D10).
+        base = {
+            "branch": branch,
+            "commit": None,
+            "present": False,
+            "error": f"Could not read the branch tip: {exc}",
+        }
+        logger.warning(
+            "Could not read the branch tip of %s: %s: %s",
+            name,
+            type(exc).__name__,
+            exc,
+            extra=log_context("editor-api", repo=name),
+        )
+        return None, base
     base = {"branch": branch, "commit": commit, "present": True, "error": None}
     try:
         text = await controller.github.content(name, BASE_PATH, ref=commit)
