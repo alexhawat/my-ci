@@ -476,39 +476,24 @@ async def test_open_pulls_into_lists_the_open_pull_requests_into_a_branch(tmp_pa
 # ---------------------------------------------------------------- verifier follow-up: sync-back refused
 
 
-def refused_sync(status):
-    return (
-        f"staging branch {STAGING} could not be brought level with main (HTTP {status}): a rule that "
-        f"requires pull requests on {STAGING} causes this; merge main into {STAGING} through a pull "
-        "request, or allow my-ci's login to bypass that rule"
-    )
-
-
 @pytest.mark.parametrize("status", [403, 404, 422])
-def test_a_refused_sync_back_is_explained_not_resent_and_the_next_promotion_still_opens(tmp_path, status):
-    store, github, clock = opened(tmp_path)
-    github.fail("POST", "merges", GitHubError(status, "POST", "repos/o/r/merges"))
-    github.merge_promotion(N)
+def test_a_refused_sync_back_opens_a_sync_pull_request_instead_of_an_error(tmp_path, status):
+    """Superseded by spec §10.5: a permanent refusal of the direct merge is followed by one
+    sync pull request; the refusal is not an error and is not sent again."""
+    from tests.lane_sync_fakes import SYNC_BRANCH, refused_then_merged
+
+    store, github, clock = refused_then_merged(tmp_path, status)
     promote_pass(store, github, clock)
-    assert github.writes() == [SYNC, ref_delete()]
+    assert github.writes()[:3] == [SYNC, ref_delete(), ref_post(SYNC_BRANCH, PROMOTED)]
+    assert [r[2]["head"] for r in github.pulls_posts()] == [SYNC_BRANCH]
     row = promotion_row(store)
-    assert (row["state"], row["reason"]) == ("merged", refused_sync(status))
-    assert lane_result(store)["error"] == refused_sync(status)
+    assert (row["state"], row["reason"]) == ("merged", "")
+    assert lane_result(store)["error"] == ""
     assert saved_lane(store).get("paused", False) is False
-    # Still shown on the next pass, and not sent again.
     github.requests.clear()
     clock.advance(HOUR)
     promote_pass(store, github, clock)
     assert github.writes() == []
-    assert lane_result(store)["error"] == refused_sync(status)
-    # A later lane merge, then the interval: the next promotion opens as usual.
-    github.branches[REPO][STAGING] = "7" * 40
-    merged_row(store, 3, updated=clock.now)
-    clock.now = T0 + 6 * HOUR
-    promote_pass(store, github, clock)
-    assert github.writes()[0] == ref_post("promote/dep_test-20261207-1801", "7" * 40)
-    assert len(promotions(store, "open")) == 1
-    assert lane_result(store)["error"] == ""
 
 
 # ---------------------------------------------------------------- verifier follow-up: other endings
@@ -631,6 +616,12 @@ def test_resume_clears_the_pause_reason_from_the_lane_error(tmp_path, method, ca
     promote_pass(store, github, clock)
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
+    if method != "merge":
+        # A pending reset survives the pause (plan D10): the operator fixes the branch first.
+        github.branches[REPO][STAGING] = PROMOTED
+        for pr in list(github.prs[REPO]):
+            if pr["baseRefName"] == STAGING:
+                github.close(pr["number"])
     assert store.resume_lane(REPO, "deps") is True
     for _ in range(2):
         clock.advance(60)
@@ -642,21 +633,20 @@ def test_resume_clears_the_pause_reason_from_the_lane_error(tmp_path, method, ca
 
 
 @pytest.mark.parametrize("status", [403, 404, 422])
-def test_a_refused_sync_back_stays_shown_on_every_pass_until_the_next_promotion_opens(tmp_path, status):
-    """A refused sync-back does not pause the lane, so no Resume clears it: its explanation
-    stays the lane's error until the next promotion opens."""
-    store, github, clock = opened(tmp_path)
-    github.fail("POST", "merges", GitHubError(status, "POST", "repos/o/r/merges"))
-    github.merge_promotion(N)
+def test_the_next_promotion_waits_for_the_sync_pull_request(tmp_path, status):
+    """Superseded by spec §10.5: while the sync pull request is open no promotion opens;
+    once it merged, the next one does after the interval."""
+    from tests.lane_sync_fakes import SYNC_PR, refused_then_merged
+
+    store, github, clock = refused_then_merged(tmp_path, status)
     promote_pass(store, github, clock)
-    for _ in range(3):
-        assert lane_result(store)["error"] == refused_sync(status)
-        clock.advance(HOUR)
-        promote_pass(store, github, clock)
-    assert lane_result(store)["error"] == refused_sync(status)
     github.branches[REPO][STAGING] = "7" * 40
     merged_row(store, 3, updated=clock.now)
     clock.now = T0 + 6 * HOUR
+    promote_pass(store, github, clock)
+    assert promotions(store, "open") == []
+    github.close_sync(SYNC_PR, merged=True)
+    clock.advance(60)
     promote_pass(store, github, clock)
     assert len(promotions(store, "open")) == 1
     assert lane_result(store)["error"] == ""
