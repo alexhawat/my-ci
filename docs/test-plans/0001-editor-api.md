@@ -1,0 +1,225 @@
+# Test plan — the editor API, one review-config function and the audit trail (plan 0001)
+
+**Plan:** `.ignorelocal/waves/0001-editor-api-wave-plan.md` · **Spec:** §2, §3 (without
+§3.2 and `try`), §4 · **Friend spec:** §3.1, §3.2 · **Owner:** `test-creator` · **Baseline:**
+`d5a547e` (`SCHEMA_VERSION` 12).
+
+This is the test-first suite for W1. Everything except `tests/test_review_golden.py` is red
+on the baseline: `localci/review_config.py`, `localci/editor_model.py` and
+`localci/editor_api.py` do not exist yet, and `localci/store.py` has no audit table. Cross-wave
+reds carry a non-strict expected-failure marker naming the wave that greens them; W1.1 and the
+three structural contract checks are characterisation and pass now.
+
+All GitHub traffic is faked (`AsyncMock` on `controller.github`), no test contacts github.com,
+starts Docker, reads `LOCALCI_TOKEN_FILE` or writes outside `tmp_path`. Every fixture value is
+synthetic (`owner@example.com`, `o/r`, `a`*40, `synthetic-review-key`).
+
+## Where things are
+
+| Path | What |
+|------|------|
+| `tests/test_review_golden.py` | W1.1 characterisation of the bytes a review run writes |
+| `tests/fixtures/review-config-golden/<case>/` | `review-config.yaml`, `local-review-pipeline`, `review-env`, `blocked.txt` |
+| `tests/test_effective_review.py` | W1.2 `localci.review_config` |
+| `tests/test_editor_model.py` | W1.3 `localci.editor_model` |
+| `tests/test_editor_store.py` | W1.4 schema 13, `editor_audit`, `editor_load` |
+| `tests/test_editor_api.py` | W1.5 the routes of spec §3 |
+| `tests/test_editor_contract.py` | W1.6 the two halves of the contract |
+| `tests/fixtures/editor-contract/` | `contract.json`, `my-ci/<route>.json`, `mergecraft/` |
+| `tests/editor_support.py` | one synthetic installation shared by the API and contract tests |
+
+## Contracts → tests
+
+### §2 storage (`localci/store.py`, W3)
+
+| Contract | Test | Invocation | Observable |
+|----------|------|------------|------------|
+| `SCHEMA_VERSION` is 13 (§2) | `test_editor_store.py::test_schema_version_is_thirteen` | direct call | the constant |
+| Fresh database has `editor_audit` and `editor_audit_repo` | `::test_a_fresh_database_has_the_audit_table_its_index_and_rows` | `Store(path)` then `PRAGMA user_version`, `sqlite_master` | version 13, table and index present |
+| A version-12 database opens at 13 with its rows and the table | `::test_a_version_twelve_database_migrates_and_keeps_its_rows` | build with the current code, `PRAGMA user_version=12`, reopen | version 13, table + index, `repos`/`runs` rows intact, `db.pre-v13.sqlite` written |
+| `record_editor_audit(actor, repo, action, changed, result)` | `::test_record_editor_audit_round_trips` | direct call → `editor_audit` | all six spec columns, `changed` as a list |
+| `editor_audit(repo)` reads one repository in insert order | `::test_editor_audit_reads_one_repository_in_insert_order` | direct call | two rows for `o/r`, none from `o/other` |
+| Rows older than 180 days are deleted on insert (§2) | `::test_an_insert_prunes_rows_older_than_180_days` | raw `INSERT` of an old and a recent row, then one real insert | the 181-day row is gone, the 100-day row kept |
+| `changed` holds key names and reviewer names only (§2) | `::test_a_stored_pipeline_never_puts_a_value_or_a_model_in_changed` | `changed_review_keys` → `record_editor_audit` → `editor_audit` | no secret value, no `model` string, no free-text label |
+| `record_editor_load` / `editor_load` on `settings` | `::test_editor_load_round_trips_and_is_absent_before_a_load`, `::test_editor_load_is_replaced_not_appended` | direct call | the record for one repository, `None` before a load, one `editor_load:<repo>` row |
+| `review_revision` = sha256 hex, first 16 (§2) | `test_editor_model.py::test_review_revision_is_sha256_hex_short`, `::test_review_revision_matches_a_recorded_vector` | direct call | shape and a fixed vector `a4ff1559f95837bf` for `{"review": true}` |
+
+### §3 friend models and conversions (`localci/editor_model.py`, W3)
+
+| Contract | Test | Invocation | Observable |
+|----------|------|------------|------------|
+| Round trip every field at both bounds | `test_editor_model.py::test_round_trip_reproduces_every_review_key` (15 cases), `::test_round_trip_keeps_a_null_ceiling` | `RepoConfig` → `settings_from_config`/`pipeline_from_config` → `review_keys` → `RepoConfig` | the eight review keys survive every bound |
+| Camel-case keys of friend §3.2 | `::test_settings_use_the_friends_camel_case_keys`, `::test_settings_from_a_stored_config_take_repo_config_defaults` | `MyCiSettings.model_dump(by_alias=True)` | exactly the seven keys, `RepoConfig` defaults for a missing one |
+| Bounds imported from `RepoConfig` | `::test_bounds_come_from_repo_config_not_a_copy` | field metadata vs the JSON schema | the same `le` |
+| One case outside each bound (422-level) | `::test_settings_refuse_values_outside_repo_configs_bounds` (7 cases) | `MyCiSettings(**…)` | `ValidationError`, message fragment |
+| Pipeline bounds of friend §3.2 | `::test_pipeline_refuses_chains_outside_the_contract` (5 cases), `::test_pipeline_model_is_a_bare_list` | `MyCiPipeline.model_validate(list)` | `ValidationError` with the `review_pipeline` texts; a bare list dump |
+| `review_revision` stability and sensitivity | `::test_review_revision_ignores_key_order`, `::test_each_of_the_eight_review_keys_changes_the_revision` (8), `::test_nothing_outside_the_review_keys_changes_the_revision` (8), `::test_a_missing_key_takes_its_repo_config_default` | `review_revision(dict)` | equal/unequal, defaults applied |
+| `changed_review_keys` | `::test_changed_review_keys_names_keys_and_reviewers_only`, `::test_changed_review_keys_is_empty_for_an_unchanged_config`, `::test_changed_review_keys_never_holds_a_key_value`, `::test_changed_review_keys_names_a_plain_setting` | direct call | `["review_pipeline", "reviewer-2"]`, never a label or a model |
+
+### §4 one function for the review config (`localci/review_config.py`, W2)
+
+| Contract | Test | Invocation | Observable |
+|----------|------|------------|------------|
+| `FORCED` is the five documented settings | `test_effective_review.py::test_forced_is_the_five_documented_settings` | import | exact `(key, value)` rows with a reason |
+| `config` carries the forced settings and the pipeline | `::test_config_carries_the_forced_settings_and_the_pipeline` | direct call | forced keys, `models`/`modelPin`/`allowFallback`/`modelFallbacks`, `agents.reviewer*`, base keys kept |
+| The offline prompt is not in `config` | `::test_the_offline_prompt_is_never_in_the_config` | direct call | `modeInstructions` untouched |
+| One blocker per D4 code with today's sentence and `agent`/`slot` | `::test_each_blocker_code_carries_todays_sentence` (9 cases) | direct call | `(code, message, agent, slot)` tuples |
+| Sections are only checked with a ceiling | `::test_a_section_is_only_checked_when_a_ceiling_is_set` | direct call | no blocker without a ceiling |
+| Every blocker collected, in today's order | `::test_every_blocker_is_collected_in_the_order_todays_code_raises` | direct call | four blockers, provider before credential per slot |
+| `secrets=None` needs no value | `::test_provider_env_and_routes_need_secret_values`, `::test_each_blocker_code_carries_todays_sentence[missing-credential-without-values]` | direct call | `provider_env`/`routes` are `None`; `missing-credential` blocker |
+| `origins.agents` / `origins.keys` | `::test_origins_name_who_set_each_agent_and_key`, `::test_origins_hold_only_the_five_forced_keys_without_a_ceiling_or_pipeline` | direct call | exact maps, with and without ceiling/pipeline |
+| Ceiling overrides the budget keys and keeps neighbours | `::test_ceiling_overrides_the_budget_keys_and_keeps_their_neighbours`, `::test_ceiling_fills_sections_the_base_left_out` | direct call | `runBounds`, `review.roundBudgets` |
+| `fixed` carries the D5 entries | `::test_fixed_lists_every_value_my_ci_imposes_with_a_reason` | direct call | the eight entries with their exact reasons |
+| `skip-paths` reported and absent from `config` | `::test_skip_globs_are_reported_and_removed_from_the_config`, `::test_no_skip_paths_entry_when_the_base_has_none` | direct call | `fixed` entry + `skipWhenOnly` removed |
+| `base` is not mutated | `::test_base_is_not_mutated` | direct call | deep copy equality |
+| A non-mapping base is a blocker, not an `AttributeError` | `::test_a_base_that_is_not_a_mapping_is_a_blocker_not_an_attribute_error` | direct call | `invalid-base-config`, `config == {}` |
+| `review_environment` | `::test_review_environment_matches_the_runners_env_file_order`, `::test_review_environment_adds_the_operator_ceiling` | direct call | exact key order and values, no mutation |
+
+### §4 the runner's bytes do not change (W2.2)
+
+| Contract | Test | Invocation | Observable |
+|----------|------|------------|------------|
+| The three written files stay byte-identical | `test_review_golden.py::test_written_review_files_match_the_recorded_bytes` (7 cases) | real `Runner.execute` with a recording `runner.command`; capture at `docker create` (`--env-file` → `env.parent`) | `review-config.yaml`, `local-review-pipeline`, `review-env` bytes |
+| An empty pipeline writes no pipeline file | `::test_empty_pipeline_writes_no_pipeline_file` | same harness | `local-review-pipeline` absent |
+| Refusals keep the blocked step's sentence | `::test_refusals_block_with_the_recorded_message` (5 cases) | same harness, read `run["steps"]` | `step["state"] == "blocked"`, `step["message"]` |
+| No fixture holds a credential | `::test_golden_env_values_are_sentinels` | read the recorded `review-env` files | every value in an allow-list, `synthetic-review-key` present |
+| The routes file is the recorded shape | `::test_recorded_pipeline_file_is_json_routes` | read the fixture | `reviewer`/`reviewer-2` with model/target/source |
+
+Cases: `empty-pipeline`, `one-chain`, `two-chains-with-backups`, `registered-provider` (the
+base registers `acme` with `envIndex: 3`), `ceiling-set`, `ceiling-unset` (sections present),
+`mode-instructions-set` (the base already sets `modeInstructions.Review`), and the refusals
+`refusal-agent-conflict`, `refusal-provider-not-api-key`, `refusal-provider-not-registered`,
+`refusal-missing-credential`, `refusal-no-review-secrets`.
+
+Re-record (only from a deliberate contract change recorded in the plan):
+
+```sh
+PYTHONPATH=. uv run python tests/test_review_golden.py --record
+```
+
+### §3 editor API (`localci/editor_api.py`, W4)
+
+Invocation for every row: a `fastapi.testclient.TestClient` over the real `create_app` with the
+Tailscale identity and the dashboard origin, `controller.github.branch_tip`/`.content` faked.
+See `tests/editor_support.py`.
+
+| Contract | Test | Observable |
+|----------|------|------------|
+| `EDITOR_CONTRACT` and `GET /` shape (§3, D14) | `test_editor_api.py::test_index_reports_the_contract_and_a_stub_editor_state`, `::test_the_editor_state_stub_is_the_installed_function` | `{"contract": 1, "editor": {state, detail, contract}}` with the `not-running` stub |
+| Off means absent (D8, §1.1) | `::test_the_add_on_decides_whether_a_route_exists` (6 routes) | **on**: the route's own status; **off**: `404` and the same body as an unknown path |
+| Unknown repository | `::test_an_unknown_repository_is_404_unknown_repo` | `404` `unknown-repo` on the load and the effective route |
+| `GET /repos` (§3) | `::test_repos_lists_modes_reviewers_threshold_and_no_blockers`, `::test_repos_names_the_reviewers_in_words` | item keys, `mode` off/watch/run, `reviewers` none/base/my-ci, `threshold`, `blockers` |
+| Blockers only for the current revision | `::test_repos_shows_blockers_only_for_the_current_revision` | the recorded blocker appears at the saved revision and disappears after a save |
+| The load route (§3, D10) | `::test_the_load_route_reads_the_base_file_at_the_default_branch_tip`, `::test_the_load_route_records_the_last_load` | answer shape, `baseText`, `base{branch,commit,present,error}`, GitHub arguments, the `editor_load` record |
+| A 404 base file | `::test_the_load_route_reports_an_absent_base_file` | `present: false`, `error: null`, record updated |
+| Unusable base files (D10) | `::test_the_load_route_reports_a_base_file_over_512_kib`, `::test_the_load_route_reports_a_base_file_that_is_not_utf8`, `::test_the_load_route_reports_any_other_github_failure` | `baseText: null`, `present: true`, `error` set |
+| `effective` reads no network, `409 not-loaded` | `::test_effective_reads_no_network_and_answers_the_last_load_base`, `::test_effective_is_409_not_loaded_before_a_load` | answer shape, `base` from the load record, no GitHub call |
+| The done-when save (E2) | `::test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it` | stored config, new revision, one `save-review`/`ok` row, actor `tailscale:<login>`, key names only |
+| `409 stale` carries the current revision | `::test_a_repeated_save_with_the_old_revision_is_stale` | `{"code": "stale", "revision": <current>}` |
+| `409 read-only` (D7) | `::test_a_save_on_a_watched_repository_is_read_only` | code, stored config unchanged |
+| `review_key_updates` refused (D7) | `::test_review_key_updates_are_refused_at_the_editor_route` | `422` `invalid`, nothing stored |
+| A `persist_repo_config` refusal passes through (D8) | `::test_a_persist_refusal_passes_through_with_its_status_and_text` | `400` `refused` with the function's own sentence |
+| One repository per path (S6) | `::test_a_save_for_another_repository_never_touches_the_first` | the first repository's stored config is unchanged |
+| `key-audit` both ways (D13) | `::test_key_audit_records_a_stored_key_without_its_value`, `::test_key_audit_refuses_a_name_that_is_not_stored`, `::test_key_audit_refuses_a_name_outside_the_secret_pattern` | `set-key`/`ok`, `422` `invalid` + `key-audit`/`refused:invalid`, no value in the answer or the row |
+| A bearer agent token is not a session | `::test_a_bearer_agent_token_is_not_a_dashboard_session` | `403` Tailscale message without the identity header, `200` with it |
+| Origin on writes (§1.1) | `::test_a_write_with_the_wrong_origin_is_403`, `::test_a_write_without_an_origin_is_accepted_like_every_dashboard_route` | `403 Invalid request origin`; absent origin allowed |
+
+### §3.2 the two halves of the contract (W4)
+
+| Contract | Test | Observable |
+|----------|------|------------|
+| `EDITOR_CONTRACT == contract.json` (§3.1) | `test_editor_contract.py::test_the_contract_number_is_the_recorded_one` | `1` on both sides |
+| Every route of this plan is recorded | `::test_every_route_of_this_plan_has_a_recorded_answer` | `my-ci/{effective,index,key-audit,repo,repos,review}.json` |
+| The recorded answers equal the live answers | `::test_the_recorded_answers_equal_the_live_answers`, `::test_the_recorded_save_answers_a_new_revision` | `resp.json()` parsed-equal to each fixture, driven in a fixed order |
+| `mergecraft/` waits for plan 0003 | `::test_the_mergecraft_directory_waits_for_plan_0003` | the directory holds `.gitkeep` only; the README says plan 0003 |
+| No fixture holds a credential | `::test_no_fixture_holds_a_value_that_looks_like_a_credential` | credential-shaped patterns and `synthetic-review-key` absent |
+
+The `my-ci/` answers were recorded in W1 from the locked contract, not from an
+implementation: the base text, settings and pipeline are the constants of
+`tests/editor_support.py`, the config is what `configure_pipeline` produces today plus the
+forced settings, and the two revisions are D6's canonical-JSON hashes computed independently
+(`a4ff1559f95837bf` for the stored settings, `c3b1cdadbfd1fc9a` after the save). A difference at
+W4 is therefore an implementation difference; only an ambiguity recorded below can justify a
+re-record, and it is re-recorded by `test-creator` with a rationale in this file.
+
+## Marker inventory
+
+| File | Marker | Greens | Tests |
+|------|--------|--------|-------|
+| `test_review_golden.py` | none (characterisation) | — | 15 |
+| `test_effective_review.py` | module `xfail(strict=False)` `green after W2: localci.review_config does not exist yet` | W2 | 27 |
+| `test_editor_model.py` | module `xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` | W3 | 56 |
+| `test_editor_store.py` | module `xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` | W3 | 9 |
+| `test_editor_api.py` | module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` | W4 | 32 |
+| `test_editor_contract.py` | per-test `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` on the three route-driven tests | W4 | 3 of 6 |
+
+No strict marker, no bare skip, no body-less placeholder. `Wn.R` removes the markers of its
+wave and runs the file as ordinary tests; `test_editor_contract.py`'s three structural checks
+(recorded-answer inventory, `mergecraft/` directory, credential scan) are unmarked because they
+pass on the baseline.
+
+## Baseline red/green split (W1.7)
+
+Command: `uv run pytest -q tests/test_review_golden.py tests/test_effective_review.py
+tests/test_editor_model.py tests/test_editor_store.py tests/test_editor_api.py
+tests/test_editor_contract.py` → **18 passed, 127 xfailed, 0 xpassed, 0 errors** in 2.9 s.
+Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w1-red.txt`.
+
+**Passing on the baseline (characterisation):**
+
+- all 15 assertions of `test_review_golden.py` (the recorded bytes, the five refusal sentences,
+  the env allow-list, the routes file);
+- `test_editor_contract.py::test_every_route_of_this_plan_has_a_recorded_answer`,
+  `::test_the_mergecraft_directory_waits_for_plan_0003`,
+  `::test_no_fixture_holds_a_value_that_looks_like_a_credential` — structural guards over the
+  fixture directory that the rest of that file makes meaningful.
+
+**Failing on the baseline (expected):** every other test, because
+`localci.review_config`/`editor_model`/`editor_api` do not exist (an `ImportError` in the test
+body, caught by the non-strict marker) or because the route answers `404`/`422` where the
+contract needs the route's own answer, or because `editor_audit`/`editor_load` are missing. The
+review suites the plan must not change (`test_review_policy.py`, `test_review_permissions.py`,
+`test_settings_and_sources.py`, `test_review_startup.py`) are untouched and still pass.
+
+## Shapes this file pins where the plan leaves them to W1
+
+The plan fixes behaviour but not every Python name. W1 chooses these, and the implementation
+waves must match them (the tests are the contract):
+
+- `review_config`: `FORCED: tuple[(key, value, reason)]`; `EffectiveReview` with attributes
+  `config`, `provider_env`, `routes`, `origins`, `fixed`, `blockers`; `origins.agents` and
+  `origins.keys` are attribute maps; a blocker has `code`, `message`, `agent`, `slot`; a `fixed`
+  entry has `key`, `value`, `reason`; `review_environment(provider_env, timeout, token_ceiling)`
+  returns the whole `docker --env-file` mapping in the runner's current order, with
+  `MERGECRAFT_TOKEN_BUDGET` last when a ceiling is set.
+- `review_config.fixed`: the exact reason sentences are recorded in
+  `test_effective_review.py::FIXED` (D5 says they are fixed in W1). `MERGECRAFT_RUN_TIMEOUT_S`
+  and `modeInstructions.Review` carry `value=None`: the function has no timeout and no commit
+  pair, so the runner fills both, and the operator-facing reason says so.
+- `review_config` with a non-mapping base: `config == {}` so the API can still render an
+  `Effective`, plus one `invalid-base-config` blocker whose message is the top-level sentence.
+- `editor_model`: `settings_from_config(config)` and `pipeline_from_config(config)` accept a
+  `RepoConfig` or a stored config dict; `review_keys(settings, pipeline)` returns the eight
+  snake-case `RepoConfig` keys; `review_revision(config)` accepts either; `MyCiPipeline`
+  validates a bare list (`model_validate([...])`, `model_dump()` is that list) because friend
+  spec §3.2 makes the pipeline a list.
+- `store`: `record_editor_audit(actor, repo, action, changed, result)`,
+  `editor_audit(repo)`, `record_editor_load(repo, record)`, `editor_load(repo)`. `editor_audit`
+  rows carry the spec §2 columns; `changed` may be returned as the stored JSON text or as a
+  list (the tests normalise), because the plan does not fix which.
+- `editor_api`: `editor_state()` takes no arguments; `key-audit` answers `{"ok": true}`; the
+  load answer's `base.present` is `true` for a file that exists but is over 512 KiB, is not
+  UTF-8 or failed on GitHub — only a 404 is `false` (D10 names only the 404).
+- `GET /repos` lists repositories sorted by name, as the recorded answer does.
+
+## Open points worth an operator's eye
+
+1. `fixed` for `MERGECRAFT_RUN_TIMEOUT_S` and `modeInstructions.Review` carries `value=None`.
+   D5 lists both entries but the signature of `effective_review_config` knows neither number
+   nor commit, so the value cannot be computed there. If the plan wants the numbers in
+   `fixed`, `review_environment` or the API must supply them and this line changes in W2.R.
+2. The plan does not say whether a refused save writes an audit row. The `result` vocabulary
+   (`'refused:<code>'`) suggests it may, so the tests assert rows only where D13 fixes them
+   (`key-audit`) and where the done-when names them (`save-review`/`ok`).
+3. `review_key_updates` is refused "in the body" (D7); the request is sent at the top level,
+   which is the only place a client could put it.

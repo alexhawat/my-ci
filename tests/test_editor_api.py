@@ -1,0 +1,408 @@
+"""The editor API routes (spec §3), driven through the real dashboard app.
+
+Every GitHub answer is faked and every request goes through the app's own
+middleware, so the 404-when-off gate, the Tailscale/origin checks, the
+``RepoConfig`` save path and the audit rows are exercised as the browser finds
+them.  Green after W4.
+"""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from editor_support import (
+    API,
+    API_KEY,
+    BASE_TEXT,
+    LOGIN,
+    PIPELINE,
+    REPO_CONFIG,
+    SECRET,
+    SETTINGS,
+    TIP,
+    editor_harness,
+    reviewed,
+    url,
+)
+
+pytestmark = pytest.mark.xfail(reason="green after W4: localci.editor_api does not exist yet", strict=False)
+
+BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
+WRITE_BODY = {"revision": "0" * 16, **BODY}
+
+
+@pytest.fixture
+def editor(tmp_path, monkeypatch):
+    with editor_harness(tmp_path, monkeypatch) as harness:
+        yield harness
+
+
+def test_index_reports_the_contract_and_a_stub_editor_state(editor):
+    body = editor.http.get(f"{API}/").json()
+    assert body["contract"] == 1
+    assert body["editor"] == {
+        "state": "not-running",
+        "detail": "The editor service arrives with the proxy",
+        "contract": None,
+    }
+
+
+def test_the_editor_state_stub_is_the_installed_function():
+    from localci.editor_api import editor_state
+
+    assert editor_state() == {
+        "state": "not-running",
+        "detail": "The editor service arrives with the proxy",
+        "contract": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "method,path,body,on_status",
+    [
+        pytest.param("GET", f"{API}/", None, 200, id="index"),
+        pytest.param("GET", f"{API}/repos", None, 200, id="repos"),
+        pytest.param("GET", url("o/r"), None, 200, id="load"),
+        pytest.param("POST", url("o/r", "/effective"), {"baseText": None, **BODY}, 409, id="effective"),
+        pytest.param("PUT", url("o/r", "/review"), WRITE_BODY, 409, id="review"),
+        pytest.param("POST", url("o/r", "/key-audit"), {"name": API_KEY}, 200, id="key-audit"),
+    ],
+)
+def test_the_add_on_decides_whether_a_route_exists(tmp_path, monkeypatch, method, path, body, on_status):
+    """Off means absent: the same body as an unknown path, while on answers the route."""
+    with editor_harness(tmp_path, monkeypatch) as on:
+        assert on.http.request(method, path, json=body).status_code == on_status
+    with editor_harness(tmp_path / "off", monkeypatch, mergecraft=False) as off:
+        response = off.http.request(method, path, json=body)
+        assert response.status_code == 404
+        assert response.json() == off.http.get(f"{API}/does-not-exist").json() == {"detail": "Not Found"}
+
+
+def test_an_unknown_repository_is_404_unknown_repo(editor):
+    response = editor.http.get(url("o/missing"))
+    assert response.status_code == 404
+    body = response.json()
+    assert body["code"] == "unknown-repo"
+    assert body["detail"]
+    assert (
+        editor.http.post(url("o/missing", "/effective"), json={"baseText": None, **BODY}).status_code == 404
+    )
+
+
+def test_repos_lists_modes_reviewers_threshold_and_no_blockers(editor):
+    items = editor.http.get(f"{API}/repos").json()
+    assert [item["repo"] for item in items] == sorted(REPO_CONFIG)
+    by_repo = {item["repo"]: item for item in items}
+    assert set(by_repo["o/r"]) == {"repo", "mode", "review", "reviewers", "threshold", "blockers"}
+    assert by_repo["o/r"] == {
+        "repo": "o/r",
+        "mode": "run",
+        "review": True,
+        "reviewers": "base",
+        "threshold": "major",
+        "blockers": [],
+    }
+    assert by_repo["o/watch"]["mode"] == "watch"
+    assert by_repo["o/watch"]["reviewers"] == "none"
+    assert by_repo["o/off"]["mode"] == "off"
+    assert by_repo["o/other"]["reviewers"] == "none"
+
+
+def test_repos_names_the_reviewers_in_words(editor):
+    reviewed(editor.http)
+    by_repo = {item["repo"]: item for item in editor.http.get(f"{API}/repos").json()}
+    assert by_repo["o/r"]["reviewers"] == "my-ci"
+
+
+def test_repos_shows_blockers_only_for_the_current_revision(editor):
+    # A pipeline whose provider the trusted base does not register makes one blocker.
+    pipeline = [[{"label": "Second", "model": "nowhere/model-1", "credential": API_KEY}]]
+    loaded = editor.http.get(url("o/r")).json()
+    saved = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": pipeline},
+    )
+    assert saved.status_code == 200
+
+    # The load after the save records the blocker next to the saved revision.
+    loaded = editor.http.get(url("o/r")).json()
+    assert loaded["revision"] == saved.json()["revision"]
+    by_repo = {item["repo"]: item for item in editor.http.get(f"{API}/repos").json()}
+    assert by_repo["o/r"]["blockers"] == [
+        "Register provider nowhere in the trusted base mergeCraft configuration"
+    ]
+
+    # A save that changes the revision makes the recorded blocker stale.
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={
+            "revision": loaded["revision"],
+            "settings": {**SETTINGS, "failureThreshold": "trivial"},
+            "pipeline": pipeline,
+        },
+    )
+    assert response.status_code == 200
+    by_repo = {item["repo"]: item for item in editor.http.get(f"{API}/repos").json()}
+    assert by_repo["o/r"]["blockers"] == []
+    assert by_repo["o/other"]["blockers"] == []
+
+
+def test_the_load_route_reads_the_base_file_at_the_default_branch_tip(editor):
+    body = editor.http.get(url("o/r")).json()
+    assert body["repo"] == "o/r"
+    assert body["revision"] == "a4ff1559f95837bf"
+    assert body["settings"] == SETTINGS
+    assert body["pipeline"] == []
+    assert body["secretNames"] == [API_KEY]
+    assert body["baseText"] == BASE_TEXT
+    assert body["base"] == {"branch": "main", "commit": TIP, "present": True, "error": None}
+    # The harness fakes assert the repository, the path the base file is read from and the
+    # commit it is read at; reading another branch would have raised out of the route.
+    editor.github.branch_tip.assert_awaited_once()
+    editor.github.content.assert_awaited_once()
+
+
+def test_the_load_route_records_the_last_load(editor):
+    body = editor.http.get(url("o/r")).json()
+    record = editor.controller.store.editor_load("o/r")
+    assert record["revision"] == body["revision"]
+    assert record["branch"] == "main"
+    assert record["commit"] == TIP
+    assert record["present"] is True
+    assert record["blockers"] == []
+
+
+def test_the_load_route_reports_an_absent_base_file(editor):
+    from localci.github import GitHubError
+
+    editor.github.content.side_effect = GitHubError(404, "GET", "repos/o/r/contents/.mergecraft/config.yaml")
+    body = editor.http.get(url("o/r")).json()
+    assert body["baseText"] is None
+    assert body["base"] == {"branch": "main", "commit": TIP, "present": False, "error": None}
+    assert editor.controller.store.editor_load("o/r")["present"] is False
+
+
+def unusable_base_file(editor) -> dict:
+    """The three answers that carry a base error keep the repository's identity."""
+    response = editor.http.get(url("o/r"))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["repo"] == "o/r"
+    assert body["baseText"] is None
+    assert body["base"]["branch"] == "main"
+    assert body["base"]["present"] is True
+    assert isinstance(body["base"]["error"], str) and body["base"]["error"]
+    assert editor.controller.store.editor_load("o/r")["present"] is True
+    return body
+
+
+def test_the_load_route_reports_a_base_file_over_512_kib(editor):
+    oversized = "x" * (512 * 1024 + 1)
+    editor.github.content = AsyncMock(return_value=oversized)
+    unusable_base_file(editor)
+
+
+def test_the_load_route_reports_a_base_file_that_is_not_utf8(editor):
+    editor.github.content = AsyncMock(
+        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    )
+    unusable_base_file(editor)
+
+
+def test_the_load_route_reports_any_other_github_failure(editor):
+    from localci.github import GitHubError
+
+    editor.github.content = AsyncMock(
+        side_effect=GitHubError(502, "GET", "repos/o/r/contents/.mergecraft/config.yaml")
+    )
+    unusable_base_file(editor)
+
+
+def test_effective_is_409_not_loaded_before_a_load(editor):
+    response = editor.http.post(url("o/r", "/effective"), json={"baseText": BASE_TEXT, **BODY})
+    assert response.status_code == 409
+    assert response.json()["code"] == "not-loaded"
+
+
+def test_effective_reads_no_network_and_answers_the_last_load_base(editor):
+    editor.http.get(url("o/r"))
+    editor.github.branch_tip.reset_mock()
+    editor.github.content.reset_mock()
+    response = editor.http.post(url("o/r", "/effective"), json={"baseText": BASE_TEXT, **BODY})
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"config", "origins", "fixed", "blockers", "secretNames", "base"}
+    assert body["base"] == {"branch": "main", "commit": TIP, "present": True}
+    assert body["secretNames"] == [API_KEY]
+    assert body["blockers"] == []
+    assert body["config"]["push"] == "disabled"
+    assert body["config"]["trust"] == {"selfReview": "off", "agentSandbox": "never"}
+    assert body["config"]["agents"]["reviewer"]["modelChain"] == ["openai/gpt-5"]
+    assert body["origins"]["agents"] == {"verifier": "base", "reviewer": "my-ci"}
+    assert body["origins"]["keys"]["push"] == "fixed"
+    assert [entry["key"] for entry in body["fixed"]][:5] == [
+        "push",
+        "shell",
+        "prApproveEnabled",
+        "autoMergeEnabled",
+        "trust",
+    ]
+    editor.github.branch_tip.assert_not_called()
+    editor.github.content.assert_not_called()
+
+
+def test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it(editor):
+    loaded = editor.http.get(url("o/r")).json()
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
+    )
+    assert response.status_code == 200
+    answer = response.json()
+    assert set(answer) == {"revision"}
+    assert answer["revision"] != loaded["revision"]
+
+    stored = json.loads(editor.controller.store.repo("o/r")["config"])
+    assert stored["review_pipeline"] == PIPELINE
+    assert stored["review"] is True
+    assert stored["enabled"] is True
+    assert stored["workflows"] == [".github/workflows/ci.yml"]
+
+    rows = editor.controller.store.editor_audit("o/r")
+    assert [(row["action"], row["result"]) for row in rows] == [("save-review", "ok")]
+    changed = rows[0]["changed"]
+    changed = json.loads(changed) if isinstance(changed, str) else changed
+    assert sorted(changed) == ["review_pipeline", "reviewer"]
+    assert rows[0]["actor"] == f"tailscale:{LOGIN}"
+    assert SECRET not in json.dumps(rows)
+
+
+def test_a_repeated_save_with_the_old_revision_is_stale(editor):
+    loaded = editor.http.get(url("o/r")).json()
+    first = {"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE}
+    assert editor.http.put(url("o/r", "/review"), json=first).status_code == 200
+    response = editor.http.put(url("o/r", "/review"), json=first)
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "stale"
+    assert body["revision"] == editor.http.get(url("o/r")).json()["revision"]
+    assert body["revision"] != loaded["revision"]
+
+
+def test_a_save_on_a_watched_repository_is_read_only(editor):
+    loaded = editor.http.get(url("o/watch")).json()
+    response = editor.http.put(
+        url("o/watch", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "read-only"
+    assert json.loads(editor.controller.store.repo("o/watch")["config"])["review_pipeline"] == []
+
+
+def test_review_key_updates_are_refused_at_the_editor_route(editor):
+    loaded = editor.http.get(url("o/r")).json()
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={
+            "revision": loaded["revision"],
+            "settings": SETTINGS,
+            "pipeline": PIPELINE,
+            "review_key_updates": {API_KEY: SECRET},
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid"
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == []
+
+
+def test_a_persist_refusal_passes_through_with_its_status_and_text(editor):
+    loaded = editor.http.get(url("o/r")).json()
+    pipeline = [[{"label": "Team B", "model": "acme/model-1", "credential": "TEAM_B_API_KEY"}]]
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": pipeline},
+    )
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == "refused"
+    assert body["detail"] == "Enter a private value for TEAM_B_API_KEY"
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == []
+
+
+def test_a_save_for_another_repository_never_touches_the_first(editor):
+    before = editor.controller.store.repo("o/r")["config"]
+    other = editor.http.get(url("o/other")).json()
+    response = editor.http.put(
+        url("o/other", "/review"),
+        json={"revision": other["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
+    )
+    assert response.status_code == 200
+    assert editor.controller.store.repo("o/r")["config"] == before
+    assert json.loads(editor.controller.store.repo("o/other")["config"])["review_pipeline"] == PIPELINE
+
+
+def test_key_audit_records_a_stored_key_without_its_value(editor):
+    response = editor.http.post(url("o/r", "/key-audit"), json={"name": API_KEY})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert SECRET not in response.text
+    rows = editor.controller.store.editor_audit("o/r")
+    assert [(row["action"], row["result"]) for row in rows] == [("set-key", "ok")]
+    changed = rows[0]["changed"]
+    changed = json.loads(changed) if isinstance(changed, str) else changed
+    assert changed == [API_KEY]
+    assert SECRET not in json.dumps(rows)
+
+
+def test_key_audit_refuses_a_name_that_is_not_stored(editor):
+    response = editor.http.post(url("o/r", "/key-audit"), json={"name": "TEAM_B_API_KEY"})
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid"
+    rows = editor.controller.store.editor_audit("o/r")
+    # The action vocabulary of spec §2 has no separate code for this refusal.
+    assert [(row["action"], row["result"]) for row in rows] == [("set-key", "refused:invalid")]
+
+
+def test_key_audit_refuses_a_name_outside_the_secret_pattern(editor):
+    response = editor.http.post(url("o/r", "/key-audit"), json={"name": "openai-key"})
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid"
+
+
+def test_a_bearer_agent_token_is_not_a_dashboard_session(tmp_path, monkeypatch):
+    from localci.agent_tokens import token_store_from_controller
+
+    with editor_harness(tmp_path, monkeypatch, agent_access=True, login=None, secret=False) as harness:
+        raw, _meta = token_store_from_controller(harness.controller).create("test", ["read"])
+        headers = {"Authorization": f"Bearer {raw}"}
+        assert harness.http.get("/api/agent/v1/repos", headers=headers).status_code == 200
+        denied = harness.http.get(f"{API}/", headers=headers)
+        assert denied.status_code == 403
+        assert "Tailscale" in denied.json()["detail"]
+        # The same request with the dashboard identity is answered by the editor route.
+        allowed = harness.http.get(f"{API}/", headers={**headers, "Tailscale-User-Login": LOGIN})
+        assert allowed.status_code == 200
+        assert allowed.json()["contract"] == 1
+
+
+def test_a_write_with_the_wrong_origin_is_403(editor):
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json=WRITE_BODY,
+        headers={"Origin": "https://elsewhere.example"},
+    )
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Invalid request origin"}
+    assert editor.controller.store.editor_audit("o/r") == []
+
+
+def test_a_write_without_an_origin_is_accepted_like_every_dashboard_route(editor):
+    """The middleware checks the origin only when a browser sends one."""
+    loaded = editor.http.get(url("o/r")).json()
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
+        headers={"Origin": ""},
+    )
+    assert response.status_code == 200

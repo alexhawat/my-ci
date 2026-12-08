@@ -1,0 +1,1 @@
+acme requires a non-API-key credential in the trusted base configuration
