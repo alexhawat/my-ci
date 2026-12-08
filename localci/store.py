@@ -208,9 +208,13 @@ class Store:
                     branch TEXT NOT NULL, number INTEGER, head TEXT NOT NULL,
                     state TEXT NOT NULL,
                     included TEXT NOT NULL DEFAULT '[]',
-                    reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL
+                    reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL,
+                    paused INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            if "paused" not in {r[1] for r in db.execute("PRAGMA table_info(lane_promotions)")}:
+                # Whether the promotion's reason is why it paused its lane (shown only while paused).
+                db.execute("ALTER TABLE lane_promotions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
             if "end_reason" not in {r[1] for r in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''")
             budget_columns = {r[1] for r in db.execute("PRAGMA table_info(revision_attempts)")}
@@ -1149,10 +1153,14 @@ class Store:
                 (now, repo, lane, now),
             ).rowcount
 
-    def finish_lane_promotion(self, promotion_id: str, state: str, reason: str, finished: float):
+    def finish_lane_promotion(
+        self, promotion_id: str, state: str, reason: str, finished: float, *, paused: bool = False
+    ):
+        """Record how a promotion ended. ``paused`` marks ``reason`` as why it paused its
+        lane: the lane shows such a reason only while it is paused, from its pause reasons."""
         self.execute(
-            "UPDATE lane_promotions SET state=?,reason=?,finished=? WHERE id=?",
-            (state, reason, finished, promotion_id),
+            "UPDATE lane_promotions SET state=?,reason=?,finished=?,paused=? WHERE id=?",
+            (state, reason, finished, int(paused), promotion_id),
         )
 
     def lane_promotion_work(self, repo: str) -> dict[str, dict]:

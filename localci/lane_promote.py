@@ -273,10 +273,11 @@ class LanePromoter:
                 self.engine.log_once(self.repo, 0, f"lane {lane['id']} {message}", warning=True)
         promotions = await asyncio.to_thread(self.store.lane_promotions, self.repo)
         for lane in self.current.lanes:
-            # What the lane's last promotion left for the operator stays shown until the
-            # next one opens (a refused sync-back, or why the lane paused).
+            # A refused sync-back, which does not pause the lane, stays shown until the next
+            # promotion opens. A reason the lane paused for is shown from the lane's pause
+            # reasons while it is paused (``LaneEngine.summary``) and is gone after Resume.
             own = [row for row in promotions if row["lane"] == lane["id"]]
-            if own and own[-1]["state"] == "merged" and own[-1]["reason"]:
+            if own and own[-1]["state"] == "merged" and own[-1]["reason"] and not own[-1]["paused"]:
                 self.current.errors.setdefault(lane["id"], own[-1]["reason"])
             paused = lane["paused"] or lane["id"] in self.paused
             self.current.next_promotion[lane["id"]] = next_promotion(
@@ -689,7 +690,7 @@ class LanePromoter:
         reason += RESUME.format(repo=self.repo, lane=lane_id)
         if promotion is not None:
             await asyncio.to_thread(
-                self.store.finish_lane_promotion, promotion["id"], "merged", reason, self.now
+                self.store.finish_lane_promotion, promotion["id"], "merged", reason, self.now, paused=True
             )
         self.paused.add(lane_id)
         if await asyncio.to_thread(self.store.pause_lane, self.repo, lane_id, reason=reason):

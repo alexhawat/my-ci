@@ -587,3 +587,76 @@ def test_a_pause_reason_is_stored_and_reported_on_every_later_pass(tmp_path):
         assert lane_result(store)["error"] == refused_reset(422)
     assert store.resume_lane(REPO, "deps") is True
     assert store.lane_pause_reasons(REPO) == {}
+
+
+def pause_by_sync_conflict(github):
+    github.fail("POST", "merges", GitHubError(409, "POST", "repos/o/r/merges"))
+    return CONFLICT + RESUME
+
+
+def pause_by_refused_reset(github):
+    github.fail("PATCH", f"git/refs/heads/{STAGING}", GitHubError(422, "PATCH", "repos/o/r/git/refs"))
+    return refused_reset(422)
+
+
+def pause_by_open_pr(github):
+    github.prs[REPO].append(node(4, login="octo-cat", typename="User", base=STAGING))
+    return (
+        f"staging branch {STAGING} must be reset to main after a squash promotion, but pull requests "
+        f"are open against it: #4; reset it by hand{RESUME}"
+    )
+
+
+def pause_by_moved_staging(github):
+    github.branches[REPO][STAGING] = "7" * 40  # a merge landed after the snapshot
+    return f"staging branch {STAGING} has commits the promotion did not include; reset it to main by hand{RESUME}"
+
+
+@pytest.mark.parametrize(
+    ("method", "cause"),
+    [
+        ("merge", pause_by_sync_conflict),
+        ("squash", pause_by_refused_reset),
+        ("squash", pause_by_open_pr),
+        ("squash", pause_by_moved_staging),
+    ],
+    ids=["sync-back-409", "reset-refused", "reset-open-prs", "reset-staging-moved"],
+)
+def test_resume_clears_the_pause_reason_from_the_lane_error(tmp_path, method, cause):
+    """A pause reason is the lane's error only while the lane is paused: after Resume the
+    lane no longer tells the operator to resume it, on that pass or any later one."""
+    store, github, clock = opened(tmp_path, method=method)
+    message = cause(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+    assert store.resume_lane(REPO, "deps") is True
+    for _ in range(2):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+        assert saved_lane(store).get("paused", False) is False
+        assert lane_result(store)["error"] == ""
+    # The promotion keeps why it ended.
+    assert promotion_row(store)["state"] == "merged"
+
+
+@pytest.mark.parametrize("status", [403, 404, 422])
+def test_a_refused_sync_back_stays_shown_on_every_pass_until_the_next_promotion_opens(tmp_path, status):
+    """A refused sync-back does not pause the lane, so no Resume clears it: its explanation
+    stays the lane's error until the next promotion opens."""
+    store, github, clock = opened(tmp_path)
+    github.fail("POST", "merges", GitHubError(status, "POST", "repos/o/r/merges"))
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    for _ in range(3):
+        assert lane_result(store)["error"] == refused_sync(status)
+        clock.advance(HOUR)
+        promote_pass(store, github, clock)
+    assert lane_result(store)["error"] == refused_sync(status)
+    github.branches[REPO][STAGING] = "7" * 40
+    merged_row(store, 3, updated=clock.now)
+    clock.now = T0 + 6 * HOUR
+    promote_pass(store, github, clock)
+    assert len(promotions(store, "open")) == 1
+    assert lane_result(store)["error"] == ""

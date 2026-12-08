@@ -55,6 +55,7 @@ LANE_TABLES = {
         "reason",
         "created",
         "finished",
+        "paused",
     ],
 }
 
@@ -132,6 +133,28 @@ def test_lane_column_defaults(tmp_path):
     assert attempt["head_after"] == "" and attempt["checks"] == "[]" and attempt["outcome"] == "running"
     assert attempt["cost_usd"] == 0 and attempt["finished"] is None
     assert promotion["included"] == "[]" and promotion["number"] is None and promotion["finished"] is None
+    assert promotion["paused"] == 0
+
+
+def test_a_promotions_table_without_paused_gains_it_with_rows_intact(tmp_path):
+    """A database whose ``lane_promotions`` predates the ``paused`` marker, at the current
+    schema version, gets the column on open; its rows read as not paused."""
+    path = tmp_path / "localci.db"
+    Store(path)
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE lane_promotions DROP COLUMN paused")
+        db.execute(
+            "INSERT INTO lane_promotions(id,repo,lane,branch,head,state,reason,created) "
+            "VALUES('p1','o/r','deps','promote/x','h','merged','why',1)"
+        )
+    assert "paused" not in columns(path, "lane_promotions")
+    store = Store(path)
+    assert columns(path, "lane_promotions") == LANE_TABLES["lane_promotions"]
+    (row,) = store.lane_promotions("o/r")
+    assert (row["state"], row["reason"], row["paused"]) == ("merged", "why", 0)
+    store.finish_lane_promotion("p1", "merged", "paused it", 2.0, paused=True)
+    (row,) = store.lane_promotions("o/r")
+    assert (row["reason"], row["paused"], row["finished"]) == ("paused it", 1, 2.0)
 
 
 def make_version_10(path):
