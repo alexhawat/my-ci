@@ -9,6 +9,7 @@ is still recorded; anything the fakes do not know still fails the test.
 """
 
 import copy
+import json
 
 from localci.github import GitHubError
 from tests.lane_fakes import (
@@ -157,6 +158,13 @@ def sync_open(tmp_path, **kwargs):
 
 def work(store) -> dict:
     return store.lane_promotion_work(REPO)
+
+
+def set_promote(store, **promote):
+    """Change the deps lane's ``promote`` settings in the stored config, as Edit rules does."""
+    saved = json.loads(store.repo(REPO)["config"])
+    saved["lanes"][0]["promote"].update(promote)
+    store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(saved), REPO))
 
 
 def fork_pr(number, branch, base, *, sha, owner="evil"):

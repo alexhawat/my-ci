@@ -3,6 +3,7 @@
 // It returns plain text only; app.js escapes every value when it renders.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as lanes from '../localci/static/lanes.mjs';
 import {laneView, nextPromotionText, ruleSentence} from '../localci/static/lanes.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
@@ -485,4 +486,22 @@ test("my-ci's sync pull request is shown apart, into the staging branch, with no
   assert.equal(row.target, 'dep_test');
   assert.equal(row.stateText, 'red');
   assert.deepEqual(row.actions, []);
+});
+
+test('a paused lane with a promotion or sync pull request says they are left until Resume', () => {
+  const reason = 'paused by the operator';
+  const result = {checked: 1, error: '', permission: '', lanes: {deps: laneResult({error: reason})}};
+  const prs = [pr(170, 'waiting', {kind: 'promotion', base: 'main'}), pr(190, 'waiting', {kind: 'sync'})];
+  for (const rows of [prs, prs.slice(0, 1), prs.slice(1)]) {
+    const view = payload({lanes: [lane({paused: true})], prs: rows, result});
+    view.repos[0].paused_reasons = {deps: {reason, at: seconds(NOW) - 600}};
+    const deps = only(laneView(view, {now: NOW}));
+    assert.match(String(lanes.pausedHolds), /promotion and sync pull requests .*settled at the first pass after Resume/);
+    assert.deepEqual(deps.notices, [lanes.pausedHolds]);
+  }
+  // Only open or tracked ones count, and only while the lane is paused.
+  const settled = payload({lanes: [lane({paused: true})], prs: [pr(190, 'merged', {kind: 'sync'})], result});
+  assert.deepEqual(only(laneView(settled, {now: NOW})).notices, [reason]);
+  const active = payload({prs});
+  assert.deepEqual(only(laneView(active, {now: NOW})).notices, []);
 });

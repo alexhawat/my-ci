@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import unicodedata
@@ -33,7 +34,7 @@ import httpx
 from localci.github import GitHubError
 from localci.lane_agent import PROMPT as PROMPT
 from localci.lane_agent import EngineResult as EngineResult
-from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory
+from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory, reap
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
 from localci.lanes import unsafe_branch
@@ -165,6 +166,13 @@ def holds_credential(text: str, values: list[str]) -> bool:
     return bool(values) and redact(text, values) != redact(text, [])
 
 
+def path_forms(path: str) -> set[str]:
+    """``path`` as the agent wrote it, without hidden characters (:func:`visible`), and also
+    without tabs and line breaks: a stored value split by any of them is found again."""
+    shown = visible(path)
+    return {path, shown, shown.replace("\t", "").replace("\n", "")}
+
+
 def patch_refusal(
     changes: list[Change],
     lane: dict,
@@ -185,7 +193,7 @@ def patch_refusal(
     values = credentials(secrets)
     # Before any rule that quotes a path: the path is the agent's, and may hold the value.
     for change in changes:
-        if holds_credential(change.path, values):
+        if any(holds_credential(form, values) for form in path_forms(change.path)):
             return "refused: a changed path holds a stored credential"
     for change in changes:
         if unsafe_path(change.path, head_tree):
@@ -269,14 +277,15 @@ def found_entry(path: Path) -> tuple[str, str] | None:
     return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), file_blob(path)
 
 
-def changed_content(path: Path, relative: str, mode: str) -> bytes:
+def changed_content(path: Path, mode: str) -> bytes:
     if mode == "120000":
         return os.fsencode(os.readlink(path))
     if not mode:
         return b""
     data = read_change(path)
     if len(data) > MAX_CONTENT:
-        raise PatchRefused(f"refused {relative}: its new content is larger than {MAX_CONTENT} bytes")
+        # The name is the agent's and may hold a stored value: it is not quoted.
+        raise PatchRefused(f"refused: a changed file's new content is larger than {MAX_CONTENT} bytes")
     return data
 
 
@@ -308,7 +317,7 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
                     continue
                 if len(changes) == MAX_CHANGED:
                     raise PatchRefused(f"refused: the agent changed more than {MAX_CHANGED} paths")
-                data = changed_content(path, relative, found[0])
+                data = changed_content(path, found[0])
                 content += len(data)
                 if content > MAX_CONTENT:
                     raise PatchRefused(
@@ -353,18 +362,17 @@ async def git(*args: str, token: str = "", seconds: int = GIT_SECONDS) -> tuple[
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         output, _ = await asyncio.wait_for(proc.communicate(), seconds)
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            # ``wait`` also waits for the pipe to close; read what is left in case asyncio
-            # paused reading it when the output was cut short.
-            assert proc.stdout is not None
-            while await proc.stdout.read(65536):
-                pass
-            await proc.wait()
+    except BaseException:
+        # Ended early: kill git's whole group (its remote helpers too), then finish within a
+        # bound even if a process that left the group holds the pipe (:func:`reap`).
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await reap(proc)
+        raise
     return proc.returncode or 0, output
 
 

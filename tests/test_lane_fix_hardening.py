@@ -533,7 +533,7 @@ def test_collecting_refuses_one_changed_file_larger_than_any_lane_allows(tmp_pat
     (work / "big.txt").write_bytes(b"a" * 1_000_001)
     with pytest.raises(PatchRefused) as caught:
         collect_changes(work, {})
-    assert str(caught.value) == "refused big.txt: its new content is larger than 1000000 bytes"
+    assert str(caught.value) == "refused: a changed file's new content is larger than 1000000 bytes"
 
 
 # ---------------------------------------------------------------- F7 process control and the meter
@@ -1058,9 +1058,7 @@ def test_a_credential_in_an_oversized_files_name_is_never_quoted(tmp_path):
     assert case.github.writes() == []
     attempt = case.attempt()
     assert attempt["outcome"] == "refused"
-    assert attempt["summary"] == (
-        f"refused src/[redacted].py: its new content is larger than {MAX_CONTENT} bytes"
-    )
+    assert attempt["summary"] == (f"refused: a changed file's new content is larger than {MAX_CONTENT} bytes")
     assert REVIEW_VALUE not in json.dumps(rows(case.store)[1])
 
 
@@ -1203,3 +1201,115 @@ def test_no_fix_starts_for_a_red_promotion_pull_request(tmp_path):
     assert attempts(case.store) == []
     assert case.github.writes() == []
     assert rows(case.store)[1]["kind"] == "promotion"
+
+
+# ================================================================ fourth review round
+
+
+# ---------------------------------------------------------------- L4 an escaped process cannot hang the drain
+
+# A grandchild that leaves the command's process group (so the group kill misses it) and
+# keeps the inherited output pipe open, writing its pid to the file named first.
+ESCAPE = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+
+
+def escaped(pidfile: Path) -> str:
+    import shlex
+    import sys
+
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(ESCAPE)} {shlex.quote(str(pidfile))} &"
+
+
+def kill_escaped(pidfile: Path) -> None:
+    import contextlib
+    import os
+    import signal
+
+    with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError):
+        os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("ending", ["output-cap", "timeout"])
+async def test_a_process_that_left_the_group_cannot_hold_an_ended_command_open(tmp_path, ending):
+    from localci.lane_agent import run_command
+
+    pidfile = tmp_path / "escaped.pid"
+    if ending == "output-cap":
+        call = run_command(
+            "sh", "-c", f"{escaped(pidfile)} sleep 0.5; yes x | head -c 3000000; sleep 30", limit=100_000
+        )
+        expected: type[Exception] = RuntimeError
+    else:
+        call = run_command("sh", "-c", f"{escaped(pidfile)} sleep 0.5; echo done", max_seconds=2)
+        expected = TimeoutError
+    started = time.monotonic()
+    try:
+        with pytest.raises(expected) as caught:
+            await asyncio.wait_for(call, 20)
+        took = time.monotonic() - started
+    finally:
+        kill_escaped(pidfile)
+    assert pidfile.exists(), "the grandchild never started"
+    assert took < 10
+    if ending == "output-cap":
+        assert str(caught.value) == "sh wrote more than 100000 bytes"
+
+
+async def test_the_workers_own_git_cannot_be_held_open_by_a_process_that_left_its_group(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from localci.lane_fix import git
+
+    pidfile = tmp_path / "escaped.pid"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(f"#!/bin/sh\n{escaped(pidfile)}\nsleep 30\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(git("fetch", seconds=2), 20)
+        took = time.monotonic() - started
+    finally:
+        kill_escaped(pidfile)
+    assert pidfile.exists(), "the grandchild never started"
+    assert took < 10
+
+
+# ---------------------------------------------------------------- L6 a credential split in a file name
+
+
+@pytest.mark.parametrize(
+    "split", ["​", "‮", "⁦", "\t", "\n"], ids=["zero-width", "bidi", "isolate", "tab", "newline"]
+)
+def test_a_credential_split_by_a_hidden_character_in_a_path_is_refused_without_echoing_it(split):
+    from tests.test_lane_patch_guard import write as change
+
+    broken = SECRET[:10] + split + SECRET[10:]
+    message = guard([change(f"src/{broken}.py")], [SECRET])
+    assert message == "refused: a changed path holds a stored credential"
+
+
+def test_a_path_with_a_hidden_character_and_no_credential_is_still_quoted_escaped():
+    from tests.test_lane_patch_guard import write as change
+
+    message = guard([change("src/a​b.py")], [SECRET])
+    assert message == 'refused "src/a\\u200bb.py": its name holds hidden characters'
+
+
+# ---------------------------------------------------------------- an oversized file's name is never quoted
+
+
+def test_collecting_an_oversized_file_never_quotes_its_name(tmp_path):
+    from localci.lane_fix import MAX_CONTENT, PatchRefused, collect_changes
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / f"x\t{SECRET}.bin").write_bytes(b"a" * (MAX_CONTENT + 1))
+    with pytest.raises(PatchRefused) as caught:
+        collect_changes(work, {})
+    assert str(caught.value) == f"refused: a changed file's new content is larger than {MAX_CONTENT} bytes"

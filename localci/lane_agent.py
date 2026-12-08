@@ -115,6 +115,9 @@ DEFAULT_MODELS = {
 }
 # More output than this ends the attempt as an error: its cost could not be read whole.
 OUTPUT_LIMIT = 8 * 1024 * 1024
+# How long a command ended early (its process group killed) may take to close its output.
+# A process that left the group can hold the pipe open for as long as it lives.
+DRAIN_SECONDS = 2
 # How much the work directory may grow in the container before the worker refuses to take
 # it back: more than any lane accepts as a change, with room for the agent's own files.
 GROWTH_BYTES = 16 * 1024 * 1024
@@ -218,18 +221,36 @@ async def run_command(
             # Ended early: kill the whole group, which may outlive the command itself.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            # ``wait`` returns only once the pipe is closed too. A reader that stopped early
-            # may have left asyncio's reading paused on unread output, and then the pipe's
-            # end is never seen: read what is left (the group is dead, so it ends).
-            assert proc.stdout is not None
-            while await proc.stdout.read(65536):
-                pass
-            await proc.wait()
+            await reap(proc)
             raise
     code = proc.returncode or 0
     if code and check:
         raise RuntimeError(f"{' '.join(args[:2])} exited {code}")
     return code, output.decode(errors="replace")
+
+
+async def reap(proc: asyncio.subprocess.Process) -> None:
+    """Let a process that was killed early finish, in at most about ``2 * DRAIN_SECONDS``;
+    never raises. ``wait`` returns only once its output pipe is closed too. A reader that
+    stopped early may have left asyncio's reading paused on unread output, and then the
+    pipe's end is never seen: what is left is read. A process that left the killed group
+    (``setsid``) may still hold the pipe open, so after ``DRAIN_SECONDS`` the pipe is given
+    up: the transport is closed (which kills the process itself if it still runs)."""
+
+    async def drain() -> None:
+        if proc.stdout is not None:
+            while await proc.stdout.read(65536):
+                pass
+        await proc.wait()
+
+    try:
+        await asyncio.wait_for(drain(), DRAIN_SECONDS)
+    except TimeoutError:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), DRAIN_SECONDS)
 
 
 def real_directory(root: Path, path: str) -> Path | None:

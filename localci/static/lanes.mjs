@@ -84,11 +84,14 @@ function groups(prs) {
   }));
 }
 
+// A paused lane sends nothing to GitHub, so its promotion and sync pull requests are not
+// settled while it is paused, even when someone merges or closes one.
+export const pausedHolds = 'While the lane is paused, its promotion and sync pull requests are left as they are: one merged or closed meanwhile is settled at the first pass after Resume.';
+
 // A paused lane's stored reason is shown once, as the pause notice, not again as an error.
-function notices(result, id, pauseReason = '') {
-  if (!result) return [];
-  const found = [result.permission, result.error, result.lanes?.[id]?.error].filter(text => typeof text === 'string' && text && text !== pauseReason);
-  return [...new Set(found)];
+function notices(result, id, pauseReason = '', held = false) {
+  const found = result ? [result.permission, result.error, result.lanes?.[id]?.error].filter(text => typeof text === 'string' && text && text !== pauseReason) : [];
+  return [...new Set(found), ...(held ? [pausedHolds] : [])];
 }
 
 export const promotionReady = 'ready; waiting for the operator to merge';
@@ -154,7 +157,7 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
         return {
           repo:repo.name, id:lane.id, enabled:lane.enabled, paused:lane.paused, staging:lane.staging_branch,
           target, sentence:ruleSentence(lane, defaultBranch),
-          notices:notices(repo.result, lane.id, pauseReason),
+          notices:notices(repo.result, lane.id, pauseReason, !!lane.paused && (promotionRows.length + syncRows.length) > 0),
           pauseReason, pausedAt:pauseReason && typeof pause.at === 'number' ? pause.at : null,
           nextPromotion:nextPromotionText({...lane, next_promotion:next, promotions}, now),
           canPromote:next != null && lane.enabled !== false && !lane.paused && !!lane.promote?.enabled,
