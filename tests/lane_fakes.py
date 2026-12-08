@@ -638,6 +638,8 @@ class PromoteGitHub(LaneGitHub):
         self.bodies: dict[int, str] = {}
         # A forced ref update GitHub answers 200 for but does not apply.
         self.ignore_ref_update = False
+        # Branches whose commits ahead change no file (only merge history), by name.
+        self.history_only: set[str] = set()
 
     def fail(self, method: str, prefix: str, exc: Exception, *, after: bool = False):
         """The next ``method`` request whose path after ``repos/o/r/`` starts with
@@ -706,12 +708,14 @@ class PromoteGitHub(LaneGitHub):
             if not self.tip_name(base) or not self.tip_name(head_ref):
                 raise GitHubError(404, method, path)
             ahead = self.ahead.get(self.tip_name(head_ref), 0)
+            changed = ahead and self.tip_name(head_ref) not in self.history_only
             return {
                 "status": "ahead" if ahead else "identical",
                 "ahead_by": ahead,
                 "behind_by": 0,
                 "total_commits": ahead,
                 "commits": [],
+                "files": [{"filename": "requirements.txt", "status": "modified"}] if changed else [],
             }
         if method == "POST" and rest_path == "merges":
             self.requests.append((method, path, body))

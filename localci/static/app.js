@@ -224,6 +224,16 @@ function laneStagingFixes(lane) {
     `<h4><span class="state-label status-running">Staging-branch fix</span> <span class="lane-count">${lane.stagingFixRows.length}</span></h4>` +
     `<ul class="lane-prs">${lane.stagingFixRows.map(laneStagingFixRow).join('')}</ul></section>`;
 }
+// my-ci's sync pull request: a lane-sync/ copy of the target into the staging branch. It has
+// no Retry or Release; the lane gates it and merges it with a merge commit.
+function laneSyncs(lane) {
+  if (!lane.syncRows?.length) return '';
+  const row = pr => `<li class="lane-pr lane-sync" data-number="${esc(pr.number)}"><div class="row-copy"><strong class="lane-pr-title"><span class="lane-kind">Sync</span> ${esc(pr.title || 'Sync #' + pr.number)}</strong>` +
+    `<div class="row-meta">${prLinks.prLink(pr.repo, pr.number)} · into <code>${esc(pr.target)}</code></div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p></div></li>`;
+  return `<section class="lane-syncs" aria-label="Sync with the target: ${lane.syncRows.length}">` +
+    `<h4><span class="state-label status-running">Sync with the target</span> <span class="lane-count">${lane.syncRows.length}</span></h4>` +
+    `<ul class="lane-prs">${lane.syncRows.map(row).join('')}</ul></section>`;
+}
 function lanePauseNotice(lane) {
   if (!lane.paused || !lane.pauseReason) return '';
   const since = lane.pausedAt ? ` since ${date(lane.pausedAt)}` : '';
@@ -267,7 +277,7 @@ function lanePanel(lane) {
     (lane.budget ? `<p class="lane-budget">${esc(lane.budget)}</p>` : '') + '</div>' +
     (controls.length ? `<div class="button-row">${controls.join('')}</div>` : '') + '</div>' +
     pending.map(text => `<p class="lane-request" role="status">${esc(text)}</p>`).join('') + laneRefusal(lane.repo, lane.id) +
-    lanePromotions(lane) + laneStagingFixes(lane) + (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
+    lanePromotions(lane) + laneSyncs(lane) + laneStagingFixes(lane) + (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
 }
 function renderLanes() {
   settleLanePending();
