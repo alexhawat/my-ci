@@ -91,6 +91,8 @@ UNWATCHED = "my-ci neither runs nor watches {repo}; its lanes do nothing until i
 RETRY_REFUSED_AFTER = 24 * 3600
 # States a routed pull request never leaves.
 FINISHED = {"merged", "released"}
+# Why a routed pull request of a lane taken out of the rules was released.
+LANE_REMOVED = "its lane was removed"
 # A re-run or update open longer than this is not in flight: its worker stopped tending it.
 # A fix attempt is in flight for as long as this engine runs it (``LaneEngine.in_flight``).
 ATTEMPT_IN_FLIGHT_FOR = 3600
@@ -188,6 +190,11 @@ class Pass:
         return decision
 
 
+def utc_midnight(now: float | None = None) -> float:
+    """The start of the current UTC day: when the lanes' daily fix budgets start again."""
+    return (time.time() if now is None else now) // 86400 * 86400
+
+
 class LaneEngine:
     def __init__(
         self,
@@ -270,6 +277,7 @@ class LaneEngine:
             except ValueError:
                 continue  # Unreadable config: no lanes.
             lanes = repo_lanes(config)
+            await self.release_removed(name, config, lanes)
             if not any(lane["enabled"] and not lane["paused"] for lane in lanes):
                 continue
             if name not in watched:
@@ -295,6 +303,18 @@ class LaneEngine:
                         "lanes": {},
                     }
             await asyncio.to_thread(self.store.record_lane_result, name, {**result, "checked": time.time()})
+
+    async def release_removed(self, name: str, config: dict, lanes: list[dict]):
+        """Release the routed pull requests of lanes no longer in the repository's rules,
+        whether or not a lane is left to pass over it. Nothing is sent to GitHub: they stay
+        on their staging branch. A lane list that cannot be read releases nothing."""
+        value = config.get("lanes") if isinstance(config, dict) else None
+        if not isinstance(value, list) or (value and not lanes):
+            return
+        ids = {lane["id"] for lane in lanes}
+        for row in await asyncio.to_thread(self.store.lane_prs, name):
+            if row["kind"] == "routed" and row["state"] not in FINISHED and row["lane"] not in ids:
+                await self.release(name, row["number"], LANE_REMOVED)
 
     async def repository(self, name: str, lanes: list[dict], *, config: dict, runs_here: bool) -> dict:
         repository, prs = await self.github.lane_candidates(name)
@@ -553,6 +573,7 @@ class LaneEngine:
         alone while its attempt is in flight (see :meth:`in_flight`)."""
         name = current.repo
         lanes = {lane["id"]: lane for lane in current.lanes if current.active(lane)}
+        await self.requests(name, lanes)
         for lane in lanes.values():
             method = lane["merge"]["method"]
             if not current.repository.get(MERGE_ALLOWED[method]):
@@ -584,6 +605,43 @@ class LaneEngine:
         finally:
             if current.merge_requests != stored:
                 await self.save_merge_requests(current)
+
+    async def requests(self, name: str, lanes: dict[str, dict]):
+        """Apply the operator's requests (spec §5 step 2) on the routed pull requests of the
+        active ``lanes``; a paused lane's wait until it is resumed. ``retry`` takes a parked
+        pull request back to ``waiting`` with its fix attempts reset, so the gate below judges
+        it in this pass; ``release`` stops tracking one that is still in the lane, leaving it
+        on the staging branch. Neither sends anything to GitHub. A request that no longer
+        fits the row's state is dropped."""
+        for row in await asyncio.to_thread(self.store.lane_prs, name):
+            request = row["request"]
+            if not request or row["kind"] != "routed" or row["lane"] not in lanes:
+                continue
+            number = row["number"]
+            if request == "retry" and row["state"] == "parked":
+                await asyncio.to_thread(
+                    self.store.apply_lane_pr_request,
+                    name,
+                    number,
+                    "retry",
+                    "waiting",
+                    "retried by the operator",
+                    attempts=True,
+                )
+                self.log_once(name, number, "retried by the operator")
+            elif request == "release" and row["state"] not in FINISHED:
+                await asyncio.to_thread(
+                    self.store.apply_lane_pr_request,
+                    name,
+                    number,
+                    "release",
+                    "released",
+                    "released by the operator",
+                    attempts=False,
+                )
+                self.log_once(name, number, "released by the operator")
+            else:
+                await asyncio.to_thread(self.store.clear_lane_pr_request, name, number, request)
 
     async def in_flight(self, name: str, number: int) -> bool:
         """Whether a lane attempt on the pull request is in flight: a fix attempt this
@@ -1116,13 +1174,8 @@ class LaneEngine:
         """Why no fix agent may start for the lane now, or ``""``: the lane's spending since
         midnight UTC (read from the stored attempts, so a restart does not reset it), no
         review credential or model, another fix of this worker, or runs waiting to run."""
-        midnight = time.time() // 86400 * 86400
-        spent = await asyncio.to_thread(
-            self.store.rows,
-            "SELECT COALESCE(SUM(cost_usd),0) AS spent FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
-            (name, lane["id"], midnight),
-        )
-        if spent[0]["spent"] >= lane["fix"]["daily_usd"]:
+        spent = await asyncio.to_thread(self.store.lane_spent_since, name, lane["id"], utc_midnight())
+        if spent >= lane["fix"]["daily_usd"]:
             return DAILY.format(limit=lane["fix"]["daily_usd"])
         if not env:
             return NO_CREDENTIALS

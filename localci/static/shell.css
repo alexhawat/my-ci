@@ -87,8 +87,16 @@ h1{font-size:clamp(29px,3.5vw,49px);line-height:1.06;letter-spacing:-.045em;marg
 .summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:14px 0}.summary-grid>div{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;display:grid;gap:4px}.summary-grid span{font-size:12px;color:var(--muted)}
 .pr-toolbar{justify-content:flex-start;flex-wrap:wrap}.pr-toolbar input{margin-left:auto;min-width:0}.pr-row{grid-template-columns:1fr}.pr-choice{background:none;border:0;text-align:left;padding:0}.pr-row .source-results{display:flex;flex-wrap:wrap;gap:5px 13px;font-size:12px}.pr-meta{display:flex;gap:6px;flex-wrap:wrap}
 #pr-inspector .button-row{margin-top:15px}.source-results span{overflow-wrap:anywhere}footer{font-size:12px}
+@media(max-width:960px){
+  .bar-inner{gap:12px}#primary-nav{gap:2px}#primary-nav a,#admin-menu>summary{padding:8px 7px}.appearance{gap:5px}
+}
+@media(min-width:761px) and (max-width:960px){
+  /* Five links share the bar here. The theme select keeps its label for assistive
+     technology; only the word is hidden until the links move into the menu. */
+  .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+}
 @media(max-width:870px){
-  .bar-inner{gap:12px}#primary-nav a,#admin-menu>summary{padding:8px}.appearance{gap:5px}
+  .bar-inner{padding-inline:18px}
 }
 @media(max-width:760px){
   .bar-inner,.app-main{padding-inline:16px}.bar-inner{min-height:57px}.mobile-menu{display:block;padding:6px 9px}
@@ -119,3 +127,66 @@ svg.timing-bar{display:block;width:100%}
 .filter-content .category-filter{grid-column:1/-1}
 .filter-content:has(.category-filter){max-height:65vh;overflow-y:auto}
 .history-filters > .category-filter,.logs-filters > .category-filter{min-width:min(13rem,100%);align-self:flex-start}
+
+/* Lanes: one panel per lane, its routed pull requests grouped by state. */
+.lanes-intro{max-width:78ch;margin:0 0 6px}#lanes-status:empty{display:none}
+.lanes-announce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0}
+.lane-repo{margin:22px 0 30px}.lane-repo .work-heading h2{overflow-wrap:anywhere}
+.lane-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:clamp(14px,2vw,24px);margin:0 0 16px;min-width:0}
+.lane-notice{margin:0 0 14px;padding:11px 14px;border:1px solid var(--warning-border);border-left-width:3px;border-radius:6px;background:var(--warning-bg);color:var(--warning-text);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.lane-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 18px;flex-wrap:wrap}
+.lane-head h3{font-size:17px;letter-spacing:-.02em;margin:0 0 6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+.lane-switch{font-size:11px;font-weight:600;border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:var(--secondary)}
+.lane-switch[data-switch=active]{color:var(--success-text);border-color:var(--success-border);background:var(--success-bg)}
+.lane-switch[data-switch=paused]{color:var(--warning-text);border-color:var(--warning-border);background:var(--warning-bg)}
+.lane-rule{margin:0;color:var(--text);font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.lane-next-promotion,.lane-budget{margin:4px 0 0;color:var(--muted);font-size:12px}
+.lane-request{margin:8px 0 0;font-size:12px;font-weight:600;color:var(--running-text)}
+.lane-group,.lane-promotions,.lane-staging-fixes{margin-top:16px}.lane-group h4,.lane-promotions h4,.lane-staging-fixes h4{margin:0 0 7px;display:flex;align-items:center;gap:7px;font-size:13px}
+.lane-pr.lane-promotion{box-shadow:inset 3px 0 var(--running-border);background:var(--panel)}.lane-promotion code{overflow-wrap:anywhere}
+.lane-pr.lane-staging-fix{box-shadow:inset 3px 0 var(--running-border);background:var(--panel)}.lane-staging-fix code{overflow-wrap:anywhere}
+.lane-pause-notice strong{font-weight:650}
+.lane-count{font-size:12px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+.lane-prs{list-style:none;margin:0;padding:0}
+.lane-pr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-bottom:0;background:var(--background)}
+.lane-pr:first-child{border-radius:8px 8px 0 0}.lane-pr:last-child{border-bottom:1px solid var(--line);border-radius:0 0 8px 8px}.lane-pr:only-child{border-radius:8px}
+.lane-pr-title{display:block;color:var(--text);font-size:14px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}
+.lane-kind{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.lane-pr .row-meta .pr-link{font-family:var(--mono);font-size:.94em}
+.lane-reason{margin:3px 0 0;font-size:12px;line-height:1.5;color:var(--secondary);overflow-wrap:anywhere}.lane-reason .state-label{white-space:normal}
+.lane-pr .button-row{justify-content:flex-end}.lane-pr .button-row .button{white-space:nowrap}
+.lane-empty{margin:14px 0 0}
+.lane-refusal{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;margin:8px 0 0}
+.lane-refusal p{margin:0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+.lane-refusal .text-button{padding:0;text-decoration:underline;text-underline-offset:2px}
+.lane-panel>.lane-refusal{margin:10px 0 0}
+.lane-head h3[tabindex]{width:fit-content;max-width:100%}.lane-head h3[tabindex]:focus{outline:none}.lane-head h3[tabindex]:focus-visible{outline:2px solid var(--green);outline-offset:4px;border-radius:4px}
+.lane-attempts{margin-top:16px}.lane-attempts td,.lane-attempts th{padding:9px 12px}.lane-attempts td:first-child,.lane-attempts th{white-space:nowrap}
+#lane-inspector{margin:18px 0}.lane-log{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--log-bg);color:var(--log-text);border:1px solid var(--line);border-radius:6px;padding:14px;max-height:46vh;overflow:auto;font:11px/1.7 var(--mono)}
+@media(max-width:760px){
+  .lane-pr{grid-template-columns:1fr}.lane-pr .button-row{justify-content:flex-start;margin-top:4px}
+  .lane-head .button-row{width:100%}
+}
+/* The repository dialog's Lanes section. */
+#lane-settings{border-top:1px solid var(--line);margin-top:22px;padding-top:6px}
+.lane-rules{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}
+.lane-rule-item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.lane-rule-item.selected{box-shadow:inset 3px 0 var(--green);background:var(--soft)}.lane-rule-item .lane-rule{margin-top:4px;font-size:13px}
+.lane-editor{margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:8px;background:var(--detail-bg)}.lane-editor h4{margin:18px 0 6px}.lane-editor h4:first-child{margin-top:0}
+.lane-matcher{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:4px 12px 10px;min-width:0}.lane-matcher legend{font-size:12px;font-weight:600;padding:0 4px}.lane-matcher .field-grid{margin:8px 0}
+.field-error{margin:6px 0 0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+#lane-settings [aria-invalid=true]{border-color:var(--failure-text)}
+#lane-effect p{margin:0 0 6px}#lane-effect p:last-child{margin:0}
+#lane-id-hint{display:block;margin:-4px 0 10px;color:var(--muted);font-size:12px;line-height:1.5}
+#lane-id[readonly]{background:transparent;border-style:dashed;color:var(--secondary);cursor:default}
+@media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}}
+/* With dashboard login on, Sign out joins the bar. It stays on one line, and the bar
+   makes room for it where it is tight: the word "Theme" is hidden visually (the select
+   keeps it as its label), and at the narrowest widths the brand shows its logo only (the
+   link keeps its accessible name). */
+#logout-dashboard{white-space:nowrap;flex:none;color:inherit}#logout-dashboard:hover{text-decoration:underline;text-underline-offset:3px}
+@media(max-width:480px),(min-width:761px) and (max-width:1100px){
+  .bar-inner:has(#logout-dashboard:not([hidden])) .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+}
+@media(min-width:961px) and (max-width:1100px){.bar-inner:has(#logout-dashboard:not([hidden])){gap:16px}}
+@media(max-width:400px),(min-width:761px) and (max-width:820px){.bar-inner:has(#logout-dashboard:not([hidden])) .brand{font-size:0;gap:0}}

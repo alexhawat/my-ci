@@ -1239,6 +1239,57 @@ class Store:
             (f"lane_promotion_work:{repo}", json.dumps(value)),
         )
 
+    def set_lane_pr_request(
+        self, repo: str, number: int, lane: str, request: str, states: tuple[str, ...]
+    ) -> bool:
+        """Record the operator's request (``retry`` or ``release``) on a routed pull request
+        of ``lane`` whose state is one of ``states``, in one statement so a pass that moves
+        it meanwhile is not overwritten. Returns whether a row took the request. Only the
+        request changes; the worker applies it at the lane's next pass."""
+        marks = ",".join("?" * len(states))
+        with self.connect() as db:
+            cursor = db.execute(
+                f"""UPDATE lane_prs SET request=?,updated=?
+                WHERE repo=? AND number=? AND lane=? AND kind='routed' AND state IN ({marks})""",
+                (request, time.time(), repo, number, lane, *states),
+            )
+            return cursor.rowcount > 0
+
+    def apply_lane_pr_request(
+        self, repo: str, number: int, request: str, state: str, reason: str, *, attempts: bool
+    ):
+        """The worker's side of an operator request: the new state and reason, the request
+        cleared, and with ``attempts`` the fix attempts reset. Applied only while the row
+        still carries that request."""
+        reset = ",fix_attempts=0" if attempts else ""
+        self.execute(
+            f"UPDATE lane_prs SET state=?,reason=?,request=''{reset},updated=? WHERE repo=? AND number=? AND request=?",
+            (state, reason, time.time(), repo, number, request),
+        )
+
+    def clear_lane_pr_request(self, repo: str, number: int, request: str):
+        """Drop a request that no longer fits the row, unless another one replaced it."""
+        self.execute(
+            "UPDATE lane_prs SET request='' WHERE repo=? AND number=? AND request=?", (repo, number, request)
+        )
+
+    def lane_attempts(self, repo: str) -> list[dict]:
+        """Every attempt on the repository's lane pull requests, oldest first."""
+        return self.rows("SELECT * FROM lane_attempts WHERE repo=? ORDER BY started,id", (repo,))
+
+    def lane_spent_since(self, repo: str, lane: str, since: float) -> float:
+        """What the lane's attempts started at or after ``since`` were charged, in dollars:
+        the daily fix budget's measure (``LaneEngine.fix_held``) and the Lanes screen's."""
+        rows = self.rows(
+            "SELECT COALESCE(SUM(cost_usd),0) AS spent FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
+            (repo, lane, since),
+        )
+        return float(rows[0]["spent"])
+
+    def lane_attempt(self, attempt_id: str) -> dict | None:
+        rows = self.rows("SELECT * FROM lane_attempts WHERE id=?", (attempt_id,))
+        return rows[0] if rows else None
+
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
