@@ -598,7 +598,12 @@ class LanePromoter:
             pr = {"headRefName": branch, "headRefOid": entry.get("head") or ""}
             try:
                 deletion = await delete_branch_outcome(
-                    self.github, self.repo, pr, self.current.repository, self.current.bases()
+                    self.github,
+                    self.repo,
+                    pr,
+                    self.current.repository,
+                    self.current.bases(),
+                    protected=self.current.lane_branches(),
                 )
                 outcome, retry = deletion.message, deletion.outcome == "failed"
             except (RuntimeError, httpx.HTTPError) as exc:
@@ -724,9 +729,7 @@ class LanePromoter:
                 await self.open_sync_pull(lane, target, entry)
                 return True
             if tip:
-                self.engine.log_once(
-                    self.repo, 0, f"lane {lane_id} left sync branch {branch} alone: it moved", warning=True
-                )
+                self.left_alone(lane, entry, branch)
             entry.pop("branch", None)
             entry.pop("sha", None)
             await self.save()
@@ -770,18 +773,34 @@ class LanePromoter:
                 return False
             tip = await self.tip(branch)
             if tip != sha:
+                self.left_alone(lane, entry, branch)
                 entry.pop("branch", None)
                 entry.pop("sha", None)
                 await self.save()
-                self.engine.log_once(
-                    self.repo, 0, f"lane {lane_id} left sync branch {branch} alone: it moved", warning=True
-                )
                 return True
             await self.open_sync_pull(lane, target, entry)
             return True
         first = snapshot_name(staging, created, 1, SYNC_PREFIX)
         await self.sync_refused(lane, SYNC_NAMES_TAKEN.format(branch=first, target=target, staging=staging))
         return False
+
+    def left_alone(self, lane: dict, entry: dict, branch: str):
+        """my-ci's snapshot ``branch`` moved after it created it: the branch, and any pull
+        request from it, are no longer my-ci's. Said in the lane's error now and in the
+        reason of the sync my-ci opens instead, so a stray pull request is explained."""
+        numbers = sorted(
+            pr["number"]
+            for pr in self.current.prs
+            if pr.get("headRefName") == branch
+            and pr.get("isCrossRepository") is False
+            and ((pr.get("headRepository") or {}).get("nameWithOwner") or "").casefold()
+            == self.repo.casefold()
+        )
+        prs = f" and pull request {', '.join(f'#{n}' for n in numbers)}" if numbers else ""
+        note = f"left sync branch {branch}{prs} alone: the branch moved after my-ci created it"
+        entry["left"] = note
+        self.current.errors.setdefault(lane["id"], note)
+        self.engine.log_once(self.repo, 0, f"lane {lane['id']} {note}", warning=True)
 
     async def open_sync_pull(self, lane: dict, target: str, entry: dict):
         """Open the sync pull request from the stored snapshot, read it back, and record it.
@@ -834,7 +853,7 @@ class LanePromoter:
             state="waiting",
             head=str(entry["sha"]),
             base=staging,
-            reason=SYNC_OPENED.format(branch=branch),
+            reason="; ".join(filter(None, [SYNC_OPENED.format(branch=branch), str(entry.get("left") or "")])),
             title=sync_title(lane_id, staging, target),
         )
         entry["number"] = number

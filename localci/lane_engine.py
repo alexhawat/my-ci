@@ -98,7 +98,8 @@ ATTEMPT_IN_FLIGHT_FOR = 3600
 NO_FIX = "no automatic fix: fixing is off for this lane"
 NO_FIXER = "no automatic fix: fixing is not active yet"
 PENDING_NOTE = "diagnosis waits for pending checks and GitHub's mergeability"
-# Why ``act`` starts no fix agent for a pull request it would fix (spec §9.5; plan D4, D5).
+# Why ``act`` starts no fix agent for a pull request it would fix: the lane's daily budget,
+# missing model credentials, or a fix or queued runs already using the worker (spec §9.5).
 DAILY = "the lane's fix budget of ${limit:.2f} for today (UTC) is spent; fixing resumes after midnight UTC"
 NO_CREDENTIALS = "no model credentials are stored for this repository's review scope"
 NO_MODEL = (
@@ -577,8 +578,8 @@ class LaneEngine:
                 if row is not None:
                     await self.track_open(current, lanes[row["lane"]], row, pr, tips)
             for row in rows.values():  # No longer open.
-                # A promotion that is no longer open is settled by ``promote``.
-                if row["kind"] != "promotion":
+                # A promotion or sync that is no longer open is settled by ``promote``.
+                if row["kind"] not in ("promotion", "sync"):
                     await self.track_closed(current, lanes[row["lane"]], row)
         finally:
             if current.merge_requests != stored:
@@ -1602,7 +1603,7 @@ class LaneEngine:
             decision["reason"] = merge_error(exc, name)
             # A sync GitHub refuses for good (required approvals, say) is red, so ``promote``
             # pauses the lane naming it instead of the merge being sent every pass.
-            permanent = sync and (exc.status == 405 or refused(exc))
+            permanent = sync and ((exc.status == 405 and not exc.retryable) or refused(exc))
             await self.set_state(
                 name, number, "red" if permanent else "green", decision["reason"], warning=True
             )
