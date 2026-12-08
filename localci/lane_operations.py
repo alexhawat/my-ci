@@ -28,39 +28,57 @@ STILL_IN_THE_LANE = ("waiting", "red", "fixing", "green", "parked")
 
 
 def lanes_payload(store) -> dict:
-    """``GET /api/lanes``: per repository with lanes, its lanes, the last pass result and
-    the routed pull requests."""
+    """``GET /api/lanes``, for the dashboard and the agent API alike: per repository with
+    lanes, its lanes, the last pass result, the routed pull requests (and promotion pull
+    requests) each with its attempts, the promotions, why each paused lane was paused and
+    which lanes have a promote-now request waiting."""
     results = store.lane_results()
     repos = []
     for repo in store.rows("SELECT name,config FROM repos ORDER BY name"):
         rules = repo_lanes(json.loads(repo["config"]))
         if not rules:
             continue
+        name = repo["name"]
+        attempts: dict[int, list[dict]] = {}
+        for row in store.lane_attempts(name):
+            attempts.setdefault(row["number"], []).append(
+                {**{k: v for k, v in row.items() if k != "repo"}, "checks": json_list(row["checks"])}
+            )
         prs = [
-            {**{k: v for k, v in row.items() if k != "repo"}, "attempts": []}
-            for row in store.lane_prs(repo["name"])
+            {**{k: v for k, v in row.items() if k != "repo"}, "attempts": attempts.get(row["number"], [])}
+            for row in store.lane_prs(name)
+        ]
+        promotions = [
+            {**{k: v for k, v in row.items() if k != "repo"}, "included": json_list(row["included"])}
+            for row in store.lane_promotions(name)
         ]
         paused = {lane["id"] for lane in rules if lane["paused"]}
-        requested = store.lane_promotion_requests(repo["name"])
-        # Attempts and promotions start once their lane stages are active.
+        requested = store.lane_promotion_requests(name)
         repos.append(
             {
-                "name": repo["name"],
+                "name": name,
                 "lanes": rules,
-                "result": results.get(repo["name"]),
+                "result": results.get(name),
                 "prs": prs,
-                "promotions": [],
+                "promotions": promotions,
                 # Why and when each paused lane was paused, by lane id.
                 "paused_reasons": {
-                    lane: entry
-                    for lane, entry in store.lane_pause_reasons(repo["name"]).items()
-                    if lane in paused
+                    lane: entry for lane, entry in store.lane_pause_reasons(name).items() if lane in paused
                 },
                 # Per lane: a promote-now request waits for the worker's promote step.
                 "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
             }
         )
     return {"settings": store.lane_settings(), "repos": repos}
+
+
+def json_list(value: str) -> list:
+    """A stored JSON list column; anything else reads as empty."""
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def lane_config(store, name: str, lane_id: str) -> tuple[dict, dict]:
@@ -93,19 +111,18 @@ def resume_lane(store, name: str, lane_id: str) -> dict:
 
 def request_promotion(store, name: str, lane_id: str) -> dict:
     """Store a promote-now request for the lane; the worker's promote step consumes it and
-    opens a promotion when the staging branch is ahead of the target. A lane that does not
-    promote, or is paused, refuses it and stores nothing: a request nobody acts on would
+    opens a promotion when the staging branch is ahead of the target. A lane that is off,
+    does not promote or is paused refuses it, in that order, and stores nothing: a request nobody acts on would
     say something is queued when it is not, and fire later when nobody expects it."""
     _, lane = lane_config(store, name, lane_id)
+    if not lane["enabled"]:
+        raise HTTPException(409, f"Lane {lane_id} is off")
     if not lane["promote"]["enabled"]:
         raise HTTPException(409, f"Promotion is off for lane {lane_id}")
     if lane["paused"]:
         raise HTTPException(409, f"Lane {lane_id} is paused")
     store.request_lane_promotion(name, lane_id)
-    if not lane["enabled"]:
-        follows = f"lane {lane_id} is off; the promotion opens after it is turned on"
-    else:
-        follows = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
+    follows = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
     return {"lane": lane_id, "requested": True, "next": follows}
 
 

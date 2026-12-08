@@ -1272,6 +1272,10 @@ class Store:
             "UPDATE lane_prs SET request='' WHERE repo=? AND number=? AND request=?", (repo, number, request)
         )
 
+    def lane_attempts(self, repo: str) -> list[dict]:
+        """Every attempt on the repository's lane pull requests, oldest first."""
+        return self.rows("SELECT * FROM lane_attempts WHERE repo=? ORDER BY started,id", (repo,))
+
     def lane_attempt(self, attempt_id: str) -> dict | None:
         rows = self.rows("SELECT * FROM lane_attempts WHERE id=?", (attempt_id,))
         return rows[0] if rows else None

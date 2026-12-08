@@ -1678,7 +1678,7 @@ def test_promote_now_is_refused_for_a_paused_lane(client):
     c.github.request.assert_not_awaited()
 
 
-def test_the_lanes_payload_says_which_lanes_have_a_promote_request_pending(client):
+def test_the_lanes_payload_shows_a_pending_promote_request_with_the_routed_prs(client):
     http, c = lanes_client(client, lanes=promoting_lanes())
     (repo,) = http.get("/api/lanes").json()["repos"]
     assert repo["promote_requested"] == {"deps": False, "refactors": False}
@@ -1687,3 +1687,77 @@ def test_the_lanes_payload_says_which_lanes_have_a_promote_request_pending(clien
     assert repo["promote_requested"] == {"deps": True, "refactors": False}
     # The lane objects stay the saved rules.
     assert repo["lanes"] == saved_config(c)["lanes"]
+
+
+# ------------------------------------------- reconciled with the promoter and the diagnoser
+
+
+def test_promote_now_is_refused_for_a_lane_that_is_off(client):
+    http, c = lanes_client(client, lanes=[lane_rule(enabled=False, promote={"enabled": True})])
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is off"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("fields", "detail"),
+    [
+        ({"enabled": False, "paused": True}, "Lane deps is off"),
+        ({"enabled": False, "promote": {"enabled": True}, "paused": True}, "Lane deps is off"),
+        ({"paused": True}, "Promotion is off for lane deps"),
+        ({"promote": {"enabled": True}, "paused": True}, "Lane deps is paused"),
+    ],
+    ids=["off-before-promotion-off", "off-before-paused", "promotion-off-before-paused", "paused"],
+)
+def test_promote_now_refusals_come_in_order(client, fields, detail):
+    http, c = lanes_client(client, lanes=[lane_rule(**fields)])
+    assert http.post("/api/repos/o/missing/lanes/deps/promote").json() == {"detail": "Unknown repository"}
+    assert http.post("/api/repos/o/r/lanes/nope/promote").json() == {"detail": "Unknown lane"}
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": detail}
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_the_lanes_payload_carries_each_prs_attempts_and_the_promotions(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    later = add_lane_attempt(
+        c, "b" * 32, number=152, kind="update", klass="behind", started=300.0, finished=None
+    )
+    first = add_lane_attempt(c, "a" * 32, number=152, kind="rerun", klass="flaky", started=200.0)
+    add_lane_attempt(c, "c" * 32, number=999, lane="refactors")  # another PR's attempt
+    c.store.open_lane_promotion(
+        "o/r",
+        lane="deps",
+        branch="promote/dep_test-20261208",
+        number=170,
+        head="d" * 40,
+        included=[154, 156],
+        created=500.0,
+        pr_head="d" * 40,
+        base="main",
+        reason="checks pending",
+        title="Promote dep_test to main",
+    )
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    by_number = {pr["number"]: pr for pr in repo["prs"]}
+    assert [a["id"] for a in by_number[152]["attempts"]] == [first["id"], later["id"]]
+    (shown,) = [a for a in by_number[152]["attempts"] if a["id"] == first["id"]]
+    assert shown == {**{k: v for k, v in first.items() if k != "repo"}, "checks": ["lint", "unit"]}
+    assert by_number[151]["attempts"] == []
+    assert by_number[170]["kind"] == "promotion" and by_number[170]["attempts"] == []
+    (promotion,) = repo["promotions"]
+    assert "repo" not in promotion
+    assert {
+        k: promotion[k] for k in ("lane", "branch", "number", "state", "included", "created", "paused")
+    } == {
+        "lane": "deps",
+        "branch": "promote/dep_test-20261208",
+        "number": 170,
+        "state": "open",
+        "included": [154, 156],
+        "created": 500.0,
+        "paused": 0,
+    }

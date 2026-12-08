@@ -121,3 +121,26 @@ def test_the_lanes_view_has_contextual_help():
     help_text = (STATIC / "help-content.mjs").read_text()
     views = help_text.split("const views", 1)[1].split("};", 1)[0]
     assert re.search(r"\blanes\s*:\s*'[^']+'", views)
+
+
+def test_the_lane_id_help_says_it_is_fixed_once_saved_and_what_removing_a_lane_does():
+    help_text = (STATIC / "help-content.mjs").read_text()
+    (entry,) = re.findall(r"'lane-id':'([^']+)'", help_text)
+    assert "cannot be changed after saving" in entry
+    assert "removing a lane releases its pull requests" in entry
+    page = (STATIC / "index.html").read_text()
+    assert 'aria-describedby="lane-id-hint"' in page
+    assert re.search(r'id="lane-id-hint"[^>]*hidden', page)
+
+
+def test_lane_refusals_have_a_live_region_in_the_page_from_the_start():
+    page = (STATIC / "index.html").read_text()
+    section = element(page, "lanes")
+    assert re.search(r'<p id="lanes-announce"[^>]*role="status"[^>]*></p>', section)
+
+
+def test_sign_out_uses_no_literal_colour():
+    css = (STATIC / "shell.css").read_text()
+    rules = re.findall(r"#logout-dashboard(?::hover)?\{([^}]*)\}", css)
+    assert rules
+    assert not any(re.search(r"#[0-9a-fA-F]{3,8}\b|rgb\(", rule) for rule in rules)

@@ -1,7 +1,7 @@
 // The Lanes screen and the rules editor (plan 0006 D1-D9), over the synthetic lanes
 // payload in fixture.cjs. Writes end at handlers registered here; any other mutation
 // fails the test through the fixture's audit.
-const {test, expect, openDashboard, makeLanesFixture, exampleLane, lanePr} = require('./fixture.cjs');
+const {test, expect, openDashboard, makeLanesFixture, makeLiveLanesFixture, PAUSE_REASON, exampleLane, lanePr} = require('./fixture.cjs');
 const {navigate} = require('./manage-navigation.cjs');
 const {lowestContrast} = require('./contrast.cjs');
 
@@ -477,7 +477,7 @@ test('a refused Retry is shown in its row, announced, and cleared when the row c
   await page.locator('#confirmation-accept').click();
   const refusal = row(page, 155).locator('.lane-refusal');
   await expect(refusal).toContainText('Only a parked pull request can be retried');
-  await expect(refusal.locator('[role="status"]')).toContainText('Only a parked pull request can be retried');
+  await expect(page.locator('#lanes-announce')).toContainText('Only a parked pull request can be retried');
   await expect(page.locator('#lanes-status')).toHaveText('');
   await expect(row(page, 151).locator('.lane-refusal')).toHaveCount(0);
   const contrast = await page.evaluate(lowestContrast, `#lanes .lane-pr[data-number="155"] .lane-refusal`);
@@ -514,7 +514,7 @@ test('a refusal can be dismissed, and a refused lane control reports in its lane
   await page.locator('#confirmation-accept').click();
   const laneRefusal = panel(page).locator(':scope > .lane-refusal');
   await expect(laneRefusal).toContainText('Promotion is off for lane deps');
-  await expect(laneRefusal.locator('[role="status"]')).toHaveCount(1);
+  await expect(page.locator('#lanes-announce')).toContainText('Promotion is off for lane deps');
   await expect(page.locator('#lanes-status')).toHaveText('');
   await expect(panel(page)).not.toContainText(PENDING);
 });
@@ -668,4 +668,147 @@ test('Retry is confirmed with a plain button; Release keeps the danger styling',
   await row(page, 151).getByRole('button', {name: `Release for ${REPO} #151`, exact: true}).click();
   await expect(accept).toHaveClass(/\bdanger\b/);
   await page.locator('#confirmation-cancel').click();
+});
+
+// ------------------------------------------- the diagnoser and the promoter are live
+const lanePanel = (page, id) => page.locator(`#lanes .lane-panel[data-repo="${REPO}"][data-lane="${id}"]`);
+
+test('a classed red pull request, its attempts, the promotion and the next promotion are shown', async ({page}) => {
+  const fixture = makeLiveLanesFixture();
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route('**/api/lanes/attempts/*', route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop();
+      const attempt = lanePrs(fixture).flatMap(pr => pr.attempts).find(item => item.id === id);
+      return route.fulfill({json: {...attempt, repo: REPO, log: ''}});
+    });
+  }});
+  await expect(row(page, 152)).toContainText('red (flaky)');
+  // Routed pull requests stay in their state groups; the promotion is shown apart from them.
+  const grouped = await panel(page).locator('.lane-group .lane-pr').evaluateAll(rows => rows.map(r => Number(r.dataset.number)));
+  expect(grouped).toEqual([151, 152, 154, 155]);
+  const promotion = panel(page).locator('.lane-promotions .lane-promotion[data-number="170"]');
+  await expect(promotion).toContainText('Promotion');
+  await expect(promotion).toContainText('Promote dep_test to main');
+  await expect(promotion).toContainText('from promote/dep_test-20261208-0600 into main');
+  await expect(promotion).toContainText('ready; waiting for the operator to merge');
+  await expect(promotion.getByRole('link', {name: `${REPO} #170`, exact: true})).toHaveAttribute('href', `https://github.com/${REPO}/pull/170`);
+  await expect(promotion.getByRole('button')).toHaveCount(0);
+  await expect(panel(page).getByRole('button', {name: /^Release /})).toHaveCount(4);
+  // An open promotion is named, and Promote now waits until it is settled.
+  await expect(panel(page).locator('.lane-next-promotion')).toHaveText('Promotion open (#170)');
+  await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
+  await expect(lanePanel(page, 'tooling').locator('.lane-next-promotion')).toHaveText('Next promotion in 2 h 10 min');
+  await expect(lanePanel(page, 'tooling').getByRole('button', {name: `Promote lane tooling in ${REPO} now`, exact: true})).toBeVisible();
+  // The attempts panel lists the re-run and the branch update; the inspector shows one.
+  const attempts = panel(page).locator('.lane-attempts');
+  await attempts.locator('summary').click();
+  await expect(attempts.locator('tbody tr')).toHaveCount(2);
+  await expect(attempts).toContainText('rerun');
+  await expect(attempts).toContainText('update');
+  await attempts.getByRole('button', {name: `View update attempt on ${REPO} #152`, exact: true}).click();
+  await expect(page.locator('#lane-inspector')).toContainText('Updated the branch with dep_test');
+  await expect(page.locator('#lane-inspector')).toContainText('behind');
+  const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
+  expect(fits, 'the Lanes view fits the viewport').toBe(true);
+  expect(writes(fixture)).toEqual([]);
+});
+
+test('a paused lane shows its stored reason first in its panel, and Resume says what it does not check', async ({page}) => {
+  const fixture = makeLiveLanesFixture();
+  await openLanes(page, {fixture});
+  const paused = lanePanel(page, 'refactors');
+  const first = paused.locator(':scope > *').first();
+  await expect(first).toHaveClass(/lane-pause-notice/);
+  await expect(first).toContainText(PAUSE_REASON);
+  await expect(first).toContainText(/^Paused since /);
+  // The engine also reports it as the lane's error; it is shown once.
+  await expect(paused.locator('.lane-notice')).toHaveCount(1);
+  await expect(paused.locator('.lane-switch')).toHaveText('Paused');
+  await expect(paused.getByRole('button', {name: /^Promote /})).toHaveCount(0);
+  await paused.getByRole('button', {name: `Resume lane refactors in ${REPO}`, exact: true}).click();
+  const message = page.locator('#confirmation-message');
+  await expect(message).toContainText('It was paused because: ' + PAUSE_REASON);
+  await expect(message).toContainText('my-ci does not check ref_test again before resuming, so fix what caused the pause first');
+  await page.locator('#confirmation-cancel').click();
+  expect(writes(fixture)).toEqual([]);
+});
+
+test('an Off lane never offers Promote now, even with a next promotion time', async ({page}) => {
+  const fixture = makeLanesFixture({lane: exampleLane({enabled: false})});
+  fixture.lanes.repos[0].result.lanes.deps.next_promotion = Date.now() / 1000 + 3600;
+  await openLanes(page, {fixture});
+  await expect(panel(page).locator('.lane-next-promotion')).toHaveText('Lane off: nothing is promoted until it is turned on');
+  await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
+});
+
+test('after a refused request focus returns to its control once it is enabled, and the refusal is announced', async ({page}) => {
+  const fixture = makeLiveLanesFixture();
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}/lanes/deps/prs/155/retry`, route =>
+      route.fulfill({status: 409, json: {detail: 'Only a parked pull request can be retried'}}));
+    await page.route(`**/api/repos/${REPO}/lanes/tooling/promote`, route =>
+      route.fulfill({status: 409, json: {detail: 'Lane tooling is off'}}));
+  }});
+  // The live region is in the page, empty, before any text is put in it.
+  const live = page.locator('#lanes-announce');
+  await expect(live).toHaveAttribute('role', 'status');
+  await expect(live).toHaveText('');
+  const retry = row(page, 155).getByRole('button', {name: `Retry for ${REPO} #155`, exact: true});
+  await retry.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(row(page, 155).locator('.lane-refusal')).toContainText('Only a parked pull request can be retried');
+  await expect(live).toHaveText('Retry was not recorded: Only a parked pull request can be retried');
+  await expect(retry).toBeEnabled();
+  await expect(retry).toBeFocused();
+  const promote = lanePanel(page, 'tooling').getByRole('button', {name: `Promote lane tooling in ${REPO} now`, exact: true});
+  await promote.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(live).toHaveText('Promote now was not recorded: Lane tooling is off');
+  await expect(promote).toBeFocused();
+});
+
+test('the rules editor keeps a saved lane id and lets a new lane have one', async ({page}) => {
+  await openDashboard(page, {fixture: makeLanesFixture()});
+  const settings = await openRepo(page, REPO);
+  await settings.getByRole('button', {name: 'Lanes', exact: true}).click();
+  const section = settings.locator('#lane-settings');
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  const id = section.getByLabel('Lane id', {exact: true});
+  await expect(id).toHaveValue('deps');
+  await expect(id).toHaveAttribute('readonly', '');
+  await expect(section.locator('#lane-id-hint')).toBeVisible();
+  await expect(section.locator('#lane-id-hint')).toContainText('releases its pull requests');
+  await section.getByRole('button', {name: 'Add lane', exact: true}).click();
+  await expect(id).toHaveValue('');
+  await expect(id).not.toHaveAttribute('readonly', /.*/);
+  await expect(section.locator('#lane-id-hint')).toBeHidden();
+  await id.fill('titles');
+  await expect(id).toHaveValue('titles');
+});
+
+test('hostile values in the live payload are shown as text', async ({page}) => {
+  const fixture = makeLiveLanesFixture();
+  const repo = fixture.lanes.repos[0];
+  const x = '<img src=x data-xss onerror="window.__x=1">';
+  const promotion = repo.prs.find(pr => pr.number === 170);
+  Object.assign(promotion, {title: 'Promote ' + x, reason: 'ready ' + x});
+  repo.promotions[0].branch = 'promote/' + x;
+  repo.paused_reasons.refactors.reason = 'paused ' + x;
+  repo.result.lanes.refactors.error = 'paused ' + x;
+  const red = repo.prs.find(pr => pr.number === 152);
+  red.klass = 'flaky' + x;
+  red.attempts[0] = {...red.attempts[0], kind: 'rerun' + x, outcome: 'done' + x, klass: 'k' + x, summary: 's' + x};
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route('**/api/lanes/attempts/*', route => route.fulfill({json: {...red.attempts[0], repo: REPO, log: 'log ' + x}}));
+  }});
+  await expect(lanePanel(page, 'refactors').locator('.lane-pause-notice')).toContainText('paused ' + x);
+  await expect(panel(page).locator('.lane-promotion')).toContainText('promote/' + x);
+  await panel(page).locator('.lane-attempts summary').click();
+  await panel(page).locator('.lane-attempts [data-lane-attempt]').first().click();
+  await expect(page.locator('#lane-inspector')).toContainText('s' + x);
+  await lanePanel(page, 'refactors').getByRole('button', {name: `Resume lane refactors in ${REPO}`, exact: true}).click();
+  await expect(page.locator('#confirmation-message')).toContainText('paused ' + x);
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#lanes [data-xss], #lanes script, #lanes [onerror], #confirm-action [data-xss]')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__x)).toBeUndefined();
 });

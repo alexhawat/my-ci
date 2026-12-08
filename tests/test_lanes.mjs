@@ -348,3 +348,75 @@ test('an Off lane promotes nothing, and says so rather than waiting for a time',
   assert.equal(nextPromotionText(off, NOW), 'Lane off: nothing is promoted until it is turned on');
   assert.equal(nextPromotionText({...off, paused: true}, NOW), 'Lane paused: nothing is promoted while it is paused');
 });
+
+// ---------------------------------------------------------------- live payload (diagnoser, promoter)
+
+const promotingResult = next => ({checked: 1, error: '', permission: '', lanes: {deps: laneResult({next_promotion: next})}});
+
+test('an Off lane never offers Promote now, even when its result carries a next promotion', () => {
+  const off = payload({lanes: [lane({enabled: false})], result: promotingResult(seconds(NOW) + 60)});
+  assert.equal(only(laneView(off, {now: NOW})).canPromote, false);
+});
+
+test('a promotion pull request is taken out of the state groups and shown as a promotion', () => {
+  const promotions = [
+    {id: 'p1', lane: 'deps', branch: 'promote/dep_test-old', number: 160, state: 'merged', included: [140], created: 1, finished: 2, paused: 0, reason: ''},
+    {id: 'p2', lane: 'deps', branch: 'promote/dep_test-20261208', number: 170, state: 'open', included: [154], created: 3, finished: null, paused: 0, reason: ''},
+  ];
+  const prs = [
+    ...scenario,
+    pr(170, 'green', {kind: 'promotion', base: 'main', title: 'Promote dep_test to main', author: '', reason: 'ready; waiting for the operator to merge'}),
+    pr(160, 'merged', {kind: 'promotion', base: 'main', reason: 'merged'}),
+  ];
+  const deps = only(laneView(payload({prs, promotions}), {now: NOW, defaultBranches: {'example/atlas': 'main'}}));
+  assert.deepEqual(deps.groups.flatMap(g => g.prs.map(p => p.number)), [151, 152, 153, 154, 155]);
+  assert.equal(deps.promotionRows.length, 1);
+  const [row] = deps.promotionRows;
+  assert.equal(row.number, 170);
+  assert.equal(row.isPromotion, true);
+  assert.equal(row.branch, 'promote/dep_test-20261208');
+  assert.equal(row.target, 'main');
+  assert.equal(row.stateText, 'green');
+  assert.equal(row.reason, 'ready; waiting for the operator to merge');
+  assert.deepEqual(row.actions, [], 'Retry and Release are for routed pull requests only');
+});
+
+test('a green promotion without a reason reads as waiting for the operator when my-ci does not merge it', () => {
+  const prs = [pr(170, 'green', {kind: 'promotion', base: 'main', reason: ''})];
+  const manual = only(laneView(payload({prs}), {now: NOW}));
+  assert.equal(manual.promotionRows[0].reason, 'ready; waiting for the operator to merge');
+  const auto = only(laneView(payload({prs, lanes: [lane({promote: {...lane().promote, auto_merge: true}})]}), {now: NOW}));
+  assert.equal(auto.promotionRows[0].reason, '');
+});
+
+test('a paused lane carries its stored pause reason, shown once rather than also as an error', () => {
+  const reason = 'staging branch dep_test conflicts with main; merge main into it by hand';
+  const result = {checked: 1, error: '', permission: '', lanes: {deps: laneResult({error: reason})}};
+  const view = payload({lanes: [lane({paused: true})], result});
+  view.repos[0].paused_reasons = {deps: {reason, at: seconds(NOW) - 600}};
+  const deps = only(laneView(view, {now: NOW}));
+  assert.equal(deps.pauseReason, reason);
+  assert.equal(deps.pausedAt, seconds(NOW) - 600);
+  assert.deepEqual(deps.notices, []);
+});
+
+test('a lane that is not paused has no pause reason, whatever the payload still holds', () => {
+  const view = payload({lanes: [lane()]});
+  view.repos[0].paused_reasons = {deps: {reason: 'old', at: 1}};
+  const deps = only(laneView(view, {now: NOW}));
+  assert.equal(deps.pauseReason, '');
+  assert.equal(deps.pausedAt, null);
+  const missing = only(laneView(payload({lanes: [lane({paused: true})]}), {now: NOW}));
+  assert.equal(missing.pauseReason, '');
+});
+
+test('a red PR with a class and attempts reads "red (class)" and keeps its attempts in order', () => {
+  const attempts = [
+    {id: 'r1', kind: 'rerun', outcome: 'done', klass: 'flaky', summary: 'Re-ran e2e', cost_usd: 0, started: 1, finished: 2, head_before: 'a', head_after: '', checks: ['e2e']},
+    {id: 'u1', kind: 'update', outcome: 'running', klass: 'behind', summary: '', cost_usd: 0, started: 3, finished: null, head_before: 'a', head_after: '', checks: []},
+  ];
+  const deps = only(laneView(payload({prs: [pr(152, 'red', {klass: 'flaky', attempts})]}), {now: NOW}));
+  const [row] = deps.groups[0].prs;
+  assert.equal(row.stateText, 'red (flaky)');
+  assert.deepEqual(row.attempts.map(a => a.id), ['r1', 'u1']);
+});

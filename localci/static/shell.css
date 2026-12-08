@@ -130,6 +130,7 @@ svg.timing-bar{display:block;width:100%}
 
 /* Lanes: one panel per lane, its routed pull requests grouped by state. */
 .lanes-intro{max-width:78ch;margin:0 0 6px}#lanes-status:empty{display:none}
+.lanes-announce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0}
 .lane-repo{margin:22px 0 30px}.lane-repo .work-heading h2{overflow-wrap:anywhere}
 .lane-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:clamp(14px,2vw,24px);margin:0 0 16px;min-width:0}
 .lane-notice{margin:0 0 14px;padding:11px 14px;border:1px solid var(--warning-border);border-left-width:3px;border-radius:6px;background:var(--warning-bg);color:var(--warning-text);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
@@ -141,7 +142,9 @@ svg.timing-bar{display:block;width:100%}
 .lane-rule{margin:0;color:var(--text);font-size:14px;line-height:1.5;overflow-wrap:anywhere}
 .lane-next-promotion{margin:4px 0 0;color:var(--muted);font-size:12px}
 .lane-request{margin:8px 0 0;font-size:12px;font-weight:600;color:var(--running-text)}
-.lane-group{margin-top:16px}.lane-group h4{margin:0 0 7px;display:flex;align-items:center;gap:7px;font-size:13px}
+.lane-group,.lane-promotions{margin-top:16px}.lane-group h4,.lane-promotions h4{margin:0 0 7px;display:flex;align-items:center;gap:7px;font-size:13px}
+.lane-pr.lane-promotion{box-shadow:inset 3px 0 var(--running-border);background:var(--panel)}.lane-promotion code{overflow-wrap:anywhere}
+.lane-pause-notice strong{font-weight:650}
 .lane-count{font-size:12px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
 .lane-prs{list-style:none;margin:0;padding:0}
 .lane-pr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-bottom:0;background:var(--background)}
@@ -157,7 +160,7 @@ svg.timing-bar{display:block;width:100%}
 .lane-refusal .text-button{padding:0;text-decoration:underline;text-underline-offset:2px}
 .lane-panel>.lane-refusal{margin:10px 0 0}
 .lane-head h3[tabindex]{width:fit-content;max-width:100%}.lane-head h3[tabindex]:focus{outline:none}.lane-head h3[tabindex]:focus-visible{outline:2px solid var(--green);outline-offset:4px;border-radius:4px}
-.lane-attempts{margin-top:16px}.lane-attempts td,.lane-attempts th{padding:9px 12px}
+.lane-attempts{margin-top:16px}.lane-attempts td,.lane-attempts th{padding:9px 12px}.lane-attempts td:first-child,.lane-attempts th{white-space:nowrap}
 #lane-inspector{margin:18px 0}.lane-log{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--log-bg);color:var(--log-text);border:1px solid var(--line);border-radius:6px;padding:14px;max-height:46vh;overflow:auto;font:11px/1.7 var(--mono)}
 @media(max-width:760px){
   .lane-pr{grid-template-columns:1fr}.lane-pr .button-row{justify-content:flex-start;margin-top:4px}
@@ -173,12 +176,14 @@ svg.timing-bar{display:block;width:100%}
 .field-error{margin:6px 0 0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
 #lane-settings [aria-invalid=true]{border-color:var(--failure-text)}
 #lane-effect p{margin:0 0 6px}#lane-effect p:last-child{margin:0}
+#lane-id-hint{display:block;margin:-4px 0 10px;color:var(--muted);font-size:12px;line-height:1.5}
+#lane-id[readonly]{background:transparent;border-style:dashed;color:var(--secondary);cursor:default}
 @media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}}
 /* With dashboard login on, Sign out joins the bar. It stays on one line, and the bar
    makes room for it where it is tight: the word "Theme" is hidden visually (the select
    keeps it as its label), and at the narrowest widths the brand shows its logo only (the
    link keeps its accessible name). */
-#logout-dashboard{white-space:nowrap;flex:none;color:#d7e5d9}#logout-dashboard:hover{color:#c6f0d5}
+#logout-dashboard{white-space:nowrap;flex:none;color:inherit}#logout-dashboard:hover{text-decoration:underline;text-underline-offset:3px}
 @media(max-width:480px),(min-width:761px) and (max-width:1100px){
   .bar-inner:has(#logout-dashboard:not([hidden])) .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 }

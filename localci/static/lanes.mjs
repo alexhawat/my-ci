@@ -59,8 +59,9 @@ function stateText(pr, lane) {
   return pr.state;
 }
 
+// Retry and Release are requests on routed pull requests; a promotion has neither.
 function actions(pr) {
-  if (pr.request || finished.has(pr.state)) return [];
+  if (pr.kind === 'promotion' || pr.request || finished.has(pr.state)) return [];
   return pr.state === 'parked' ? ['retry', 'release'] : ['release'];
 }
 
@@ -75,10 +76,21 @@ function groups(prs) {
   }));
 }
 
-function notices(result, id) {
+// A paused lane's stored reason is shown once, as the pause notice, not again as an error.
+function notices(result, id, pauseReason = '') {
   if (!result) return [];
-  const found = [result.permission, result.error, result.lanes?.[id]?.error].filter(text => typeof text === 'string' && text);
+  const found = [result.permission, result.error, result.lanes?.[id]?.error].filter(text => typeof text === 'string' && text && text !== pauseReason);
   return [...new Set(found)];
+}
+
+export const promotionReady = 'ready; waiting for the operator to merge';
+
+// A promotion pull request, from the staging branch's snapshot to the target: shown apart
+// from the routed pull requests while it is still open or being settled.
+function promotionRow(pr, lane, promotions, target) {
+  const promotion = promotions.find(item => item.number === pr.number) || {};
+  const waiting = pr.state === 'green' && !pr.reason && !lane.promote?.auto_merge;
+  return {...pr, isPromotion:true, branch:promotion.branch || '', target:pr.base || target, reason:waiting ? promotionReady : pr.reason};
 }
 
 export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {}) {
@@ -90,16 +102,23 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
         const result = repo.result?.lanes?.[lane.id] || {};
         const next = result.next_promotion ?? null;
         const promotions = (repo.promotions || []).filter(promotion => promotion.lane === lane.id);
+        const target = lane.target_branch || defaultBranch;
         const rows = (repo.prs || []).filter(pr => pr.lane === lane.id).map(pr => ({
           ...pr, repo:repo.name, stateText:stateText(pr, lane), requestText:requestTexts[pr.request] || '', actions:actions(pr),
         }));
+        const routed = rows.filter(pr => pr.kind !== 'promotion');
+        const promotionRows = rows.filter(pr => pr.kind === 'promotion' && !finished.has(pr.state))
+          .sort((a, b) => b.number - a.number).map(pr => promotionRow(pr, lane, promotions, target));
+        const pause = lane.paused ? repo.paused_reasons?.[lane.id] : null;
+        const pauseReason = typeof pause?.reason === 'string' ? pause.reason : '';
         return {
           repo:repo.name, id:lane.id, enabled:lane.enabled, paused:lane.paused, staging:lane.staging_branch,
-          target:lane.target_branch || defaultBranch, sentence:ruleSentence(lane, defaultBranch),
-          notices:notices(repo.result, lane.id),
+          target, sentence:ruleSentence(lane, defaultBranch),
+          notices:notices(repo.result, lane.id, pauseReason),
+          pauseReason, pausedAt:pauseReason && typeof pause.at === 'number' ? pause.at : null,
           nextPromotion:nextPromotionText({...lane, next_promotion:next, promotions}, now),
-          canPromote:next != null && !lane.paused && !!lane.promote?.enabled,
-          groups:groups(rows),
+          canPromote:next != null && lane.enabled !== false && !lane.paused && !!lane.promote?.enabled,
+          groups:groups(routed), promotionRows,
         };
       }),
     };

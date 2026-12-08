@@ -95,8 +95,8 @@ function lanePr(number, state, fields = {}) {
 }
 
 // The Lanes screen's done-when scenario: one repository, one lane, one routed pull request
-// in each live state. Plans 0003-0005 are not merged, so no attempts, promotions or
-// next promotion time are in the payload.
+// in each live state, without attempts, promotions or a next promotion time (see
+// makeLiveLanesFixture for those).
 function makeLanesFixture({ lane = exampleLane(), prs, result } = {}) {
   const fixture = makeFixture();
   const repo = fixture.state.repos[0];
@@ -116,6 +116,48 @@ function makeLanesFixture({ lane = exampleLane(), prs, result } = {}) {
     ],
     promotions: [],
   }];
+  return fixture;
+}
+
+// The Lanes screen with the diagnoser and the promoter live: lane deps has a classed red
+// pull request with a re-run and a branch update, and an open promotion pull request that
+// is green and waits for the operator (so no next promotion time); lane tooling promotes
+// next in 2 h 10 min; lane refactors is paused by the worker with its stored reason.
+const PAUSE_REASON = 'staging branch ref_test conflicts with main; merge main into ref_test by hand; ' +
+  'then resume the lane with Resume on the Lanes screen or POST /api/repos/example/atlas/lanes/refactors/resume';
+function makeLiveLanesFixture() {
+  const now = Date.now() / 1000;
+  const refactors = exampleLane({ id: 'refactors', staging_branch: 'ref_test', paused: true,
+    match: [{ authors: [], labels: ['refactor'], title_regex: '', head_prefix: '' }],
+    fix: { ...exampleLane().fix, enabled: false }, promote: { enabled: true, every_hours: 24, method: 'squash', auto_merge: false } });
+  const attempt = (id, kind, fields) => ({ id, number: 152, lane: 'deps', kind, head_before: '2'.repeat(40), head_after: '',
+    klass: 'flaky', checks: ['e2e'], summary: '', outcome: 'done', cost_usd: 0, started: now - 900, finished: now - 840, ...fields });
+  const fixture = makeLanesFixture({ prs: [
+    lanePr(151, 'waiting', { title: 'Bump lodash from 4.17.20 to 4.17.21', reason: 'checks pending or failing: unit pending' }),
+    lanePr(152, 'red', { klass: 'flaky', title: 'Bump axios from 1.7.2 to 1.7.4', reason: 'checks failing: e2e cancelled; re-run requested',
+      attempts: [attempt('a1b2c3d4e5f60718293a4b5c6d7e8f90', 'rerun', { summary: 'Re-ran e2e (cancelled)' }),
+        attempt('0f9e8d7c6b5a49382716f5e4d3c2b1a0', 'update', { klass: 'behind', outcome: 'running', started: now - 300, finished: null,
+          summary: 'Updated the branch with dep_test' })] }),
+    lanePr(154, 'green', { reason: 'ready to merge' }),
+    lanePr(155, 'parked', { fix_attempts: 3, reason: 'fix budget spent' }),
+    lanePr(170, 'green', { kind: 'promotion', base: 'main', author: '', head: '7'.repeat(40), title: 'Promote dep_test to main',
+      reason: 'ready; waiting for the operator to merge' }),
+    lanePr(171, 'waiting', { lane: 'refactors', base: 'ref_test', author: 'octo-dev', title: 'Split the invoice module',
+      reason: 'checks pending or failing: unit pending' }),
+  ] });
+  const repo = fixture.lanes.repos[0];
+  const tooling = exampleLane({ id: 'tooling', staging_branch: 'tooling_test',
+    match: [{ authors: ['renovate[bot]'], labels: [], title_regex: '', head_prefix: '' }] });
+  repo.lanes.push(tooling, refactors);
+  repo.prs.push(lanePr(172, 'green', { lane: 'tooling', base: 'tooling_test', author: 'renovate[bot]',
+    title: 'Update actions/checkout to v5', reason: 'ready to merge' }));
+  repo.result.lanes.deps = { ...repo.result.lanes.deps, next_promotion: null, counts: { waiting: 1, red: 1, green: 2, parked: 1 } };
+  repo.result.lanes.tooling = { error: '', counts: { green: 1 }, next_promotion: now + 2 * 3600 + 10 * 60 - 30, decisions: [] };
+  repo.result.lanes.refactors = { error: PAUSE_REASON, counts: { waiting: 1 }, next_promotion: null, decisions: [] };
+  repo.promotions = [{ id: 'p170', lane: 'deps', branch: 'promote/dep_test-20261208-0600', number: 170, head: '7'.repeat(40),
+    state: 'open', included: [148, 149], reason: '', created: now - 1800, finished: null, paused: 0 }];
+  repo.paused_reasons = { refactors: { reason: PAUSE_REASON, at: now - 3 * 3600 } };
+  repo.promote_requested = { deps: false, tooling: false, refactors: false };
   return fixture;
 }
 
@@ -192,4 +234,4 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
   return fixture;
 }
 
-module.exports = { test, expect, makeFixture, makeLanesFixture, exampleLane, lanePr, openDashboard };
+module.exports = { test, expect, makeFixture, makeLanesFixture, makeLiveLanesFixture, PAUSE_REASON, exampleLane, lanePr, openDashboard };

@@ -81,7 +81,7 @@ const descriptions = {
   'apply-vars':'Replace the draft variable rows with the entries in the JSON editor.',
   'repo-hosted-pause':'Include configured GitHub Actions workflows when an operator pauses this PR’s checks.',
   'lane-add':'Add a lane to this repository’s draft and open it in the lane editor. Nothing changes until you save repository settings.',
-  'lane-id':'Name the lane: lowercase letters, digits and hyphens, unique in this repository. The Lanes screen and the agent API refer to it by this id.',
+  'lane-id':'Name the lane: lowercase letters, digits and hyphens, unique in this repository. The Lanes screen and the agent API refer to it by this id. An id cannot be changed after saving: removing a lane releases its pull requests, which stay on the staging branch.',
   'lane-staging':'The branch matching pull requests are moved to and merged into, such as dep_test. It must differ from the target branch and may not start with promote/ or lane-fix/.',
   'lane-target':'The branch matching pull requests are moved away from and that promotions go to. Leave empty for the repository’s default branch.',
   'lane-enabled':'Turn the lane on or off. An off lane routes, merges and promotes nothing; its pull requests keep their recorded states.',

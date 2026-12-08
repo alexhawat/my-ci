@@ -176,7 +176,7 @@ function laneRefusal(repo, id, number = '') {
   const refusal = laneRefusals.get(laneKey(repo, id, number));
   if (!refusal) return '';
   const what = number ? `${repo} #${number}` : `lane ${id} in ${repo}`;
-  return `<div class="lane-refusal"><p role="status">${esc(refusal.text)}</p>` +
+  return `<div class="lane-refusal"><p>${esc(refusal.text)}</p>` +
     `<button type="button" class="text-button" data-lane-dismiss="${esc(laneKey(repo, id, number))}" aria-label="Dismiss the message for ${esc(what)}">Dismiss</button></div>`;
 }
 function laneButton(action, label, name, data) {
@@ -197,6 +197,24 @@ function lanePrRow(pr, lane) {
     `<div class="row-meta">${meta}</div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p>` +
     (pending ? `<p class="lane-request" role="status">${esc(pending)}</p>` : '') + laneRefusal(pr.repo, lane.id, pr.number) + '</div>' +
     (buttons.length ? `<div class="button-row">${buttons.join('')}</div>` : '') + '</li>';
+}
+// A promotion pull request: the staging branch's snapshot on its way to the target. It has
+// no Retry or Release; it is merged by the operator unless the lane merges it itself.
+function lanePromotionRow(pr) {
+  const route = pr.branch ? `from <code>${esc(pr.branch)}</code> into <code>${esc(pr.target)}</code>` : `into <code>${esc(pr.target)}</code>`;
+  return `<li class="lane-pr lane-promotion" data-number="${esc(pr.number)}"><div class="row-copy"><strong class="lane-pr-title"><span class="lane-kind">Promotion</span> ${esc(pr.title || 'Promotion #' + pr.number)}</strong>` +
+    `<div class="row-meta">${prLinks.prLink(pr.repo, pr.number)} · ${route}</div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p></div></li>`;
+}
+function lanePromotions(lane) {
+  if (!lane.promotionRows.length) return '';
+  return `<section class="lane-promotions" aria-label="Promotion: ${lane.promotionRows.length}">` +
+    `<h4><span class="state-label status-running">Promotion</span> <span class="lane-count">${lane.promotionRows.length}</span></h4>` +
+    `<ul class="lane-prs">${lane.promotionRows.map(lanePromotionRow).join('')}</ul></section>`;
+}
+function lanePauseNotice(lane) {
+  if (!lane.paused || !lane.pauseReason) return '';
+  const since = lane.pausedAt ? ` since ${date(lane.pausedAt)}` : '';
+  return `<p class="lane-notice lane-pause-notice"><strong>Paused${esc(since)}:</strong> ${esc(lane.pauseReason)}</p>`;
 }
 function laneAttempts(lane) {
   const rows = lane.groups.flatMap(group => group.prs.flatMap(pr => (pr.attempts || []).map(attempt => ({pr, attempt}))));
@@ -225,12 +243,12 @@ function lanePanel(lane) {
     `<h4><span class="state-label ${laneStateClass[group.state] || ''}">${esc(group.label)}</span> <span class="lane-count">${group.count}</span></h4>` +
     `<ul class="lane-prs">${group.prs.map(pr => lanePrRow(pr, lane)).join('')}</ul></section>`).join('');
   return `<article class="lane-panel" data-repo="${esc(lane.repo)}" data-lane="${esc(lane.id)}" aria-label="Lane ${esc(lane.id)} in ${esc(lane.repo)}">` +
-    lane.notices.map(text => `<p class="lane-notice">${esc(text)}</p>`).join('') +
+    lanePauseNotice(lane) + lane.notices.map(text => `<p class="lane-notice">${esc(text)}</p>`).join('') +
     `<div class="lane-head"><div class="row-copy"><h3 tabindex="-1" data-lane-heading="${esc(lane.repo)}/${esc(lane.id)}">Lane ${esc(lane.id)} <span class="lane-switch" data-switch="${switchText.toLowerCase()}">${switchText}</span></h3>` +
     `<p class="lane-rule">${esc(lane.sentence)}</p><p class="lane-next-promotion">${esc(lane.nextPromotion)}</p></div>` +
     (controls.length ? `<div class="button-row">${controls.join('')}</div>` : '') + '</div>' +
     pending.map(text => `<p class="lane-request" role="status">${esc(text)}</p>`).join('') + laneRefusal(lane.repo, lane.id) +
-    (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
+    lanePromotions(lane) + (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
 }
 function renderLanes() {
   settleLanePending();
@@ -248,7 +266,7 @@ function laneConfirmation(action, lane, pr) {
     retry:['Retry', `Retry ${pr?.repo} #${pr?.number} in ${where}. Its fix attempts start again from 0 of ${laneMax(lane)}, and the worker takes it out of Parked and judges it again at the lane's next pass.`],
     release:['Release', `Release ${pr?.repo} #${pr?.number} from ${where}. The pull request stays on ${lane.staging} as its base and my-ci stops tracking it: it is not merged, fixed or moved back to ${target}. Applies at the lane's next pass.`],
     pause:['Pause lane', `Pause ${where}. While it is paused, nothing is routed, fixed, merged or promoted; its pull requests keep their states and requests wait until you resume it.`],
-    resume:['Resume lane', `Resume ${where}. From the next pass the worker routes, tracks and merges its pull requests again, and applies the requests waiting on it.`],
+    resume:['Resume lane', `Resume ${where}.${lane.pauseReason ? ` It was paused because: ${lane.pauseReason}.` : ''} my-ci does not check ${lane.staging} again before resuming, so fix what caused the pause first. From the next pass the worker routes, tracks, merges and promotes again, and applies the requests waiting on it.`],
     promote:['Promote now', `Promote ${where} now. At the lane's next pass the worker snapshots ${lane.staging} and opens a pull request from it to ${target}, if ${lane.staging} is ahead. Only the interval is skipped: the promotion pull request still needs its checks and review.`],
   }[action];
 }
@@ -256,17 +274,36 @@ function laneMax(lane) {
   const rule = lanesPayload.repos.find(repo => repo.name === lane.repo)?.lanes.find(item => item.id === lane.id);
   return rule?.fix?.max_attempts ?? 'the lane limit';
 }
-// Focus after a lane control: the control itself while it is still shown, otherwise its
-// pull request's link or the lane's heading. Only when focus was lost to the list or the
-// page, so a reader who moved on keeps their place.
-function laneFocus({repo, id, number = '', selector = ''}) {
+// Focus after a lane control: the control itself while it is shown and enabled, otherwise
+// its pull request's link or the lane's heading. Only when focus was lost to the list or the
+// page, or still rests where this function put it while the control was busy, so it moves
+// back to the control once it is enabled again (a refused request) and a reader who moved
+// on keeps their place.
+function laneFocus(place) {
+  const {repo, id, number = '', selector = ''} = place;
   const list = $('lanes-list'), active = document.activeElement;
-  if (active && active !== document.body && active !== list) return;
+  const parked = place.parked && active && controlSelector(active) === place.parked;
+  if (active && active !== document.body && active !== list && !parked) return;
   const control = selector && list.querySelector(selector);
+  if (control && !control.disabled) {
+    control.focus({preventScroll:true});
+    place.parked = '';
+    return;
+  }
+  if (parked) return;
   const panel = [...list.querySelectorAll('.lane-panel')].find(item => item.dataset.repo === repo && item.dataset.lane === id);
   const row = !number ? null : panel?.querySelector(`.lane-pr[data-number="${CSS.escape(String(number))}"]`);
-  const target = control && !control.disabled ? control : row?.querySelector('a[href]') || panel?.querySelector('[data-lane-heading]');
+  const target = row?.querySelector('a[href]') || panel?.querySelector('[data-lane-heading]');
   target?.focus({preventScroll:true});
+  place.parked = target ? controlSelector(target) : '';
+}
+// Says a refusal through a live region that is in the page before the text arrives, so
+// screen readers announce it; the message also stays in place under its row or lane.
+function announceLane(text) {
+  const live = $('lanes-announce');
+  if (!live) return;
+  if (live.textContent === text) live.textContent = '';
+  live.textContent = text;
 }
 async function laneAction(button) {
   const {laneAction:action, laneRepo:repo, laneId:id, laneNumber:number = ''} = button.dataset;
@@ -296,6 +333,7 @@ async function laneAction(button) {
   } catch (error) {
     const item = {repo, id, number, selector:place.selector, text:`${title} was not recorded: ${error.message}`};
     laneRefusals.set(refusalKey, {...item, signature:laneSignature(item)});
+    announceLane(item.text);
   } finally {
     laneBusy.delete(busy);
   }
@@ -1757,6 +1795,9 @@ $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-
 // settings sends them with the rest of the configuration, and the server's refusal is
 // shown beside the field it names.
 let laneDraft = [], laneStored = [], laneEditing = null;
+// The draft lanes that are saved already: their id is fixed, because the worker would read a
+// new id as a removed lane (its pull requests released) plus a new one.
+let laneSaved = new WeakSet();
 const newLane = () => ({id:'', enabled:false, paused:false, staging_branch:'', target_branch:'', create_branch:true,
   match:[{authors:[], labels:[], title_regex:'', head_prefix:''}], green:{ignore_checks:[]}, merge:{method:'squash', delete_branch:true},
   fix:{enabled:false, max_attempts:3, max_usd_per_attempt:2, daily_usd:10, deny_paths:['.github/workflows/'], max_files:30, max_bytes:200000, base_wide_threshold:3},
@@ -1785,6 +1826,7 @@ function setFieldValue(lane, path, value) {
 function resetLanes(repo) {
   laneStored = structuredClone(repo.config.lanes || []);
   laneDraft = structuredClone(laneStored);
+  laneSaved = new WeakSet(laneDraft);
   laneEditing = null;
   clearLaneErrors();
   renderLaneRules();
@@ -1818,6 +1860,8 @@ function renderLaneEditor() {
   for (const field of $('lane-editor').querySelectorAll('input,select,textarea')) field.disabled = !lane;
   if (!lane) return;
   $('lane-editor-title').textContent = 'Lane ' + (lane.id || '(new)');
+  $('lane-id').readOnly = laneSaved.has(lane);
+  $('lane-id-hint').hidden = !laneSaved.has(lane);
   $('lane-target').placeholder = 'Empty: ' + (selectedRepo?.default_branch ? 'the default branch, ' + selectedRepo.default_branch : 'the default branch');
   for (const [id, path, kind] of laneFields) {
     const value = fieldValue(lane, path);

@@ -697,3 +697,41 @@ def test_mcp_lane_writes_need_write_runs(env):
     # Reads need read: a write-runs-only token cannot list lanes.
     assert mcp_call(http, controller, runner, "list_lanes", {}).get("isError") is True
     controller.github.request.assert_not_awaited()
+
+
+def test_agent_lanes_read_carries_the_live_attempts_promotions_and_pauses(env):
+    http, controller, raw, token_store = lanes_env(env)
+    controller.store.add_lane_promotion(
+        "o/r",
+        lane="deps",
+        branch="promote/dep_test-1",
+        number=170,
+        head="d" * 40,
+        state="merged",
+        included=[154],
+        created=10.0,
+        finished=20.0,
+    )
+    assert controller.store.pause_lane("o/r", "deps", reason="staging branch <b>conflicts</b>") is True
+    controller.store.request_lane_promotion("o/r", "deps")
+    reader, _ = token_store.create("reader", ["read"])
+    agent = http.get("/api/agent/v1/lanes", headers=agent_headers(reader)).json()
+    assert agent == http.get("/api/lanes").json()
+    (repo,) = agent["repos"]
+    assert [a["id"] for a in next(pr for pr in repo["prs"] if pr["number"] == 155)["attempts"]] == [
+        ATTEMPT_ID
+    ]
+    assert [(p["number"], p["state"], p["included"]) for p in repo["promotions"]] == [(170, "merged", [154])]
+    assert repo["paused_reasons"]["deps"]["reason"] == "staging branch <b>conflicts</b>"
+    assert repo["promote_requested"] == {"deps": True}
+
+
+def test_agent_promote_is_refused_for_a_lane_that_is_off(env):
+    http, controller, raw, token_store = lanes_env(env)
+    lane = {**LANE, "enabled": False, "promote": {"enabled": True}}
+    assert http.put("/api/repos/o/r", json={"lanes": [lane]}).status_code == 200
+    runner, _ = token_store.create("runner", ["write-runs"])
+    response = http.post("/api/agent/v1/repos/o/r/lanes/deps/promote", headers=agent_headers(runner))
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is off"}
+    assert controller.store.lane_promotion_requests("o/r") == set()
