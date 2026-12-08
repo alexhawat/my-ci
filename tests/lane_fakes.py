@@ -12,10 +12,16 @@ their job and workflow-run ids), as methods: they are recorded in their own list
 ``requests``, so ``writes()`` stays the list of mutations. :class:`RemedyGitHub` adds the
 two agent-free remedies, ``POST actions/runs/{id}/rerun-failed-jobs`` and
 ``PUT pulls/{n}/update-branch``.
+
+For the fixer (plan 0004) :class:`FixGitHub` adds the Git Data API (blobs, trees, commits,
+non-forced ref updates), ``POST pulls``, and the two evidence reads ``job_log_tail`` and
+``pull_diff`` as methods. It refuses a forced ref update outright.
 """
 
 import asyncio
+import base64
 import copy
+import hashlib
 import json
 
 import httpx
@@ -374,6 +380,152 @@ class RemedyGitHub(LaneGitHub):
         return await super().request(method, path, credential=credential, **kwargs)
 
 
+def blob_sha(data: bytes) -> str:
+    """Git's id of a blob holding ``data`` (what GitHub answers for ``POST git/blobs``)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_of_commit(sha: str) -> str:
+    """The tree :class:`FixGitHub` reports for a commit it did not make."""
+    return hashlib.sha1(f"tree of {sha}".encode()).hexdigest()
+
+
+def made_sha(kind: str, body: dict) -> str:
+    return hashlib.sha1(f"{kind}:{json.dumps(body, sort_keys=True)}".encode()).hexdigest()
+
+
+class FixGitHub(RemedyGitHub):
+    """:class:`RemedyGitHub` plus what the fixer writes and reads (plan 0004).
+
+    ``POST git/blobs`` needs ``encoding: base64`` and answers the blob's git id;
+    ``POST git/trees`` and ``POST git/commits`` answer ids derived from the body;
+    ``GET git/commits/{sha}`` answers ``tree.sha`` (:func:`tree_of_commit` for commits made
+    elsewhere) and the parents; ``PATCH git/refs/heads/{branch}`` must carry exactly
+    ``{"sha", "force": False}`` (anything else fails the test), answers 422 when the new
+    commit's parents do not include the branch's tip (not a fast forward, as GitHub does),
+    and moves the branch and any open pull request whose head branch it is (its checks
+    start again). ``POST pulls`` opens a pull request numbered from 100 by the my-ci login.
+    ``job_log_tail`` / ``pull_diff`` are methods answering ``logs`` / ``diffs``.
+    """
+
+    LOGIN = "my-ci-bot"
+
+    def __init__(self, prs, **kwargs):
+        super().__init__(prs, **kwargs)
+        self.blobs: dict[str, bytes] = {}
+        self.made_trees: list[str] = []
+        self.made_commits: dict[str, dict] = {}
+        # Exceptions the next ref update / blob creation raise, in order.
+        self.ref_errors: list[Exception] = []
+        self.blob_errors: list[Exception] = []
+        # Pull requests whose REST read reports a head in another repository.
+        self.forks: set[int] = set()
+        self.logs: dict[int, str] = {}
+        self.diffs: dict[int, str] = {}
+        self.log_reads: list[int] = []
+        self.next_number = 100
+
+    def git_writes(self):
+        return [r for r in self.requests if r[0] != "GET" and "/git/" in r[1]]
+
+    async def job_log_tail(self, repo, job_id, *, max_bytes=1_000_000):
+        self.log_reads.append(job_id)
+        return self.logs.get(job_id)
+
+    async def pull_diff(self, repo, number, *, max_bytes=400_000):
+        return self.diffs.get(number, "")
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        parts = path.split("/")
+        repo = "/".join(parts[1:3])
+        rest_path = "/".join(parts[3:])
+        body = kwargs.get("json")
+        if method == "GET" and rest_path.startswith("git/commits/"):
+            self.requests.append((method, path, body))
+            sha = rest_path.removeprefix("git/commits/")
+            made = self.made_commits.get(sha)
+            if made is not None:
+                return {
+                    "sha": sha,
+                    "tree": {"sha": made["tree"]},
+                    "parents": [{"sha": p} for p in made["parents"]],
+                }
+            return {"sha": sha, "tree": {"sha": tree_of_commit(sha)}, "parents": []}
+        if method == "POST" and rest_path == "git/blobs":
+            self.requests.append((method, path, body))
+            if self.blob_errors:
+                raise self.blob_errors.pop(0)
+            assert set(body) == {"content", "encoding"} and body["encoding"] == "base64", body
+            data = base64.b64decode(body["content"], validate=True)
+            sha = blob_sha(data)
+            self.blobs[sha] = data
+            return {"sha": sha, "url": f"https://api.github.com/repos/{repo}/git/blobs/{sha}"}
+        if method == "POST" and rest_path == "git/trees":
+            self.requests.append((method, path, body))
+            sha = made_sha("tree", body)
+            self.made_trees.append(sha)
+            return {"sha": sha, "tree": body["tree"]}
+        if method == "POST" and rest_path == "git/commits":
+            self.requests.append((method, path, body))
+            sha = made_sha("commit", body)
+            self.made_commits[sha] = body
+            return {
+                "sha": sha,
+                "tree": {"sha": body["tree"]},
+                "parents": [{"sha": p} for p in body["parents"]],
+            }
+        if method == "PATCH" and rest_path.startswith("git/refs/heads/"):
+            self.requests.append((method, path, body))
+            assert body is not None and set(body) == {"sha", "force"} and body["force"] is False, body
+            if self.ref_errors:
+                raise self.ref_errors.pop(0)
+            branch = rest_path.removeprefix("git/refs/heads/")
+            branches = self.branches[repo]
+            if branch not in branches:
+                raise GitHubError(422, method, path)
+            parents = (self.made_commits.get(body["sha"]) or {}).get("parents") or []
+            if branches[branch] not in parents:
+                raise GitHubError(422, method, path)
+            branches[branch] = body["sha"]
+            for pr in self.prs[repo]:
+                if pr["headRefName"] == branch:
+                    pr["headRefOid"] = body["sha"]
+                    pr["commits"] = rollup(body["sha"], [check(conclusion=None, status="IN_PROGRESS")])
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": body["sha"], "type": "commit"}}
+        if method == "POST" and rest_path == "pulls":
+            self.requests.append((method, path, body))
+            number = self.next_number
+            self.next_number += 1
+            sha = self.branches[repo][body["head"]]
+            pr = staged(
+                number,
+                sha=sha,
+                checks=[check(conclusion=None, status="IN_PROGRESS")],
+                login=self.LOGIN,
+                typename="User",
+                headRefName=body["head"],
+                title=body["title"],
+                baseRefOid=self.branches[repo][body["base"]],
+            )
+            pr["baseRefName"] = body["base"]
+            self.prs[repo].append(pr)
+            return {
+                "number": number,
+                "state": "open",
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "head": {"ref": body["head"], "sha": sha, "repo": {"full_name": repo}},
+                "base": {"ref": body["base"], "repo": {"full_name": repo}},
+            }
+        if method == "GET" and rest_path.startswith("pulls/") and rest_path.count("/") == 1:
+            number = int(rest_path.split("/")[1])
+            if number in self.forks:
+                answer = await super().request(method, path, credential=credential, **kwargs)
+                answer = copy.deepcopy(answer)
+                answer["head"]["repo"] = {"full_name": "someone-else/r"}
+                return answer
+        return await super().request(method, path, credential=credential, **kwargs)
+
+
 def make_store(tmp_path, *, lanes=None, enabled=False, watch_only=True, **config):
     from localci.store import Store
 
@@ -436,8 +588,300 @@ def lane_result(store, lane_id="deps") -> dict:
     return store.lane_results()[REPO]["lanes"][lane_id]
 
 
+# ---------------------------------------------------------------- promotions (plan 0005)
+
+# 2026-12-07 12:01 UTC: the wall-clock time the promotion tests start at.
+T0 = 1796644860.0
+HOUR = 3600.0
+SNAPSHOT = "promote/dep_test-20261207-1201"
+# The login my-ci's token belongs to in the fake: the author of the pull requests it opens.
+MY_CI = "my-ci-bot"
+# The default branch's tip after a promotion merged into it.
+PROMOTED = "5" * 40
+# The staging branch's tip after GitHub merged the default branch back into it.
+SYNCED = "9" * 40
+FIRST_PROMOTION = 100
+
+
+class WallClock:
+    """The injected wall clock (``time.time`` in production). Tests move it by hand."""
+
+    def __init__(self, now: float = T0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class PromoteGitHub(LaneGitHub):
+    """:class:`LaneGitHub` plus what a promotion needs: ``GET compare/{base}...{head}``,
+    ``POST merges``, ``POST pulls``, and GitHub's side effects of deleting a branch (an
+    open pull request whose head or base it was is closed). ``fail`` injects one error
+    for the next matching request, raised before GitHub acts or, with ``after=True``,
+    after it acted (a lost answer). Every request is still recorded; any other path still
+    fails the test. :class:`LaneGitHub` itself is unchanged."""
+
+    def __init__(self, prs=(), *, ahead=2, ref_exists_status=422, **kwargs):
+        super().__init__(list(prs), **kwargs)
+        # Commits the named branch has that any base lacks, by branch name.
+        self.ahead: dict[str, int] = {STAGING: ahead}
+        self.ref_exists_status = ref_exists_status
+        self.failures: list[tuple[str, str, Exception, bool]] = []
+        self.merges_status = 201
+        self.next_number = FIRST_PROMOTION
+        # Checks on the head of a pull request this fake opens.
+        self.new_checks = [check(conclusion=None, status="IN_PROGRESS")]
+        self.bodies: dict[int, str] = {}
+        # A forced ref update GitHub answers 200 for but does not apply.
+        self.ignore_ref_update = False
+
+    def fail(self, method: str, prefix: str, exc: Exception, *, after: bool = False):
+        """The next ``method`` request whose path after ``repos/o/r/`` starts with
+        ``prefix`` raises ``exc``: before GitHub acts, or after it acted with ``after``."""
+        self.failures.append((method, prefix, exc, after))
+
+    def promote_branches(self) -> list[str]:
+        return sorted(b for b in self.branches[REPO] if b.startswith("promote/"))
+
+    def open_promotions(self) -> list[dict]:
+        return [pr for pr in self.prs[REPO] if pr["headRefName"].startswith("promote/")]
+
+    def set_checks(self, number: int, checks: list[dict], *, sha: str | None = None):
+        pr = self.pr(REPO, number)
+        if sha:
+            pr["headRefOid"] = sha
+        pr["commits"] = {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": pr["headRefOid"],
+                        "statusCheckRollup": {"contexts": {"totalCount": len(checks), "nodes": checks}},
+                    }
+                }
+            ]
+        }
+
+    def merge_promotion(self, number: int):
+        """Someone merged the promotion pull request on GitHub: the default branch moved."""
+        self.close(number, merged=True)
+        self.branches[REPO]["main"] = PROMOTED
+
+    def tip_name(self, ref: str) -> str:
+        """A branch name for ``ref``, which may be a branch name or a branch's tip."""
+        branches = self.branches[REPO]
+        if ref in branches:
+            return ref
+        return next((name for name, sha in branches.items() if sha == ref), "")
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        rest_path = "/".join(path.split("?")[0].split("/")[3:])
+        failure = next(
+            (f for f in self.failures if f[0] == method and rest_path.startswith(f[1])),
+            None,
+        )
+        if failure is not None:
+            self.failures.remove(failure)
+            if not failure[3]:
+                self.requests.append((method, path, kwargs.get("json")))
+                raise failure[2]
+        result = await self.promote_request(method, path, credential=credential, **kwargs)
+        if failure is not None:
+            raise failure[2]
+        return result
+
+    async def promote_request(self, method, path, *, credential=None, **kwargs):
+        clean = path.split("?")[0]
+        parts = clean.split("/")
+        repo = "/".join(parts[1:3])
+        rest_path = "/".join(parts[3:])
+        body = kwargs.get("json")
+        branches = self.branches.get(repo, {})
+        if method == "GET" and rest_path.startswith("compare/"):
+            self.requests.append((method, path, body))
+            base, _, head_ref = rest_path.removeprefix("compare/").partition("...")
+            if not self.tip_name(base) or not self.tip_name(head_ref):
+                raise GitHubError(404, method, path)
+            ahead = self.ahead.get(self.tip_name(head_ref), 0)
+            return {
+                "status": "ahead" if ahead else "identical",
+                "ahead_by": ahead,
+                "behind_by": 0,
+                "total_commits": ahead,
+                "commits": [],
+            }
+        if method == "POST" and rest_path == "merges":
+            self.requests.append((method, path, body))
+            if body["base"] not in branches or not self.tip_name(body["head"]):
+                raise GitHubError(404, method, path)
+            self.ahead[body["base"]] = 0
+            if self.merges_status == 204:
+                return None
+            branches[body["base"]] = SYNCED
+            return {"sha": SYNCED, "commit": {"message": "Merge main into dep_test"}}
+        if method == "POST" and rest_path == "pulls":
+            self.requests.append((method, path, body))
+            head_branch, base = body["head"], body["base"]
+            if head_branch not in branches or base not in branches:
+                raise GitHubError(422, method, path)
+            if any(p["headRefName"] == head_branch and p["baseRefName"] == base for p in self.prs[repo]):
+                raise GitHubError(422, method, path)
+            number = self.next_number
+            self.next_number += 1
+            pr = staged(
+                number,
+                checks=list(self.new_checks),
+                sha=branches[head_branch],
+                login=MY_CI,
+                typename="User",
+                baseRefName=base,
+                # Its base commit is the target's tip, not the staging tip ``staged`` defaults to.
+                baseRefOid=branches[base],
+                headRefName=head_branch,
+                title=body["title"],
+            )
+            self.prs[repo].append(pr)
+            self.bodies[number] = body.get("body") or ""
+            return {
+                "number": number,
+                "state": "open",
+                "draft": False,
+                "title": body["title"],
+                "user": {"login": MY_CI},
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "base": {"ref": base, "repo": {"full_name": repo}},
+                "head": {"ref": head_branch, "sha": branches[head_branch], "repo": {"full_name": repo}},
+            }
+        if method == "POST" and rest_path == "git/refs":
+            branch = body["ref"].removeprefix("refs/heads/")
+            if branch in branches:
+                self.requests.append((method, path, body))
+                raise GitHubError(self.ref_exists_status, method, path)
+        if method == "PATCH" and rest_path.startswith("git/refs/heads/"):
+            # A forced ref update: the branch moves, and no pull request is closed.
+            self.requests.append((method, path, body))
+            branch = rest_path.removeprefix("git/refs/heads/")
+            if branch not in branches:
+                raise GitHubError(422, method, path)
+            if not self.ignore_ref_update:
+                branches[branch] = body["sha"]
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": branches[branch], "type": "commit"}}
+        if method == "GET" and rest_path == "pulls":
+            # ``GET pulls?state=open&base=<branch>``: the open pull requests into that branch.
+            self.requests.append((method, path, body))
+            query = dict(part.split("=", 1) for part in path.partition("?")[2].split("&") if "=" in part)
+            if query.get("page", "1") != "1":
+                return []
+            return [
+                {**rest(pr, merged=False), "state": "open"}
+                for pr in self.prs[repo]
+                if query.get("state") == "open" and pr["baseRefName"] == query.get("base")
+            ]
+        if method == "DELETE" and rest_path.startswith("git/refs/heads/"):
+            result = await super().request(method, path, credential=credential, **kwargs)
+            branch = rest_path.removeprefix("git/refs/heads/")
+            for pr in list(self.prs[repo]):
+                if branch in (pr["headRefName"], pr["baseRefName"]):
+                    self.close(pr["number"])  # GitHub closes it, unmerged.
+            return result
+        return await super().request(method, path, credential=credential, **kwargs)
+
+
+def promote_lane(**promote) -> dict:
+    """The deps lane with promotion on (every 6 hours, merge, operator merges)."""
+    return deps_lane(promote={"enabled": True, **promote})
+
+
+def merged_row(
+    store, number, *, updated, lane_id="deps", kind="routed", title=None, author="dependabot[bot]"
+):
+    """A lane pull request merged into the staging branch at ``updated`` (wall clock)."""
+    store.upsert_lane_pr(
+        REPO,
+        number,
+        lane=lane_id,
+        state="merged",
+        kind=kind,
+        head=head(number % 10 or 1),
+        base=STAGING,
+        reason=f"merged into {STAGING}",
+        title=f"Bump thing {number}" if title is None else title,
+        author=author,
+    )
+    store.execute(
+        "UPDATE lane_prs SET updated=?, created=? WHERE repo=? AND number=?",
+        (updated, updated - 60, REPO, number),
+    )
+
+
+def seed_promotion(
+    store,
+    *,
+    created,
+    state="merged",
+    number=90,
+    branch="promote/dep_test-20261207-0600",
+    sha=STAGING_TIP,
+    included=(),
+    lane_id="deps",
+    reason="",
+):
+    """A ``lane_promotions`` row as an earlier pass left it (spec §3)."""
+    store.execute(
+        "INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            f"seed-{number}",
+            REPO,
+            lane_id,
+            branch,
+            number,
+            sha,
+            state,
+            json.dumps(list(included)),
+            reason,
+            created,
+            None if state == "open" else created + 60,
+        ),
+    )
+
+
+def promotions(store, state=None) -> list[dict]:
+    rows_ = store.rows("SELECT * FROM lane_promotions WHERE repo=? ORDER BY created", (REPO,))
+    return [row for row in rows_ if state is None or row["state"] == state]
+
+
+def promote_pass(store, github, clock, **kwargs):
+    """One pass of a new engine object, as after a worker restart, on the injected wall clock."""
+    asyncio.run(make_engine(store, github, wall_clock=clock, **kwargs).run_once())
+
+
+def saved_lane(store, lane_id="deps") -> dict:
+    config = json.loads(store.repo(REPO)["config"])
+    return next(item for item in config["lanes"] if item["id"] == lane_id)
+
+
 __all__ = [
     "BASE_MAIN",
+    "FixGitHub",
+    "FIRST_PROMOTION",
+    "HOUR",
+    "MY_CI",
+    "PROMOTED",
+    "SNAPSHOT",
+    "SYNCED",
+    "T0",
+    "PromoteGitHub",
+    "WallClock",
+    "merged_row",
+    "promote_lane",
+    "promote_pass",
+    "promotions",
+    "saved_lane",
+    "seed_promotion",
     "MERGE_SHA",
     "REFACTOR_STAGING",
     "REPO",
@@ -446,6 +890,7 @@ __all__ = [
     "LaneGitHub",
     "RemedyGitHub",
     "check",
+    "blob_sha",
     "deps_lane",
     "head",
     "lane",
@@ -466,4 +911,5 @@ __all__ = [
     "state",
     "status",
     "track_pass",
+    "tree_of_commit",
 ]

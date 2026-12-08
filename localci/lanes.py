@@ -9,6 +9,7 @@ validated here but not acted on yet.
 """
 
 import re
+from collections.abc import Collection
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -272,6 +273,52 @@ def lane_refusal(
         local=local,
         require_my_ci=require_my_ci,
     )
+
+
+# Head branches of my-ci's own promotion and sync pull requests.
+RESERVED_HEADS = ("promote/", "lane-sync/")
+# The reserved prefixes a row of each kind may have as its head. Only the router adopts
+# pull requests it did not make, and it uses the ``routed`` entry: none. Rows of the
+# other kinds are created by my-ci's own code paths for branches it made.
+ALLOWED_HEADS: dict[str, tuple[str, ...]] = {
+    "routed": (),
+    "base-fix": (),
+    "promotion": ("promote/",),
+    "sync": ("lane-sync/",),
+}
+
+
+def lane_branches(lanes: list[dict], default: str) -> set[str]:
+    """Every lane's staging and target branch (an empty target is the default branch)."""
+    return {branch for lane in lanes for branch in (lane["staging_branch"], lane["target_branch"] or default)}
+
+
+def unsafe_branch(branch: str, *, default: str, lanes: Collection[str], allowed: tuple[str, ...] = ()) -> str:
+    """Why a lane must not adopt, merge, change or delete the head branch ``branch``, or
+    ``""``: it is not a plain branch name, it is the repository's default branch, a lane's
+    staging or target branch (``lanes``), or reserved for my-ci's promotions and syncs
+    (unless its prefix is in ``allowed``, see ``ALLOWED_HEADS``)."""
+    if not valid_branch(branch):
+        return "it is not a plain branch name"
+    if branch == default:
+        return "it is the repository's default branch"
+    if branch in lanes:
+        return "it is a lane's staging or target branch"
+    if branch.startswith(RESERVED_HEADS) and not branch.startswith(allowed):
+        return "it is reserved for my-ci's promotions"
+    return ""
+
+
+def unsafe_head(pr: dict, *, repo: str, default: str, lanes: Collection[str], kind: str = "routed") -> str:
+    """Why a lane must leave the pull request's head branch alone, or ``""``: it is in
+    another repository, or :func:`unsafe_branch` with the prefixes ``kind`` may use."""
+    branch = pr.get("headRefName") or ""
+    head_repo = (pr.get("headRepository") or {}).get("nameWithOwner") or ""
+    if pr.get("isCrossRepository") is not False or head_repo.casefold() != repo.casefold():
+        why = "it is in another repository"
+    else:
+        why = unsafe_branch(branch, default=default, lanes=lanes, allowed=ALLOWED_HEADS.get(kind, ()))
+    return f"my-ci changes nothing on its head branch {branch}: {why}" if why else ""
 
 
 def lane_state(pr: dict, lane: dict, refusal: str | None) -> tuple[str, str]:

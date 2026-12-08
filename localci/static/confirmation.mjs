@@ -4,7 +4,8 @@ const message = document.getElementById('confirmation-message');
 const accept = document.getElementById('confirmation-accept');
 let pending = false;
 
-export async function confirmAction(action, explanation) {
+// The accept button is styled as dangerous unless the caller passes {danger:false}.
+export async function confirmAction(action, explanation, {danger = true} = {}) {
   if (pending) return false;
   const owner = document.activeElement?.closest('dialog');
   const cancel = () => { if (dialog.open) dialog.close('cancel'); };
@@ -13,6 +14,7 @@ export async function confirmAction(action, explanation) {
     heading.textContent = action + '?';
     message.textContent = explanation;
     accept.textContent = action;
+    accept.classList.toggle('danger', danger);
     accept.dataset.helpTitle = action;
     accept.dataset.helpDetail = explanation;
     dialog.returnValue = '';
