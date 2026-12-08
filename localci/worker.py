@@ -15,7 +15,9 @@ from pathlib import Path
 from localci import github_status
 from localci.auto_merge import AutoMerger
 from localci.controller import Controller
+from localci.lane_agent import OpenCodeEngine, run_command
 from localci.lane_engine import LaneEngine
+from localci.lane_fix import Fixer, sweep_attempts
 from localci.log_context import log_context
 from localci.service_logs import retain_logs
 
@@ -52,6 +54,8 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             retain_logs(root, "worker")
         log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
         controller = Controller(root)
+        # No fix runs yet: remove what a crashed one left, its decrypted env file included.
+        await asyncio.to_thread(sweep_attempts, root)
         stopped = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
         if stop is None:
@@ -67,11 +71,14 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             asyncio.create_task(
                 AutoMerger(controller.store, controller.github, on_merged=controller.wake.set).loop()
             ),
-            # Likewise only this service retargets and merges pull requests for a lane. No
-            # fix runner yet: the fix stage is not active.
+            # Likewise only this service retargets, fixes and merges pull requests for a lane.
             asyncio.create_task(
                 LaneEngine(
-                    controller.store, controller.github, runner_factory=None, on_merged=controller.wake.set
+                    controller.store,
+                    controller.github,
+                    runner_factory=None,
+                    fixer=lane_fixer(controller),
+                    on_merged=controller.wake.set,
                 ).loop()
             ),
         ]
@@ -97,6 +104,21 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             )
             await asyncio.to_thread(controller.store.close)
             log.info("Execution worker stopped", extra=log_context("worker-lifecycle"))
+
+
+def lane_fixer(controller: Controller) -> Fixer:
+    """The lane fix agent: a container from the review image, the review's share of the
+    host (2 CPUs, 4 GB), the repository's review credentials and nothing else."""
+    engine = OpenCodeEngine(
+        run_command, image=os.environ.get("LOCALCI_REVIEW_IMAGE", ""), cpus=2, memory_gb=4
+    )
+    return Fixer(
+        root=controller.root,
+        engine=engine,
+        secrets=controller.secrets,
+        token=controller.github.token,
+        ready=controller.containers_swept.wait,
+    )
 
 
 def main():
