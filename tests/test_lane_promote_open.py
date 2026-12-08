@@ -526,7 +526,7 @@ def test_a_fork_pull_request_from_a_branch_of_the_pending_snapshots_name_is_neve
     github.fail("POST", "pulls", GitHubError(502, "POST", "repos/o/r/pulls"))  # before GitHub acts
     clock = WallClock()
     promote_pass(store, github, clock)
-    assert promotions(store) == []
+    assert promotions(store, "open") == []
     github.prs[REPO].append(fork_pr(7, SNAPSHOT, "main", sha=STAGING_TIP))
     clock.advance(60)
     promote_pass(store, github, clock)
