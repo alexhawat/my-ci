@@ -8,7 +8,7 @@ import {renderActivity, updatePanel} from './activity-view.mjs';
 import {destinations, routeFrom, routeHref} from './navigation.mjs';
 import {agentConnections} from './connections.mjs';
 import {allocation, usageDays} from './worker-ui.mjs';
-import {effectiveMode, modeFlags, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
+import {effectiveMode, modeFlags, runsLocally, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
 import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
@@ -943,7 +943,7 @@ async function configure(name) {
   repoSession++; draftBase=null; immediateActions.clear();
   for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
-  $('repo-backup-workflow').value=r.config.backup_workflow||'';
+  $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';
   $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
   $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
   $('repo-require-previous').checked=!!r.config.require_previous_workflow_success;
@@ -1013,13 +1013,17 @@ function updateDraft() {
     (immediateActions.size?` Saved separately: ${[...immediateActions].join(', ')}.`:'');
 }
 function showLocalSettings() {
-  const mode=repositoryMode(), run=mode==='run';
+  const mode=repositoryMode(), run=runsLocally(mode);
   $('local-settings').hidden=!run;
   $('repo-secrets').hidden=!run;
   // Dormant options retain their values; hidden required fields must not block Save.
   for (const group of [$('local-settings'),$('repo-mergecraft')]) {
     for (const field of group.querySelectorAll('input[type=number]')) field.disabled=!run;
   }
+  const backup=mode==='backup';
+  $('backup-ci-options').hidden=!backup;
+  $('repo-backup-workflow').disabled=!backup;
+  $('repo-backup-delay').disabled=!backup;
   showIntegrations();
   if (!selectedRepo) return;
   const auto=automationState(mode,$('repo-auto-merge').checked);
@@ -1029,7 +1033,7 @@ function showLocalSettings() {
   updateDraft();
 }
 function showIntegrations() {
-  $('repo-mergecraft').hidden=repositoryMode()!=='run';
+  $('repo-mergecraft').hidden=!runsLocally(repositoryMode());
   $('native-review-settings').hidden=!mergecraft();
   $('repo-ci-requires-review').disabled=!$('repo-review').checked;
   for (const button of $('settings').querySelectorAll('[data-section]')) button.hidden=$(button.dataset.section).hidden;
@@ -1544,8 +1548,8 @@ $('settings-form').addEventListener('submit',async event=>{
   try {
     const config={
       ...modeFlags(mode),
-      backup_workflow:$('repo-backup-workflow').value.trim(),
-      backup_delay_minutes:Number($('repo-backup-delay').value),
+      backup_workflow:mode==='backup' ? $('repo-backup-workflow').value.trim() : mode==='run' ? '' : repo.config.backup_workflow||'',
+      backup_delay_minutes:mode==='backup' ? Number($('repo-backup-delay').value) : repo.config.backup_delay_minutes??10,
       github_actions_pause:$('repo-hosted-pause').checked,
       run_bot_prs:$('repo-run-bot-prs').checked,
       publish_workflow_review:$('repo-publish-workflow-review').checked,
@@ -1569,12 +1573,13 @@ $('settings-form').addEventListener('submit',async event=>{
       // Lanes only when edited here: the dashboard keeps the stored lanes when they are
       // left out, so a dialog opened earlier cannot send back a stale copy of them.
       ...(changedGroups().includes('Lanes')?{lanes:laneDraft}:{}),
-      ...(mergecraft()&&mode==='run'?pipeline.payload():{}),
+      ...(mergecraft()&&runsLocally(mode)?pipeline.payload():{}),
     };
     await api(`/repos/${repo.name}`,{method:'PUT',body:JSON.stringify(config)});
     draftBase=null;$('settings').close();
     const result={
       watch:`Watching ${repo.name}. PRs and GitHub CI appear after the next sync. Local checks are off.`,
+      backup:`Watching ${repo.name}. Local CI is on standby for ${config.backup_workflow}.`,
       off:'Repository is off. Queued and active local runs receive a cancellation request.',
       run:'Settings saved. New attempts use this configuration.',
     };
