@@ -365,6 +365,7 @@ def test_promote_now_with_the_staging_branch_behind_merges_it_level_directly_whe
     promote_pass(store, github, clock)
     assert github.writes() == [DIRECT]
     assert github.sync_prs() == [] and promotions(store) == []
+    github.ahead[STAGING] = 2  # the fake's merge zeroes it; the staging branch is still ahead
     clock.advance(60)
     promote_pass(store, github, clock)
     assert len(promotions(store, "open")) == 1
