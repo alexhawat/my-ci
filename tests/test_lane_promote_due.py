@@ -297,3 +297,89 @@ def test_a_request_is_per_lane_and_per_repository(tmp_path):
     assert store.lane_promotion_requests(REPO) == {"deps", "refactor"}
     assert store.lane_promotion_requests("o/other") == {"deps"}
     assert store.lane_promotion_requests("o/none") == set()
+
+
+# ---------------------------------------------------------------- sync by pull request (spec §10.5)
+
+
+@pytest.mark.parametrize("state", ["waiting", "green", "red", "parked"])
+def test_an_open_sync_pull_request_blocks_the_promotion(state):
+    row = lane_pr(7, kind="sync", state=state)
+    assert due(full_lane(), rows=[row]) == "sync pull request #7 is open"
+    assert due(full_lane(), rows=[row], requested=True) == "sync pull request #7 is open"
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        lane_pr(7, kind="sync", state="merged"),
+        lane_pr(7, kind="sync", state="released"),
+        lane_pr(7, kind="sync", lane="refactor"),
+    ],
+    ids=["merged", "released", "other-lane"],
+)
+def test_a_finished_or_other_lanes_sync_does_not_block(row):
+    assert due(full_lane(), rows=[row]) is None
+
+
+def test_promote_now_with_the_staging_branch_behind_opens_a_sync_first(tmp_path):
+    from tests.lane_sync_fakes import DIRECT, SyncGitHub
+
+    store = ahead_store(tmp_path)
+    store.request_lane_promotion(REPO, "deps")
+    github = SyncGitHub()
+    github.behind[STAGING] = 1  # someone pushed to the target directly
+    github.refuse_direct_merge(422)
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    writes = github.writes()
+    assert writes[0] == DIRECT
+    assert [r[:2] for r in writes[1:]] == [("POST", "repos/o/r/git/refs"), ("POST", "repos/o/r/pulls")]
+    assert writes[1][2]["ref"] == "refs/heads/lane-sync/dep_test-20261207-1201"
+    assert writes[2][2]["base"] == STAGING
+    assert promotions(store) == []
+    assert store.lane_promotion_requests(REPO) == {"deps"}
+    (sync,) = github.sync_prs()
+    # Open: the request waits, nothing more is sent.
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert promotions(store) == []
+    # Merged: the promotion opens and consumes the request.
+    github.close_sync(sync["number"], merged=True)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert len(promotions(store, "open")) == 1
+    assert store.lane_promotion_requests(REPO) == set()
+
+
+def test_promote_now_with_the_staging_branch_behind_merges_it_level_directly_when_allowed(tmp_path):
+    from tests.lane_sync_fakes import DIRECT, SyncGitHub
+
+    store = ahead_store(tmp_path)
+    store.request_lane_promotion(REPO, "deps")
+    github = SyncGitHub()
+    github.behind[STAGING] = 1
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert github.writes() == [DIRECT]
+    assert github.sync_prs() == [] and promotions(store) == []
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert len(promotions(store, "open")) == 1
+    assert github.writes().count(DIRECT) == 1
+    assert store.lane_promotion_requests(REPO) == set()
+
+
+def test_a_due_promotion_without_a_request_does_not_sync_first(tmp_path):
+    """Bringing the staging branch level is for after a promotion and for promote-now; an
+    ordinary due promotion opens as before."""
+    from tests.lane_sync_fakes import SyncGitHub
+
+    store = ahead_store(tmp_path)
+    github = SyncGitHub()
+    github.behind[STAGING] = 1
+    promote_pass(store, github, WallClock())
+    assert [r[:2] for r in github.writes()] == [("POST", "repos/o/r/git/refs"), ("POST", "repos/o/r/pulls")]
+    assert github.writes()[0][2]["ref"].startswith("refs/heads/promote/")

@@ -650,3 +650,84 @@ def test_the_next_promotion_waits_for_the_sync_pull_request(tmp_path, status):
     promote_pass(store, github, clock)
     assert len(promotions(store, "open")) == 1
     assert lane_result(store)["error"] == ""
+
+
+# ---------------------------------------------------------------- plan D10: a pending reset survives a pause
+
+
+def pause_by_unread_reset(github):
+    github.ignore_ref_update = True
+    return (
+        f"staging branch {STAGING} is at {STAGING_TIP[:12]} after my-ci reset it to main "
+        f"({PROMOTED[:12]}); check it by hand{RESUME}"
+    )
+
+
+RESET_CAUSES = [pause_by_refused_reset, pause_by_moved_staging, pause_by_open_pr, pause_by_unread_reset]
+RESET_IDS = ["refused", "tip-moved", "open-pr", "read-back-mismatch"]
+
+
+@pytest.mark.parametrize("cause", RESET_CAUSES, ids=RESET_IDS)
+def test_resume_without_fixing_the_branch_pauses_the_lane_again(tmp_path, cause):
+    """A reset left undone by a pause stays pending: the first pass after Resume performs
+    the guarded reset or pauses again, sending at most the one guarded write."""
+    store, github, clock = opened(tmp_path, method="squash")
+    message = cause(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+    assert store.lane_promotion_work(REPO)["reset"] != {}
+    if cause is pause_by_refused_reset:
+        cause(github)  # GitHub still refuses the forced update
+    assert store.resume_lane(REPO, "deps") is True
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+    assert len(github.writes()) <= 1
+    assert all(r == ref_patch(STAGING, PROMOTED) for r in github.writes())
+    assert store.lane_promotion_work(REPO)["reset"] != {}
+
+
+@pytest.mark.parametrize("cause", RESET_CAUSES, ids=RESET_IDS)
+def test_resume_after_the_operator_reset_the_branch_clears_the_pending_reset(tmp_path, cause):
+    store, github, clock = opened(tmp_path, method="squash")
+    cause(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    # The operator resets the staging branch to the target by hand and closes what was open.
+    github.ignore_ref_update = False
+    github.branches[REPO][STAGING] = PROMOTED
+    for pr in list(github.prs[REPO]):
+        if pr["baseRefName"] == STAGING:
+            github.close(pr["number"])
+    assert store.resume_lane(REPO, "deps") is True
+    github.requests.clear()
+    for _ in range(2):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+        assert github.writes() == []
+        assert saved_lane(store).get("paused", False) is False
+        assert lane_result(store)["error"] == ""
+    assert store.lane_promotion_work(REPO)["reset"] == {}
+
+
+def test_no_routed_pull_request_is_merged_while_a_reset_is_pending(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    pause_by_refused_reset(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    green = staged(3)
+    github.prs[REPO].append(green)
+    github.branches[REPO][green["headRefName"]] = green["headRefOid"]
+    store.upsert_lane_pr(REPO, 3, lane="deps", state="waiting", head=green["headRefOid"], base=STAGING)
+    assert store.resume_lane(REPO, "deps") is True
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.merges() == []
+    assert saved_lane(store)["paused"] is True
+    assert github.branches[REPO][STAGING] == STAGING_TIP

@@ -1,0 +1,225 @@
+"""The sync pull request's gate, merge and settlement (spec §10.5; W1.2).
+
+The sync pull request (``kind = sync``) is judged by the lane's own ``green`` rules,
+``ignore_checks`` included, and merged with a merge commit whatever the lane's merge
+method. It is never diagnosed, re-run, updated or fixed: a red or conflicting sync pauses
+the lane and names it. Merged or closed by someone else, it is settled and its snapshot
+deleted. Only the ``lane-sync/`` branch the engine stored is ever deleted.
+"""
+
+import json
+
+from tests.lane_fakes import (
+    MY_CI,
+    PROMOTED,
+    REPO,
+    SNAPSHOT,
+    STAGING,
+    lane_result,
+    make_store,
+    promote_pass,
+    rows,
+    saved_lane,
+    staged,
+)
+from tests.lane_sync_fakes import (
+    DIRECT,
+    HOUR,
+    RESUME,
+    SYNC_BRANCH,
+    SYNC_PR,
+    SyncGitHub,
+    WallClock,
+    merge_put,
+    ref_delete,
+    refused_then_merged,
+    sync_lane,
+    sync_open,
+    work,
+)
+from tests.test_lane_router import check
+
+
+def red_reason(reason: str) -> str:
+    return (
+        f"sync pull request #{SYNC_PR} into {STAGING} cannot be merged: {reason}; bring {STAGING} level "
+        f"with main by hand, or close #{SYNC_PR}{RESUME}"
+    )
+
+
+# ---------------------------------------------------------------- green and merged
+
+
+def test_a_sync_is_green_by_the_lanes_rules_with_its_ignored_checks(tmp_path):
+    store, github, clock = sync_open(tmp_path, green={"ignore_checks": ["flaky"]})
+    github.set_checks(SYNC_PR, [check(), check("flaky", "FAILURE")])
+    promote_pass(store, github, clock)
+    assert github.writes() == [merge_put(), ref_delete(SYNC_BRANCH)]
+    assert rows(store)[SYNC_PR]["state"] == "merged"
+
+
+def test_a_check_the_lane_does_not_ignore_keeps_the_sync_from_merging(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check(), check("flaky", "FAILURE")])
+    promote_pass(store, github, clock)
+    assert github.merges() == []
+    assert rows(store)[SYNC_PR]["state"] == "red"
+
+
+def test_a_sync_is_merged_with_a_merge_commit_when_the_lane_squashes(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    assert saved_lane(store).get("merge", {}).get("method", "squash") == "squash"
+    github.set_checks(SYNC_PR, [check()])
+    promote_pass(store, github, clock)
+    assert github.merges() == [merge_put(method="merge")]
+
+
+def test_a_sync_is_merged_with_a_merge_commit_when_the_lane_rebases(tmp_path):
+    store, github, clock = sync_open(tmp_path, merge={"method": "rebase", "delete_branch": True})
+    github.repos[REPO]["rebaseMergeAllowed"] = True
+    github.set_checks(SYNC_PR, [check()])
+    promote_pass(store, github, clock)
+    assert github.merges() == [merge_put(method="merge")]
+
+
+def test_without_merge_commits_the_lane_shows_an_error_and_opens_nothing(tmp_path):
+    store, github, clock = refused_then_merged(tmp_path)
+    github.repos[REPO]["mergeCommitAllowed"] = False
+    promote_pass(store, github, clock)
+    assert github.writes() == [DIRECT, ref_delete(SNAPSHOT)]
+    message = (
+        f"a sync pull request into {STAGING} needs merge commits, which the repository does not allow; "
+        f"allow merge commits, or merge main into {STAGING} by hand"
+    )
+    assert lane_result(store)["error"] == message
+    github.requests.clear()
+    clock.advance(HOUR)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert lane_result(store)["error"] == message
+    # Allowed again: the stored need is acted on.
+    github.repos[REPO]["mergeCommitAllowed"] = True
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert [r[2]["head"] for r in github.pulls_posts()] == [SYNC_BRANCH]
+
+
+# ---------------------------------------------------------------- red: pause, never fix
+
+
+def assert_never_remedied(store, github):
+    assert not [r for r in github.requests if r[1].endswith(("/rerun-failed-jobs", "/update-branch"))]
+    assert github.branch_check_reads == [] and github.check_run_reads == []
+    assert store.rows("SELECT * FROM lane_attempts WHERE repo=? AND number=?", (REPO, SYNC_PR)) == []
+    assert rows(store)[SYNC_PR]["klass"] == ""
+
+
+def test_a_red_sync_pauses_the_lane_naming_it_and_is_never_re_run_or_updated(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    pr = github.pr(REPO, SYNC_PR)
+    github.set_checks(SYNC_PR, [check(), check("e2e", "CANCELLED")])
+    github.workflow_runs[(pr["headRefOid"], "e2e")] = (501, 601)  # re-runnable, were it routed
+    pr["baseRefOid"] = "0" * 40  # behind the staging tip, were it routed
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason("checks failing: e2e cancelled")
+    assert_never_remedied(store, github)
+    # Resumed without a fix: paused again, still nothing sent.
+    store.resume_lane(REPO, "deps")
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert saved_lane(store)["paused"] is True
+    assert_never_remedied(store, github)
+
+
+def test_a_conflicting_sync_pauses_the_lane_naming_it(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check()])
+    github.pr(REPO, SYNC_PR)["mergeable"] = "CONFLICTING"
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason("GitHub reports it CONFLICTING")
+    assert_never_remedied(store, github)
+
+
+def test_a_sync_whose_head_moved_is_never_merged(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check()], sha="4" * 40)
+    github.branches[REPO][SYNC_BRANCH] = "4" * 40
+    promote_pass(store, github, clock)
+    assert github.merges() == []
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason(
+        f"its head moved off {PROMOTED[:12]}, the commit my-ci opened it at"
+    )
+
+
+# ---------------------------------------------------------------- settled by someone else
+
+
+def test_a_sync_merged_by_someone_else_is_settled_and_its_snapshot_deleted(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.close_sync(merged=True)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete(SYNC_BRANCH)]
+    assert (rows(store)[SYNC_PR]["state"], rows(store)[SYNC_PR]["reason"]) == (
+        "merged",
+        f"merged into {STAGING}",
+    )
+    assert work(store)["sync"] == {}
+    github.requests.clear()
+    clock.advance(HOUR)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+
+
+def test_a_sync_closed_by_someone_else_is_settled_and_not_opened_again(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.close_sync(merged=False)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete(SYNC_BRANCH)]
+    assert (rows(store)[SYNC_PR]["state"], rows(store)[SYNC_PR]["reason"]) == ("released", "closed")
+    assert work(store)["sync"] == {}
+    github.requests.clear()
+    for _ in range(2):
+        clock.advance(HOUR)
+        promote_pass(store, github, clock)
+    assert github.writes() == []
+
+
+# ---------------------------------------------------------------- branches
+
+
+def test_only_the_lane_sync_branch_the_engine_stored_is_ever_deleted(tmp_path):
+    store, github, clock = refused_then_merged(tmp_path)
+    github.branches[REPO]["lane-sync/dep_test-other"] = "4" * 40
+    promote_pass(store, github, clock)
+    github.set_checks(SYNC_PR, [check()])
+    for _ in range(3):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+    deleted = {r[1].removeprefix("repos/o/r/git/refs/heads/") for r in github.deletes()}
+    assert deleted == {SNAPSHOT, SYNC_BRANCH}
+    assert github.branches[REPO]["lane-sync/dep_test-other"] == "4" * 40
+
+
+def test_a_pr_from_a_lane_sync_branch_is_never_routed(tmp_path):
+    store = make_store(tmp_path, lanes=[sync_lane()])
+    pr = staged(
+        8,
+        login=MY_CI,
+        typename="User",
+        labels=("refactor",),
+        baseRefName="main",
+        headRefName="lane-sync/dep_test-20261207-0001",
+    )
+    github = SyncGitHub([pr], ahead=0)
+    config = json.loads(store.repo(REPO)["config"])
+    config["lanes"][0]["match"] = [{"labels": ["refactor"]}]
+    store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(config), REPO))
+    promote_pass(store, github, WallClock())
+    assert github.writes() == []
+    assert 8 not in rows(store)
