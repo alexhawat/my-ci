@@ -2,7 +2,7 @@
 
 ``localci.editor_model`` owns the two models my-ci sends to the friend app, both
 conversions, ``review_revision`` and ``changed_review_keys``.  The bounds are the
-``RepoConfig`` fields, not copies, and every red test here is green after W3.
+``RepoConfig`` fields, not copies, and every test here passes from W3 on.
 """
 
 import json
@@ -12,8 +12,6 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from localci.app import RepoConfig
-
-pytestmark = pytest.mark.xfail(reason="green after W3: localci.editor_model does not exist yet", strict=False)
 
 SECRET = "synthetic-review-key"
 SETTINGS_KEYS = [

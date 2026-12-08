@@ -2,20 +2,14 @@
 
 ``localci.store`` gains ``editor_audit`` with its index at schema 13, the pruning
 insert of ``localci.agent_tokens`` and the ``editor_load:<repo>`` setting.  Every
-test here is red until W3.
+test here passes from W3 on.
 """
 
 import json
 import sqlite3
 import time
 
-import pytest
-
 from localci.store import SCHEMA_VERSION, Store
-
-pytestmark = pytest.mark.xfail(
-    reason="green after W3: the editor_audit table and its accessors do not exist yet", strict=False
-)
 
 DAY = 24 * 60 * 60
 SECRET = "synthetic-review-key"

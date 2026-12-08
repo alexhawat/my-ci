@@ -159,8 +159,8 @@ re-record, and it is re-recorded by `test-creator` with a rationale in this file
 |------|--------|--------|-------|
 | `test_review_golden.py` | none (characterisation) | — | 17 |
 | `test_effective_review.py` | none — removed by W2.R (`xfail(strict=False)` `green after W2` before) | — | 28 |
-| `test_editor_model.py` | module `xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` | W3 | 56 |
-| `test_editor_store.py` | module `xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` | W3 | 9 |
+| `test_editor_model.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` before) | — | 56 |
+| `test_editor_store.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` before) | — | 9 |
 | `test_editor_api.py` | module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` | W4 | 32 |
 | `test_editor_contract.py` | per-test `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` on the three route-driven tests | W4 | 3 of 6 |
 
@@ -182,8 +182,25 @@ xfailed** (the W3/W4 cases). Evidence:
 `.ignorelocal/evidence/0001-editor-api-wave-plan/w2-r.txt`.
 
 The `allowFallback` amendment above is unchanged by this wave; the code follows the assertion
-(`5fd2964`). W3 markers (`test_editor_model.py`, `test_editor_store.py`) and W4 markers
-(`test_editor_api.py`, `test_editor_contract.py`) remain for their own `Wn.R`.
+(`5fd2964`).
+
+## W3.R reconciliation (2026-12-08)
+
+The module `xfail` markers of `test_editor_model.py` and `test_editor_store.py` are gone; the
+only other change in those two files is the docstring sentence that said the tests were red
+until W3. No assertion, fixture or id changed. Run as ordinary tests:
+`uv run pytest -q tests/test_editor_model.py tests/test_editor_store.py` → **65 passed**
+(`test_editor_model.py` 56, `test_editor_store.py` 9), no xfail, xpass or skip. The review and
+dashboard contracts, unedited — `tests/test_review_golden.py`, `tests/test_effective_review.py`,
+`tests/test_review_startup.py`, `tests/test_review_policy.py`, `tests/test_review_permissions.py`,
+`tests/test_settings_and_sources.py`, `tests/test_agent_access.py`, `tests/test_dashboard.py` →
+**328 passed**. Project gates: ruff and format clean, `pyright -p pyproject.toml` 0 errors. Full
+`uv run pytest -q` → **2259 passed, 1 skipped, 34 xfailed, 1 xpassed**. The one xpass is
+`test_editor_api.py::test_a_write_with_the_wrong_origin_is_403`: its last assertion reads the
+new `Store.editor_audit`, which exists from W3, and the `403` is the existing middleware's, so it
+passes on its own merits and stays counted under the W4 marker for W4.R to remove. Evidence:
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w3-r.txt`. W4 markers (`test_editor_api.py`,
+`test_editor_contract.py`) remain for their own `Wn.R`.
 
 ## Baseline red/green split (W1.7)
 
