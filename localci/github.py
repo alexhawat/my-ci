@@ -897,6 +897,50 @@ class GitHub:
             except RuntimeError:
                 pass
 
+    # The Git Data API: what the lane fixer pushes, one object at a time, without git.
+
+    async def create_blob(self, repo: str, data: bytes) -> str:
+        """Store ``data`` as a blob (sent base64, so any bytes survive) and return its id."""
+        result = await self.request(
+            "POST",
+            f"repos/{repo}/git/blobs",
+            json={"content": base64.b64encode(data).decode(), "encoding": "base64"},
+        )
+        return _object_id(result, "blob", repo)
+
+    async def create_tree(self, repo: str, base_tree: str, entries: list[dict]) -> str:
+        """A tree that is ``base_tree`` with ``entries`` written over it (``sha: None``
+        deletes a path); its id."""
+        result = await self.request(
+            "POST", f"repos/{repo}/git/trees", json={"base_tree": base_tree, "tree": entries}
+        )
+        return _object_id(result, "tree", repo)
+
+    async def create_commit(self, repo: str, message: str, tree: str, parents: list[str]) -> str:
+        """A commit of ``tree`` on ``parents``, authored as the token's login; its id. It
+        is on no branch until a ref is moved to it."""
+        result = await self.request(
+            "POST", f"repos/{repo}/git/commits", json={"message": message, "tree": tree, "parents": parents}
+        )
+        return _object_id(result, "commit", repo)
+
+    async def update_ref(self, repo: str, branch: str, sha: str):
+        """Move ``branch`` to ``sha`` as a fast forward only. There is no way to force it:
+        GitHub refuses (HTTP 422) when ``sha`` does not descend from the branch's tip."""
+        await self.request(
+            "PATCH",
+            f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": sha, "force": False},
+        )
+
+    async def tree_of(self, repo: str, sha: str) -> str:
+        """The id of commit ``sha``'s tree."""
+        commit = await self.request("GET", f"repos/{repo}/git/commits/{sha}")
+        tree = (commit.get("tree") or {}).get("sha") if isinstance(commit, dict) else None
+        if not isinstance(tree, str) or not tree:
+            raise RuntimeError(f"GitHub returned no tree for commit {sha[:7]} of {repo}")
+        return tree
+
     async def compare(self, repo: str, base: str, head: str) -> dict:
         """GitHub's three-dot comparison of two branches: ``ahead_by`` counts the commits
         ``head`` has that ``base`` lacks."""
@@ -931,3 +975,10 @@ class GitHub:
         """The numbers of every open pull request whose base is ``base``; never a partial list."""
         pulls = await self.pages(f"repos/{repo}/pulls?state=open&base={quote(base, safe='')}")
         return [pr["number"] for pr in pulls if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
+
+
+def _object_id(result: Any, kind: str, repo: str) -> str:
+    sha = result.get("sha") if isinstance(result, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"GitHub returned no {kind} id for {repo}")
+    return sha
