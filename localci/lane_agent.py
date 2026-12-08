@@ -214,11 +214,18 @@ async def run_command(
 
         try:
             await asyncio.wait_for(read(), max_seconds)
-        finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
+        except BaseException:
+            # Ended early: kill the whole group, which may outlive the command itself.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            # ``wait`` returns only once the pipe is closed too. A reader that stopped early
+            # may have left asyncio's reading paused on unread output, and then the pipe's
+            # end is never seen: read what is left (the group is dead, so it ends).
+            assert proc.stdout is not None
+            while await proc.stdout.read(65536):
+                pass
+            await proc.wait()
+            raise
     code = proc.returncode or 0
     if code and check:
         raise RuntimeError(f"{' '.join(args[:2])} exited {code}")

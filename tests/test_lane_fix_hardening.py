@@ -1143,3 +1143,40 @@ def test_a_credential_the_agent_puts_in_a_file_name_reaches_no_record(tmp_path, 
     for where, text in everything.items():
         assert REVIEW_VALUE not in text, where
         assert json.dumps(REVIEW_VALUE)[1:-1] not in text, where
+
+
+# ---------------------------------------------------------------- a command ended early still finishes
+
+
+@pytest.mark.parametrize("ending", ["copy-out-cap", "output-cap", "meter"])
+async def test_a_command_ended_while_its_output_is_unread_still_finishes(tmp_path, monkeypatch, ending):
+    """When the reader stops early (a cap, a meter's stop), asyncio may already have paused
+    reading the pipe because unread output piled up; the end of the process is then never
+    seen unless what is left is read. A tiny stream limit makes that pause certain."""
+    from localci import lane_agent
+    from localci.lane_agent import WorkTooLarge, run_command
+
+    original = asyncio.create_subprocess_exec
+
+    async def paused_early(*args, **kwargs):
+        return await original(*args, **kwargs, limit=1)
+
+    monkeypatch.setattr(lane_agent.asyncio, "create_subprocess_exec", paused_early)
+    script = "yes x | head -c 3000000; sleep 30"
+
+    def stop(line):
+        raise RuntimeError("stopped by the meter")
+
+    if ending == "copy-out-cap":
+        call = run_command("sh", "-c", script, stdout_file=tmp_path / "out", limit=100_000)
+        expected: type[Exception] = WorkTooLarge
+    elif ending == "output-cap":
+        call = run_command("sh", "-c", script, limit=100_000)
+        expected = RuntimeError
+    else:
+        call = run_command("sh", "-c", script, on_line=stop)
+        expected = RuntimeError
+    started = time.monotonic()
+    with pytest.raises(expected):
+        await asyncio.wait_for(call, 20)
+    assert time.monotonic() - started < 10

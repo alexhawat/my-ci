@@ -359,6 +359,11 @@ async def git(*args: str, token: str = "", seconds: int = GIT_SECONDS) -> tuple[
     finally:
         if proc.returncode is None:
             proc.kill()
+            # ``wait`` also waits for the pipe to close; read what is left in case asyncio
+            # paused reading it when the output was cut short.
+            assert proc.stdout is not None
+            while await proc.stdout.read(65536):
+                pass
             await proc.wait()
     return proc.returncode or 0, output
 
