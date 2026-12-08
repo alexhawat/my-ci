@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 
 READY = "ready; waiting for the operator to merge"
 NOT_AHEAD = "nothing to promote: {staging} is not ahead of the target branch"
+HISTORY_ONLY = "nothing to promote: {staging} differs from the target branch only by merge history"
 CONFLICT = "staging branch conflicts with {target}; merge {target} into it by hand"
 # Bringing the staging branch level through a pull request (spec §10.5).
 SYNC_PREFIX = "lane-sync/"
@@ -100,12 +101,15 @@ def due(
     ahead_by: int,
     now: float,
     requested: bool = False,
+    changed: bool = True,
 ) -> str | None:
     """None when the lane should open a promotion now, else why not (spec §10.1).
 
     ``promotions`` are ``lane_promotions`` rows and ``rows`` ``lane_prs`` rows (any lane);
-    ``ahead_by`` is GitHub's count of staging commits the target lacks. An operator's
-    promote-now (``requested``) skips only the interval. Never reads the clock."""
+    ``ahead_by`` is GitHub's count of staging commits the target lacks, and ``changed``
+    whether those commits change any file: commits that only merge the target back in
+    (a sync) are nothing to promote. An operator's promote-now (``requested``) skips only
+    the interval. Never reads the clock."""
     lane_id, promote = lane["id"], lane["promote"]
     if not lane["enabled"]:
         return "the lane is off"
@@ -125,6 +129,8 @@ def due(
             return f"waiting for the staging-branch fix #{row['number']}"
     if ahead_by <= 0:
         return NOT_AHEAD.format(staging=lane["staging_branch"])
+    if not changed:
+        return HISTORY_ONLY.format(staging=lane["staging_branch"])
     hours = promote["every_hours"]
     if not requested and own and now - max(row["created"] for row in own) < hours * 3600:
         return f"the last promotion was opened less than {hours} h ago"
@@ -215,6 +221,24 @@ def sync_body(staging: str, target: str, branch: str, sha: str) -> str:
     )
 
 
+def own_pull(prs: list[dict], repo: str, *, branch: str, base: str, sha: str) -> dict | None:
+    """The open pull request my-ci opened from its own snapshot ``branch`` into ``base``:
+    from this repository (never a fork's branch of the same name) and with its head still at
+    the commit my-ci created the snapshot at. None when there is no such pull request."""
+    return next(
+        (
+            pr
+            for pr in prs
+            if pr.get("headRefName") == branch
+            and pr.get("baseRefName") == base
+            and pr.get("isCrossRepository") is False
+            and ((pr.get("headRepository") or {}).get("nameWithOwner") or "").casefold() == repo.casefold()
+            and pr.get("headRefOid") == sha
+        ),
+        None,
+    )
+
+
 def promotion_refusal(
     pr: dict,
     lane: dict,
@@ -299,13 +323,19 @@ class LanePromoter:
         default = (self.current.repository.get("defaultBranchRef") or {}).get("name") or ""
         for lane in self.current.lanes:
             target = lane["target_branch"] or default
-            # A lane that cannot route (no target) has its error from ``route``.
-            if not self.current.active(lane) or not lane["promote"]["enabled"]:
+            if not self.current.active(lane):
                 continue
-            if not target or target == lane["staging_branch"]:
+            # A lane that cannot route (no target) has its error from ``route``.
+            promoting = lane["promote"]["enabled"] and bool(target) and target != lane["staging_branch"]
+            # A staging reset left pending holds the lane's merges, so it is carried out, found
+            # done by hand, or pauses the lane again, whether or not the lane still promotes.
+            if not promoting and lane["id"] not in self.work["reset"]:
                 continue
             try:
-                await self.lane(lane, target)
+                if promoting:
+                    await self.lane(lane, target)
+                else:
+                    await self.finish_reset(lane)
             except (RuntimeError, httpx.HTTPError) as exc:
                 message = f"promotion: {failure(exc)}; the next pass tries again"
                 self.current.errors.setdefault(lane["id"], message)
@@ -367,11 +397,17 @@ class LanePromoter:
         ahead_by = compared.get("ahead_by")
         if not isinstance(ahead_by, int):
             raise RuntimeError(f"GitHub reported no comparison of {target} and {staging}")
-        self.ahead[lane_id] = ahead_by
+        # Only an empty file list says the commits ahead change nothing (merges of the target
+        # back in); without one the staging branch counts as changed, as before.
+        files = compared.get("files")
+        changed = not isinstance(files, list) or bool(files)
+        self.ahead[lane_id] = ahead_by if changed else 0
         rows = await asyncio.to_thread(self.store.lane_prs, self.repo)
         requested = lane_id in self.requests
-        reason = due(lane, promotions, rows, ahead_by=ahead_by, now=self.now, requested=requested)
-        if reason == NOT_AHEAD.format(staging=staging) and requested:
+        reason = due(
+            lane, promotions, rows, ahead_by=ahead_by, now=self.now, requested=requested, changed=changed
+        )
+        if requested and reason in (NOT_AHEAD.format(staging=staging), HISTORY_ONLY.format(staging=staging)):
             await self.consume(lane_id)
         if reason is not None:
             return
@@ -444,14 +480,7 @@ class LanePromoter:
         if any(row["branch"] == branch for row in promotions):
             await self.drop_pending(lane_id)  # Recorded already.
             return True
-        opened = next(
-            (
-                pr
-                for pr in self.current.prs
-                if pr.get("headRefName") == branch and pr.get("baseRefName") == target
-            ),
-            None,
-        )
+        opened = own_pull(self.current.prs, self.repo, branch=branch, base=target, sha=pending["sha"])
         if opened is not None:
             await self.record(lane, target, pending, opened["number"], opened.get("headRefOid") or "")
             return True
@@ -684,13 +713,8 @@ class LanePromoter:
         lane_id, staging = lane["id"], lane["staging_branch"]
         branch = str(entry.get("branch") or "")
         if branch:
-            opened = next(
-                (
-                    pr
-                    for pr in self.current.prs
-                    if pr.get("headRefName") == branch and pr.get("baseRefName") == staging
-                ),
-                None,
+            opened = own_pull(
+                self.current.prs, self.repo, branch=branch, base=staging, sha=str(entry.get("sha") or "")
             )
             if opened is not None:
                 await self.record_sync(lane, entry, opened["number"])
@@ -716,7 +740,7 @@ class LanePromoter:
         if not isinstance(behind, int):
             raise RuntimeError(f"GitHub reported no comparison of {target} and {staging}")
         if behind <= 0:
-            # Nothing to bring level (spec §10.5, plan D6): the need is gone.
+            # The staging branch already has every commit of the target: nothing to open.
             del self.work["sync"][lane_id]
             await self.save()
             self.engine.log_once(
@@ -897,8 +921,8 @@ class LanePromoter:
             reason = RESET_MOVED.format(staging=staging, target=target)
         else:
             reason = ""
-        # Queued in every case: a reset left undone by the pause stays pending through it
-        # (plan D10), so the first pass after Resume does it or pauses again.
+        # Queued in every case: a reset left undone by the pause stays pending through it,
+        # so the first pass after Resume does it, finds it done by hand, or pauses again.
         new = await self.github.branch_tip(self.repo, target)
         self.work["reset"][lane_id] = {
             "branch": staging,
@@ -966,7 +990,7 @@ class LanePromoter:
                 reason = RESET_UNREAD.format(
                     staging=staging, tip=tip[:12] or "no commit", target=target, new=new[:12]
                 )
-        # The reset stays pending through the pause (plan D10).
+        # The reset stays pending through the pause; Resume tries it again.
         await self.pause(lane, reason)
 
     async def reset_done(self, lane_id: str, staging: str, tip: str):

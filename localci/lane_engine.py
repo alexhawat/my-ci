@@ -36,7 +36,15 @@ from localci.auto_merge import (
 from localci.github import GitHubError
 from localci.lane_diagnose import MAX_UPDATES, Diagnosis, classify, required, rerunnable
 from localci.lane_promote import LanePromoter, promotion_refusal, promotion_state
-from localci.lanes import author_login, lane_for, lane_refusal, lane_state, matches, repo_lanes
+from localci.lanes import (
+    author_login,
+    failing_checks,
+    lane_for,
+    lane_refusal,
+    lane_state,
+    matches,
+    repo_lanes,
+)
 from localci.log_context import log_context
 
 log = logging.getLogger(__name__)
@@ -584,6 +592,10 @@ class LaneEngine:
                     require_my_ci=current.runs_here,
                 )
                 state, reason = lane_state(pr, lane, refusal)
+                if sync and state == "waiting" and (failing := failing_checks(pr, lane)):
+                    # A sync is never fixed by my-ci: a failed check it needs is red even
+                    # when no other check has passed yet, so the lane pauses naming it.
+                    state, reason = "red", "checks failing: " + ", ".join(failing)
         await asyncio.to_thread(
             self.store.upsert_lane_pr,
             name,
@@ -925,13 +937,15 @@ class LaneEngine:
         moved, so the lane's other green pull requests wait for the next pass (spec §1.1)."""
         name = current.repo
         lanes = {lane["id"]: lane for lane in current.lanes}
-        # A staging branch whose reset after a promotion is pending takes no merge (plan D10).
+        # A staging branch whose reset after a squash or rebase promotion is still pending
+        # takes no merge: it would land on history the target no longer has.
         resets = (await asyncio.to_thread(self.store.lane_promotion_work, name))["reset"]
         for lane_id, prs in current.green.items():
             requested = None
             for pr in prs:
                 if lane_id in resets:
                     reason = "waiting for the staging branch's reset after the last promotion"
+                    current.errors.setdefault(lane_id, f"merges {reason}")
                     await self.set_state(name, pr["number"], "green", reason)
                 elif requested is not None:
                     reason = f"#{requested} merged first; checking again next interval"
@@ -968,7 +982,12 @@ class LaneEngine:
             current.merge_requests.pop(str(number), None)
             await self.save_merge_requests(current)
             decision["reason"] = merge_error(exc, name)
-            await self.set_state(name, number, "green", decision["reason"], warning=True)
+            # A sync GitHub refuses for good (required approvals, say) is red, so ``promote``
+            # pauses the lane naming it instead of the merge being sent every pass.
+            permanent = sync and (exc.status == 405 or refused(exc))
+            await self.set_state(
+                name, number, "red" if permanent else "green", decision["reason"], warning=True
+            )
             return False
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
             # The outcome is unknown: GitHub's own state below decides.
