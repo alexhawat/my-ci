@@ -286,3 +286,62 @@ def test_a_transient_sync_merge_failure_is_retried(tmp_path, error):
     promote_pass(store, github, clock)
     assert github.merges() == [merge_put(), merge_put()]
     assert rows(store)[SYNC_PR]["state"] == "merged"
+
+
+# ---------------------------------------------------------------- seams with the fixer and branch rules
+
+
+def test_no_fix_attempt_starts_for_a_red_sync_pull_request(tmp_path):
+    from unittest.mock import MagicMock
+
+    fixer = MagicMock()
+    fixer.credentials.return_value = {"OPENAI_API_KEY": "fixture-only-value"}
+    fixer.redaction.return_value = []
+    store, github, clock = sync_open(tmp_path, lane=sync_lane() | {"fix": {"enabled": True}})
+    github.set_checks(SYNC_PR, [check(), check("lint", "FAILURE")])
+    promote_pass(store, github, clock, fixer=fixer)
+    assert fixer.mock_calls == []
+    assert store.rows("SELECT * FROM lane_attempts WHERE repo=?", (REPO,)) == []
+    assert rows(store)[SYNC_PR]["state"] == "red"
+    assert saved_lane(store)["paused"] is True
+    assert not [r for r in github.writes() if "lane-fix/" in json.dumps(r)]
+
+
+def test_a_stored_clean_up_never_deletes_a_lanes_staging_or_target_branch(tmp_path):
+    from tests.lane_fakes import BASE_MAIN, STAGING_TIP
+
+    store = make_store(tmp_path, lanes=[sync_lane()])
+    store.save_lane_promotion_work(
+        REPO,
+        {
+            "pending": {},
+            "cleanup": {
+                STAGING: {"lane": "deps", "head": STAGING_TIP},
+                "main": {"lane": "deps", "head": BASE_MAIN},
+            },
+            "reset": {},
+            "sync": {},
+        },
+    )
+    github = SyncGitHub(ahead=0)
+    promote_pass(store, github, WallClock())
+    assert github.deletes() == []
+    assert {STAGING, "main"} <= set(github.branches[REPO])
+
+
+# ---------------------------------------------------------------- a 405 GitHub asks to retry
+
+
+def test_a_sync_merge_405_github_asks_to_retry_is_retried_not_paused(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check()])
+    github.merge_errors[SYNC_PR] = [
+        GitHubError(405, "PUT", f"repos/o/r/pulls/{SYNC_PR}/merge", retryable=True)
+    ]
+    promote_pass(store, github, clock)
+    assert saved_lane(store).get("paused", False) is False
+    assert rows(store)[SYNC_PR]["state"] == "green"
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.merges() == [merge_put(), merge_put()]
+    assert rows(store)[SYNC_PR]["state"] == "merged"

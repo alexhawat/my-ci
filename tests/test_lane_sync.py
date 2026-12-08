@@ -389,3 +389,19 @@ def test_product_code_names_no_plan_ids():
         if re.search(r"\bplan (D\d+|\d{4})\b", text)
     ]
     assert hits == []
+
+
+def test_a_pull_request_left_alone_on_a_moved_snapshot_is_named_on_my_cis_own_sync(tmp_path):
+    """my-ci opened #101, its answer was lost, and someone pushed to the snapshot before the
+    next pass: #101 is not adopted, and the sync my-ci opens instead says so."""
+    store, github, clock = refused_then_merged(tmp_path)
+    github.fail("POST", "pulls", httpx.ReadTimeout("no answer"), after=True)
+    promote_pass(store, github, clock)
+    github.branches[REPO][SYNC_BRANCH] = "4" * 40
+    github.set_checks(SYNC_PR, [check()], sha="4" * 40)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert SYNC_PR not in rows(store)
+    (own,) = [row for row in rows(store).values() if row["kind"] == "sync"]
+    assert f"#{SYNC_PR}" in own["reason"] and SYNC_BRANCH in own["reason"]
+    assert "moved" in own["reason"]
