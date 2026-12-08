@@ -51,7 +51,9 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
     return new_id
 
 
-def persist_repo_config(controller, name: str, config) -> None:
+def persist_repo_config(
+    controller, name: str, config, *, expected_review_revision: str | None = None
+) -> None:
     from localci.app import RepoConfig
 
     if not isinstance(config, RepoConfig):
@@ -70,6 +72,14 @@ def persist_repo_config(controller, name: str, config) -> None:
                 "Select at least one CI workflow" + (" or mergeCraft review" if active["mergecraft"] else ""),
             )
         current = json.loads(db.execute("SELECT config FROM repos WHERE name=?", (name,)).fetchone()[0])
+        if expected_review_revision is not None:
+            # Inside the transaction and before any write: a caller that read the
+            # settings earlier must not overwrite a save that landed in between (D6).
+            from localci.editor_model import ReviewRevisionChanged, review_revision
+
+            current_revision = review_revision(current)
+            if current_revision != expected_review_revision:
+                raise ReviewRevisionChanged(current_revision)
         saved = config.model_dump()
         for key in ("ci_requires_review", "require_previous_workflow_success"):
             if key not in config.model_fields_set:
