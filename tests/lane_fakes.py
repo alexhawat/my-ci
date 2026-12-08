@@ -12,10 +12,16 @@ their job and workflow-run ids), as methods: they are recorded in their own list
 ``requests``, so ``writes()`` stays the list of mutations. :class:`RemedyGitHub` adds the
 two agent-free remedies, ``POST actions/runs/{id}/rerun-failed-jobs`` and
 ``PUT pulls/{n}/update-branch``.
+
+For the fixer (plan 0004) :class:`FixGitHub` adds the Git Data API (blobs, trees, commits,
+non-forced ref updates), ``POST pulls``, and the two evidence reads ``job_log_tail`` and
+``pull_diff`` as methods. It refuses a forced ref update outright.
 """
 
 import asyncio
+import base64
 import copy
+import hashlib
 import json
 
 import httpx
@@ -374,6 +380,152 @@ class RemedyGitHub(LaneGitHub):
         return await super().request(method, path, credential=credential, **kwargs)
 
 
+def blob_sha(data: bytes) -> str:
+    """Git's id of a blob holding ``data`` (what GitHub answers for ``POST git/blobs``)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_of_commit(sha: str) -> str:
+    """The tree :class:`FixGitHub` reports for a commit it did not make."""
+    return hashlib.sha1(f"tree of {sha}".encode()).hexdigest()
+
+
+def made_sha(kind: str, body: dict) -> str:
+    return hashlib.sha1(f"{kind}:{json.dumps(body, sort_keys=True)}".encode()).hexdigest()
+
+
+class FixGitHub(RemedyGitHub):
+    """:class:`RemedyGitHub` plus what the fixer writes and reads (plan 0004).
+
+    ``POST git/blobs`` needs ``encoding: base64`` and answers the blob's git id;
+    ``POST git/trees`` and ``POST git/commits`` answer ids derived from the body;
+    ``GET git/commits/{sha}`` answers ``tree.sha`` (:func:`tree_of_commit` for commits made
+    elsewhere) and the parents; ``PATCH git/refs/heads/{branch}`` must carry exactly
+    ``{"sha", "force": False}`` (anything else fails the test), answers 422 when the new
+    commit's parents do not include the branch's tip (not a fast forward, as GitHub does),
+    and moves the branch and any open pull request whose head branch it is (its checks
+    start again). ``POST pulls`` opens a pull request numbered from 100 by the my-ci login.
+    ``job_log_tail`` / ``pull_diff`` are methods answering ``logs`` / ``diffs``.
+    """
+
+    LOGIN = "my-ci-bot"
+
+    def __init__(self, prs, **kwargs):
+        super().__init__(prs, **kwargs)
+        self.blobs: dict[str, bytes] = {}
+        self.made_trees: list[str] = []
+        self.made_commits: dict[str, dict] = {}
+        # Exceptions the next ref update / blob creation raise, in order.
+        self.ref_errors: list[Exception] = []
+        self.blob_errors: list[Exception] = []
+        # Pull requests whose REST read reports a head in another repository.
+        self.forks: set[int] = set()
+        self.logs: dict[int, str] = {}
+        self.diffs: dict[int, str] = {}
+        self.log_reads: list[int] = []
+        self.next_number = 100
+
+    def git_writes(self):
+        return [r for r in self.requests if r[0] != "GET" and "/git/" in r[1]]
+
+    async def job_log_tail(self, repo, job_id, *, max_bytes=1_000_000):
+        self.log_reads.append(job_id)
+        return self.logs.get(job_id)
+
+    async def pull_diff(self, repo, number, *, max_bytes=400_000):
+        return self.diffs.get(number, "")
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        parts = path.split("/")
+        repo = "/".join(parts[1:3])
+        rest_path = "/".join(parts[3:])
+        body = kwargs.get("json")
+        if method == "GET" and rest_path.startswith("git/commits/"):
+            self.requests.append((method, path, body))
+            sha = rest_path.removeprefix("git/commits/")
+            made = self.made_commits.get(sha)
+            if made is not None:
+                return {
+                    "sha": sha,
+                    "tree": {"sha": made["tree"]},
+                    "parents": [{"sha": p} for p in made["parents"]],
+                }
+            return {"sha": sha, "tree": {"sha": tree_of_commit(sha)}, "parents": []}
+        if method == "POST" and rest_path == "git/blobs":
+            self.requests.append((method, path, body))
+            if self.blob_errors:
+                raise self.blob_errors.pop(0)
+            assert set(body) == {"content", "encoding"} and body["encoding"] == "base64", body
+            data = base64.b64decode(body["content"], validate=True)
+            sha = blob_sha(data)
+            self.blobs[sha] = data
+            return {"sha": sha, "url": f"https://api.github.com/repos/{repo}/git/blobs/{sha}"}
+        if method == "POST" and rest_path == "git/trees":
+            self.requests.append((method, path, body))
+            sha = made_sha("tree", body)
+            self.made_trees.append(sha)
+            return {"sha": sha, "tree": body["tree"]}
+        if method == "POST" and rest_path == "git/commits":
+            self.requests.append((method, path, body))
+            sha = made_sha("commit", body)
+            self.made_commits[sha] = body
+            return {
+                "sha": sha,
+                "tree": {"sha": body["tree"]},
+                "parents": [{"sha": p} for p in body["parents"]],
+            }
+        if method == "PATCH" and rest_path.startswith("git/refs/heads/"):
+            self.requests.append((method, path, body))
+            assert body is not None and set(body) == {"sha", "force"} and body["force"] is False, body
+            if self.ref_errors:
+                raise self.ref_errors.pop(0)
+            branch = rest_path.removeprefix("git/refs/heads/")
+            branches = self.branches[repo]
+            if branch not in branches:
+                raise GitHubError(422, method, path)
+            parents = (self.made_commits.get(body["sha"]) or {}).get("parents") or []
+            if branches[branch] not in parents:
+                raise GitHubError(422, method, path)
+            branches[branch] = body["sha"]
+            for pr in self.prs[repo]:
+                if pr["headRefName"] == branch:
+                    pr["headRefOid"] = body["sha"]
+                    pr["commits"] = rollup(body["sha"], [check(conclusion=None, status="IN_PROGRESS")])
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": body["sha"], "type": "commit"}}
+        if method == "POST" and rest_path == "pulls":
+            self.requests.append((method, path, body))
+            number = self.next_number
+            self.next_number += 1
+            sha = self.branches[repo][body["head"]]
+            pr = staged(
+                number,
+                sha=sha,
+                checks=[check(conclusion=None, status="IN_PROGRESS")],
+                login=self.LOGIN,
+                typename="User",
+                headRefName=body["head"],
+                title=body["title"],
+                baseRefOid=self.branches[repo][body["base"]],
+            )
+            pr["baseRefName"] = body["base"]
+            self.prs[repo].append(pr)
+            return {
+                "number": number,
+                "state": "open",
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "head": {"ref": body["head"], "sha": sha, "repo": {"full_name": repo}},
+                "base": {"ref": body["base"], "repo": {"full_name": repo}},
+            }
+        if method == "GET" and rest_path.startswith("pulls/") and rest_path.count("/") == 1:
+            number = int(rest_path.split("/")[1])
+            if number in self.forks:
+                answer = await super().request(method, path, credential=credential, **kwargs)
+                answer = copy.deepcopy(answer)
+                answer["head"]["repo"] = {"full_name": "someone-else/r"}
+                return answer
+        return await super().request(method, path, credential=credential, **kwargs)
+
+
 def make_store(tmp_path, *, lanes=None, enabled=False, watch_only=True, **config):
     from localci.store import Store
 
@@ -718,6 +870,7 @@ def saved_lane(store, lane_id="deps") -> dict:
 
 __all__ = [
     "BASE_MAIN",
+    "FixGitHub",
     "FIRST_PROMOTION",
     "HOUR",
     "MY_CI",
@@ -741,6 +894,7 @@ __all__ = [
     "LaneGitHub",
     "RemedyGitHub",
     "check",
+    "blob_sha",
     "deps_lane",
     "head",
     "lane",
@@ -761,4 +915,5 @@ __all__ = [
     "state",
     "status",
     "track_pass",
+    "tree_of_commit",
 ]
