@@ -16,7 +16,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
@@ -457,27 +457,42 @@ class AutoMerger:
         )
 
 
+class BranchDeletion(NamedTuple):
+    """What became of a merged pull request's head branch: ``deleted`` (or already gone),
+    ``kept`` by a rule, or ``failed`` because GitHub returned an error; and in words."""
+
+    outcome: Literal["deleted", "kept", "failed"]
+    message: str
+
+
 async def delete_merged_branch(github: GitHub, repo: str, pr: dict, repository: dict, bases: set[str]) -> str:
     """Delete a merged pull request's head branch, unless it is the default branch,
     another open PR targets it (``bases``: the bases of the open PRs), or someone pushed to
     it after the merged head. Returns what happened, in words."""
+    return (await delete_branch_outcome(github, repo, pr, repository, bases)).message
+
+
+async def delete_branch_outcome(
+    github: GitHub, repo: str, pr: dict, repository: dict, bases: set[str]
+) -> BranchDeletion:
+    """:func:`delete_merged_branch`, with the kind of outcome beside its words."""
     branch = pr.get("headRefName") or ""
     if not branch or branch == (repository.get("defaultBranchRef") or {}).get("name"):
-        return "branch kept: it is the default branch"
+        return BranchDeletion("kept", "branch kept: it is the default branch")
     if branch in bases:
-        return f"branch {branch} kept: another open pull request targets it"
+        return BranchDeletion("kept", f"branch {branch} kept: another open pull request targets it")
     try:
         tip = await github.branch_tip(repo, branch)
     except GitHubError as exc:
         if exc.status == 404:
-            return f"branch {branch} already deleted"
-        return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
+            return BranchDeletion("deleted", f"branch {branch} already deleted")
+        return BranchDeletion("failed", f"branch {branch} kept: GitHub returned HTTP {exc.status}")
     if tip != pr.get("headRefOid"):
-        return f"branch {branch} kept: it moved past the merged head"
+        return BranchDeletion("kept", f"branch {branch} kept: it moved past the merged head")
     try:
         await github.delete_branch(repo, branch)
     except GitHubError as exc:
         if exc.status in (404, 422):
-            return f"branch {branch} already deleted"
-        return f"branch {branch} kept: GitHub returned HTTP {exc.status}"
-    return f"branch {branch} deleted"
+            return BranchDeletion("deleted", f"branch {branch} already deleted")
+        return BranchDeletion("failed", f"branch {branch} kept: GitHub returned HTTP {exc.status}")
+    return BranchDeletion("deleted", f"branch {branch} deleted")

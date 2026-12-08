@@ -896,3 +896,38 @@ class GitHub:
                 await self.request("DELETE", "installation/token", credential=token)
             except RuntimeError:
                 pass
+
+    async def compare(self, repo: str, base: str, head: str) -> dict:
+        """GitHub's three-dot comparison of two branches: ``ahead_by`` counts the commits
+        ``head`` has that ``base`` lacks."""
+        result = await self.request(
+            "GET", f"repos/{repo}/compare/{quote(base, safe='/')}...{quote(head, safe='/')}"
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def open_pull(self, repo: str, *, head: str, base: str, title: str, body: str) -> dict:
+        """Open a pull request from ``head`` to ``base`` in the same repository."""
+        result = await self.request(
+            "POST", f"repos/{repo}/pulls", json={"title": title, "head": head, "base": base, "body": body}
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def merge_branches(self, repo: str, base: str, head: str) -> dict | None:
+        """Merge ``head`` into ``base`` on GitHub. None (HTTP 204) when there was nothing to
+        merge; HTTP 409 is a conflict."""
+        return await self.request("POST", f"repos/{repo}/merges", json={"base": base, "head": head})
+
+    async def force_update_ref(self, repo: str, branch: str, sha: str):
+        """Point ``branch`` at ``sha`` with a forced ref update: the move need not be a fast
+        forward, and GitHub cannot make it conditional on the branch's current tip. (Not
+        :meth:`update_branch`, which merges a pull request's base into its head.)"""
+        await self.request(
+            "PATCH",
+            f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": sha, "force": True},
+        )
+
+    async def open_pulls_into(self, repo: str, base: str) -> list[int]:
+        """The numbers of every open pull request whose base is ``base``; never a partial list."""
+        pulls = await self.pages(f"repos/{repo}/pulls?state=open&base={quote(base, safe='')}")
+        return [pr["number"] for pr in pulls if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
