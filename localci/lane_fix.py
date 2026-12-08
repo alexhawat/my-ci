@@ -12,6 +12,7 @@ cannot force.
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import fnmatch
 import hashlib
 import json
@@ -175,21 +176,23 @@ def patch_refusal(
     ``repo_lanes`` returns it; ``head_tree`` maps each path of the head the agent was given
     to ``(mode, blob id)``; ``secrets`` are the repository's stored CI and review values.
     The rules are tried in order, each over every change, and the first that matches
-    refuses the whole set (spec §9.3; the credential rule follows the path rules). No
-    message ever holds a credential."""
+    refuses the whole set (spec §9.3). A path holding a stored credential is refused
+    first, before any rule that quotes a path, so no message holds a credential the guard
+    recognises; :meth:`Fixer.propose` redacts every message again on its way out."""
     fix = lane["fix"]
     if not changes:
         return NO_CHANGE
+    values = credentials(secrets)
+    # Before any rule that quotes a path: the path is the agent's, and may hold the value.
+    for change in changes:
+        if holds_credential(change.path, values):
+            return "refused: a changed path holds a stored credential"
     for change in changes:
         if unsafe_path(change.path, head_tree):
             return f"refused {json.dumps(change.path)}: not a plain relative path inside the checkout"
     for change in changes:
         if visible(change.path) != change.path:
             return f"refused {json.dumps(change.path)}: its name holds hidden characters"
-    values = credentials(secrets)
-    for change in changes:
-        if holds_credential(change.path, values):
-            return "refused: a changed path holds a stored credential"
     for change in changes:
         if change.action == "write" and holds_credential(change.data.decode(errors="replace"), values):
             return f"refused {change.path}: its new content holds a stored credential"
@@ -682,6 +685,21 @@ class Outcome:
     number: int = 0
 
 
+def redacted(outcome: Outcome, secrets: list[str]) -> Outcome:
+    """``outcome`` with its summary redacted (:func:`runner.redact`). Every summary of a fix
+    attempt may hold text the agent controls (a path it chose, its summary, an error naming
+    a file it made), and it is stored, logged, served and put in a pull request's reason:
+    each one passes through here first."""
+    summary = redact(outcome.summary, secrets)
+    return outcome if summary == outcome.summary else dataclasses.replace(outcome, summary=summary)
+
+
+def failure_text(exc: BaseException, secrets: list[str]) -> str:
+    """An exception for the log, redacted: its type and message, without the traceback
+    (whose lines may quote what the agent named)."""
+    return redact(f"{type(exc).__name__}: {exc}", secrets)
+
+
 def raw_summary(out: Path) -> str:
     """The first 64 KB of the agent's ``summary.md`` as it wrote it: a regular file only,
     never through a link. Nothing else in ``out`` is read."""
@@ -788,11 +806,38 @@ class Fixer:
         env: dict[str, str],
     ) -> Outcome:
         """Let the agent work on ``head`` and judge the result: ``accepted`` with the patch
-        and the agent's summary, or the outcome that ends the attempt here. The work,
-        control and out directories are removed on every path."""
+        and the agent's summary, or the outcome that ends the attempt here, its summary
+        redacted (:func:`redacted`). The work, control and out directories are removed on
+        every path."""
+        secrets = await asyncio.to_thread(self.redaction, repo)
+        outcome = await self.attempt(
+            attempt,
+            repo=repo,
+            head=head,
+            lane=lane,
+            task=task,
+            evidence=evidence,
+            model=model,
+            env=env,
+            secrets=secrets,
+        )
+        return redacted(outcome, secrets)
+
+    async def attempt(
+        self,
+        attempt: str,
+        *,
+        repo: str,
+        head: str,
+        lane: dict,
+        task: dict,
+        evidence: dict,
+        model: str,
+        env: dict[str, str],
+        secrets: list[str],
+    ) -> Outcome:
         directory = self.directory(attempt)
         work, control, out = directory / "work", directory / "control", directory / "out"
-        secrets = await asyncio.to_thread(self.redaction, repo)
         if self.ready is not None:
             try:
                 await asyncio.wait_for(self.ready(), READY_SECONDS)
@@ -823,7 +868,7 @@ class Fixer:
             except WorkTooLarge as exc:
                 return Outcome("refused", f"refused: {exc}")
             except Exception as exc:
-                log.warning("Lane fix attempt %s failed", attempt, exc_info=True)
+                log.warning("Lane fix attempt %s failed: %s", attempt, failure_text(exc, secrets))
                 return Outcome("error", f"the fix agent failed ({type(exc).__name__})")
             text = sanitize(result.log, secrets).encode()[-LOG_BYTES:]
             await asyncio.to_thread((directory / "agent.log").write_bytes, text)

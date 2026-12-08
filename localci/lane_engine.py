@@ -14,6 +14,7 @@ asks GitHub for is read back, and only what GitHub reports afterwards is recorde
 """
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -52,10 +53,12 @@ from localci.lane_fix import (
     Outcome,
     UnsafeBranch,
     commit_message,
+    failure_text,
     fix_title,
     pull_changed,
     push_changes,
     push_staging_fix,
+    redacted,
     staging_fix_body,
 )
 from localci.lanes import (
@@ -103,6 +106,9 @@ WAIT_FIX = "a fix waits: another fix is running on this worker"
 WAIT_QUEUE = "a fix waits: runs are queued for execution"
 STOPPED = "the worker stopped before the fix finished"
 CRASHED = "the worker that ran it stopped before it finished"
+WITHHELD = (
+    "the attempt ended; its message is withheld because the stored credentials to redact it could not be read"
+)
 # An attempt that could not start (its head unfetchable, its evidence unreadable) is not
 # tried again for the same head sooner than this.
 START_RETRY_AFTER = 3600
@@ -1158,27 +1164,51 @@ class LaneEngine:
         """One fix attempt, in the background: the agent's proposal, then, under the pass's
         write lock, the push of an accepted patch and the record of how it ended. Every way
         it ends is recorded: a push under way when the worker stops is completed and
-        recorded first; a stop before that records the stop."""
+        recorded first; a stop before that records the stop. Every outcome is recorded
+        through :meth:`record`, which redacts its summary."""
         outcome = Outcome("error", STOPPED)
+
+        async def record(ended: Outcome):
+            await finished(await self.record(name, ended))
+
         try:
             outcome = await proposal
             async with self.writing():
-                done = asyncio.ensure_future(self.push_and_record(outcome, push, finished))
+                done = asyncio.ensure_future(self.push_and_record(outcome, push, record))
                 try:
                     await asyncio.shield(done)
                 except asyncio.CancelledError:
                     await done
                     raise
         except asyncio.CancelledError:
-            await finished(Outcome("error", STOPPED, started=outcome.started))
+            await record(Outcome("error", STOPPED, started=outcome.started))
             raise
         except Exception as exc:
+            secrets = await self.redaction(name)
             log.warning(
-                "Lane fix attempt %s failed", attempt, exc_info=True, extra=log_context("lanes", repo=name)
+                "Lane fix attempt %s failed: %s",
+                attempt,
+                failure_text(exc, secrets) if secrets is not None else type(exc).__name__,
+                extra=log_context("lanes", repo=name),
             )
-            await finished(
-                Outcome("error", f"the fix failed ({type(exc).__name__})", started=outcome.started)
-            )
+            await record(Outcome("error", f"the fix failed ({type(exc).__name__})", started=outcome.started))
+
+    async def redaction(self, name: str) -> list[str] | None:
+        """The repository's stored values to redact, or ``None`` when they cannot be read."""
+        assert self.fixer is not None
+        try:
+            return await asyncio.to_thread(self.fixer.redaction, name)
+        except Exception:
+            return None
+
+    async def record(self, name: str, outcome: Outcome) -> Outcome:
+        """``outcome`` as a fix attempt's end may be stored, logged and served: its summary
+        redacted with the repository's stored values. When they cannot be read, a summary
+        that may hold the agent's text is withheld rather than kept unredacted."""
+        secrets = await self.redaction(name)
+        if secrets is None:
+            return dataclasses.replace(outcome, summary=WITHHELD)
+        return redacted(outcome, secrets)
 
     @staticmethod
     async def push_and_record(

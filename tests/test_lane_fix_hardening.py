@@ -1018,3 +1018,128 @@ def test_a_fix_does_not_wait_forever_for_the_start_up_sweep(tmp_path, monkeypatc
     )
     assert case.engine.fixes == {}
     assert rows(case.store)[1]["fix_attempts"] == 0
+
+
+# ================================================================ third review round
+
+
+# ---------------------------------------------------------------- N7 a credential in a file name
+
+
+@pytest.mark.parametrize(
+    "path",
+    [f"src/x\t{SECRET}", f"src/x\n{SECRET}.py", f"../{SECRET}", f"src/../{SECRET}.py", f"src/​{SECRET}.py"],
+    ids=["tab", "newline", "dotdot", "dotdot-inside", "hidden-character"],
+)
+def test_a_credential_in_a_path_another_path_rule_refuses_is_never_quoted(path):
+    from tests.test_lane_patch_guard import write as change
+
+    message = guard([change(path)], [SECRET])
+    assert message == "refused: a changed path holds a stored credential"
+    assert SECRET not in (message or "")
+
+
+def test_a_credential_in_a_path_below_a_link_of_the_head_is_never_quoted():
+    from localci.lane_fix import patch_refusal
+    from tests.test_lane_patch_guard import fix_lane, head_tree
+    from tests.test_lane_patch_guard import write as change
+
+    tree = head_tree({"vendor": ("120000", b"../elsewhere")})
+    message = patch_refusal([change(f"vendor/{SECRET}.py")], fix_lane(), tree, secrets=[SECRET])
+    assert message == "refused: a changed path holds a stored credential"
+
+
+def test_a_credential_in_an_oversized_files_name_is_never_quoted(tmp_path):
+    from localci.lane_fix import MAX_CONTENT
+    from tests.lane_fix_support import REVIEW_VALUE
+
+    case = Case(tmp_path, edit=write(f"src/{REVIEW_VALUE}.py", b"x" * (MAX_CONTENT + 1)))
+    case.run()
+    assert case.github.writes() == []
+    attempt = case.attempt()
+    assert attempt["outcome"] == "refused"
+    assert attempt["summary"] == (
+        f"refused src/[redacted].py: its new content is larger than {MAX_CONTENT} bytes"
+    )
+    assert REVIEW_VALUE not in json.dumps(rows(case.store)[1])
+
+
+def test_a_credential_in_one_of_too_many_files_is_never_quoted(tmp_path):
+    from localci.lane_fix import MAX_CHANGED
+    from tests.lane_fix_support import REVIEW_VALUE
+
+    def many(work: Path):
+        for n in range(MAX_CHANGED + 1):
+            write(f"src/m{n:03}_{REVIEW_VALUE}.py", b"x = 1\n")(work)
+
+    case = Case(tmp_path, edit=many)
+    case.run()
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["summary"]) == (
+        "refused",
+        f"refused: the agent changed more than {MAX_CHANGED} paths",
+    )
+
+
+def test_an_engine_error_naming_a_credential_is_never_logged_or_stored(tmp_path, caplog):
+    import logging
+
+    from tests.lane_fix_support import CI_VALUE, REVIEW_VALUE
+
+    case = Case(tmp_path)
+    scripted(case, ScriptedEngine(error=OSError(f"cannot open /work/src/{REVIEW_VALUE} or {CI_VALUE}")))
+    with caplog.at_level(logging.DEBUG):
+        case.run()
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["summary"]) == ("error", "the fix agent failed (OSError)")
+    logged = "\n".join(caplog.text.splitlines())
+    assert "the fix agent failed" in json.dumps(attempt["summary"])
+    assert REVIEW_VALUE not in logged and CI_VALUE not in logged
+    assert "Lane fix attempt" in logged
+
+
+def test_a_credential_the_agent_puts_in_a_file_name_reaches_no_record(tmp_path, monkeypatch, caplog):
+    """The verifier's S10: the agent creates ``src/x<TAB><review key>``. Nothing is pushed, and
+    the key is in none of what my-ci keeps or serves."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from localci.app import create_app
+    from tests.lane_fix_support import REVIEW_VALUE
+
+    case = Case(tmp_path, edit=write(f"src/x\t{REVIEW_VALUE}"))
+    with caplog.at_level(logging.DEBUG):
+        case.run()
+    assert case.github.writes() == []
+    attempt = case.attempt()
+    assert (attempt["outcome"], attempt["summary"]) == (
+        "refused",
+        "refused: a changed path holds a stored credential",
+    )
+    row = rows(case.store)[1]
+    assert (row["state"], row["reason"]) == (
+        "parked",
+        "fix refused: refused: a changed path holds a stored credential",
+    )
+    directory = case.root / "lanes" / attempt["id"]
+    kept = {path.name: path.read_text(errors="replace") for path in directory.iterdir() if path.is_file()}
+    assert "result.json" in kept
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", "owner@example.com")
+    app = create_app(tmp_path, background=False)
+    with TestClient(
+        app, headers={"Tailscale-User-Login": "owner@example.com", "Origin": app.state.controller.base_url}
+    ) as http:
+        served = http.get("/api/lanes").text
+    assert "fix refused" in served
+    everything = {
+        "attempt": json.dumps(attempts(case.store)),
+        "pr": json.dumps(row),
+        "pass result": json.dumps(case.store.lane_results()),
+        "log": caplog.text,
+        "files": json.dumps(kept),
+        "api": served,
+    }
+    for where, text in everything.items():
+        assert REVIEW_VALUE not in text, where
+        assert json.dumps(REVIEW_VALUE)[1:-1] not in text, where
