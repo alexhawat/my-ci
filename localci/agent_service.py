@@ -193,9 +193,11 @@ class AgentService:
         return self.public_view(lanes_payload(self.controller.store))
 
     def get_lane_attempt(self, attempt_id: str) -> dict:
-        """One lane attempt with its summary and the redacted end of its agent log."""
+        """One lane attempt with its summary and the size of its agent log. The log itself
+        stays on the dashboard: its redaction is best-effort, and agent responses carry no
+        log content (as ``logs_metadata`` for runs)."""
         self._need("read")
-        return self.public_view(lane_attempt(self.controller, attempt_id))
+        return self.public_view(lane_attempt(self.controller, attempt_id, with_log=False))
 
     def promote_lane(self, repo: str, lane: str) -> dict:
         """Ask the worker to promote the lane at its next pass. Pausing, resuming and

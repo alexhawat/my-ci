@@ -226,7 +226,7 @@ Each decision is logged by the worker with the `lanes` tag; an unchanged message
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` asks for a promotion at the next pass (see [When a promotion opens](#when-a-promotion-opens)).
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/pause` and `…/resume` pause and resume a lane (see [Pausing and resuming a lane](#pausing-and-resuming-a-lane)).
 - `GET /api/lanes` also carries, on each routed or promotion pull request, its `attempts` (the re-runs and branch updates so far, oldest first, `checks` as a list), and per repository its `promotions` (`lane`, `branch`, `number`, `state`, `included`, `reason`, `created`, `finished`, `paused`). The agent API's `GET /lanes` returns exactly the same JSON.
-- `GET /api/lanes/attempts/{id}` returns one attempt with its summary, outcome, cost and the end of its agent log (at most 64 KiB, from `$LOCALCI_DATA/lanes/<id>/agent.log`), with the repository's CI and review credentials redacted.
+- `GET /api/lanes/attempts/{id}` returns one attempt with its summary, outcome, cost and the end of its agent log (at most 64 KiB, from `$LOCALCI_DATA/lanes/<id>/agent.log`), with the repository's CI and review credentials redacted. The agent API's `GET /lanes/attempts/{id}` returns the same attempt without the log, with its size as `log_bytes` instead: the redaction covers the stored credentials only, not anything else the agent printed.
 
 ## Walk-through: the Lanes screen and the rules editor
 
@@ -262,7 +262,7 @@ This walk-through sets up the example lane for a repository `example/atlas` whos
 
 They use the dashboard's login and Origin check like its other write routes. None calls GitHub. At the start of the next pass of an enabled, unpaused lane, the worker applies the requests, before routing and tracking: `retry` resets the fix attempts to 0 and moves a still-parked pull request to `waiting`, so it is judged in the same pass; `release` makes a pull request still in the lane `released` with the reason `released by the operator`, without merging, retargeting or any other write. A request that no longer fits the pull request's state is dropped. A paused lane's requests wait until it is resumed. `GET /api/lanes` shows a pending request in each routed pull request's `request` field.
 
-Agent tokens can read the lanes and attempts (`read`) and ask for a promotion or a retry (`write-runs`) over the agent API and MCP; pausing, resuming and releasing are dashboard-only. See [Agent access](agent-access.md#merge-lanes).
+Agent tokens can read the lanes and attempts without their logs (`read`) and ask for a promotion or a retry (`write-runs`) over the agent API and MCP; pausing, resuming and releasing are dashboard-only. See [Agent access](agent-access.md#merge-lanes).
 
 ## What is not active yet
 

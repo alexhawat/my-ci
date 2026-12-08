@@ -514,7 +514,33 @@ def test_agent_lanes_read_is_the_dashboards_payload(env):
     ]
     attempt = http.get(f"/api/agent/v1/lanes/attempts/{ATTEMPT_ID}", headers=agent_headers(reader))
     assert attempt.status_code == 200
-    assert attempt.json() == http.get(f"/api/lanes/attempts/{ATTEMPT_ID}").json()
+    assert attempt.json() == without_log(http.get(f"/api/lanes/attempts/{ATTEMPT_ID}").json(), 0)
+
+
+def without_log(attempt: dict, size: int) -> dict:
+    """The dashboard's attempt as the agent API gives it: no log, only its size."""
+    assert "log" in attempt
+    return {**{k: v for k, v in attempt.items() if k != "log"}, "log_bytes": size}
+
+
+def test_agent_attempt_reads_carry_no_log_content(env):
+    http, controller, raw, token_store = lanes_env(env)
+    reader, _ = token_store.create("reader", ["read"])
+    folder = controller.root / "lanes" / ATTEMPT_ID
+    folder.mkdir(parents=True)
+    text = "the fix agent printed an-unstored-environment-token here\n"
+    (folder / "agent.log").write_text(text)
+    size = len(text.encode())
+    dashboard = http.get(f"/api/lanes/attempts/{ATTEMPT_ID}").json()
+    assert "an-unstored-environment-token" in dashboard["log"]
+    agent = http.get(f"/api/agent/v1/lanes/attempts/{ATTEMPT_ID}", headers=agent_headers(reader))
+    assert agent.status_code == 200
+    assert "an-unstored-environment-token" not in agent.text
+    assert agent.json() == without_log(dashboard, size)
+    result = mcp_call(http, controller, reader, "get_lane_attempt", {"attempt_id": ATTEMPT_ID})
+    assert not result.get("isError")
+    assert "an-unstored-environment-token" not in result["content"][0]["text"]
+    assert json.loads(result["content"][0]["text"]) == without_log(dashboard, size)
 
 
 @pytest.mark.parametrize("operation", sorted(LANE_OPERATIONS))
@@ -666,12 +692,14 @@ def test_mcp_list_lanes_returns_the_same_prs_and_states_for_a_read_token(env):
     ]
 
 
-def test_mcp_get_lane_attempt_matches_the_dashboard(env):
+def test_mcp_get_lane_attempt_is_the_dashboards_without_its_log(env):
     http, controller, raw, token_store = lanes_env(env)
     reader, _ = token_store.create("reader", ["read"])
     result = mcp_call(http, controller, reader, "get_lane_attempt", {"attempt_id": ATTEMPT_ID})
     assert not result.get("isError")
-    assert json.loads(result["content"][0]["text"]) == http.get(f"/api/lanes/attempts/{ATTEMPT_ID}").json()
+    assert json.loads(result["content"][0]["text"]) == without_log(
+        http.get(f"/api/lanes/attempts/{ATTEMPT_ID}").json(), 0
+    )
 
 
 def test_mcp_lane_writes_need_write_runs(env):

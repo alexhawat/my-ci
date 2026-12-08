@@ -148,10 +148,12 @@ def request_lane_pr(store, name: str, lane_id: str, number: int, request: str) -
     return {"lane": lane_id, "number": number, "request": request}
 
 
-def lane_attempt(controller, attempt_id: str) -> dict:
+def lane_attempt(controller, attempt_id: str, *, with_log: bool = True) -> dict:
     """One attempt with its summary and the end of its agent log, redacted with the
     repository's CI and review credentials. An unknown id, or one that is not a plain
-    name, is 404 and reads no file."""
+    name, is 404 and reads no file. Without ``with_log`` (the agent API) the log is left
+    out and only its size is given as ``log_bytes``: the redaction covers the configured
+    credentials only, not whatever else the fix agent printed."""
     if not ATTEMPT_ID.fullmatch(attempt_id):
         raise HTTPException(404, "Unknown attempt")
     row = controller.store.lane_attempt(attempt_id)
@@ -161,15 +163,20 @@ def lane_attempt(controller, attempt_id: str) -> dict:
         checks = json.loads(row["checks"])
     except ValueError:
         checks = []
+    secrets = redaction_values(
+        controller.secrets(row["repo"], "ci"), controller.secrets(row["repo"], "review")
+    )
     folder = controller.root / "lanes"
     path = folder / attempt_id / "agent.log"
-    log = ""
-    if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve()):
-        secrets = redaction_values(
-            controller.secrets(row["repo"], "ci"), controller.secrets(row["repo"], "review")
-        )
-        log = bounded_log(path, secrets)
-    return {**row, "checks": checks if isinstance(checks, list) else [], "log": log}
+    readable = path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve())
+    attempt = {
+        **row,
+        "summary": redact(row["summary"] or "", secrets),
+        "checks": checks if isinstance(checks, list) else [],
+    }
+    if not with_log:
+        return {**attempt, "log_bytes": path.stat().st_size if readable else 0}
+    return {**attempt, "log": bounded_log(path, secrets) if readable else ""}
 
 
 def bounded_log(path, secrets: list[str]) -> str:

@@ -41,7 +41,7 @@ curl -sS "$LOCALCI_URL/api/agent/v1/queue" -H "Authorization: Bearer ${MY_CI_TOK
 | Operation | Scope | Route |
 |-----------|-------|-------|
 | List lanes, pass results, routed and promotion pull requests with their attempts, promotions, pause reasons and pending promote-now requests (exactly the dashboard's `GET /api/lanes`) | `read` | `GET /lanes` |
-| One lane attempt: summary, outcome, cost and the redacted end of its log | `read` | `GET /lanes/attempts/{attempt_id}` |
+| One lane attempt: summary, outcome, cost and the size of its agent log (`log_bytes`; the log itself is not returned, as for runs) | `read` | `GET /lanes/attempts/{attempt_id}` |
 | Promote a lane now | `write-runs` | `POST /repos/{owner}/{repo}/lanes/{lane_id}/promote` |
 | Retry a parked pull request of a lane (its fix attempts start again) | `write-runs` | `POST /repos/{owner}/{repo}/lanes/{lane_id}/prs/{number}/retry` |
 

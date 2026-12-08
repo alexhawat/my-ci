@@ -1500,6 +1500,18 @@ def test_an_attempt_log_is_bounded_to_its_end_and_redacted(client):
     assert "[redacted]" in log
 
 
+def test_an_attempt_summary_is_redacted_like_its_log(client):
+    http, c = lanes_client(client)
+    add_lane_attempt(c, summary="Pinned with ci-only-secret-value")
+    c.store.execute(
+        "INSERT INTO secrets VALUES(?,?,?)",
+        ("o/r", "ci:FIXTURE_KEY", c.cipher.encrypt(b"ci-only-secret-value").decode()),
+    )
+    summary = http.get(f"/api/lanes/attempts/{ATTEMPT}").json()["summary"]
+    assert "ci-only-secret-value" not in summary
+    assert summary == "Pinned with [redacted]"
+
+
 def test_an_unknown_attempt_is_404_and_a_path_like_id_reads_no_file(client):
     http, c = lanes_client(client)
     outside = c.root / "lanes" / "secret.log"
