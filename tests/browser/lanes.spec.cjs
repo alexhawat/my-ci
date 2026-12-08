@@ -1,4 +1,4 @@
-// The Lanes screen and the rules editor (plan 0006 D1-D9), over the synthetic lanes
+// The Lanes screen and the rules editor, over the synthetic lanes
 // payload in fixture.cjs. Writes end at handlers registered here; any other mutation
 // fails the test through the fixture's audit.
 const {test, expect, openDashboard, makeLanesFixture, makeLiveLanesFixture, PAUSE_REASON, exampleLane, lanePr} = require('./fixture.cjs');
@@ -69,7 +69,7 @@ test('the done-when scenario renders five groups with their PRs, reasons and con
   await expect(row(page, 155).getByRole('button', {name: `Retry for ${REPO} #155`, exact: true})).toBeVisible();
   await expect(panel(page).getByRole('button', {name: /^Release /})).toHaveCount(5);
   await expect(panel(page).getByRole('button', {name: `Pause lane deps in ${REPO}`, exact: true})).toBeVisible();
-  // Plan D7: promotion and attempts are not live, so their controls are not rendered.
+  // Promotion and attempts are not live in this payload, so their controls are not rendered.
   await expect(panel(page).locator('.lane-next-promotion')).toHaveText('Next promotion time not known yet');
   await expect(panel(page).getByRole('button', {name: /^Promote /})).toHaveCount(0);
   await expect(panel(page).locator('.lane-attempts')).toHaveCount(0);

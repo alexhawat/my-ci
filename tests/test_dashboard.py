@@ -1239,7 +1239,7 @@ def test_promote_now_checks_promotion_off_before_paused(client):
     assert response.json() == {"detail": "Promotion is off for lane deps"}
 
 
-# ------------------------------------------- lane controls (plan 0006, spec §11, plan D4, D5)
+# ------------------------------------------------------------- lane controls (spec §11)
 
 
 def lanes_client(client, *, lanes=None):
@@ -1323,8 +1323,7 @@ def test_lane_controls_refuse_an_unknown_lane_or_repository(client, action):
 
 
 def test_promote_now_is_a_request_and_sends_nothing_to_github(client):
-    """Plan 0005 owns the promote-now request's storage and response body; this plan only
-    adds the route when 0005 has not. Either way it is a stored request (spec §11)."""
+    """Promote now is a stored request (spec §11)."""
     http, c = lanes_client(client, lanes=promoting_lanes())
     before = saved_config(c)
     assert http.post("/api/repos/o/r/lanes/deps/promote").status_code == 200
@@ -1343,7 +1342,7 @@ def test_retry_sets_the_request_and_nothing_else(client):
     after = lane_row(c, 155)
     assert after["request"] == "retry"
     # The worker clears fix_attempts and takes it out of parked when it consumes the
-    # request; the route changes nothing else (plan W1.2).
+    # request; the route changes nothing else.
     assert {k: v for k, v in after.items() if k not in ("request", "updated")} == {
         k: v for k, v in before.items() if k not in ("request", "updated")
     }
@@ -1537,7 +1536,7 @@ def test_the_attempt_route_needs_the_dashboard_login(client):
     )
 
 
-# ------------------------------- a save never changes a lane's pause (verifier F1, F2, F6)
+# --------------------------------------------------- a save never changes a lane's pause
 
 
 def dialog_body(http, name="o/r"):

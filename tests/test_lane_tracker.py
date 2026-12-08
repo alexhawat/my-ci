@@ -591,7 +591,7 @@ def test_a_head_my_ci_made_neither_resets_attempts_nor_unparks(tmp_path, kind):
     )
 
 
-# ------------------------------------- operator requests (spec §5 step 2; plan 0006 W1.2, W2.1)
+# ------------------------------------------------- operator requests (spec §5 step 2)
 #
 # The dashboard's retry and release routes only set ``lane_prs.request``; the worker applies
 # the request at the start of the lane's next pass, before routing and tracking.

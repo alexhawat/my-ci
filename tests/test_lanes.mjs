@@ -230,7 +230,7 @@ test('a repository the worker has not checked yet has no notices', () => {
   assert.equal(deps.canPromote, false);
 });
 
-test('Promote now is offered only when the lane payload carries next_promotion (plan D7)', () => {
+test('Promote now is offered only when the lane payload carries next_promotion', () => {
   const at = seconds(NOW) + 3600;
   const result = next => ({checked: 1, error: '', permission: '', lanes: {deps: laneResult({next_promotion: next})}});
   assert.equal(only(laneView(payload({result: result(null)}), {now: NOW})).canPromote, false);
@@ -252,7 +252,7 @@ test('the lane view carries the next-promotion text computed from the lane, its 
 
 // ---------------------------------------------------------------- ruleSentence
 
-test('the example lane reads as the sentence of plan D3', () => {
+test('the example lane reads as its rule sentence', () => {
   assert.equal(ruleSentence(lane(), 'main'),
     'Pull requests by dependabot[bot], or labelled refactor, go to dep_test; promoted to main every 6 hours; fixing on, 3 attempts');
 });

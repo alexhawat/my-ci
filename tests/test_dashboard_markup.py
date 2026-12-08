@@ -29,7 +29,7 @@ def test_agent_access_controls_are_present():
     ]
 
 
-# ---------------------------------------------------- the Lanes screen (plan 0006 D1, W1.2)
+# --------------------------------------------------------------------- the Lanes screen
 
 
 def element(page: str, element_id: str) -> str:

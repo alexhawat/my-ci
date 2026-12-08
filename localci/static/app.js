@@ -127,7 +127,7 @@ async function loadPRs() {
 // ------------------------------------------------------------------ Lanes
 // The worker applies every lane request at its next pass, so a control never reports
 // success from its POST: the screen says "requested; applies at the next pass" until the
-// payload shows the change (plan D5).
+// payload shows the change.
 let lanesPayload = null, lanesError = '', lanesRequest = 0, laneAttemptId = '', laneAttemptRequest = 0;
 // lanePending: a request the payload does not show yet. laneRefusals: a refused request,
 // shown in its row or lane panel until that row or lane changes or the operator dismisses it.
