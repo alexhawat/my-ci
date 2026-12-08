@@ -60,6 +60,11 @@ SYNC_BRANCH_REFUSED = (
 SYNC_NAMES_TAKEN = (
     "sync branch {branch} and its numbered variants all exist; merge {target} into {staging} by hand"
 )
+# A stored need to bring the staging branch level, held while the lane does not promote.
+SYNC_WAITS = (
+    "{staging} is behind {target} after a promotion; the sync pull request that brings it level opens "
+    "once promotion is on again for this lane, or merge {target} into {staging} by hand"
+)
 # Why a squash or rebase promotion's reset of the staging branch did not happen.
 RESET_OPEN = (
     "staging branch {staging} must be reset to {target} after a {method} promotion, but pull "
@@ -304,7 +309,9 @@ def failure(exc: Exception) -> str:
 class LanePromoter:
     """The ``promote`` step of one repository's lane pass. Per active lane with
     ``promote.enabled``: finish the branch work earlier passes left, settle an open
-    promotion once it is no longer open, or open a new one when the lane is due."""
+    promotion once it is no longer open, or open a new one when the lane is due. An
+    active lane that does not promote only finishes what its promotions left
+    (:meth:`idle`)."""
 
     def __init__(self, engine: "LaneEngine", current: "Pass"):
         self.engine, self.current = engine, current
@@ -327,15 +334,11 @@ class LanePromoter:
                 continue
             # A lane that cannot route (no target) has its error from ``route``.
             promoting = lane["promote"]["enabled"] and bool(target) and target != lane["staging_branch"]
-            # A staging reset left pending holds the lane's merges, so it is carried out, found
-            # done by hand, or pauses the lane again, whether or not the lane still promotes.
-            if not promoting and lane["id"] not in self.work["reset"]:
-                continue
             try:
                 if promoting:
                     await self.lane(lane, target)
                 else:
-                    await self.finish_reset(lane)
+                    await self.idle(lane, target)
             except (RuntimeError, httpx.HTTPError) as exc:
                 message = f"promotion: {failure(exc)}; the next pass tries again"
                 self.current.errors.setdefault(lane["id"], message)
@@ -385,6 +388,34 @@ class LanePromoter:
         if pending is not None and await self.resume(lane, target, pending, promotions):
             return
         await self.open_if_due(lane, target, promotions)
+
+    async def idle(self, lane: dict, target: str):
+        """An active lane that does not promote (promotion turned off, or no target to
+        promote to) still finishes what its promotions left, as if it promoted: an open
+        promotion or sync pull request that someone merged or closed is settled, a queued
+        staging reset is carried out (it holds the lane's merges), and snapshot branches
+        that are done with are deleted. It never opens a sync or a promotion: a stored need
+        to bring the staging branch level waits for promotion, and the lane says so."""
+        lane_id = lane["id"]
+        promotions = await asyncio.to_thread(self.store.lane_promotions, self.repo)
+        open_ = next((row for row in promotions if row["lane"] == lane_id and row["state"] == "open"), None)
+        if open_ is not None:
+            rows = await asyncio.to_thread(self.store.lane_prs, self.repo)
+            # Settled against the target it was opened into.
+            base = next((row["base"] for row in rows if row["number"] == open_["number"]), "")
+            await self.settle(lane, base or target, open_)
+        await self.finish_reset(lane)
+        await self.clean_up(lane_id)
+        entry = self.work["sync"].get(lane_id)
+        if entry is None or lane_id in self.paused:
+            return
+        if entry.get("refused"):
+            self.current.errors.setdefault(lane_id, str(entry["refused"]))
+        elif isinstance(entry.get("number"), int):
+            await self.watch_sync(lane, str(entry.get("target") or target), entry)
+        else:
+            reason = SYNC_WAITS.format(staging=lane["staging_branch"], target=entry.get("target") or target)
+            self.current.errors.setdefault(lane_id, reason)
 
     async def tip(self, branch: str) -> str:
         return await branch_tip_or_empty(self.github, self.repo, branch)
@@ -462,7 +493,7 @@ class LanePromoter:
                 return
             tip = await self.tip(branch)
             if tip != pending["sha"]:
-                await self.moved(lane_id, branch)
+                await self.moved(lane, branch)
                 return
             await self.open_pull(lane, target, pending)
             return
@@ -489,7 +520,7 @@ class LanePromoter:
             await self.drop_pending(lane_id)
             return False
         if tip != pending["sha"]:
-            await self.moved(lane_id, branch)
+            await self.moved(lane, branch)
             return True
         await self.open_pull(lane, target, pending)
         return True
@@ -570,12 +601,13 @@ class LanePromoter:
         self.current.errors.setdefault(lane["id"], reason)
         self.engine.log_once(self.repo, 0, f"lane {lane['id']} {reason}", warning=True)
 
-    async def moved(self, lane_id: str, branch: str):
-        """Someone else moved the snapshot branch: it is no longer my-ci's to use or delete."""
-        await self.drop_pending(lane_id)
-        self.engine.log_once(
-            self.repo, 0, f"lane {lane_id} left snapshot branch {branch} alone: it moved", warning=True
-        )
+    async def moved(self, lane: dict, branch: str):
+        """Someone else moved the snapshot branch: it is no longer my-ci's to use or delete.
+        The lane's error names it and any pull request from it, as for a sync's snapshot."""
+        await self.drop_pending(lane["id"])
+        note = self.left_note("snapshot", branch)
+        self.current.errors.setdefault(lane["id"], note)
+        self.engine.log_once(self.repo, 0, f"lane {lane['id']} {note}", warning=True)
 
     async def drop_pending(self, lane_id: str):
         self.work["pending"].pop(lane_id, None)
@@ -788,6 +820,14 @@ class LanePromoter:
         """my-ci's snapshot ``branch`` moved after it created it: the branch, and any pull
         request from it, are no longer my-ci's. Said in the lane's error now and in the
         reason of the sync my-ci opens instead, so a stray pull request is explained."""
+        note = self.left_note("sync", branch)
+        entry["left"] = note
+        self.current.errors.setdefault(lane["id"], note)
+        self.engine.log_once(self.repo, 0, f"lane {lane['id']} {note}", warning=True)
+
+    def left_note(self, kind: str, branch: str) -> str:
+        """Names the moved ``branch`` and the numbers of this repository's own pull requests
+        from it; nothing else from those pull requests (a title, say) goes in."""
         numbers = sorted(
             pr["number"]
             for pr in self.current.prs
@@ -797,10 +837,7 @@ class LanePromoter:
             == self.repo.casefold()
         )
         prs = f" and pull request {', '.join(f'#{n}' for n in numbers)}" if numbers else ""
-        note = f"left sync branch {branch}{prs} alone: the branch moved after my-ci created it"
-        entry["left"] = note
-        self.current.errors.setdefault(lane["id"], note)
-        self.engine.log_once(self.repo, 0, f"lane {lane['id']} {note}", warning=True)
+        return f"left {kind} branch {branch}{prs} alone: the branch moved after my-ci created it"
 
     async def open_sync_pull(self, lane: dict, target: str, entry: dict):
         """Open the sync pull request from the stored snapshot, read it back, and record it.
