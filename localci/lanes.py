@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from localci.auto_merge import PASSING, check_outcomes, head_refusal, normalize_prefix
 
 MAX_LANES = 4
-RESERVED_PREFIXES = ("promote/", "lane-fix/")
+RESERVED_PREFIXES = ("promote/", "lane-fix/", "lane-sync/")
 LANE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 BRANCH_HELP = "Enter a valid git branch name"
 # Characters git refuses anywhere in a ref name (git check-ref-format).
@@ -169,7 +169,7 @@ class LaneConfig(BaseModel):
     def branches(self):
         if self.staging_branch.startswith(RESERVED_PREFIXES):
             raise ValueError(
-                "Staging branch names starting with promote/ or lane-fix/ are reserved for my-ci"
+                "Staging branch names starting with promote/, lane-fix/ or lane-sync/ are reserved for my-ci"
             )
         # An empty target is the default branch, which only the engine knows; it refuses that case.
         if self.staging_branch == self.target_branch:
@@ -330,15 +330,21 @@ def lane_state(pr: dict, lane: dict, refusal: str | None) -> tuple[str, str]:
     if refusal == "GitHub reports it CONFLICTING":
         return "red", refusal
     if refusal.startswith("checks pending or failing: "):
-        ignore = set(lane["green"]["ignore_checks"])
-        outcomes, _ = check_outcomes(pr)
-        failing = sorted(
-            {
-                f"{name or '?'} {outcome.lower()}"
-                for name, outcome in outcomes
-                if name not in ignore and outcome not in PASSING and outcome != "PENDING"
-            }
-        )
+        failing = failing_checks(pr, lane)
         if failing:
             return "red", "checks failing: " + ", ".join(failing)
     return "waiting", refusal
+
+
+def failing_checks(pr: dict, lane: dict) -> list[str]:
+    """The checks of the pull request's head that finished without passing, except those
+    the lane ignores, as ``"<name> <outcome>"`` sorted."""
+    ignore = set(lane["green"]["ignore_checks"])
+    outcomes, _ = check_outcomes(pr)
+    return sorted(
+        {
+            f"{name or '?'} {outcome.lower()}"
+            for name, outcome in outcomes
+            if name not in ignore and outcome not in PASSING and outcome != "PENDING"
+        }
+    )

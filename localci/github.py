@@ -252,12 +252,36 @@ def _actions_failure(operation: str, exc: Exception) -> str:
     return f"{operation} ({type(exc).__name__})."
 
 
+# How GitHub words a merge refusal (HTTP 405) that a later try can pass.
+RETRY_MERGE = "Base branch was modified"
+
+
 class GitHubError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, retry_after: float | None = None):
+    def __init__(
+        self,
+        status: int,
+        method: str,
+        path: str,
+        retry_after: float | None = None,
+        *,
+        retryable: bool = False,
+    ):
         self.status, self.method, self.path = status, method, path.split("?")[0]
         # Seconds GitHub asked the client to wait (rate limits), when it said so.
         self.retry_after = retry_after
+        # GitHub's answer says the same request may succeed later (only a 405 merge so far).
+        self.retryable = retryable
         super().__init__(f"GitHub returned HTTP {status} for {method} {self.path}")
+
+
+def error_message(response: httpx.Response) -> str:
+    """GitHub's ``message`` in an error answer, or ``""``."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    message = body.get("message") if isinstance(body, dict) else None
+    return message if isinstance(message, str) else ""
 
 
 def retry_after(headers) -> float | None:
@@ -313,8 +337,15 @@ class GitHub:
         ) as client:
             response = await client.request(method, path, **kwargs)
             if response.status_code >= 400:
-                # Do not include request headers, repository payloads, or arbitrary server text.
-                raise GitHubError(response.status_code, method, path, retry_after(response.headers))
+                # Do not include request headers, repository payloads, or arbitrary server text;
+                # the text only decides whether a refused merge may be tried again.
+                raise GitHubError(
+                    response.status_code,
+                    method,
+                    path,
+                    retry_after(response.headers),
+                    retryable=response.status_code == 405 and RETRY_MERGE in error_message(response),
+                )
             return response.json() if response.content else None
 
     async def pages(self, path: str, *, max_pages: int = 100, truncate: bool = False) -> list:
