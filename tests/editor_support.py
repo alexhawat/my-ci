@@ -54,7 +54,7 @@ REPO_CONFIG = {
         "workflows": [".github/workflows/ci.yml"],
         "review_pipeline": [],
     },
-    "o/watch": {"watch_only": True, "review": False},
+    "o/watch": {"watch_only": True, "review": False, "review_pipeline": []},
 }
 
 
@@ -101,6 +101,7 @@ def editor_harness(
     mergecraft: bool = True,
     agent_access: bool = False,
     login: str | None = LOGIN,
+    identity_header: bool = True,
     secret: bool = True,
 ):
     if login is None:
@@ -123,7 +124,7 @@ def editor_harness(
     controller.github.branch_tip = AsyncMock(side_effect=base_tip)
     controller.github.content = AsyncMock(side_effect=base_file)
     headers = {"Origin": controller.base_url}
-    if login is not None:
+    if login is not None and identity_header:
         headers["Tailscale-User-Login"] = login
     with TestClient(app, headers=headers) as http:
         yield SimpleNamespace(

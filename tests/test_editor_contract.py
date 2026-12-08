@@ -3,14 +3,13 @@
 ``contract.json`` is the number my-ci's ``EDITOR_CONTRACT`` must equal and
 ``my-ci/<route>.json`` is the recorded answer of every route of this plan for one
 synthetic repository.  The test rebuilds those answers through the real API, so a
-field that changes without the fixture changing is a failure.  Green after W4.
+field that changes without the fixture changing is a failure.
 """
 
 import json
 import re
 from pathlib import Path
 
-import pytest
 from editor_support import (
     API,
     API_KEY,
@@ -23,7 +22,6 @@ from editor_support import (
 
 CONTRACT = Path(__file__).parent / "fixtures" / "editor-contract"
 ROUTES = ("effective", "index", "key-audit", "repo", "repos", "review")
-RED = pytest.mark.xfail(reason="green after W4: localci.editor_api does not exist yet", strict=False)
 CREDENTIAL_SHAPES = (
     r"gh[pousr]_[A-Za-z0-9_]{20,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
@@ -40,7 +38,6 @@ def recorded(name: str) -> dict:
     return json.loads((CONTRACT / "my-ci" / f"{name}.json").read_text())
 
 
-@RED
 def test_the_contract_number_is_the_recorded_one():
     from localci.editor_api import EDITOR_CONTRACT
 
@@ -70,7 +67,6 @@ def test_no_fixture_holds_a_value_that_looks_like_a_credential():
     assert not failures, "Credential-shaped fixture values:\n" + "\n".join(failures)
 
 
-@RED
 def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
     with editor_harness(tmp_path, monkeypatch) as harness:
         http = harness.http
@@ -91,7 +87,6 @@ def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
         assert answers[name] == recorded(name), f"my-ci/{name}.json no longer matches the API"
 
 
-@RED
 def test_the_recorded_save_answers_a_new_revision(tmp_path, monkeypatch):
     with editor_harness(tmp_path, monkeypatch) as harness:
         loaded = harness.http.get(url("o/r")).json()

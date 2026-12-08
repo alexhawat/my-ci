@@ -132,8 +132,8 @@ See `tests/editor_support.py`.
 | A `persist_repo_config` refusal passes through (D8) | `::test_a_persist_refusal_passes_through_with_its_status_and_text` | `400` `refused` with the function's own sentence |
 | One repository per path (S6) | `::test_a_save_for_another_repository_never_touches_the_first` | the first repository's stored config is unchanged |
 | `key-audit` both ways (D13) | `::test_key_audit_records_a_stored_key_without_its_value`, `::test_key_audit_refuses_a_name_that_is_not_stored`, `::test_key_audit_refuses_a_name_outside_the_secret_pattern` | `set-key`/`ok`, `422` `invalid` + `key-audit`/`refused:invalid`, no value in the answer or the row |
-| A bearer agent token is not a session | `::test_a_bearer_agent_token_is_not_a_dashboard_session` | `403` Tailscale message without the identity header, `200` with it |
-| Origin on writes (§1.1) | `::test_a_write_with_the_wrong_origin_is_403`, `::test_a_write_without_an_origin_is_accepted_like_every_dashboard_route` | `403 Invalid request origin`; absent origin allowed |
+| A bearer agent token is not a session | `::test_a_bearer_agent_token_is_not_a_dashboard_session` | `/api/agent/v1/repos` `200` with the token alone; `GET /` `403 {"detail": "Open this dashboard through its private Tailscale HTTPS URL"}` without the identity header, `200` with it |
+| Origin on writes (§1.1) | `::test_a_write_with_the_wrong_origin_is_403`, `::test_a_write_without_an_origin_is_refused_like_every_dashboard_route` | `403 Invalid request origin`; an empty `Origin` gets the same status and body as `/api/sync` with the same header, nothing stored, and the dashboard origin is accepted |
 
 ### §3.2 the two halves of the contract (W4)
 
@@ -149,9 +149,36 @@ The `my-ci/` answers were recorded in W1 from the locked contract, not from an
 implementation: the base text, settings and pipeline are the constants of
 `tests/editor_support.py`, the config is what `configure_pipeline` produces today plus the
 forced settings, and the two revisions are D6's canonical-JSON hashes computed independently
-(`a4ff1559f95837bf` for the stored settings, `c3b1cdadbfd1fc9a` after the save). A difference at
-W4 is therefore an implementation difference; only an ambiguity recorded below can justify a
-re-record, and it is re-recorded by `test-creator` with a rationale in this file.
+(`a4ff1559f95837bf` for the stored settings, `c3b1cdadbfd1fc9a` after the save). W4.2
+re-recorded all six answers through the live API from the synthetic repository with
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-2-record.py`; every file is byte-identical
+to the committed one, so no fixture changed and no ambiguity was found. These files are the
+source of record: mergeCraft copies `my-ci/` byte for byte to
+`tests/friend/hosted/contract/my-ci/` in its own checkout (friend spec §3.2), which the
+fixtures' `README.md` now states.
+
+### W1 amendments at W4.R (2026-12-08)
+
+Three W1 assertions encoded a misreading of the harness or the deployment mode, not a
+product contract. Only these three changed; every other assertion is as written in W1.
+
+- `test_a_save_on_a_watched_repository_is_read_only`: `REPO_CONFIG["o/watch"]` had no
+  `review_pipeline` key, so the "nothing was written" assertion raised `KeyError` after the
+  `409 read-only` half had passed. The stored fixture now carries `"review_pipeline": []`
+  (the other three entries already had every key their tests read).
+- `test_a_bearer_agent_token_is_not_a_dashboard_session`: `editor_harness(login=None)` also
+  deletes `LOCALCI_TAILSCALE_LOGIN`, which makes the middleware refuse every request before
+  the route, so the "with the dashboard identity" half could never pass. The test now keeps
+  the login configured and omits only the default identity header through the new
+  `editor_harness(identity_header=False)` parameter, and asserts the exact Tailscale sentence,
+  the `200` with the header, and that `/api/agent/v1/repos` still answers with the token alone.
+- `test_a_write_without_an_origin_is_accepted_like_every_dashboard_route`: in this deployment
+  (login configured, no login session) `enforce_dashboard_access` requires `Origin` to equal
+  `controller.base_url` on every dashboard write, so an empty `Origin` is `403`. Renamed
+  `::test_a_write_without_an_origin_is_refused_like_every_dashboard_route`; it asserts the
+  editor write is refused with exactly the status and body of `/api/sync` under the same
+  header, that nothing was stored or audited, and that the dashboard origin is accepted —
+  the observable it was meant to pin (editor routes obey the dashboard write checks).
 
 ## Marker inventory
 
@@ -161,8 +188,8 @@ re-record, and it is re-recorded by `test-creator` with a rationale in this file
 | `test_effective_review.py` | none — removed by W2.R (`xfail(strict=False)` `green after W2` before) | — | 28 |
 | `test_editor_model.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` before) | — | 56 |
 | `test_editor_store.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` before) | — | 9 |
-| `test_editor_api.py` | module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` | W4 | 32 |
-| `test_editor_contract.py` | per-test `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` on the three route-driven tests | W4 | 3 of 6 |
+| `test_editor_api.py` | none — removed by W4.R (module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` before) | — | 32 |
+| `test_editor_contract.py` | none — removed by W4.R (per-test `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` on the three route-driven tests before) | — | 6 |
 
 No strict marker, no bare skip, no body-less placeholder. `Wn.R` removes the markers of its
 wave and runs the file as ordinary tests; `test_editor_contract.py`'s three structural checks
@@ -201,6 +228,22 @@ new `Store.editor_audit`, which exists from W3, and the `403` is the existing mi
 passes on its own merits and stays counted under the W4 marker for W4.R to remove. Evidence:
 `.ignorelocal/evidence/0001-editor-api-wave-plan/w3-r.txt`. W4 markers (`test_editor_api.py`,
 `test_editor_contract.py`) remain for their own `Wn.R`.
+
+## W4.R reconciliation (2026-12-08)
+
+The module `xfail` marker of `test_editor_api.py` and the three per-test markers of
+`test_editor_contract.py` are gone; the only other changes in those two files are the three
+W1 amendments above and the docstring sentences that named the marker. Run as ordinary tests:
+`uv run pytest -q tests/test_editor_api.py tests/test_editor_contract.py` → **38 passed**
+(`test_editor_api.py` 32, `test_editor_contract.py` 6), no xfail, xpass or skip. W4.2
+re-recorded `my-ci/` through the live API: all six answers byte-identical. Full command list,
+all clean: `uv run ruff check .` (0), `uv run ruff format --check .` (195 files),
+`uv run pyright -p pyproject.toml` (0 errors), `uv run pytest -q` → **2294 passed, 1 skipped,
+0 xfailed** (the skip is `tests/test_updater.py:204`, root-only and pre-existing),
+`node --check localci/static/app.js` (ok), `node --test tests/*.mjs` → **93 pass 0 fail**,
+`npm --prefix tests/browser test` → **164 passed**. Evidence:
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-r.txt`,
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-2-fixtures.txt`.
 
 ## Baseline red/green split (W1.7)
 

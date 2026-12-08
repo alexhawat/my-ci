@@ -3,7 +3,7 @@
 Every GitHub answer is faked and every request goes through the app's own
 middleware, so the 404-when-off gate, the Tailscale/origin checks, the
 ``RepoConfig`` save path and the audit rows are exercised as the browser finds
-them.  Green after W4.
+them.
 """
 
 import json
@@ -24,8 +24,6 @@ from editor_support import (
     reviewed,
     url,
 )
-
-pytestmark = pytest.mark.xfail(reason="green after W4: localci.editor_api does not exist yet", strict=False)
 
 BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
 WRITE_BODY = {"revision": "0" * 16, **BODY}
@@ -373,13 +371,16 @@ def test_key_audit_refuses_a_name_outside_the_secret_pattern(editor):
 def test_a_bearer_agent_token_is_not_a_dashboard_session(tmp_path, monkeypatch):
     from localci.agent_tokens import token_store_from_controller
 
-    with editor_harness(tmp_path, monkeypatch, agent_access=True, login=None, secret=False) as harness:
+    # The Tailscale login is configured, but this client sends no identity header.
+    with editor_harness(
+        tmp_path, monkeypatch, agent_access=True, login=LOGIN, identity_header=False, secret=False
+    ) as harness:
         raw, _meta = token_store_from_controller(harness.controller).create("test", ["read"])
         headers = {"Authorization": f"Bearer {raw}"}
         assert harness.http.get("/api/agent/v1/repos", headers=headers).status_code == 200
         denied = harness.http.get(f"{API}/", headers=headers)
         assert denied.status_code == 403
-        assert "Tailscale" in denied.json()["detail"]
+        assert denied.json() == {"detail": "Open this dashboard through its private Tailscale HTTPS URL"}
         # The same request with the dashboard identity is answered by the editor route.
         allowed = harness.http.get(f"{API}/", headers={**headers, "Tailscale-User-Login": LOGIN})
         assert allowed.status_code == 200
@@ -397,12 +398,19 @@ def test_a_write_with_the_wrong_origin_is_403(editor):
     assert editor.controller.store.editor_audit("o/r") == []
 
 
-def test_a_write_without_an_origin_is_accepted_like_every_dashboard_route(editor):
-    """The middleware checks the origin only when a browser sends one."""
+def test_a_write_without_an_origin_is_refused_like_every_dashboard_route(editor):
+    """No login session: every dashboard write must carry the dashboard origin."""
     loaded = editor.http.get(url("o/r")).json()
-    response = editor.http.put(
-        url("o/r", "/review"),
-        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
-        headers={"Origin": ""},
-    )
-    assert response.status_code == 200
+    body = {"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE}
+
+    sync = editor.http.post("/api/sync", headers={"Origin": ""})
+    response = editor.http.put(url("o/r", "/review"), json=body, headers={"Origin": ""})
+    assert sync.status_code == response.status_code == 403
+    assert response.json() == sync.json() == {"detail": "Invalid request origin"}
+    assert editor.controller.store.editor_audit("o/r") == []
+
+    accepted = editor.http.put(url("o/r", "/review"), json=body)
+    assert accepted.status_code == 200
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == PIPELINE
+    rows = editor.controller.store.editor_audit("o/r")
+    assert [(row["action"], row["result"]) for row in rows] == [("save-review", "ok")]
