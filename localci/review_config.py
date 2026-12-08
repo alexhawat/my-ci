@@ -259,8 +259,8 @@ def apply_review_pipeline(
             "agents": roster,
             "models": first,
             "modelPin": len(first) == 1,
-            # A backup slot or a second chain gives the run another way to a verdict.
-            "allowFallback": len(chains) > 1 or any(len(chain) > 1 for chain in chains),
+            # Baseline rule: only a backup slot in a chain is a fallback model.
+            "allowFallback": any(len(chain) > 1 for chain in chains),
             "modelFallbacks": {first[0]: []},
         },
         provider_env=provider_env,
