@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Collection
 from functools import partial
 
 from fastapi import HTTPException
@@ -52,8 +53,22 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
 
 
 def persist_repo_config(
-    controller, name: str, config, *, expected_review_revision: str | None = None
+    controller,
+    name: str,
+    config,
+    *,
+    expected_review_revision: str | None = None,
+    only_keys: Collection[str] | None = None,
 ) -> None:
+    """Store a repository's configuration, refusing what my-ci does not allow.
+
+    ``only_keys`` makes this a partial save: the stored configuration becomes the row's own
+    values for every key outside it, overwritten by ``config``'s values for the keys inside,
+    validated again through ``RepoConfig``. The overlay happens inside the transaction and
+    after the row is read, so a save that landed between the caller's read and this
+    transaction keeps its non-listed keys (F9). Without it the configuration is stored as
+    given.
+    """
     from localci.app import RepoConfig
 
     if not isinstance(config, RepoConfig):
@@ -62,15 +77,6 @@ def persist_repo_config(
     with controller.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         active = json.loads(db.execute("SELECT value FROM settings WHERE key='integrations'").fetchone()[0])
-        if config.review and not active["mergecraft"]:
-            raise HTTPException(
-                400, "Add mergeCraft review in Settings before turning it on for a repository"
-            )
-        if config.enabled and not config.workflows and not config.review:
-            raise HTTPException(
-                400,
-                "Select at least one CI workflow" + (" or mergeCraft review" if active["mergecraft"] else ""),
-            )
         current = json.loads(db.execute("SELECT config FROM repos WHERE name=?", (name,)).fetchone()[0])
         if expected_review_revision is not None:
             # Inside the transaction and before any write: a caller that read the
@@ -80,6 +86,26 @@ def persist_repo_config(
             current_revision = review_revision(current)
             if current_revision != expected_review_revision:
                 raise ReviewRevisionChanged(current_revision)
+        if only_keys is not None:
+            # The row, not the caller's read, is the base of a partial save: keys the save
+            # does not own keep the value the row holds now, and the merged result goes
+            # through ``RepoConfig`` like every other write (F9).
+            sent = config.model_dump()
+            updates = config.review_key_updates
+            config = RepoConfig(**{**current, **{key: sent[key] for key in only_keys}})
+            # Private values are never a stored key, so they never enter the overlay.
+            config.review_key_updates = updates
+        # These refusals describe the configuration about to be stored, so a partial save
+        # is judged on the row it is merged into, not on the values it read before (F9).
+        if config.review and not active["mergecraft"]:
+            raise HTTPException(
+                400, "Add mergeCraft review in Settings before turning it on for a repository"
+            )
+        if config.enabled and not config.workflows and not config.review:
+            raise HTTPException(
+                400,
+                "Select at least one CI workflow" + (" or mergeCraft review" if active["mergecraft"] else ""),
+            )
         saved = config.model_dump()
         for key in ("ci_requires_review", "require_previous_workflow_success"):
             if key not in config.model_fields_set:

@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from localci.agent_operations import persist_repo_config
 from localci.app import RepoConfig, SecretInput
 from localci.editor_model import (
+    REVIEW_KEYS,
     MyCiPipeline,
     MyCiSettings,
     ReviewRevisionChanged,
@@ -51,6 +52,9 @@ EDITOR_CONTRACT = 1
 PREFIX = "/api/editor/v1"
 BASE_PATH = ".mergecraft/config.yaml"
 MAX_BASE_BYTES = 512 * 1024
+# The one sentence an oversized base configuration is refused with, formatted from the cap
+# so the load path and the preview path cannot drift apart (spec §3).
+BASE_TOO_LARGE = f"The base configuration is larger than {MAX_BASE_BYTES // 1024} KiB"
 
 
 class EditorError(Exception):
@@ -170,6 +174,15 @@ def _stored_key(controller, repo: str, name: str) -> bool:
     return bool(rows)
 
 
+def _over_base_limit(text: str) -> bool:
+    """Whether a base configuration is larger than ``MAX_BASE_BYTES``, in UTF-8 bytes.
+
+    The one place the cap is measured: the load path reports the refusal in ``base.error``
+    (D10) and the preview path refuses the body with ``BASE_TOO_LARGE`` (spec §3).
+    """
+    return len(text.encode("utf-8")) > MAX_BASE_BYTES
+
+
 def _base_mapping(text: str | None) -> object:
     """The base configuration text as a mapping; ``{}`` when there is no base file.
 
@@ -279,8 +292,8 @@ async def _base_file(controller, name: str, branch: str) -> tuple[str | None, di
             extra=log_context("editor-api", repo=name),
         )
         return None, base
-    if len(text.encode("utf-8")) > MAX_BASE_BYTES:
-        base["error"] = "The base configuration is larger than 512 KiB"
+    if _over_base_limit(text):
+        base["error"] = BASE_TOO_LARGE
         return None, base
     return text, base
 
@@ -364,6 +377,10 @@ def register_editor_api(app, controller, repo_name) -> None:
     async def effective(owner: str, repo: str, payload: Any = Body(default=None)) -> dict:
         name = _repository(repo_name, owner, repo)
         body = _body(EffectiveBody, payload)
+        if body.base_text is not None and _over_base_limit(body.base_text):
+            # The cap and the sentence the load path applies to the base file, so the
+            # preview never hands an unbounded text to the parser (spec §3, F8).
+            raise EditorError(422, "invalid", BASE_TOO_LARGE)
         record = controller.store.editor_load(name)
         if record is None:
             raise EditorError(409, "not-loaded", "Load the repository before previewing a review")
@@ -397,7 +414,9 @@ def register_editor_api(app, controller, repo_name) -> None:
                 422, "invalid", "The review settings are not valid for this repository"
             ) from None
         try:
-            persist_repo_config(controller, name, config, expected_review_revision=body.revision)
+            persist_repo_config(
+                controller, name, config, expected_review_revision=body.revision, only_keys=REVIEW_KEYS
+            )
         except ReviewRevisionChanged as exc:
             _audit(controller, actor, name, "save-review", changed, "refused:stale")
             raise EditorError(
