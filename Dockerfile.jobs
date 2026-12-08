@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 ghcr.io/catthehacker/ubuntu:act-26.04@sha256:6059c70f72c6b5b2514a38d8c0c6808cf1e5e30e750fd847811e8466a08a7858
+FROM --platform=linux/amd64 ghcr.io/catthehacker/ubuntu:act-26.04@sha256:56b783ee801cafa8461172f811f43e42bd284151c16338b3f13d1ea889ba8277
 USER root
 ARG GO_VERSION=1.27.4
 ARG GO_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
