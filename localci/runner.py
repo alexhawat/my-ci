@@ -34,13 +34,13 @@ from localci.policy import (
     take_review_skip_globs,
     workflow_files,
 )
+from localci.review_config import apply_token_ceiling, effective_review_config, review_environment
 from localci.review_evidence import (
     classify_review,
     configuration_diagnostic,
     primary_findings,
     terminal_event,
 )
-from localci.review_pipeline import configure_pipeline
 from localci.store import PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
@@ -51,24 +51,9 @@ def apply_review_token_ceiling(review_config, token_ceiling: int | None) -> None
     Other keys of `runBounds`, `review` and `review.roundBudgets` are kept. A
     section that is not a mapping raises ValueError with a message for the operator.
     """
-
-    def section(parent, key, path):
-        value = parent.get(key)
-        if value is None:
-            return {}
-        if not isinstance(value, dict):
-            raise ValueError(f"Base .mergecraft/config.yaml is invalid: `{path}` must be a mapping")
-        return value
-
-    if not isinstance(review_config, dict):
-        raise ValueError("Base .mergecraft/config.yaml is invalid: the top level must be a mapping")
-    if token_ceiling is None:
-        return
-    run_bounds = section(review_config, "runBounds", "runBounds")
-    review = section(review_config, "review", "review")
-    round_budgets = section(review, "roundBudgets", "review.roundBudgets")
-    review_config["runBounds"] = {**run_bounds, "tokenBudget": token_ceiling, "tokenBudgetTolerance": 0}
-    review_config["review"] = {**review, "roundBudgets": {**round_budgets, "multipliers": [1.0]}}
+    blockers = apply_token_ceiling(review_config, token_ceiling)
+    if blockers:
+        raise ValueError(blockers[0].message)
 
 
 class Cancelled(RuntimeError):
@@ -1569,38 +1554,37 @@ class Runner:
                         # Only the operator's snapshotted repo setting can override
                         # the trusted base budget; never load this from the PR head.
                         token_ceiling = config.get("review_token_ceiling")
-                        try:
-                            provider_env, routes = configure_pipeline(
-                                review_config, config.get("review_pipeline", []), review_secrets
-                            )
-                            apply_review_token_ceiling(review_config, token_ceiling)
-                        except ValueError as exc:
-                            blockers.append(str(exc))
+                        effective = effective_review_config(
+                            review_config,
+                            pipeline=config.get("review_pipeline", []),
+                            secret_names=set(review_secrets),
+                            token_ceiling=token_ceiling,
+                            secrets=review_secrets,
+                        )
+                        if effective.blockers:
+                            blockers.append(effective.blockers[0].message)
                             await asyncio.to_thread(self.step, "mergeCraft", "blocked", blockers[-1])
                             return
-                        review_config.update(
-                            push="disabled",
-                            shell="disabled",
-                            prApproveEnabled=False,
-                            autoMergeEnabled=False,
-                            trust={"selfReview": "off", "agentSandbox": "never"},
-                        )
-                        instructions = dict(review_config.get("modeInstructions") or {})
+                        # The function hands back the config the run writes, without the
+                        # offline prompt the runner appends to the base instructions.
+                        instructions = dict(effective.config.get("modeInstructions") or {})
                         instructions["Review"] = (
                             str(instructions.get("Review", ""))
                             + "\n\n"
                             + offline_review_prompt(run["head"], run["base"])
                         )
-                        review_config["modeInstructions"] = instructions
+                        effective.config["modeInstructions"] = instructions
                         review_control = work / "review-control"
                         review_control.mkdir()
-                        if routes:
-                            (review_control / "local-review-pipeline").write_text(json.dumps(routes))
+                        if effective.routes:
+                            (review_control / "local-review-pipeline").write_text(
+                                json.dumps(effective.routes)
+                            )
                         shutil.copyfile(
                             Path(__file__).with_name("review_bootstrap.py"),
                             review_control / "review-bootstrap.py",
                         )
-                        (review_control / "review-config.yaml").write_text(yaml.safe_dump(review_config))
+                        (review_control / "review-config.yaml").write_text(yaml.safe_dump(effective.config))
                         # The exact bytes of the diff (non-UTF-8 hunks included); git's
                         # warnings (e.g. the rename limit) go to the run log, not the patch.
                         await self.command(
@@ -1611,23 +1595,11 @@ class Runner:
                             output=review_control / "review.patch",
                         )
                         review_timeout = config.get("review_timeout", 3000)
-                        budget_env = (
-                            {"MERGECRAFT_TOKEN_BUDGET": str(token_ceiling)}
-                            if token_ceiling is not None
-                            else {}
-                        )
                         (work / "review-env").write_text(
                             docker_env_file(
-                                {
-                                    **provider_env,
-                                    "LOCALCI_PROFILE_PATH": "/tmp/mergecraft-profile.jsonl",
-                                    "MERGECRAFT_NONINTERACTIVE": "1",
-                                    "MERGECRAFT_ENV": "/dev/null",
-                                    "MERGECRAFT_CONFIG": "/control/review-config.yaml",
-                                    "MERGECRAFT_RUN_TIMEOUT_S": str(review_timeout),
-                                    "MERGECRAFT_COST_BUDGET_USD": "5",
-                                    **budget_env,
-                                }
+                                review_environment(
+                                    effective.provider_env or {}, review_timeout, token_ceiling
+                                )
                             ),
                             encoding="utf-8",
                         )
