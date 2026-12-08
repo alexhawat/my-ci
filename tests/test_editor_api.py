@@ -216,6 +216,29 @@ def test_the_load_route_reports_any_other_github_failure(editor):
     unusable_base_file(editor)
 
 
+def test_the_load_route_reports_a_branch_tip_failure(editor):
+    """A failing tip read is a reported base error, never a 500 (D10, F4).
+
+    ``branch_tip`` runs outside the file-read ``try`` today, so a GitHub failure there
+    escapes the route.  D10 governs every other failure, not only ``content``: the answer
+    keeps the repository's identity, carries ``error`` and answers no base text, and the
+    last-load record says the base was not present.
+    """
+    from localci.github import GitHubError
+
+    editor.github.branch_tip = AsyncMock(side_effect=GitHubError(502, "GET", "repos/o/r"))
+    # No exception escapes: the route answers, and the failure lives in ``base``.
+    response = editor.http.get(url("o/r"))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["repo"] == "o/r"
+    assert body["baseText"] is None
+    assert body["base"]["branch"] == "main"
+    assert body["base"]["present"] is False
+    assert isinstance(body["base"]["error"], str) and body["base"]["error"]
+    assert editor.controller.store.editor_load("o/r")["present"] is False
+
+
 def test_effective_is_409_not_loaded_before_a_load(editor):
     response = editor.http.post(url("o/r", "/effective"), json={"baseText": BASE_TEXT, **BODY})
     assert response.status_code == 409

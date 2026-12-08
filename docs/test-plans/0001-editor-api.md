@@ -124,6 +124,7 @@ See `tests/editor_support.py`.
 | The load route (§3, D10) | `::test_the_load_route_reads_the_base_file_at_the_default_branch_tip`, `::test_the_load_route_records_the_last_load` | answer shape, `baseText`, `base{branch,commit,present,error}`, GitHub arguments, the `editor_load` record |
 | A 404 base file | `::test_the_load_route_reports_an_absent_base_file` | `present: false`, `error: null`, record updated |
 | Unusable base files (D10) | `::test_the_load_route_reports_a_base_file_over_512_kib`, `::test_the_load_route_reports_a_base_file_that_is_not_utf8`, `::test_the_load_route_reports_any_other_github_failure` | `baseText: null`, `present: true`, `error` set |
+| A failing tip read (D10, F4) | `::test_the_load_route_reports_a_branch_tip_failure` | `200` not a 500, `baseText: null`, `present: false`, `error` set, record `present: false` |
 | `effective` reads no network, `409 not-loaded` | `::test_effective_reads_no_network_and_answers_the_last_load_base`, `::test_effective_is_409_not_loaded_before_a_load` | answer shape, `base` from the load record, no GitHub call |
 | The done-when save (E2) | `::test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it` | stored config, new revision, one `save-review`/`ok` row, actor `tailscale:<login>`, key names only |
 | The empty pipeline round-trips (friend spec §3.2, F1) | `::test_a_settings_only_save_keeps_the_empty_pipeline_the_load_route_answered`, `::test_effective_previews_base_reviewers_with_an_empty_pipeline`, `::test_an_operator_can_remove_the_last_reviewer` | `200` for the pipeline the load route answered, stored `review_pipeline == []`, one `save-review`/`ok` row naming the setting or `review_pipeline` + `reviewer`; base reviewers stay `origins.agents` `base` with no model keys |
@@ -189,7 +190,7 @@ product contract. Only these three changed; every other assertion is as written 
 | `test_effective_review.py` | none — removed by W2.R (`xfail(strict=False)` `green after W2` before) | — | 28 |
 | `test_editor_model.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` before) | — | 56 |
 | `test_editor_store.py` | none — removed by W3.R (`xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` before) | — | 9 |
-| `test_editor_api.py` | none — removed by W4.R (module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` before) | — | 32 |
+| `test_editor_api.py` | none — removed by W4.R (module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` before) | — | 33 |
 | `test_editor_contract.py` | none — removed by W4.R (per-test `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` on the three route-driven tests before) | — | 6 |
 
 No strict marker, no bare skip, no body-less placeholder. `Wn.R` removes the markers of its
@@ -265,6 +266,15 @@ these five changes were made; every other assertion is as written in W1.
   `[]`: `200`, stored `[]`, and the `review_pipeline` + `reviewer` audit pair.
 
 Red run and the executor's expectations: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f1-red.txt`.
+
+WV finding F4: D10 covers "any other failure", but the load route awaits `branch_tip` outside
+the file-read `try`, so a GitHub error there escapes as a bare 500. Added (tests only, red)
+`test_editor_api.py::test_the_load_route_reports_a_branch_tip_failure`: with
+`branch_tip` = `AsyncMock(side_effect=GitHubError(502, "GET", "repos/o/r"))`,
+`GET /repos/o/r` answers `200`, `baseText: null`, `base.branch == "main"`,
+`base.present is False`, a non-empty `base.error`, and `editor_load("o/r")["present"] is False`
+(today the exception propagates out of the route at `editor_api.py:236`). `base.commit` is left
+to the implementation. Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f4-red.txt`.
 
 ## Baseline red/green split (W1.7)
 
