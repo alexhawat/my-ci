@@ -18,7 +18,10 @@ ACTIVE = ("queued", "running")
 # system-caused endings are re-queued automatically; an operator's cancel is final.
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
+# The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
+# never runs in the dashboard process that writes them.
+EDITOR_AUDIT_RETENTION_DAYS = 180
 PR_PAUSED = "pr_paused"
 PR_PAUSED_MESSAGE = "Pull request paused by operator"
 DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
@@ -211,6 +214,16 @@ class Store:
                     reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL,
                     paused INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS editor_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at REAL NOT NULL,
+                    actor TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    changed TEXT NOT NULL,
+                    result TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS editor_audit_repo ON editor_audit(repo, id);
             """)
             if "paused" not in {r[1] for r in db.execute("PRAGMA table_info(lane_promotions)")}:
                 # Whether the promotion's reason is why it paused its lane (shown only while paused).
@@ -928,6 +941,39 @@ class Store:
             row["key"].split(":", 1)[1]: json.loads(row["value"])
             for row in self.rows("SELECT key,value FROM settings WHERE substr(key,1,18)='auto_merge_result:'")
         }
+
+    def record_editor_audit(self, actor: str, repo: str, action: str, changed: list[str], result: str):
+        """Record one editor write, then drop rows older than the retention window.
+
+        ``changed`` is a list of key names and derived reviewer names, never a value.
+        Pruning rides on the insert because only the dashboard process writes these
+        rows and the worker's own prune pass never reaches it (spec §2).
+        """
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO editor_audit(at,actor,repo,action,changed,result) VALUES(?,?,?,?,?,?)",
+                (now, actor, repo, action, json.dumps(list(changed)), result),
+            )
+            db.execute(
+                "DELETE FROM editor_audit WHERE at < ?",
+                (now - EDITOR_AUDIT_RETENTION_DAYS * 86400,),
+            )
+
+    def editor_audit(self, repo: str) -> list[dict]:
+        """One repository's editor rows, oldest first."""
+        return self.rows("SELECT * FROM editor_audit WHERE repo=? ORDER BY id", (repo,))
+
+    def record_editor_load(self, repo: str, record: dict):
+        """Store the last load of one repository; it is replaced, never appended."""
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"editor_load:{repo}", json.dumps(record)),
+        )
+
+    def editor_load(self, repo: str) -> dict | None:
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (f"editor_load:{repo}",))
+        return json.loads(rows[0]["value"]) if rows else None
 
     def lane_settings(self) -> dict:
         """Global lane options; the lanes themselves live in each repository's config."""

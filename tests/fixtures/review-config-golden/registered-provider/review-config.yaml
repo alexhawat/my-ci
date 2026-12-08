@@ -1,0 +1,43 @@
+agents:
+  reviewer:
+    modelChain:
+    - acme/model-1
+    required: true
+    role: reviewer
+allowFallback: false
+autoMergeEnabled: false
+modeInstructions:
+  Review: '
+
+
+    Local CI execution context (authoritative for source/scope acquisition): this
+    is an offline diff review. This context supersedes repository guidance about GitHub
+    PR API calls, checkout_pr or GitHub Actions scope acquisition. Retain all domain-specific
+    review criteria and verification requirements. Scope is already established from
+    /control/review.patch; there is no GitHub PR API in this container. HEAD is aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+    base is bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Do not rediscover the PR, branch
+    or merge-base. Use the supplied full diff and read every changed file before the
+    terminal verdict. Plan related reads together and issue independent reads in the
+    same model turn. Read every changed hunk with its surrounding functions, types
+    and relevant callers; expand context whenever necessary to verify a finding. Reuse
+    already-read ranges instead of repeatedly loading entire large files. The full
+    source remains available. Do not skip scope, analyzers, verification or unresolved
+    coverage to save tokens. For git grep put all options before the pattern, revision
+    and -- paths. Unsupported commands must not be retried unchanged. Reuse precomputed
+    analyzer results. Retain all required verification and report coverage gaps honestly.
+    Finish with a concise written review explaining scope, evidence, findings and
+    remaining uncertainty.'
+modelFallbacks:
+  acme/model-1: []
+modelPin: true
+models:
+- acme/model-1
+prApproveEnabled: false
+providers:
+- envIndex: 3
+  label: acme
+push: disabled
+shell: disabled
+trust:
+  agentSandbox: never
+  selfReview: 'off'

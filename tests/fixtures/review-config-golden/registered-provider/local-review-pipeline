@@ -1,0 +1,1 @@
+{"reviewer": [{"model": "acme/model-1", "target": "LLM_PROVIDER_3_API_KEY", "source": "LOCALCI_REVIEW_KEY_0_0"}]}
