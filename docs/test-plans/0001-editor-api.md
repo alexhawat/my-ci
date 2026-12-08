@@ -52,7 +52,7 @@ synthetic (`owner@example.com`, `o/r`, `a`*40, `synthetic-review-key`).
 | Camel-case keys of friend §3.2 | `::test_settings_use_the_friends_camel_case_keys`, `::test_settings_from_a_stored_config_take_repo_config_defaults` | `MyCiSettings.model_dump(by_alias=True)` | exactly the seven keys, `RepoConfig` defaults for a missing one |
 | Bounds imported from `RepoConfig` | `::test_bounds_come_from_repo_config_not_a_copy` | field metadata vs the JSON schema | the same `le` |
 | One case outside each bound (422-level) | `::test_settings_refuse_values_outside_repo_configs_bounds` (7 cases) | `MyCiSettings(**…)` | `ValidationError`, message fragment |
-| Pipeline bounds of friend §3.2 | `::test_pipeline_refuses_chains_outside_the_contract` (5 cases), `::test_pipeline_model_is_a_bare_list` | `MyCiPipeline.model_validate(list)` | `ValidationError` with the `review_pipeline` texts; a bare list dump |
+| Pipeline bounds of friend §3.2 | `::test_pipeline_refuses_chains_outside_the_contract` (4 cases), `::test_pipeline_model_is_a_bare_list`, `::test_pipeline_accepts_the_empty_pipeline_the_load_route_answers` | `MyCiPipeline.model_validate(list)` | `ValidationError` with the `review_pipeline` texts; a bare list dump; `[]` validates and dumps to `[]` |
 | `review_revision` stability and sensitivity | `::test_review_revision_ignores_key_order`, `::test_each_of_the_eight_review_keys_changes_the_revision` (8), `::test_nothing_outside_the_review_keys_changes_the_revision` (8), `::test_a_missing_key_takes_its_repo_config_default` | `review_revision(dict)` | equal/unequal, defaults applied |
 | `changed_review_keys` | `::test_changed_review_keys_names_keys_and_reviewers_only`, `::test_changed_review_keys_is_empty_for_an_unchanged_config`, `::test_changed_review_keys_never_holds_a_key_value`, `::test_changed_review_keys_names_a_plain_setting` | direct call | `["review_pipeline", "reviewer-2"]`, never a label or a model |
 
@@ -126,6 +126,7 @@ See `tests/editor_support.py`.
 | Unusable base files (D10) | `::test_the_load_route_reports_a_base_file_over_512_kib`, `::test_the_load_route_reports_a_base_file_that_is_not_utf8`, `::test_the_load_route_reports_any_other_github_failure` | `baseText: null`, `present: true`, `error` set |
 | `effective` reads no network, `409 not-loaded` | `::test_effective_reads_no_network_and_answers_the_last_load_base`, `::test_effective_is_409_not_loaded_before_a_load` | answer shape, `base` from the load record, no GitHub call |
 | The done-when save (E2) | `::test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it` | stored config, new revision, one `save-review`/`ok` row, actor `tailscale:<login>`, key names only |
+| The empty pipeline round-trips (friend spec §3.2, F1) | `::test_a_settings_only_save_keeps_the_empty_pipeline_the_load_route_answered`, `::test_effective_previews_base_reviewers_with_an_empty_pipeline`, `::test_an_operator_can_remove_the_last_reviewer` | `200` for the pipeline the load route answered, stored `review_pipeline == []`, one `save-review`/`ok` row naming the setting or `review_pipeline` + `reviewer`; base reviewers stay `origins.agents` `base` with no model keys |
 | `409 stale` carries the current revision | `::test_a_repeated_save_with_the_old_revision_is_stale` | `{"code": "stale", "revision": <current>}` |
 | `409 read-only` (D7) | `::test_a_save_on_a_watched_repository_is_read_only` | code, stored config unchanged |
 | `review_key_updates` refused (D7) | `::test_review_key_updates_are_refused_at_the_editor_route` | `422` `invalid`, nothing stored |
@@ -244,6 +245,26 @@ all clean: `uv run ruff check .` (0), `uv run ruff format --check .` (195 files)
 `npm --prefix tests/browser test` → **164 passed**. Evidence:
 `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-r.txt`,
 `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-2-fixtures.txt`.
+
+## WV escalation amendments (2026-12-08)
+
+WV finding F3: a W1 case certified the F1 defect and no route test drove the empty pipeline. Only
+these five changes were made; every other assertion is as written in W1.
+
+- `test_editor_model.py::test_pipeline_refuses_chains_outside_the_contract` loses its `no-chains`
+  case: friend spec §3.2 makes the pipeline "a list (at most 16) of chains" with no minimum, so
+  `[]` is a valid state (the load route answers `"pipeline": []`), not a refusal.
+- `::test_pipeline_accepts_the_empty_pipeline_the_load_route_answers` replaces it: `model_validate([])`
+  is valid and dumps to `[]`, which `model_construct` was previously needed to fake.
+- `test_editor_api.py::test_a_settings_only_save_keeps_the_empty_pipeline_the_load_route_answered`
+  drives the round trip (load → save the answered `[]` with a changed `failureThreshold`) that F1
+  broke: `200`, stored `[]`, a new revision, one `save-review`/`ok` row naming the setting.
+- `::test_effective_previews_base_reviewers_with_an_empty_pipeline` previews `pipeline: []` over a
+  base holding a plain `reviewer`: `200`, no blockers, `origins.agents` `base`, no model keys.
+- `::test_an_operator_can_remove_the_last_reviewer` loads, saves a pipeline, loads again, saves
+  `[]`: `200`, stored `[]`, and the `review_pipeline` + `reviewer` audit pair.
+
+Red run and the executor's expectations: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f1-red.txt`.
 
 ## Baseline red/green split (W1.7)
 

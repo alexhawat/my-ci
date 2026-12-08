@@ -249,6 +249,22 @@ def test_effective_reads_no_network_and_answers_the_last_load_base(editor):
     editor.github.content.assert_not_called()
 
 
+def test_effective_previews_base_reviewers_with_an_empty_pipeline(editor):
+    """``pipeline: []`` is a draft whose reviewers come from the base config (F1)."""
+    base_text = "agents:\n  reviewer: {role: reviewer}\nproviders:\n  - {label: acme, envIndex: 3}\n"
+    editor.http.get(url("o/r"))
+    response = editor.http.post(
+        url("o/r", "/effective"),
+        json={"baseText": base_text, "settings": SETTINGS, "pipeline": []},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["blockers"] == []
+    assert body["config"]["agents"]["reviewer"] == {"role": "reviewer"}
+    assert body["origins"]["agents"] == {"reviewer": "base"}
+    assert set(body["origins"]["keys"]).isdisjoint({"models", "modelPin", "allowFallback", "modelFallbacks"})
+
+
 def test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it(editor):
     loaded = editor.http.get(url("o/r")).json()
     response = editor.http.put(
@@ -273,6 +289,63 @@ def test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it(edi
     assert sorted(changed) == ["review_pipeline", "reviewer"]
     assert rows[0]["actor"] == f"tailscale:{LOGIN}"
     assert SECRET not in json.dumps(rows)
+
+
+def test_a_settings_only_save_keeps_the_empty_pipeline_the_load_route_answered(editor):
+    """The pipeline the load route answers can be sent back unchanged (F1)."""
+    loaded = editor.http.get(url("o/r")).json()
+    assert loaded["pipeline"] == []
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == []
+
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={
+            "revision": loaded["revision"],
+            "settings": {**SETTINGS, "failureThreshold": "trivial"},
+            "pipeline": loaded["pipeline"],
+        },
+    )
+    assert response.status_code == 200
+    answer = response.json()
+    assert set(answer) == {"revision"}
+    assert answer["revision"] != loaded["revision"]
+
+    stored = json.loads(editor.controller.store.repo("o/r")["config"])
+    assert stored["review_pipeline"] == []
+    assert stored["review_failure_threshold"] == "trivial"
+    rows = editor.controller.store.editor_audit("o/r")
+    assert [(row["action"], row["result"]) for row in rows] == [("save-review", "ok")]
+    changed = rows[0]["changed"]
+    changed = json.loads(changed) if isinstance(changed, str) else changed
+    assert changed == ["review_failure_threshold"]
+
+
+def test_an_operator_can_remove_the_last_reviewer(editor):
+    """Saving ``[]`` after a pipeline removes the reviewer and audits the pair (F1)."""
+    loaded = editor.http.get(url("o/r")).json()
+    saved = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
+    )
+    assert saved.status_code == 200
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == PIPELINE
+
+    loaded = editor.http.get(url("o/r")).json()
+    assert loaded["pipeline"] == PIPELINE
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": []},
+    )
+    assert response.status_code == 200
+    assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == []
+    rows = editor.controller.store.editor_audit("o/r")
+    assert [(row["action"], row["result"]) for row in rows] == [
+        ("save-review", "ok"),
+        ("save-review", "ok"),
+    ]
+    changed = rows[1]["changed"]
+    changed = json.loads(changed) if isinstance(changed, str) else changed
+    assert sorted(changed) == ["review_pipeline", "reviewer"]
 
 
 def test_a_repeated_save_with_the_old_revision_is_stale(editor):

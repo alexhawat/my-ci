@@ -134,6 +134,18 @@ def test_pipeline_model_is_a_bare_list():
     assert pipeline_from_config(empty).model_dump() == []
 
 
+def test_pipeline_accepts_the_empty_pipeline_the_load_route_answers():
+    """Friend spec §3.2 defines the pipeline as "a list (at most 16) of chains": no minimum.
+
+    An empty pipeline is how my-ci says the reviewers come from the base config, and the
+    load route answers ``"pipeline": []`` for that state (``editor-contract/my-ci/repo.json``).
+    """
+    from localci.editor_model import MyCiPipeline
+
+    pipeline = MyCiPipeline.model_validate([])
+    assert pipeline.model_dump() == []
+
+
 @pytest.mark.parametrize(
     "fields,message",
     [
@@ -167,7 +179,6 @@ def test_settings_refuse_values_outside_repo_configs_bounds(fields, message):
     "pipeline,message",
     [
         pytest.param(chains(17), "too_long", id="seventeen-chains"),
-        pytest.param([], "too_short", id="no-chains"),
         pytest.param(
             [chain(slot(), slot("openai/gpt-5", "OPENAI_API_KEY"), slot(), slot())],
             "too_long",
