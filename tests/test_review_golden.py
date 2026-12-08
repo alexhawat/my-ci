@@ -114,6 +114,19 @@ CASES = {
         },
         "secrets": {"OPENAI_API_KEY": SECRET, "ANTHROPIC_API_KEY": SECRET},
     },
+    # Two reviewers, one model each and no backup slot: the baseline writes
+    # ``allowFallback: false`` because ``any(len(chain) > 1 for chain in chains)``
+    # is false.  A second chain is a second reviewer, not a fallback.
+    "two-chains-without-backups": {
+        "base": BASE_SECTIONS,
+        "config": {
+            "review_pipeline": [
+                [{"label": "Primary", "model": "openai/gpt-5", "credential": "OPENAI_API_KEY"}],
+                [{"label": "Second", "model": "openai/gpt-5-mini", "credential": "OPENAI_API_KEY"}],
+            ]
+        },
+        "secrets": {"OPENAI_API_KEY": SECRET},
+    },
     "registered-provider": {
         "base": BASE_REGISTERED_PROVIDER,
         "config": {
@@ -318,6 +331,20 @@ def test_recorded_pipeline_file_is_json_routes(root):
             "source": "LOCALCI_REVIEW_KEY_0_1",
         },
     ]
+
+
+def test_two_chains_without_backups_record_no_fallback():
+    """The base rule, stated on the bytes: two single-model chains allow no fallback.
+
+    Baseline ``review_pipeline.py:82`` at d5a547e writes
+    ``allowFallback=any(len(chain) > 1 for chain in chains)``; a pipeline whose
+    chains each hold one model must keep ``allowFallback: false``.  Asserting it
+    here as well as byte-for-byte makes a change to that expression name itself.
+    """
+    recorded = (GOLDEN / "two-chains-without-backups" / "review-config.yaml").read_text()
+    assert "\nallowFallback: false\n" in recorded
+    assert "allowFallback: true" not in recorded
+    assert recorded.count("modelChain:") == 2
 
 
 def record(directory: Path = GOLDEN) -> None:

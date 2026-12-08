@@ -93,7 +93,10 @@ def test_config_carries_the_forced_settings_and_the_pipeline():
     assert config["trust"] == {"selfReview": "off", "agentSandbox": "never"}
     assert config["models"] == ["openai/gpt-5"]
     assert config["modelPin"] is True
-    assert config["allowFallback"] is True
+    # Two chains of one model each hold no backup slot, so the baseline runner
+    # writes ``allowFallback: false`` (``review_pipeline.py:82`` at d5a547e:
+    # ``any(len(chain) > 1 for chain in chains)``).
+    assert config["allowFallback"] is False
     assert config["modelFallbacks"] == {"openai/gpt-5": []}
     assert config["agents"]["reviewer"]["modelChain"] == ["openai/gpt-5"]
     assert config["agents"]["reviewer-2"]["modelChain"] == ["acme/model-1"]
@@ -101,6 +104,34 @@ def test_config_carries_the_forced_settings_and_the_pipeline():
     assert config["review"]["ignorePaths"] == ["private/**"]
     assert config["runBounds"]["tokenBudget"] == 2_000_000
     assert list(result.blockers) == []
+
+
+def test_allow_fallback_is_true_only_when_a_chain_has_a_backup():
+    """Baseline ``configure_pipeline`` at d5a547e line 82.
+
+    ``allowFallback=any(len(chain) > 1 for chain in chains)``: a second chain is a
+    second reviewer, not a fallback, so more than one single-model chain keeps it
+    ``False``; one backup slot anywhere makes it ``True``.
+    Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w1-amend-allowfallback.txt`.
+    """
+    without_backup = effective(
+        base_config(), pipeline=two_chains(), secret_names={"OPENAI_API_KEY", "TEAM_B_API_KEY"}
+    )
+    assert without_backup.config["allowFallback"] is False
+
+    with_backup = effective(
+        base_config(),
+        pipeline=[
+            chain(
+                ("Primary", "openai/gpt-5", "OPENAI_API_KEY"),
+                ("Fallback", "anthropic/claude-sonnet-4", "ANTHROPIC_API_KEY"),
+            ),
+            chain(("Second", "acme/model-1", "TEAM_B_API_KEY")),
+        ],
+        secret_names={"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TEAM_B_API_KEY"},
+    )
+    assert with_backup.config["allowFallback"] is True
+    assert list(with_backup.blockers) == []
 
 
 def test_the_offline_prompt_is_never_in_the_config():

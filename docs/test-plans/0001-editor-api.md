@@ -61,7 +61,7 @@ synthetic (`owner@example.com`, `o/r`, `a`*40, `synthetic-review-key`).
 | Contract | Test | Invocation | Observable |
 |----------|------|------------|------------|
 | `FORCED` is the five documented settings | `test_effective_review.py::test_forced_is_the_five_documented_settings` | import | exact `(key, value)` rows with a reason |
-| `config` carries the forced settings and the pipeline | `::test_config_carries_the_forced_settings_and_the_pipeline` | direct call | forced keys, `models`/`modelPin`/`allowFallback`/`modelFallbacks`, `agents.reviewer*`, base keys kept |
+| `config` carries the forced settings and the pipeline | `::test_config_carries_the_forced_settings_and_the_pipeline`, `::test_allow_fallback_is_true_only_when_a_chain_has_a_backup` | direct call | forced keys, `models`/`modelPin`/`allowFallback`/`modelFallbacks`, `agents.reviewer*`, base keys kept; `allowFallback` is `False` for two single-model chains and `True` once a chain has a backup |
 | The offline prompt is not in `config` | `::test_the_offline_prompt_is_never_in_the_config` | direct call | `modeInstructions` untouched |
 | One blocker per D4 code with today's sentence and `agent`/`slot` | `::test_each_blocker_code_carries_todays_sentence` (9 cases) | direct call | `(code, message, agent, slot)` tuples |
 | Sections are only checked with a ceiling | `::test_a_section_is_only_checked_when_a_ceiling_is_set` | direct call | no blocker without a ceiling |
@@ -79,17 +79,28 @@ synthetic (`owner@example.com`, `o/r`, `a`*40, `synthetic-review-key`).
 
 | Contract | Test | Invocation | Observable |
 |----------|------|------------|------------|
-| The three written files stay byte-identical | `test_review_golden.py::test_written_review_files_match_the_recorded_bytes` (7 cases) | real `Runner.execute` with a recording `runner.command`; capture at `docker create` (`--env-file` → `env.parent`) | `review-config.yaml`, `local-review-pipeline`, `review-env` bytes |
+| The three written files stay byte-identical | `test_review_golden.py::test_written_review_files_match_the_recorded_bytes` (8 cases) | real `Runner.execute` with a recording `runner.command`; capture at `docker create` (`--env-file` → `env.parent`) | `review-config.yaml`, `local-review-pipeline`, `review-env` bytes |
+| Two chains without backups keep `allowFallback: false` | `::test_two_chains_without_backups_record_no_fallback` | read the recorded fixture | `allowFallback: false`, two `modelChain:` entries |
 | An empty pipeline writes no pipeline file | `::test_empty_pipeline_writes_no_pipeline_file` | same harness | `local-review-pipeline` absent |
 | Refusals keep the blocked step's sentence | `::test_refusals_block_with_the_recorded_message` (5 cases) | same harness, read `run["steps"]` | `step["state"] == "blocked"`, `step["message"]` |
 | No fixture holds a credential | `::test_golden_env_values_are_sentinels` | read the recorded `review-env` files | every value in an allow-list, `synthetic-review-key` present |
 | The routes file is the recorded shape | `::test_recorded_pipeline_file_is_json_routes` | read the fixture | `reviewer`/`reviewer-2` with model/target/source |
 
-Cases: `empty-pipeline`, `one-chain`, `two-chains-with-backups`, `registered-provider` (the
-base registers `acme` with `envIndex: 3`), `ceiling-set`, `ceiling-unset` (sections present),
-`mode-instructions-set` (the base already sets `modeInstructions.Review`), and the refusals
-`refusal-agent-conflict`, `refusal-provider-not-api-key`, `refusal-provider-not-registered`,
+Cases: `empty-pipeline`, `one-chain`, `two-chains-with-backups`, `two-chains-without-backups`,
+`registered-provider` (the base registers `acme` with `envIndex: 3`), `ceiling-set`,
+`ceiling-unset` (sections present), `mode-instructions-set` (the base already sets
+`modeInstructions.Review`), and the refusals `refusal-agent-conflict`,
+`refusal-provider-not-api-key`, `refusal-provider-not-registered`,
 `refusal-missing-credential`, `refusal-no-review-secrets`.
+
+Amendment (escalation receiver, after W2): W1.2 asserted `allowFallback is True` for
+`two_chains()` — two chains of one model each, no backup slot — but the baseline runner writes
+`allowFallback=any(len(chain) > 1 for chain in chains)` (`review_pipeline.py:82` at `d5a547e`),
+so that assertion quietly changed what a run writes. It now asserts `is False`,
+`::test_allow_fallback_is_true_only_when_a_chain_has_a_backup` pins both halves, and
+`two-chains-without-backups` is recorded byte for byte from a `d5a547e` worktree (the other 12
+cases re-recorded identically there); baseline proof and both runs are in
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w1-amend-allowfallback.txt`.
 
 Re-record (only from a deliberate contract change recorded in the plan):
 
@@ -146,8 +157,8 @@ re-record, and it is re-recorded by `test-creator` with a rationale in this file
 
 | File | Marker | Greens | Tests |
 |------|--------|--------|-------|
-| `test_review_golden.py` | none (characterisation) | — | 15 |
-| `test_effective_review.py` | module `xfail(strict=False)` `green after W2: localci.review_config does not exist yet` | W2 | 27 |
+| `test_review_golden.py` | none (characterisation) | — | 17 |
+| `test_effective_review.py` | module `xfail(strict=False)` `green after W2: localci.review_config does not exist yet` | W2 | 28 |
 | `test_editor_model.py` | module `xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` | W3 | 56 |
 | `test_editor_store.py` | module `xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` | W3 | 9 |
 | `test_editor_api.py` | module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` | W4 | 32 |
@@ -163,7 +174,9 @@ pass on the baseline.
 Command: `uv run pytest -q tests/test_review_golden.py tests/test_effective_review.py
 tests/test_editor_model.py tests/test_editor_store.py tests/test_editor_api.py
 tests/test_editor_contract.py` → **18 passed, 127 xfailed, 0 xpassed, 0 errors** in 2.9 s.
-Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w1-red.txt`.
+Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w1-red.txt`. With the W2 amendment
+(the `allowFallback` case and its golden case, above) the same command reports **20 passed,
+128 xfailed, 0 xpassed, 0 errors**.
 
 **Passing on the baseline (characterisation):**
 
