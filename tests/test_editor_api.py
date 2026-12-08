@@ -288,6 +288,69 @@ def test_effective_previews_base_reviewers_with_an_empty_pipeline(editor):
     assert set(body["origins"]["keys"]).isdisjoint({"models", "modelPin", "allowFallback", "modelFallbacks"})
 
 
+def test_effective_refuses_a_base_text_over_512_kib(editor, monkeypatch):
+    """``baseText`` is at most 512 KiB, measured in bytes and refused before a parse (F8).
+
+    Spec §3 puts the cap on the friend's ``baseText``; the load path already enforces it
+    at ``MAX_BASE_BYTES``, but ``EffectiveBody.base_text`` had no bound and ``effective()``
+    handed the text straight to ``yaml.safe_load``.  The padded text is character-shorter
+    than the cap and byte-longer, so a character count would accept it.  ``safe_load`` is
+    replaced with a raiser: reaching the parser at all fails the test.
+    """
+    from localci import editor_api
+    from localci.editor_api import MAX_BASE_BYTES
+
+    assert editor.http.get(url("o/r")).status_code == 200
+    oversized = "é" * (MAX_BASE_BYTES // 2) + "a"
+    assert len(oversized.encode("utf-8")) == MAX_BASE_BYTES + 1
+    assert len(oversized) < MAX_BASE_BYTES
+
+    def refuse(_text):
+        raise AssertionError("parsed an oversized base text")
+
+    monkeypatch.setattr(editor_api.yaml, "safe_load", refuse)
+    response = editor.http.post(
+        url("o/r", "/effective"),
+        json={"baseText": oversized, "settings": SETTINGS, "pipeline": PIPELINE},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "invalid"
+    assert body["detail"] == "The base configuration is larger than 512 KiB"
+
+
+def test_effective_accepts_a_base_text_of_exactly_512_kib(editor, monkeypatch):
+    """The cap is a maximum, not a refusal of the boundary: exactly 512 KiB is parsed (F8)."""
+    from localci import editor_api
+    from localci.editor_api import MAX_BASE_BYTES
+
+    assert editor.http.get(url("o/r")).status_code == 200
+    base = "agents:\n  reviewer: {role: reviewer}\nproviders:\n  - {label: acme, envIndex: 3}\n"
+    padding = MAX_BASE_BYTES - len(base.encode("utf-8")) - 2
+    padded = base + "#" + "x" * padding + "\n"
+    assert len(padded.encode("utf-8")) == MAX_BASE_BYTES
+
+    parsed: list[str] = []
+    real = editor_api.yaml.safe_load
+
+    def spy(text, *args, **kwargs):
+        parsed.append(text)
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(editor_api.yaml, "safe_load", spy)
+    response = editor.http.post(
+        url("o/r", "/effective"),
+        json={"baseText": padded, "settings": SETTINGS, "pipeline": []},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["blockers"] == []
+    assert body["origins"]["agents"] == {"reviewer": "base"}
+    assert body["config"]["agents"]["reviewer"] == {"role": "reviewer"}
+    # One parse, of the text the body sent: the route accepted the boundary as it is.
+    assert parsed == [padded]
+
+
 def test_the_done_when_save_stores_the_keys_answers_a_revision_and_audits_it(editor):
     loaded = editor.http.get(url("o/r")).json()
     response = editor.http.put(
@@ -381,6 +444,83 @@ def test_a_repeated_save_with_the_old_revision_is_stale(editor):
     assert body["code"] == "stale"
     assert body["revision"] == editor.http.get(url("o/r")).json()["revision"]
     assert body["revision"] != loaded["revision"]
+
+
+def test_a_review_save_keeps_a_configure_change_that_landed_in_the_window(editor, monkeypatch):
+    """A Configure save landing after the read is not reverted by the review save (F9).
+
+    ``save()`` reads the stored config outside the transaction and rebuilds ``RepoConfig``
+    from it, while the revision check protects only the eight review keys.  A Configure or
+    agent save that lands between that read and ``BEGIN IMMEDIATE`` therefore changes
+    non-review values that the review save writes back stale.  This drives the window on
+    the real route: the row is seeded with non-default non-review values, the request reads
+    them, and the simulated Configure save (a real ``UPDATE repos``) runs immediately before
+    ``persist_repo_config`` opens its transaction.
+    """
+    from localci import editor_api
+    from localci.app import RepoConfig
+
+    seeded = {
+        **json.loads(editor.controller.store.repo("o/r")["config"]),
+        "auto_merge": {"enabled": False, "label": "stale-label", "method": "merge", "delete_branch": True},
+        "lanes": [
+            {
+                "id": "deps",
+                "enabled": True,
+                "staging_branch": "dep_test",
+                "match": [{"authors": ["dependabot[bot]"]}],
+            }
+        ],
+        "github_actions_pause": False,
+    }
+    RepoConfig(**seeded)
+    editor.controller.store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(seeded), "o/r"))
+
+    loaded = editor.http.get(url("o/r")).json()
+    assert loaded["revision"] == "a4ff1559f95837bf"
+
+    window = {
+        **seeded,
+        "workflows": [".github/workflows/release.yml"],
+        "auto_merge": {"enabled": True, "label": "ship-it", "method": "squash", "delete_branch": False},
+        "lanes": [
+            {
+                "id": "deps",
+                "enabled": False,
+                "staging_branch": "dep_next",
+                "match": [{"labels": ["refactor"]}],
+            }
+        ],
+        "github_actions_pause": True,
+    }
+    expected = RepoConfig(**window).model_dump()
+    real_persist = editor_api.persist_repo_config
+
+    def configure_save_in_the_window(controller, name, config, **kwargs):
+        editor.controller.store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(window), name))
+        real_persist(controller, name, config, **kwargs)
+
+    monkeypatch.setattr(editor_api, "persist_repo_config", configure_save_in_the_window)
+    response = editor.http.put(
+        url("o/r", "/review"),
+        json={
+            "revision": loaded["revision"],
+            "settings": {**SETTINGS, "failureThreshold": "trivial"},
+            "pipeline": PIPELINE,
+        },
+    )
+    assert response.status_code == 200
+    answer = response.json()
+    assert answer["revision"] != loaded["revision"]
+
+    stored = json.loads(editor.controller.store.repo("o/r")["config"])
+    assert stored["review_failure_threshold"] == "trivial"
+    assert stored["review_pipeline"] == PIPELINE
+    # The window's values, not the ones the route read before it: nothing non-review reverted.
+    assert stored["workflows"] == expected["workflows"]
+    assert stored["auto_merge"] == expected["auto_merge"]
+    assert stored["lanes"] == expected["lanes"]
+    assert stored["github_actions_pause"] is True
 
 
 def test_a_save_on_a_watched_repository_is_read_only(editor):

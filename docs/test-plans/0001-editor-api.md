@@ -276,6 +276,25 @@ the file-read `try`, so a GitHub error there escapes as a bare 500. Added (tests
 (today the exception propagates out of the route at `editor_api.py:236`). `base.commit` is left
 to the implementation. Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f4-red.txt`.
 
+## PR #103 review round 1 amendments (2026-12-08)
+
+Two mergeCraft review follow-ups confirmed by the operator, tests only (red on `767df27`).
+The executor's expectations and the red output are in
+`.ignorelocal/evidence/0001-editor-api-wave-plan/pr103-red.txt`.
+
+| Contract | Test | Invocation | Observable |
+|----------|------|------------|------------|
+| `baseText` is at most 512 KiB on `POST …/effective`, refused before any parse (spec §3, F8) | `test_editor_api.py::test_effective_refuses_a_base_text_over_512_kib` | load `o/r`, then `POST …/effective` with `baseText` of exactly `MAX_BASE_BYTES + 1` UTF-8 bytes (multi-byte characters, 262145 characters) and `yaml.safe_load` monkeypatched to raise | `422`, `code == "invalid"`, `detail == "The base configuration is larger than 512 KiB"`; the parser is never reached |
+| The cap is a maximum: exactly 512 KiB is accepted (F8) | `::test_effective_accepts_a_base_text_of_exactly_512_kib` | `POST …/effective` with a valid mapping padded by a comment to exactly `MAX_BASE_BYTES` UTF-8 bytes, `pipeline: []`, `yaml.safe_load` spied | `200`, `blockers == []`, `origins.agents == {"reviewer": "base"}`, the base reviewer in `config`, one parse of the text the body sent |
+| A review save keeps non-review keys written in the window (F9) | `::test_a_review_save_keeps_a_configure_change_that_landed_in_the_window` | load `o/r` after seeding non-default `workflows`/`auto_merge`/`lanes`/`github_actions_pause`; the Configure-style `UPDATE repos SET config=?` runs inside a `persist_repo_config` wrapper, i.e. after the route's read and before `BEGIN IMMEDIATE`; `PUT …/review` with the revision read before it and `failureThreshold: trivial` | `200`, new revision; the stored config holds the new review keys **and** the window's `workflows`, `auto_merge`, `github_actions_pause: true` and lane (the seeded values are not written back) |
+
+F9's window is injected rather than written before the request: `save()` reads the row at
+request time, so a pre-request `UPDATE` is read by the route and preserved on the current
+code (a vacuous pass). Seeding the row first makes the request read the old values, and the
+wrapper places the write in the window the revision check does not cover.
+`::test_a_repeated_save_with_the_old_revision_is_stale` is unchanged: the new path must not
+weaken the revision check for the eight review keys.
+
 ## Baseline red/green split (W1.7)
 
 Command: `uv run pytest -q tests/test_review_golden.py tests/test_effective_review.py
