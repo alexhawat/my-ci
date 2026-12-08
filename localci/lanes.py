@@ -9,6 +9,7 @@ validated here but not acted on yet.
 """
 
 import re
+from collections.abc import Collection
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from localci.auto_merge import PASSING, check_outcomes, head_refusal, normalize_prefix
 
 MAX_LANES = 4
-RESERVED_PREFIXES = ("promote/", "lane-fix/")
+RESERVED_PREFIXES = ("promote/", "lane-fix/", "lane-sync/")
 LANE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 BRANCH_HELP = "Enter a valid git branch name"
 # Characters git refuses anywhere in a ref name (git check-ref-format).
@@ -168,7 +169,7 @@ class LaneConfig(BaseModel):
     def branches(self):
         if self.staging_branch.startswith(RESERVED_PREFIXES):
             raise ValueError(
-                "Staging branch names starting with promote/ or lane-fix/ are reserved for my-ci"
+                "Staging branch names starting with promote/, lane-fix/ or lane-sync/ are reserved for my-ci"
             )
         # An empty target is the default branch, which only the engine knows; it refuses that case.
         if self.staging_branch == self.target_branch:
@@ -274,6 +275,52 @@ def lane_refusal(
     )
 
 
+# Head branches of my-ci's own promotion and sync pull requests.
+RESERVED_HEADS = ("promote/", "lane-sync/")
+# The reserved prefixes a row of each kind may have as its head. Only the router adopts
+# pull requests it did not make, and it uses the ``routed`` entry: none. Rows of the
+# other kinds are created by my-ci's own code paths for branches it made.
+ALLOWED_HEADS: dict[str, tuple[str, ...]] = {
+    "routed": (),
+    "base-fix": (),
+    "promotion": ("promote/",),
+    "sync": ("lane-sync/",),
+}
+
+
+def lane_branches(lanes: list[dict], default: str) -> set[str]:
+    """Every lane's staging and target branch (an empty target is the default branch)."""
+    return {branch for lane in lanes for branch in (lane["staging_branch"], lane["target_branch"] or default)}
+
+
+def unsafe_branch(branch: str, *, default: str, lanes: Collection[str], allowed: tuple[str, ...] = ()) -> str:
+    """Why a lane must not adopt, merge, change or delete the head branch ``branch``, or
+    ``""``: it is not a plain branch name, it is the repository's default branch, a lane's
+    staging or target branch (``lanes``), or reserved for my-ci's promotions and syncs
+    (unless its prefix is in ``allowed``, see ``ALLOWED_HEADS``)."""
+    if not valid_branch(branch):
+        return "it is not a plain branch name"
+    if branch == default:
+        return "it is the repository's default branch"
+    if branch in lanes:
+        return "it is a lane's staging or target branch"
+    if branch.startswith(RESERVED_HEADS) and not branch.startswith(allowed):
+        return "it is reserved for my-ci's promotions"
+    return ""
+
+
+def unsafe_head(pr: dict, *, repo: str, default: str, lanes: Collection[str], kind: str = "routed") -> str:
+    """Why a lane must leave the pull request's head branch alone, or ``""``: it is in
+    another repository, or :func:`unsafe_branch` with the prefixes ``kind`` may use."""
+    branch = pr.get("headRefName") or ""
+    head_repo = (pr.get("headRepository") or {}).get("nameWithOwner") or ""
+    if pr.get("isCrossRepository") is not False or head_repo.casefold() != repo.casefold():
+        why = "it is in another repository"
+    else:
+        why = unsafe_branch(branch, default=default, lanes=lanes, allowed=ALLOWED_HEADS.get(kind, ()))
+    return f"my-ci changes nothing on its head branch {branch}: {why}" if why else ""
+
+
 def lane_state(pr: dict, lane: dict, refusal: str | None) -> tuple[str, str]:
     """The state and reason of a routed pull request, from :func:`lane_refusal`'s answer.
     ``red`` only when a check the lane requires failed, or GitHub reports a conflict;
@@ -283,15 +330,21 @@ def lane_state(pr: dict, lane: dict, refusal: str | None) -> tuple[str, str]:
     if refusal == "GitHub reports it CONFLICTING":
         return "red", refusal
     if refusal.startswith("checks pending or failing: "):
-        ignore = set(lane["green"]["ignore_checks"])
-        outcomes, _ = check_outcomes(pr)
-        failing = sorted(
-            {
-                f"{name or '?'} {outcome.lower()}"
-                for name, outcome in outcomes
-                if name not in ignore and outcome not in PASSING and outcome != "PENDING"
-            }
-        )
+        failing = failing_checks(pr, lane)
         if failing:
             return "red", "checks failing: " + ", ".join(failing)
     return "waiting", refusal
+
+
+def failing_checks(pr: dict, lane: dict) -> list[str]:
+    """The checks of the pull request's head that finished without passing, except those
+    the lane ignores, as ``"<name> <outcome>"`` sorted."""
+    ignore = set(lane["green"]["ignore_checks"])
+    outcomes, _ = check_outcomes(pr)
+    return sorted(
+        {
+            f"{name or '?'} {outcome.lower()}"
+            for name, outcome in outcomes
+            if name not in ignore and outcome not in PASSING and outcome != "PENDING"
+        }
+    )

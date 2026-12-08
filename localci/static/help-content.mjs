@@ -2,6 +2,7 @@
 const views = {
   overview:'Scan recent attempts, select runs and inspect the check that needs attention.',
   prs:'Compare local CI and GitHub checks for each pull request, inspect its revision and choose a merge method.',
+  lanes:'Watch each merge lane: its rule, its routed pull requests by state with the reason for each, its attempts and when it next promotes. Pause a lane, retry or release a pull request, or promote now; the worker applies each request at its next pass.',
   runs:'Search attempts by repository, revision or result and open the evidence for one exact run.',
   logs:'Filter retained service and workflow events or read and export their raw output.',
   repositories:'Choose which repositories to watch or run, and configure their workflows, credentials and automation.',
@@ -79,6 +80,30 @@ const descriptions = {
   'repo-vars':'Edit workflow variables as a JSON object whose values are strings.',
   'apply-vars':'Replace the draft variable rows with the entries in the JSON editor.',
   'repo-hosted-pause':'Include configured GitHub Actions workflows when an operator pauses this PR’s checks.',
+  'lane-add':'Add a lane to this repository’s draft and open it in the lane editor. Nothing changes until you save repository settings.',
+  'lane-id':'Name the lane: lowercase letters, digits and hyphens, unique in this repository. The Lanes screen and the agent API refer to it by this id. An id cannot be changed after saving: removing a lane releases its pull requests, which stay on the staging branch.',
+  'lane-staging':'The branch matching pull requests are moved to and merged into, such as dep_test. It must differ from the target branch and may not start with promote/ or lane-fix/.',
+  'lane-target':'The branch matching pull requests are moved away from and that promotions go to. Leave empty for the repository’s default branch.',
+  'lane-enabled':'Turn the lane on or off. An off lane routes, merges and promotes nothing; its pull requests keep their recorded states.',
+  'lane-create-branch':'Let the worker create the staging branch at the target branch’s tip before the first retarget. When off, a missing staging branch stops the lane with a message.',
+  'lane-add-matcher':'Add another matcher. A pull request joins the lane when any one matcher holds.',
+  'lane-merge-method':'How the worker merges a green pull request into the staging branch. The repository must allow this method.',
+  'lane-ignore-checks':'Exact check or status names a routed pull request does not need to pass, one per line, such as a review that only runs against the default branch.',
+  'lane-merge-delete':'Delete a merged pull request’s branch when no other open pull request uses it and nobody pushed to it after the merged commit.',
+  'lane-fix-enabled':'Let a headless agent propose a fix for a red pull request. Its patch is checked by the worker’s guard before anything is pushed. Keep this off until the live check in docs/lanes.md has been run once, and give the repository’s review scope a dedicated model key with a spend limit set at the provider.',
+  'lane-fix-attempts':'How many fix attempts one pull request gets before it is parked for you. Retry on the Lanes screen starts the count again.',
+  'lane-promote-enabled':'Open a pull request from a snapshot of the staging branch to the target branch on the interval below, when the staging branch is ahead.',
+  'lane-promote-hours':'Hours between promotions, from 1 to 168. Promote now on the Lanes screen skips the wait once.',
+  'lane-promote-method':'How the promotion pull request merges into the target. With squash or rebase the staging branch is reset to the target after each promotion; a merge commit keeps their histories joined.',
+  'lane-promote-auto':'Let the worker merge the promotion pull request once the target branch’s checks and rules pass. When off, you merge it.',
+  'lane-fix-usd':'The most one fix attempt may spend on the model provider, in US dollars (0.1 to 5).',
+  'lane-fix-daily':'The most this lane’s fix attempts may spend per UTC day, in US dollars (0 to 100).',
+  'lane-fix-files':'The most files one fix may change; a larger patch is refused.',
+  'lane-fix-bytes':'The most bytes of new file content one fix may write; a larger patch is refused.',
+  'lane-fix-base-wide':'How many routed pull requests failing the same check make the failure count as the staging branch’s own, fixed once on the staging branch instead of on each pull request.',
+  'lane-deny-paths':'Path prefixes a fix may never change, one per line. Workflow files are denied by default so a fix cannot change what the checks are; removing that prefix is your decision.',
+  'lane-done':'Close the lane editor. The lane stays in the draft until you save or discard repository settings.',
+  'lane-remove':'Remove this lane from the draft. Once saved, its routed pull requests are released and stay on the staging branch.',
   'repo-auto-merge':'Allow the worker to evaluate labelled pull requests for automatic merging when the repository settings are saved.',
   'repo-auto-merge-label':'Require this GitHub label before evaluating a pull request for automatic merging.',
   'repo-auto-merge-prefix':'Optionally restrict automatic merging to changes under this repository path.',
@@ -130,6 +155,7 @@ const descriptions = {
   'pr-filters':'Filter by repository, opening date, readiness or local result. Choose Ready to merge under PR status to show only confirmed candidates.',
   'reporting-setup':'Set up or replace the GitHub App that publishes Check Runs for this worker.',
   'add-workflow':'Select a repository path, upload a file or paste a YAML definition to add a workflow.',
+  'lane-advanced':'Cost, size and classification limits for the lane’s fix attempts.',
   'auto-merge-options':'Choose the qualifying label, optional path restriction, merge method and branch cleanup policy.',
   'base-credentials':'Manage saved credentials used by the reviewer pipeline in trusted base configuration.',
   'update-log-box':'Read the updater’s recorded progress and any errors from the latest update.',
@@ -192,6 +218,12 @@ const controlHelp = {
   move:'Move this reviewer row earlier or later in the staged pipeline.', column:'Edit this model and its position in the reviewer pipeline.',
   backup:'Add a fallback model to this reviewer row.', discover:descriptions.sync,
   close:'Close this dialog and return to its originating control.',
+  'lane-action':'Ask the worker to apply this lane request at its next pass. A confirmation states what the request changes first.',
+  'lane-edit':'Open this repository’s lane rules in its settings.',
+  'lane-attempt':'Show this attempt’s summary, outcome, cost and the end of its agent log.',
+  'lane-inspector-close':'Close the attempt inspector.',
+  'lane-rule':'Open this lane in the lane editor below.',
+  'remove-matcher':'Remove this matcher from the lane draft.',
 };
 const formHelp = {
   'logs-filters':'Apply the chosen filters to retained events.', 'execution-form':'Save the proposed concurrency and resource limits for future work.',
@@ -203,6 +235,10 @@ const nameHelp = {
   'agent-scope':'Include this permission when creating the agent token.', workflow:'Include this workflow when saving the repository’s local CI configuration.',
   'workflow-source':'Choose where the new workflow definition comes from.', 'repo-mode':'Choose whether to run local checks, watch GitHub activity or turn this repository off.',
   q:'Search the recorded log event text.', tag:'Match the event tag.', repo:'Match events for a specific repository.', pr:'Match events for a pull request number.',
+  'lane-match-authors':'GitHub logins, separated by commas; any one of them matches. Bots end in [bot], such as dependabot[bot].',
+  'lane-match-labels':'Labels separated by commas; the pull request must carry every one.',
+  'lane-match-title':'A regular expression the title must match. Needs an author or a label in the same matcher.',
+  'lane-match-prefix':'The head branch must start with this. Needs an author or a label in the same matcher.',
   attempt:'Match events for a particular run attempt.', merge:'Match events for a merge commit.', level:'Limit events to the selected severity.',
 };
 const headings = {
@@ -225,6 +261,16 @@ const headings = {
   'Recent pass rate':'Share of retained completed attempts that passed among passed, failed, errored and blocked outcomes.',
   'GitHub connection':'Identifies the worker’s reporting connection and its most recent GitHub sync.',
   'Workspace summary':'Expand aggregate repository, result and connection information for this worker.',
+};
+// What each group of the Lanes screen means, one sentence each.
+export const laneStateHelp = {
+  waiting:'Its checks are still running or have not reported yet, so the lane cannot judge it.',
+  red:'A required check failed, so the lane does not merge it until the checks pass again.',
+  fixing:'my-ci re-ran its interrupted jobs, updated its branch or pushed a fix and waits for those checks, or an agent is working on a fix right now.',
+  green:'Every required check passed, so the lane merges it into the staging branch, one per pass.',
+  merged:'It was merged into the staging branch and has left the lane.',
+  parked:'The guard refused the agent’s fix, or its fix attempts are used up, so the lane leaves it alone until someone pushes to it, or you retry or release it.',
+  released:'The lane stopped tracking it; it stays on the staging branch as its base.',
 };
 function plainLabel(el) {
   const explicit = el.getAttribute('aria-label');
@@ -250,6 +296,9 @@ export function helpFor(el) {
   const context = dialogs[el.closest('dialog')?.id] || views[view];
   if (el.dataset.helpDetail) return [el.dataset.helpTitle,el.dataset.helpDetail];
   if (el.hasAttribute('data-help-toggle')) return ['Inspect help','Turn on Help, then tap or select an item to read what it does. Choose Help again or press Escape to leave.'];
+  const laneGroup = el.closest('.lane-group');
+  if (laneGroup && el.closest('h4') && laneStateHelp[laneGroup.dataset.state])
+    return [laneGroup.querySelector('h4 .state-label')?.textContent.trim() || 'Lane state',laneStateHelp[laneGroup.dataset.state]];
   if (el.classList.contains('worker-health')) return ['Execution worker','Shows whether the worker is reporting in. Open execution settings to inspect its capacity.'];
   if (el.dataset.view) return [label || 'Open view',views[el.dataset.view]];
   if (el.closest('.column-menu')) {

@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 
 from localci import backup_ci, updater
 from localci.github import GitHub
+from localci.lane_fix import attempt_directories, remove_scratch
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
@@ -57,6 +58,7 @@ class Controller:
         self.publish_retries: dict[str, tuple[int, float]] = {}
         self.publish_backoff: dict[str, tuple[int, float]] = {}
         self.wake = asyncio.Event()
+        self.containers_swept = asyncio.Event()
         self.base_url = os.environ.get("LOCALCI_URL", "http://localhost:8787").rstrip("/")
         self.host_label = os.environ.get("LOCALCI_HOST_LABEL", "local worker")
         # Set by the execution worker once it has inspected its own container.
@@ -397,6 +399,16 @@ class Controller:
             self.store.execute("DELETE FROM legacy_log_imports WHERE run_id=?", (run["id"],))
             self.publish_retries.pop(run["id"], None)
             self.publish_backoff.pop(run["id"], None)
+        # A lane fix attempt's files (its agent log) go with the same 14-day rule; what a
+        # finished attempt held only while it ran goes at once.
+        for directory in attempt_directories(self.root):
+            found = self.store.rows("SELECT finished FROM lane_attempts WHERE id=?", (directory.name,))
+            if not found or found[0]["finished"] is None:
+                continue
+            if found[0]["finished"] < cutoff:
+                shutil.rmtree(directory, ignore_errors=True)
+            else:
+                remove_scratch(directory)
         self.store.execute(
             """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number
@@ -433,6 +445,8 @@ class Controller:
         output, _ = await proc.communicate()
         for name in output.decode().split():
             await runner.cleanup(name)
+        # Lane fix containers carry the same label; a fix waits for this (``Fixer.ready``).
+        self.containers_swept.set()
         await runner.cleanup_networks()  # Per-run networks whose containers are already gone.
         self.deployment, self.update_unavailable = await updater.detect()
         await updater.reconcile(self.store)  # The helper that replaced the previous worker.

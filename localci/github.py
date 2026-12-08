@@ -252,12 +252,36 @@ def _actions_failure(operation: str, exc: Exception) -> str:
     return f"{operation} ({type(exc).__name__})."
 
 
+# How GitHub words a merge refusal (HTTP 405) that a later try can pass.
+RETRY_MERGE = "Base branch was modified"
+
+
 class GitHubError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, retry_after: float | None = None):
+    def __init__(
+        self,
+        status: int,
+        method: str,
+        path: str,
+        retry_after: float | None = None,
+        *,
+        retryable: bool = False,
+    ):
         self.status, self.method, self.path = status, method, path.split("?")[0]
         # Seconds GitHub asked the client to wait (rate limits), when it said so.
         self.retry_after = retry_after
+        # GitHub's answer says the same request may succeed later (only a 405 merge so far).
+        self.retryable = retryable
         super().__init__(f"GitHub returned HTTP {status} for {method} {self.path}")
+
+
+def error_message(response: httpx.Response) -> str:
+    """GitHub's ``message`` in an error answer, or ``""``."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    message = body.get("message") if isinstance(body, dict) else None
+    return message if isinstance(message, str) else ""
 
 
 def retry_after(headers) -> float | None:
@@ -313,8 +337,15 @@ class GitHub:
         ) as client:
             response = await client.request(method, path, **kwargs)
             if response.status_code >= 400:
-                # Do not include request headers, repository payloads, or arbitrary server text.
-                raise GitHubError(response.status_code, method, path, retry_after(response.headers))
+                # Do not include request headers, repository payloads, or arbitrary server text;
+                # the text only decides whether a refused merge may be tried again.
+                raise GitHubError(
+                    response.status_code,
+                    method,
+                    path,
+                    retry_after(response.headers),
+                    retryable=response.status_code == 405 and RETRY_MERGE in error_message(response),
+                )
             return response.json() if response.content else None
 
     async def pages(self, path: str, *, max_pages: int = 100, truncate: bool = False) -> list:
@@ -896,3 +927,89 @@ class GitHub:
                 await self.request("DELETE", "installation/token", credential=token)
             except RuntimeError:
                 pass
+
+    # The Git Data API: what the lane fixer pushes, one object at a time, without git.
+
+    async def create_blob(self, repo: str, data: bytes) -> str:
+        """Store ``data`` as a blob (sent base64, so any bytes survive) and return its id."""
+        result = await self.request(
+            "POST",
+            f"repos/{repo}/git/blobs",
+            json={"content": base64.b64encode(data).decode(), "encoding": "base64"},
+        )
+        return _object_id(result, "blob", repo)
+
+    async def create_tree(self, repo: str, base_tree: str, entries: list[dict]) -> str:
+        """A tree that is ``base_tree`` with ``entries`` written over it (``sha: None``
+        deletes a path); its id."""
+        result = await self.request(
+            "POST", f"repos/{repo}/git/trees", json={"base_tree": base_tree, "tree": entries}
+        )
+        return _object_id(result, "tree", repo)
+
+    async def create_commit(self, repo: str, message: str, tree: str, parents: list[str]) -> str:
+        """A commit of ``tree`` on ``parents``, authored as the token's login; its id. It
+        is on no branch until a ref is moved to it."""
+        result = await self.request(
+            "POST", f"repos/{repo}/git/commits", json={"message": message, "tree": tree, "parents": parents}
+        )
+        return _object_id(result, "commit", repo)
+
+    async def update_ref(self, repo: str, branch: str, sha: str):
+        """Move ``branch`` to ``sha`` as a fast forward only. There is no way to force it:
+        GitHub refuses (HTTP 422) when ``sha`` does not descend from the branch's tip."""
+        await self.request(
+            "PATCH",
+            f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": sha, "force": False},
+        )
+
+    async def tree_of(self, repo: str, sha: str) -> str:
+        """The id of commit ``sha``'s tree."""
+        commit = await self.request("GET", f"repos/{repo}/git/commits/{sha}")
+        tree = (commit.get("tree") or {}).get("sha") if isinstance(commit, dict) else None
+        if not isinstance(tree, str) or not tree:
+            raise RuntimeError(f"GitHub returned no tree for commit {sha[:7]} of {repo}")
+        return tree
+
+    async def compare(self, repo: str, base: str, head: str) -> dict:
+        """GitHub's three-dot comparison of two branches: ``ahead_by`` counts the commits
+        ``head`` has that ``base`` lacks."""
+        result = await self.request(
+            "GET", f"repos/{repo}/compare/{quote(base, safe='/')}...{quote(head, safe='/')}"
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def open_pull(self, repo: str, *, head: str, base: str, title: str, body: str) -> dict:
+        """Open a pull request from ``head`` to ``base`` in the same repository."""
+        result = await self.request(
+            "POST", f"repos/{repo}/pulls", json={"title": title, "head": head, "base": base, "body": body}
+        )
+        return result if isinstance(result, dict) else {}
+
+    async def merge_branches(self, repo: str, base: str, head: str) -> dict | None:
+        """Merge ``head`` into ``base`` on GitHub. None (HTTP 204) when there was nothing to
+        merge; HTTP 409 is a conflict."""
+        return await self.request("POST", f"repos/{repo}/merges", json={"base": base, "head": head})
+
+    async def force_update_ref(self, repo: str, branch: str, sha: str):
+        """Point ``branch`` at ``sha`` with a forced ref update: the move need not be a fast
+        forward, and GitHub cannot make it conditional on the branch's current tip. (Not
+        :meth:`update_branch`, which merges a pull request's base into its head.)"""
+        await self.request(
+            "PATCH",
+            f"repos/{repo}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": sha, "force": True},
+        )
+
+    async def open_pulls_into(self, repo: str, base: str) -> list[int]:
+        """The numbers of every open pull request whose base is ``base``; never a partial list."""
+        pulls = await self.pages(f"repos/{repo}/pulls?state=open&base={quote(base, safe='')}")
+        return [pr["number"] for pr in pulls if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
+
+
+def _object_id(result: Any, kind: str, repo: str) -> str:
+    sha = result.get("sha") if isinstance(result, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"GitHub returned no {kind} id for {repo}")
+    return sha

@@ -9,7 +9,7 @@ from functools import partial
 from fastapi import HTTPException
 
 from localci.policy import BOT_HOLD, bot_pr, eligible
-from localci.store import PullRequestPaused, RetryLimitReached, RevisionChanged
+from localci.store import PullRequestPaused, RetryLimitReached, RevisionChanged, lane_pauses, save_lane_pauses
 
 
 async def retry_pull_request_run(controller, run_id: str) -> str:
@@ -91,6 +91,23 @@ def persist_repo_config(controller, name: str, config) -> None:
         if "lanes" not in config.model_fields_set:
             # Nor may one that does not know about lanes remove them.
             saved["lanes"] = current.get("lanes", [])
+        # ``paused`` is written only by ``Store.pause_lane`` and ``Store.resume_lane``: a
+        # saved lane keeps its stored value, so a form loaded before the lane engine paused
+        # it cannot lift the pause. A lane new in the request starts as it is sent.
+        stored = {
+            lane.get("id"): lane.get("paused", False)
+            for lane in current.get("lanes") or []
+            if isinstance(lane, dict)
+        }
+        for lane in saved["lanes"]:
+            if lane["id"] in stored:
+                lane["paused"] = bool(stored[lane["id"]])
+        # A pause's stored reason goes with its lane: not kept for a lane removed, or added
+        # anew, by this save.
+        pauses = lane_pauses(db, name)
+        kept = {lane["id"] for lane in saved["lanes"] if lane["id"] in stored and lane["paused"]}
+        if set(pauses) - kept:
+            save_lane_pauses(db, name, {lane: entry for lane, entry in pauses.items() if lane in kept})
         if not active["mergecraft"] and (
             config.review_key_updates or saved["review_pipeline"] != current.get("review_pipeline", [])
         ):

@@ -1,4 +1,4 @@
-export const destinations = {overview:'Build activity', repositories:'Repositories', prs:'Pull requests',
+export const destinations = {overview:'Build activity', repositories:'Repositories', prs:'Pull requests', lanes:'Lanes',
   runs:'Run history', analytics:'Usage & analytics', logs:'Logs', execution:'Execution settings', preferences:'Settings'};
 
 export function routeFrom(search) {
