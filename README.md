@@ -7,7 +7,7 @@ Self-hosted pull-request CI, optional mergeCraft reviews, and a private web dash
 ## Features
 
 - Polls open, non-draft, same-repository pull requests.
-- Can use GitHub Actions as primary CI and run selected workflows locally when the hosted run stays missing, queued or unreachable. Configure the grace period per repository. [Backup CI setup and my-ci example](docs/backup-ci.md).
+- Offers a **Backup CI** repository mode that watches PRs and runs selected workflows locally when the hosted run stays missing, queued or unreachable. Configure the grace period per repository. [Backup CI setup and my-ci example](docs/backup-ci.md).
 - Shows the checks and statuses GitHub itself reports for every open PR (GitHub Actions and other integrations) next to the local result, including draft and fork PRs that do not run locally.
 - Watches a repository without running anything: **Watch** lists its PRs and their GitHub CI on the dashboard only.
 - Merges a PR from the dashboard through GitHub, bound to the commit you reviewed.
@@ -338,7 +338,7 @@ A lane is a per-repository rule that moves matching pull requests, for example e
 
 ### Watching a repository
 
-**Repositories → Configure → Watch** shows a repository's open and closed PRs and their GitHub CI on the **PRs** page without running anything locally: no runs are queued, nothing new is posted to GitHub, and it needs no workflow or credential. The repository stays disabled, so **Retry** and bulk reruns refuse it; **Merge** still works. Watching a repository that ran checks here cancels its active runs, as disabling does. Choose **Run local checks** to resume local execution; the earlier settings are kept.
+**Repositories → Configure → Watch** shows a repository's open and closed PRs and their GitHub CI on the **PRs** page without running anything locally: no runs are queued, nothing new is posted to GitHub, and it needs no workflow or credential. The repository stays disabled, so **Retry** and bulk reruns refuse it; **Merge** still works. Watching a repository that ran checks here cancels its active runs, as disabling does. Choose **Backup CI** to watch PRs and run local checks when the hosted workflow fails to start. Choose **Run local checks** for immediate local scheduling.
 
 ## Review behavior
 
