@@ -522,8 +522,8 @@ def test_snapshot_clean_up_retries_on_a_failed_outcome_whatever_its_wording(tmp_
     real = auto_merge.delete_branch_outcome
     answers = [auto_merge.BranchDeletion("failed", "reworded: GitHub said no")]
 
-    async def flaky(*args):
-        return answers.pop(0) if answers else await real(*args)
+    async def flaky(*args, **kwargs):
+        return answers.pop(0) if answers else await real(*args, **kwargs)
 
     monkeypatch.setattr(lane_promote, "delete_branch_outcome", flaky)
     promote_pass(store, github, clock)
