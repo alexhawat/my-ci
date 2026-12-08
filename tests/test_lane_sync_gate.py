@@ -34,11 +34,16 @@ from tests.lane_sync_fakes import (
     SyncGitHub,
     WallClock,
     merge_put,
+    promoted,
     ref_delete,
     refused_then_merged,
+    set_promote,
     sync_lane,
     sync_open,
     work,
+)
+from tests.lane_sync_fakes import (
+    N as N_PROMOTION,
 )
 from tests.test_lane_router import check
 
@@ -345,3 +350,119 @@ def test_a_sync_merge_405_github_asks_to_retry_is_retried_not_paused(tmp_path):
     promote_pass(store, github, clock)
     assert github.merges() == [merge_put(), merge_put()]
     assert rows(store)[SYNC_PR]["state"] == "merged"
+
+
+# ---------------------------------------------------------------- promotion turned off, lane paused
+
+# What the lane says while a stored need to bring the staging branch level waits for promotion.
+SYNC_WAITS = (
+    f"{STAGING} is behind main after a promotion; the sync pull request that brings it level opens "
+    f"once promotion is on again for this lane, or merge main into {STAGING} by hand"
+)
+
+
+def promotion_turned_off(tmp_path, **kwargs):
+    """``sync_open``, then the operator turns promotion off for the lane."""
+    store, github, clock = sync_open(tmp_path, **kwargs)
+    set_promote(store, enabled=False)
+    return store, github, clock
+
+
+def assert_nothing_opened(store, github, clock, passes=3):
+    """Later passes, hours apart, open no sync and no promotion and write nothing."""
+    github.requests.clear()
+    for _ in range(passes):
+        clock.advance(7 * HOUR)
+        promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert [row["number"] for row in rows(store).values() if row["kind"] in ("sync", "promotion")] == [
+        N_PROMOTION,
+        SYNC_PR,
+    ]
+
+
+def test_a_sync_merged_by_someone_while_promotion_is_off_is_settled(tmp_path):
+    store, github, clock = promotion_turned_off(tmp_path)
+    github.close_sync(merged=True)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete(SYNC_BRANCH)]
+    assert (rows(store)[SYNC_PR]["state"], rows(store)[SYNC_PR]["reason"]) == (
+        "merged",
+        f"merged into {STAGING}",
+    )
+    assert work(store)["sync"] == {} and work(store)["cleanup"] == {}
+    assert lane_result(store)["error"] == ""
+    assert_nothing_opened(store, github, clock)
+
+
+def test_a_sync_closed_by_someone_while_promotion_is_off_is_settled_and_not_opened_again(tmp_path):
+    store, github, clock = promotion_turned_off(tmp_path)
+    github.close_sync(merged=False)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete(SYNC_BRANCH)]
+    assert (rows(store)[SYNC_PR]["state"], rows(store)[SYNC_PR]["reason"]) == ("released", "closed")
+    assert work(store)["sync"] == {}
+    assert_nothing_opened(store, github, clock)
+
+
+def test_a_sync_my_ci_merges_while_promotion_is_off_drops_the_need_and_its_snapshot(tmp_path):
+    store, github, clock = promotion_turned_off(tmp_path)
+    github.set_checks(SYNC_PR, [check()])
+    promote_pass(store, github, clock)
+    assert github.writes() == [merge_put(), ref_delete(SYNC_BRANCH)]
+    assert rows(store)[SYNC_PR]["state"] == "merged"
+    assert work(store)["sync"] == {}
+    assert_nothing_opened(store, github, clock)
+
+
+def test_a_red_sync_still_pauses_the_lane_while_promotion_is_off(tmp_path):
+    store, github, clock = promotion_turned_off(tmp_path)
+    github.set_checks(SYNC_PR, [check(), check("e2e", "FAILURE")])
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason("checks failing: e2e failure")
+
+
+def test_a_sync_closed_while_the_lane_is_paused_is_left_until_resume(tmp_path):
+    """Pausing holds every write of the lane, its sync and promotion included: the sync is
+    settled by the first pass after Resume, whether or not promotion is on."""
+    store, github, clock = promotion_turned_off(tmp_path)
+    assert store.pause_lane(REPO, "deps", reason="paused by the operator") is True
+    github.close_sync(merged=False)
+    for _ in range(2):
+        promote_pass(store, github, clock)
+        clock.advance(HOUR)
+    assert github.writes() == []
+    assert rows(store)[SYNC_PR]["state"] == "waiting"
+    assert work(store)["sync"]["deps"]["number"] == SYNC_PR
+    assert store.resume_lane(REPO, "deps") is True
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete(SYNC_BRANCH)]
+    assert rows(store)[SYNC_PR]["state"] == "released"
+    assert work(store)["sync"] == {}
+
+
+def test_a_refused_sync_back_while_promotion_is_off_waits_for_promotion_and_says_so(tmp_path):
+    store, github, clock = promoted(tmp_path)
+    set_promote(store, enabled=False)
+    github.refuse_direct_merge()
+    github.merge_promotion(N_PROMOTION)
+    promote_pass(store, github, clock)
+    # The promotion is settled as with promotion on, but no sync pull request is opened.
+    assert github.writes() == [DIRECT, ref_delete(SNAPSHOT)]
+    assert rows(store)[N_PROMOTION]["state"] == "merged"
+    assert github.sync_prs() == [] and github.sync_branches() == []
+    assert "number" not in work(store)["sync"]["deps"]
+    assert lane_result(store)["error"] == SYNC_WAITS
+    github.requests.clear()
+    clock.advance(7 * HOUR)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert lane_result(store)["error"] == SYNC_WAITS
+    # Promotion on again: the stored need is acted on.
+    set_promote(store, enabled=True)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    (opened,) = github.pulls_posts()
+    assert opened[2]["head"].startswith("lane-sync/") and opened[2]["base"] == STAGING

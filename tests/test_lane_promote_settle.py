@@ -780,3 +780,52 @@ def test_a_pending_reset_still_pauses_the_lane_after_promotion_was_turned_off(tm
     assert lane_result(store)["error"] == message
     assert github.merges() == []
     assert github.writes() == []
+
+
+def test_a_promotion_closed_while_promotion_is_off_is_settled_and_none_opens(tmp_path):
+    store, github, clock = opened(tmp_path)
+    set_promote(store, enabled=False)
+    github.close(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [ref_delete()]
+    assert (promotion_row(store)["state"], promotion_row(store)["reason"]) == (
+        "closed",
+        "closed without merging",
+    )
+    assert (rows(store)[N]["state"], rows(store)[N]["reason"]) == ("released", "closed")
+    assert store.lane_promotion_work(REPO)["cleanup"] == {}
+    github.requests.clear()
+    for _ in range(3):
+        clock.advance(7 * HOUR)
+        promote_pass(store, github, clock)
+    assert github.writes() == [] and promotions(store, "open") == []
+
+
+def test_a_promotion_merged_while_promotion_is_off_is_synced_back_and_none_opens(tmp_path):
+    store, github, clock = opened(tmp_path)
+    set_promote(store, enabled=False)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == [SYNC, ref_delete()]
+    assert promotion_row(store)["state"] == "merged"
+    assert (rows(store)[N]["state"], rows(store)[N]["reason"]) == ("merged", "merged into main")
+    assert lane_result(store)["error"] == ""
+    github.requests.clear()
+    for _ in range(3):
+        clock.advance(7 * HOUR)
+        promote_pass(store, github, clock)
+    assert github.writes() == [] and promotions(store, "open") == []
+
+
+def test_a_promotion_merged_while_the_lane_is_paused_is_settled_after_resume(tmp_path):
+    store, github, clock = opened(tmp_path)
+    assert store.pause_lane(REPO, "deps", reason="paused by the operator") is True
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert promotion_row(store)["state"] == "open"
+    assert store.resume_lane(REPO, "deps") is True
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.writes() == [SYNC, ref_delete()]
+    assert promotion_row(store)["state"] == "merged"

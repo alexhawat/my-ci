@@ -533,3 +533,29 @@ def test_a_fork_pull_request_from_a_branch_of_the_pending_snapshots_name_is_neve
     assert 7 not in rows(store)
     (row,) = promotions(store, "open")
     assert (row["number"], row["branch"]) == (N, SNAPSHOT)
+
+
+def test_a_moved_promotion_snapshot_is_named_in_the_lanes_error_with_its_own_pull_request(tmp_path):
+    """my-ci opened #100, its answer was lost, and someone pushed to the snapshot before the
+    next pass: #100 is not adopted, and the lane's error names the branch and #100 only,
+    never a title, nor a fork's pull request from a branch of the same name."""
+    from tests.lane_sync_fakes import SyncGitHub, fork_pr
+
+    store = due_store(tmp_path)
+    github = SyncGitHub()
+    github.fail("POST", "pulls", httpx.ReadTimeout("no answer"), after=True)
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert promotions(store, "open") == []
+    github.branches[REPO][SNAPSHOT] = THIRD
+    github.set_checks(N, [], sha=THIRD)
+    github.pr(REPO, N)["title"] = "<img src=x onerror=alert(1)>"
+    github.prs[REPO].append(fork_pr(7, SNAPSHOT, "main", sha=THIRD))
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert promotions(store, "open") == [] and N not in rows(store)
+    assert lane_result(store)["error"] == (
+        f"left snapshot branch {SNAPSHOT} and pull request #{N} alone: "
+        "the branch moved after my-ci created it"
+    )
+    assert github.deletes() == []
