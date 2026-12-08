@@ -100,6 +100,8 @@ class Pass:
     merge_requests: dict[str, dict] = field(default_factory=dict)
     # Green promotion pull requests of lanes with ``promote.auto_merge``, with their lane.
     green_promotions: list[tuple[dict, dict]] = field(default_factory=list)
+    # Green sync pull requests (spec §10.5), by number: merged with a merge commit.
+    syncs: set[int] = field(default_factory=set)
     # Per lane, when it may open its next promotion (see ``lane_promote.next_promotion``).
     next_promotion: dict[str, float | None] = field(default_factory=dict)
 
@@ -467,7 +469,7 @@ class LaneEngine:
         rows = {
             row["number"]: row
             for row in known
-            if row["kind"] in ("routed", "promotion")
+            if row["kind"] in ("routed", "promotion", "sync")
             and row["state"] not in FINISHED
             and row["lane"] in lanes
             and row["number"] not in current.routed
@@ -537,11 +539,15 @@ class LaneEngine:
         pushed = head != row["head"] and not await self.made_by_lane(name, number, row["head"], head)
         if pushed:
             await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
-        # A promotion is gated against its target branch with the promotion's method.
-        promotion = row["kind"] == "promotion"
+        # A promotion is gated against its target branch with the promotion's method; a
+        # sync by the lane's rules, always with a merge commit, at the commit it was opened at.
+        promotion, sync = row["kind"] == "promotion", row["kind"] == "sync"
         base = row["base"] if promotion else lane["staging_branch"]
-        method = lane["promote" if promotion else "merge"]["method"]
-        if row["state"] == "parked" and not pushed:
+        method = "merge" if sync else lane["promote" if promotion else "merge"]["method"]
+        if sync and head != row["head"]:
+            state, reason = "red", f"its head moved off {row['head'][:12]}, the commit my-ci opened it at"
+            head = row["head"]
+        elif row["state"] == "parked" and not pushed:
             state, reason = "parked", row["reason"]
         elif not current.repository.get(MERGE_ALLOWED[method]):
             state, reason = "waiting", f"the repository does not allow {method} merges"
@@ -571,7 +577,7 @@ class LaneEngine:
             else:
                 refusal = lane_refusal(
                     pr,
-                    lane,
+                    {**lane, "merge": {**lane["merge"], "method": method}},
                     repo=name,
                     repository=current.repository,
                     local=local,
@@ -591,7 +597,11 @@ class LaneEngine:
             title=pr.get("title") or "",
             author=author_login(pr),
         )
-        if state == "green" and not promotion:
+        if state == "green" and sync:
+            # Merged first: it brings the staging branch level with the target.
+            current.green.setdefault(lane["id"], []).insert(0, pr)
+            current.syncs.add(number)
+        elif state == "green" and not promotion:
             current.green.setdefault(lane["id"], []).append(pr)
         elif state == "green" and lane["promote"]["auto_merge"]:
             current.green_promotions.append((lane, pr))
@@ -915,10 +925,15 @@ class LaneEngine:
         moved, so the lane's other green pull requests wait for the next pass (spec §1.1)."""
         name = current.repo
         lanes = {lane["id"]: lane for lane in current.lanes}
+        # A staging branch whose reset after a promotion is pending takes no merge (plan D10).
+        resets = (await asyncio.to_thread(self.store.lane_promotion_work, name))["reset"]
         for lane_id, prs in current.green.items():
             requested = None
             for pr in prs:
-                if requested is not None:
+                if lane_id in resets:
+                    reason = "waiting for the staging branch's reset after the last promotion"
+                    await self.set_state(name, pr["number"], "green", reason)
+                elif requested is not None:
                     reason = f"#{requested} merged first; checking again next interval"
                     await self.set_state(name, pr["number"], "green", reason)
                 elif await self.merge_pr(current, lanes[lane_id], pr):
@@ -936,7 +951,10 @@ class LaneEngine:
         its head branch is left to ``promote``, which deletes it after the sync-back."""
         name, number = current.repo, pr["number"]
         staging = (pr.get("baseRefName") or "") if promotion else lane["staging_branch"]
-        method = lane["promote" if promotion else "merge"]["method"]
+        # A sync pull request is always merged with a merge commit (spec §10.5) and its
+        # snapshot branch is left to ``promote``.
+        sync = number in current.syncs
+        method = "merge" if sync else lane["promote" if promotion else "merge"]["method"]
         head = pr.get("headRefOid") or ""
         decision = {"pr": number, "title": pr.get("title") or "", "head": head, "merged": False}
         current.decisions.setdefault(lane["id"], []).append(decision)
@@ -983,7 +1001,7 @@ class LaneEngine:
             return True
         decision.update(merged=True, reason=f"merged into {staging}")
         await self.set_state(name, number, "merged", decision["reason"])
-        await self.merged(current, lane, number, pr, decision, delete=not promotion)
+        await self.merged(current, lane, number, pr, decision, delete=not (promotion or sync))
         return True
 
     async def merged(self, current: Pass, lane: dict, number: int, pr: dict, decision: dict, *, delete: bool):
