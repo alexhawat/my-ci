@@ -22,10 +22,6 @@ import pytest
 
 SECRET = "synthetic-review-key"
 
-pytestmark = pytest.mark.xfail(
-    reason="green after W2: localci.review_config does not exist yet", strict=False
-)
-
 
 def base_config() -> dict:
     return {

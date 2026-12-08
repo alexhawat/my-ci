@@ -158,7 +158,7 @@ re-record, and it is re-recorded by `test-creator` with a rationale in this file
 | File | Marker | Greens | Tests |
 |------|--------|--------|-------|
 | `test_review_golden.py` | none (characterisation) | — | 17 |
-| `test_effective_review.py` | module `xfail(strict=False)` `green after W2: localci.review_config does not exist yet` | W2 | 28 |
+| `test_effective_review.py` | none — removed by W2.R (`xfail(strict=False)` `green after W2` before) | — | 28 |
 | `test_editor_model.py` | module `xfail(strict=False)` `green after W3: localci.editor_model does not exist yet` | W3 | 56 |
 | `test_editor_store.py` | module `xfail(strict=False)` `green after W3: the editor_audit table and its accessors do not exist yet` | W3 | 9 |
 | `test_editor_api.py` | module `xfail(strict=False)` `green after W4: localci.editor_api does not exist yet` | W4 | 32 |
@@ -168,6 +168,22 @@ No strict marker, no bare skip, no body-less placeholder. `Wn.R` removes the mar
 wave and runs the file as ordinary tests; `test_editor_contract.py`'s three structural checks
 (recorded-answer inventory, `mergecraft/` directory, credential scan) are unmarked because they
 pass on the baseline.
+
+## W2.R reconciliation (2026-12-08)
+
+The module `xfail` marker of `test_effective_review.py` is gone; nothing else changed in the
+file. Run as ordinary tests: `uv run pytest -q tests/test_effective_review.py
+tests/test_review_golden.py` → **45 passed** (`test_effective_review.py` 28, `test_review_golden.py`
+17), no xfail, xpass or skip. The untouched review suites — `tests/test_review_startup.py`,
+`tests/test_review_policy.py`, `tests/test_review_permissions.py`,
+`tests/test_settings_and_sources.py` → **120 passed**. Project gates: ruff and format clean,
+`pyright -p pyproject.toml` 0 errors. Full `uv run pytest -q` → **2194 passed, 1 skipped, 100
+xfailed** (the W3/W4 cases). Evidence:
+`.ignorelocal/evidence/0001-editor-api-wave-plan/w2-r.txt`.
+
+The `allowFallback` amendment above is unchanged by this wave; the code follows the assertion
+(`5fd2964`). W3 markers (`test_editor_model.py`, `test_editor_store.py`) and W4 markers
+(`test_editor_api.py`, `test_editor_contract.py`) remain for their own `Wn.R`.
 
 ## Baseline red/green split (W1.7)
 
