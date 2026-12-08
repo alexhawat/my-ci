@@ -1180,3 +1180,26 @@ async def test_a_command_ended_while_its_output_is_unread_still_finishes(tmp_pat
     with pytest.raises(expected):
         await asyncio.wait_for(call, 20)
     assert time.monotonic() - started < 10
+
+
+# ---------------------------------------------------------------- promotions are never fixed
+
+
+def test_no_fix_starts_for_a_red_promotion_pull_request(tmp_path):
+    snapshot = "promote/dep_test-20261207-1201"
+    case = Case(tmp_path, prs=lambda shas: [red(1, shas["base"], headRefName=snapshot, baseRefName="main")])
+    case.store.upsert_lane_pr(
+        REPO,
+        1,
+        lane="deps",
+        state="red",
+        kind="promotion",
+        head=case.sha,
+        base="main",
+        reason="checks failing",
+    )
+    case.run(3)
+    assert case.stub.calls == []
+    assert attempts(case.store) == []
+    assert case.github.writes() == []
+    assert rows(case.store)[1]["kind"] == "promotion"

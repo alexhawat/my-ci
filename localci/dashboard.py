@@ -664,6 +664,8 @@ def register_dashboard(app, controller, repo_name, get_run):
                 {**{k: v for k, v in row.items() if k != "repo"}, "attempts": []}
                 for row in store.lane_prs(repo["name"])
             ]
+            paused = {lane["id"] for lane in rules if lane["paused"]}
+            requested = store.lane_promotion_requests(repo["name"])
             # Attempts and promotions start once their lane stages are active.
             repos.append(
                 {
@@ -672,6 +674,14 @@ def register_dashboard(app, controller, repo_name, get_run):
                     "result": results.get(repo["name"]),
                     "prs": prs,
                     "promotions": [],
+                    # Why and when each paused lane was paused, by lane id.
+                    "paused_reasons": {
+                        lane: entry
+                        for lane, entry in store.lane_pause_reasons(repo["name"]).items()
+                        if lane in paused
+                    },
+                    # Per lane: a promote-now request waits for the worker's promote step.
+                    "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
                 }
             )
         return {"settings": store.lane_settings(), "repos": repos}
@@ -685,6 +695,50 @@ def register_dashboard(app, controller, repo_name, get_run):
         # The worker reads it every second; the next pass starts on the new interval.
         store.save_lane_settings(value.model_dump())
         return store.lane_settings()
+
+    def saved_lane(name: str, lane_id: str) -> dict:
+        lane = next(
+            (value for value in repo_lanes(json.loads(store.repo(name)["config"])) if value["id"] == lane_id),
+            None,
+        )
+        if lane is None:
+            raise HTTPException(404, "Unknown lane")
+        return lane
+
+    # Pausing and resuming change only the lane's stored ``paused`` (a repository settings
+    # save keeps it) and never call GitHub; the worker's next pass follows the flag.
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/pause")
+    def pause_lane(owner: str, repo: str, lane_id: str):
+        name = repo_name(owner, repo)
+        saved_lane(name, lane_id)
+        if not store.pause_lane(name, lane_id, reason="paused by the operator"):
+            raise HTTPException(404, "Unknown lane")
+        return {"lane": lane_id, "paused": True}
+
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/resume")
+    def resume_lane(owner: str, repo: str, lane_id: str):
+        name = repo_name(owner, repo)
+        saved_lane(name, lane_id)
+        if not store.resume_lane(name, lane_id):
+            raise HTTPException(404, "Unknown lane")
+        return {"lane": lane_id, "paused": False}
+
+    @app.post("/api/repos/{owner}/{repo}/lanes/{lane_id}/promote")
+    def promote_lane(owner: str, repo: str, lane_id: str):
+        # Only stored: the worker's next lane pass decides and acts (it alone writes to GitHub).
+        name = repo_name(owner, repo)
+        lane = saved_lane(name, lane_id)
+        if not lane["promote"]["enabled"]:
+            raise HTTPException(409, f"Promotion is off for lane {lane_id}")
+        # A request nobody acts on would say something is queued when it is not.
+        if lane["paused"]:
+            raise HTTPException(409, f"Lane {lane_id} is paused")
+        store.request_lane_promotion(name, lane_id)
+        if not lane["enabled"]:
+            next_ = f"lane {lane_id} is off; the promotion opens after it is turned on"
+        else:
+            next_ = f"the next lane pass opens a promotion if {lane['staging_branch']} is ahead of its target"
+        return {"lane": lane_id, "requested": True, "next": next_}
 
     latest: dict = {}
 

@@ -951,7 +951,15 @@ def test_lanes_api_shape(client):
     value = http.get("/api/lanes").json()
     assert value["settings"] == {"interval_seconds": 60}
     (repo,) = value["repos"]
-    assert set(repo) == {"name", "lanes", "result", "prs", "promotions"}
+    assert set(repo) == {
+        "name",
+        "lanes",
+        "result",
+        "prs",
+        "promotions",
+        "paused_reasons",
+        "promote_requested",
+    }
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]
     (routed,) = repo["prs"]
@@ -1030,3 +1038,202 @@ def test_lanes_api_skips_a_stored_config_that_is_not_an_object(client):
     response = http.get("/api/lanes")
     assert response.status_code == 200
     assert [repo["name"] for repo in response.json()["repos"]] == ["o/r"]
+
+
+# ---------------------------------------------------------------- promote now (plan 0005, spec §11, D8)
+
+PROMOTE = "/api/repos/o/r/lanes/deps/promote"
+
+
+def promote_rule(**fields):
+    return lane_rule(promote={"enabled": True}, **fields)
+
+
+def test_promote_now_stores_a_request_and_says_what_happens_next(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    c.github.request = AsyncMock(side_effect=AssertionError("the dashboard never calls GitHub for lanes"))
+    response = http.post(PROMOTE)
+    assert response.status_code == 200
+    assert response.json() == {
+        "lane": "deps",
+        "requested": True,
+        "next": "the next lane pass opens a promotion if dep_test is ahead of its target",
+    }
+    assert c.store.lane_promotion_requests("o/r") == {"deps"}
+    # Asking twice is one request.
+    assert http.post(PROMOTE).status_code == 200
+    assert c.store.lane_promotion_requests("o/r") == {"deps"}
+    c.github.request.assert_not_awaited()
+    assert c.store.rows("SELECT * FROM lane_promotions") == []
+
+
+def test_promote_now_on_a_paused_lane_waits_for_it_to_be_resumed(client):
+    http, c = client
+    rule = promote_rule(paused=True)
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
+    response = http.post(PROMOTE)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is paused"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_promote_now_is_refused_when_the_lane_does_not_promote(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [lane_rule()]}).status_code == 200
+    response = http.post(PROMOTE)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Promotion is off for lane deps"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_promote_now_for_an_unknown_lane_or_repository_is_404(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    missing = http.post("/api/repos/o/r/lanes/other/promote")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Unknown lane"}
+    unknown = http.post("/api/repos/o/nope/lanes/deps/promote")
+    assert unknown.status_code == 404 and unknown.json() == {"detail": "Unknown repository"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_promote_now_has_the_protections_of_the_neighbouring_write_routes(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    assert http.post(PROMOTE, headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert http.post(PROMOTE, headers={"Tailscale-User-Login": ""}).status_code == 403
+    assert http.post(PROMOTE, headers={"Origin": "https://evil.test"}).status_code == 403
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+# ---------------------------------------------------------------- an engine pause survives a stale form
+
+
+def test_a_pause_the_lane_engine_set_survives_saving_a_form_loaded_before_it(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    loaded = saved_config(c)  # the form, opened before the pause
+    reason = "staging branch conflicts with main; merge main into it by hand"
+    assert c.store.pause_lane("o/r", "deps", reason=reason) is True
+    # The stale form is saved: the stored pause stays, the rest of the form is taken.
+    stale = {**loaded, "lanes": [{**loaded["lanes"][0], "paused": False, "promote": {"enabled": False}}]}
+    assert http.put("/api/repos/o/r", json=stale).status_code == 200
+    (lane,) = saved_config(c)["lanes"]
+    assert lane["paused"] is True and lane["promote"]["enabled"] is False
+    # Only an explicit resume lifts it; a whole-config save never sets it either way.
+    assert c.store.resume_lane("o/r", "deps") is True
+    assert saved_config(c)["lanes"][0]["paused"] is False
+    paused = {**stale, "lanes": [{**stale["lanes"][0], "paused": True}]}
+    assert http.put("/api/repos/o/r", json=paused).status_code == 200
+    assert saved_config(c)["lanes"][0]["paused"] is False
+    # A lane new in the request starts as it is sent.
+    added = {
+        **stale,
+        "lanes": [*stale["lanes"], lane_rule(id="other", staging_branch="other_test", paused=True)],
+    }
+    assert http.put("/api/repos/o/r", json=added).status_code == 200
+    assert [item["paused"] for item in saved_config(c)["lanes"]] == [False, True]
+
+
+def test_resume_lane_changes_only_that_lanes_pause(client):
+    http, c = client
+    lanes = [promote_rule(), lane_rule(id="other", staging_branch="other_test", paused=True)]
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes}).status_code == 200
+    assert c.store.pause_lane("o/r", "deps", reason="why") is True
+    before = saved_config(c)
+    assert c.store.resume_lane("o/r", "deps") is True
+    after = saved_config(c)
+    assert after["lanes"][0]["paused"] is False and after["lanes"][1]["paused"] is True
+    after["lanes"][0]["paused"] = True
+    assert after == before
+    # Resuming a lane that does not exist reports it.
+    assert c.store.resume_lane("o/r", "missing") is False
+
+
+# ---------------------------------------------------------------- lane pause and resume routes
+
+
+def test_pause_and_resume_routes_round_trip_and_a_config_save_undoes_neither(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    stale = saved_config(c)
+    c.github.request = AsyncMock(side_effect=AssertionError("the dashboard never calls GitHub for lanes"))
+    response = http.post("/api/repos/o/r/lanes/deps/pause")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": True}
+    assert saved_config(c)["lanes"][0]["paused"] is True
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["paused_reasons"] == {
+        "deps": {"reason": "paused by the operator", "at": pytest.approx(time.time(), abs=60)}
+    }
+    assert http.put("/api/repos/o/r", json=stale).status_code == 200  # paused: false in the body
+    assert saved_config(c)["lanes"][0]["paused"] is True
+    assert http.post("/api/repos/o/r/lanes/deps/pause").json() == {"lane": "deps", "paused": True}
+    response = http.post("/api/repos/o/r/lanes/deps/resume")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": False}
+    asked = {**stale, "lanes": [{**stale["lanes"][0], "paused": True}]}
+    assert http.put("/api/repos/o/r", json=asked).status_code == 200
+    assert saved_config(c)["lanes"][0]["paused"] is False
+    assert http.post("/api/repos/o/r/lanes/deps/resume").json() == {"lane": "deps", "paused": False}
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["paused_reasons"] == {}
+    c.github.request.assert_not_awaited()
+
+
+def test_an_operator_pause_keeps_the_reason_the_engine_gave(client):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    assert c.store.pause_lane("o/r", "deps", reason="staging branch conflicts with main") is True
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    assert c.store.lane_pause_reasons("o/r")["deps"]["reason"] == "staging branch conflicts with main"
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_pause_and_resume_refuse_an_unknown_lane_or_repository(client, action):
+    http, c = client
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [promote_rule()]}).status_code == 200
+    before = saved_config(c)
+    unknown = http.post(f"/api/repos/o/r/lanes/nope/{action}")
+    assert unknown.status_code == 404 and unknown.json() == {"detail": "Unknown lane"}
+    missing = http.post(f"/api/repos/o/missing/lanes/deps/{action}")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Unknown repository"}
+    assert saved_config(c) == before
+    assert c.store.lane_pause_reasons("o/r") == {}
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_pause_and_resume_have_the_protections_of_the_neighbouring_write_routes(client, action):
+    http, c = client
+    rule = promote_rule(paused=action == "resume")
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
+    before = saved_config(c)
+    route = f"/api/repos/o/r/lanes/deps/{action}"
+    assert http.post(route, headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert http.post(route, headers={"Tailscale-User-Login": ""}).status_code == 403
+    assert http.post(route, headers={"Origin": "https://evil.test"}).status_code == 403
+    assert saved_config(c) == before
+
+
+def test_the_lanes_payload_says_which_lanes_have_a_promote_request_pending(client):
+    http, c = client
+    lanes = [promote_rule(), lane_rule(id="refactors", staging_branch="ref_test")]
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes}).status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+    assert http.post(PROMOTE).status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": True, "refactors": False}
+    assert repo["lanes"] == saved_config(c)["lanes"]
+    c.store.consume_lane_promotion_request("o/r", "deps")
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+
+
+def test_promote_now_checks_promotion_off_before_paused(client):
+    http, c = client
+    rule = lane_rule(paused=True)  # promotion off and paused
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": [rule]}).status_code == 200
+    response = http.post(PROMOTE)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Promotion is off for lane deps"}

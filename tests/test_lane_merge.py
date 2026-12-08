@@ -591,3 +591,43 @@ def test_an_error_deleting_the_branch_after_a_merge_does_not_fail_the_pass(tmp_p
     )
     assert merged_status(store, 1) == 1
     assert woken == [True, True]
+
+
+# ---------------------------------------------------------------- the deletion's outcome, structured
+
+
+@pytest.mark.parametrize(
+    ("pr_fields", "bases", "github", "outcome"),
+    [
+        ({}, set(), BranchGitHub(tip=head(1)), "deleted"),
+        ({"headRefName": "main"}, set(), BranchGitHub(tip=head(1)), "kept"),
+        ({}, {"feature"}, BranchGitHub(tip=head(1)), "kept"),
+        ({}, set(), BranchGitHub(tip="c" * 40), "kept"),
+        ({}, set(), BranchGitHub(tip_error=404), "deleted"),
+        ({}, set(), BranchGitHub(tip_error=502), "failed"),
+        ({}, set(), BranchGitHub(tip=head(1), delete_error=422), "deleted"),
+        ({}, set(), BranchGitHub(tip=head(1), delete_error=403), "failed"),
+    ],
+    ids=[
+        "deleted",
+        "default-branch",
+        "targeted",
+        "moved",
+        "gone",
+        "tip-error",
+        "delete-gone",
+        "delete-refused",
+    ],
+)
+async def test_the_branch_deletion_outcome_is_structured_and_worded_as_before(
+    pr_fields, bases, github, outcome
+):
+    """``delete_branch_outcome`` gives the kind of outcome beside the words
+    ``delete_merged_branch`` returns, so a caller never parses the words."""
+    from localci.auto_merge import delete_branch_outcome, delete_merged_branch
+
+    pr = {"headRefName": "feature", "headRefOid": head(1), **pr_fields}
+    result = await delete_branch_outcome(github, REPO, pr, repository(), bases)
+    assert result.outcome == outcome
+    github.deleted.clear()
+    assert result.message == await delete_merged_branch(github, REPO, pr, repository(), bases)

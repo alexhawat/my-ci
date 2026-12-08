@@ -144,7 +144,7 @@ test('repository backup CI loads its grace period and saves the primary workflow
     });
   }});
   const settings=await openRepo(page,'example/atlas');
-  await settings.getByText('Backup CI for GitHub Actions',{exact:true}).click();
+  await expect(settings.getByRole('radio',{name:'Backup CI',exact:true})).toBeChecked();
   const workflow=settings.getByLabel('Hosted workflow filename');
   await expect(workflow).toHaveValue('ci.yml');
   await expect(settings.getByLabel('Grace period (minutes)')).toHaveValue('7');
@@ -152,5 +152,35 @@ test('repository backup CI loads its grace period and saves the primary workflow
   await expect(settings.locator('#repo-draft')).toContainText('Backup CI');
   await settings.getByRole('button',{name:'Save repository settings'}).click();
   await expect(settings).not.toBeVisible();
-  expect(saved).toMatchObject({backup_workflow:'checks.yml',backup_delay_minutes:7});
+  expect(saved).toMatchObject({enabled:true,watch_only:false,backup_workflow:'checks.yml',backup_delay_minutes:7});
+});
+
+
+test('watch can switch to backup and then immediate local CI',async({page})=>{
+  const fixture=makeFixture(), repo=fixture.state.repos[1], writes=[];
+  repo.config.workflows=['.github/workflows/ci.yml'];
+  await openDashboard(page,{fixture,setup:async page=>{
+    await page.route('**/api/repos/example/relay',route=>{
+      const config=route.request().postDataJSON();writes.push(config);
+      Object.assign(repo,{enabled:config.enabled,config});
+      return route.fulfill({json:{ok:true}});
+    });
+  }});
+  const settings=await openRepo(page,repo.name);
+  await settings.getByRole('radio',{name:'Backup CI',exact:true}).check();
+  const workflow=settings.getByLabel('Hosted workflow filename');
+  await workflow.fill('');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  expect(writes).toHaveLength(0);
+  await workflow.fill('ci.yml');
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).not.toBeVisible();
+  expect(writes[0]).toMatchObject({enabled:true,watch_only:false,backup_workflow:'ci.yml'});
+  await openRepo(page,repo.name);
+  await expect(settings.getByRole('radio',{name:'Backup CI',exact:true})).toBeChecked();
+  await settings.getByRole('radio',{name:'Run local checks'}).check();
+  await expect(workflow).toBeHidden();
+  await settings.getByRole('button',{name:'Save repository settings'}).click();
+  await expect(settings).not.toBeVisible();
+  expect(writes[1]).toMatchObject({enabled:true,watch_only:false,backup_workflow:''});
 });

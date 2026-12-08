@@ -10,7 +10,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from localci.lanes import LaneSettings
+from localci.lanes import LaneSettings, repo_lanes
 from localci.results import aggregate
 
 ACTIVE = ("queued", "running")
@@ -28,6 +28,14 @@ DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
 ) ranked ON ranked.id=r.id WHERE ranked.position=1
 ORDER BY r.created DESC,r.rowid DESC LIMIT 100"""
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
+UPSERT_LANE_PR = """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(repo,number) DO UPDATE SET
+        lane=excluded.lane,kind=excluded.kind,state=excluded.state,head=excluded.head,
+        base=excluded.base,reason=excluded.reason,title=excluded.title,author=excluded.author,
+        updated=excluded.updated"""
+INSERT_LANE_PROMOTION = """INSERT INTO lane_promotions(id,repo,lane,branch,number,head,state,included,reason,created,finished)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def _on_event_loop() -> bool:
@@ -48,6 +56,32 @@ class PullRequestPaused(RuntimeError):
 
 class RevisionChanged(RuntimeError):
     """An operator's approval named a revision that is no longer the PR's current one."""
+
+
+def lane_pauses(db: sqlite3.Connection, repo: str) -> dict[str, dict]:
+    """The stored pause reasons of the repository's lanes (``Store.lane_pause_reasons``)."""
+    row = db.execute("SELECT value FROM settings WHERE key=?", (f"lane_paused:{repo}",)).fetchone()
+    try:
+        value = json.loads(row[0]) if row else {}
+    except ValueError:
+        value = {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        lane: {"reason": str(entry.get("reason") or ""), "at": entry.get("at")}
+        for lane, entry in value.items()
+        if isinstance(entry, dict)
+    }
+
+
+def save_lane_pauses(db: sqlite3.Connection, repo: str, value: dict[str, dict]):
+    if not value:
+        db.execute("DELETE FROM settings WHERE key=?", (f"lane_paused:{repo}",))
+        return
+    db.execute(
+        "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (f"lane_paused:{repo}", json.dumps(value)),
+    )
 
 
 class Store:
@@ -174,9 +208,13 @@ class Store:
                     branch TEXT NOT NULL, number INTEGER, head TEXT NOT NULL,
                     state TEXT NOT NULL,
                     included TEXT NOT NULL DEFAULT '[]',
-                    reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL
+                    reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL, finished REAL,
+                    paused INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            if "paused" not in {r[1] for r in db.execute("PRAGMA table_info(lane_promotions)")}:
+                # Whether the promotion's reason is why it paused its lane (shown only while paused).
+                db.execute("ALTER TABLE lane_promotions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
             if "end_reason" not in {r[1] for r in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN end_reason TEXT NOT NULL DEFAULT ''")
             budget_columns = {r[1] for r in db.execute("PRAGMA table_info(revision_attempts)")}
@@ -956,13 +994,7 @@ class Store:
         its fix attempts, the operator's pending request and its last classification."""
         now = time.time()
         self.execute(
-            """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(repo,number) DO UPDATE SET
-                lane=excluded.lane,kind=excluded.kind,state=excluded.state,head=excluded.head,
-                base=excluded.base,reason=excluded.reason,title=excluded.title,author=excluded.author,
-                updated=excluded.updated""",
-            (repo, number, lane, kind, state, head, base, reason, title, author, now, now),
+            UPSERT_LANE_PR, (repo, number, lane, kind, state, head, base, reason, title, author, now, now)
         )
 
     def lane_prs(self, repo: str) -> list[dict]:
@@ -1017,6 +1049,194 @@ class Store:
 
     def reset_lane_pr_attempts(self, repo: str, number: int):
         self.execute("UPDATE lane_prs SET fix_attempts=0 WHERE repo=? AND number=?", (repo, number))
+
+    def request_lane_promotion(self, repo: str, lane: str):
+        """Ask the lane engine to promote the lane at its next pass, without waiting for
+        the interval. One settings row per lane, so asking twice is one request and the
+        engine consuming it cannot drop another lane's."""
+        self.execute(
+            "INSERT INTO settings VALUES(?,'1') ON CONFLICT(key) DO NOTHING",
+            (f"lane_promote_request:{repo}:{lane}",),
+        )
+
+    def lane_promotion_requests(self, repo: str) -> set[str]:
+        """The ids of the repository's lanes with a pending promote-now request."""
+        prefix = f"lane_promote_request:{repo}:"
+        rows = self.rows("SELECT key FROM settings WHERE substr(key,1,?)=?", (len(prefix), prefix))
+        return {row["key"][len(prefix) :] for row in rows}
+
+    def consume_lane_promotion_request(self, repo: str, lane: str):
+        self.execute("DELETE FROM settings WHERE key=?", (f"lane_promote_request:{repo}:{lane}",))
+
+    def lane_promotions(self, repo: str) -> list[dict]:
+        return self.rows("SELECT * FROM lane_promotions WHERE repo=? ORDER BY created,rowid", (repo,))
+
+    def add_lane_promotion(
+        self,
+        repo: str,
+        *,
+        lane: str,
+        branch: str,
+        number: int | None,
+        head: str,
+        state: str,
+        included: list[int],
+        created: float,
+        reason: str = "",
+        finished: float | None = None,
+    ):
+        self.execute(
+            INSERT_LANE_PROMOTION,
+            (
+                uuid.uuid4().hex,
+                repo,
+                lane,
+                branch,
+                number,
+                head,
+                state,
+                json.dumps(included),
+                reason,
+                created,
+                finished,
+            ),
+        )
+
+    def open_lane_promotion(
+        self,
+        repo: str,
+        *,
+        lane: str,
+        branch: str,
+        number: int,
+        head: str,
+        included: list[int],
+        created: float,
+        pr_head: str,
+        base: str,
+        reason: str,
+        title: str,
+    ):
+        """Record an open promotion: its ``lane_promotions`` row and the ``lane_prs`` row
+        that tracks its pull request, in one transaction, so neither is stored alone."""
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                INSERT_LANE_PROMOTION,
+                (
+                    uuid.uuid4().hex,
+                    repo,
+                    lane,
+                    branch,
+                    number,
+                    head,
+                    "open",
+                    json.dumps(included),
+                    "",
+                    created,
+                    None,
+                ),
+            )
+            db.execute(
+                UPSERT_LANE_PR,
+                (repo, number, lane, "promotion", "waiting", pr_head, base, reason, title, "", now, now),
+            )
+
+    def clamp_lane_promotions(self, repo: str, lane: str, now: float) -> int:
+        """Set the creation time of the lane's promotions recorded in the future (a clock
+        that went back) to ``now``, so they hold the next one for one interval at most.
+        Returns how many were changed."""
+        with self.connect() as db:
+            return db.execute(
+                "UPDATE lane_promotions SET created=? WHERE repo=? AND lane=? AND created>?",
+                (now, repo, lane, now),
+            ).rowcount
+
+    def finish_lane_promotion(
+        self, promotion_id: str, state: str, reason: str, finished: float, *, paused: bool = False
+    ):
+        """Record how a promotion ended. ``paused`` marks ``reason`` as why it paused its
+        lane: the lane shows such a reason only while it is paused, from its pause reasons."""
+        self.execute(
+            "UPDATE lane_promotions SET state=?,reason=?,finished=?,paused=? WHERE id=?",
+            (state, reason, finished, int(paused), promotion_id),
+        )
+
+    def lane_promotion_work(self, repo: str) -> dict[str, dict]:
+        """Promotion work the lane engine has started on GitHub and not finished (see
+        ``localci.lane_promote.LanePromoter``): ``pending`` snapshot branches by lane,
+        ``cleanup`` snapshot branches to delete, ``reset`` staging branches to recreate by
+        lane. A corrupt value reads as no work."""
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_promotion_work:{repo}",))
+        try:
+            value = json.loads(rows[0]["value"]) if rows else {}
+        except ValueError:
+            value = {}
+        if not isinstance(value, dict):
+            value = {}
+        return {
+            part: {key: entry for key, entry in (value.get(part) or {}).items() if isinstance(entry, dict)}
+            if isinstance(value.get(part), dict)
+            else {}
+            for part in ("pending", "cleanup", "reset")
+        }
+
+    def pause_lane(self, repo: str, lane: str, reason: str = "") -> bool:
+        """Set ``paused`` on one lane of the repository's stored config, changing nothing
+        else, and keep why and when (``lane_pause_reasons``); a lane already paused keeps
+        the reason it was paused for. Reports whether the stored config reads back with the
+        lane paused. With :meth:`resume_lane` the only writer of ``paused``: a whole-config
+        save keeps the stored value (``persist_repo_config``)."""
+        return self._set_lane_paused(repo, lane, True, reason)
+
+    def resume_lane(self, repo: str, lane: str) -> bool:
+        """Lift a lane's pause and drop its reason, changing nothing else in the stored
+        config. Returns whether the lane exists and reads back unpaused."""
+        return self._set_lane_paused(repo, lane, False, "")
+
+    def _set_lane_paused(self, repo: str, lane: str, paused: bool, reason: str) -> bool:
+        # Read, change and write in one write transaction, so a config save that commits
+        # meanwhile is neither lost nor able to lose this flag.
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT config FROM repos WHERE name=?", (repo,)).fetchone()
+            try:
+                config = json.loads(row["config"]) if row else None
+            except ValueError:
+                config = None
+            lanes = config.get("lanes") if isinstance(config, dict) else None
+            for value in lanes if isinstance(lanes, list) else []:
+                if isinstance(value, dict) and value.get("id") == lane:
+                    was_paused = value.get("paused") is True
+                    value["paused"] = paused
+                    db.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(config), repo))
+                    pauses = lane_pauses(db, repo)
+                    if not paused:
+                        pauses.pop(lane, None)
+                    elif not (was_paused and lane in pauses):
+                        pauses[lane] = {"reason": reason, "at": time.time()}
+                    save_lane_pauses(db, repo, pauses)
+        try:
+            saved = repo_lanes(json.loads(self.repo(repo)["config"]))
+        except (KeyError, ValueError):
+            return False
+        return any(value["id"] == lane and value["paused"] is paused for value in saved)
+
+    def lane_pause_reasons(self, repo: str) -> dict[str, dict]:
+        """Why and when each paused lane of the repository was paused, by lane id:
+        ``{"reason": str, "at": float}``."""
+        with self.connect(write=False) as db:
+            return lane_pauses(db, repo)
+
+    def save_lane_promotion_work(self, repo: str, value: dict[str, dict]):
+        if not any(value.values()):
+            self.execute("DELETE FROM settings WHERE key=?", (f"lane_promotion_work:{repo}",))
+            return
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lane_promotion_work:{repo}", json.dumps(value)),
+        )
 
     def save_workflow(self, repo: str, path: str, content: str, source_ref: str) -> int:
         with self.connect() as db:
