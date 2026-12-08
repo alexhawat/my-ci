@@ -112,6 +112,98 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 
 
+# The lanes' own reads, kept out of AUTO_MERGE_QUERY: a token that cannot read workflow
+# runs fails only these, for the one pull request or lane being diagnosed, never the
+# candidate read auto-merge shares.
+_LANE_ROLLUP = """
+        statusCheckRollup {
+          contexts(first: 100) {
+            totalCount
+            nodes {
+              __typename
+              ... on CheckRun {
+                databaseId
+                name
+                status
+                conclusion
+                checkSuite { workflowRun { databaseId } }
+              }
+              ... on StatusContext { context state }
+            }
+          }
+        }
+"""
+
+# A commit's checks with each check run's job id and workflow run id.
+LANE_CHECKS_QUERY = (
+    """
+query($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) {
+      ... on Commit {
+        oid"""
+    + _LANE_ROLLUP
+    + """
+      }
+    }
+  }
+}
+"""
+)
+
+# A branch's tip and its checks.
+LANE_BRANCH_QUERY = (
+    """
+query($owner: String!, $name: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) {
+      target {
+        ... on Commit {
+          oid"""
+    + _LANE_ROLLUP
+    + """
+        }
+      }
+    }
+  }
+}
+"""
+)
+
+
+def _rollup_nodes(commit: dict, where: str) -> list[dict]:
+    """The check and status nodes of a commit's rollup, refusing a partial list."""
+    contexts = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+    nodes = [node for node in contexts.get("nodes") or [] if node]
+    if (contexts.get("totalCount") or 0) > len(nodes):
+        raise RuntimeError(f"More than 100 checks on {where}; refusing a partial list")
+    return nodes
+
+
+def _rollup_outcome(node: dict) -> tuple[str, str]:
+    """A rollup node's name and outcome, as ``auto_merge.check_outcomes`` reads them."""
+    if node.get("__typename") == "CheckRun":
+        name = node.get("name") or ""
+        outcome = (node.get("conclusion") or "PENDING") if node.get("status") == "COMPLETED" else "PENDING"
+    else:
+        name, outcome = node.get("context") or "", node.get("state") or "PENDING"
+    return name, str(outcome).upper()
+
+
+async def _log_tail(response: httpx.Response, path: str, max_bytes: int) -> str | None:
+    """The last ``max_bytes`` bytes of a streamed log, holding at most twice that."""
+    if response.status_code in (404, 410):
+        return None
+    if response.status_code >= 400:
+        raise GitHubError(response.status_code, "GET", path, retry_after(response.headers))
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        data += chunk
+        if len(data) > 2 * max_bytes:
+            del data[:-max_bytes]
+    return bytes(data[-max_bytes:]).decode(errors="replace")
+
+
 # The name of the commit status context and Check Run this service publishes.
 CHECK_NAME = "my-ci"
 # The name it published under before the rename. Still read, so that a result posted
@@ -425,6 +517,113 @@ class GitHub:
         """A pull request as the REST API reports it now."""
         pr = await self.request("GET", f"repos/{repo}/pulls/{number}")
         return pr if isinstance(pr, dict) else {}
+
+    async def check_runs(self, repo: str, sha: str) -> list[dict]:
+        """The checks and statuses on commit ``sha``, in GitHub's order, as
+        ``{"name", "type": "check" | "status", "outcome", "job_id", "run_id"}``: a check
+        run's job id and the id of the workflow run it belongs to (``None`` for a check
+        run no workflow made). Never a partial list."""
+        owner, name = repo.split("/", 1)
+        data = await self.graphql(LANE_CHECKS_QUERY, {"owner": owner, "name": name, "oid": sha})
+        commit = (data.get("repository") or {}).get("object")
+        if not isinstance(commit, dict):
+            raise RuntimeError(f"GitHub returned no commit {sha[:7]} of {repo}")
+        result = []
+        for node in _rollup_nodes(commit, sha[:7]):
+            check_name, outcome = _rollup_outcome(node)
+            if node.get("__typename") == "CheckRun":
+                run = (node.get("checkSuite") or {}).get("workflowRun") or {}
+                ids = {"job_id": node.get("databaseId"), "run_id": run.get("databaseId")}
+                result.append({"name": check_name, "type": "check", "outcome": outcome, **ids})
+            else:
+                result.append(
+                    {"name": check_name, "type": "status", "outcome": outcome, "job_id": None, "run_id": None}
+                )
+        return result
+
+    async def branch_checks(self, repo: str, branch: str) -> dict:
+        """A branch's tip and the outcome of each check and status on it:
+        ``{"oid": sha, "outcomes": [(name, outcome)]}``. Never a partial list."""
+        owner, name = repo.split("/", 1)
+        data = await self.graphql(
+            LANE_BRANCH_QUERY, {"owner": owner, "name": name, "ref": f"refs/heads/{branch}"}
+        )
+        commit = ((data.get("repository") or {}).get("ref") or {}).get("target") or {}
+        oid = commit.get("oid")
+        if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+            raise RuntimeError(f"GitHub returned no branch {branch} of {repo}")
+        return {"oid": oid, "outcomes": [_rollup_outcome(node) for node in _rollup_nodes(commit, branch)]}
+
+    async def rerun_failed_jobs(self, repo: str, run_id: int):
+        """Re-run the failed and cancelled jobs of a workflow run (and the jobs they need)."""
+        await self.request("POST", f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs")
+
+    async def update_branch(self, repo: str, number: int, sha: str):
+        """Merge the base branch into the pull request's head branch. ``sha`` binds it to
+        the head it was decided for: GitHub refuses with HTTP 422 when the head moved. The
+        answer (202) carries no new head; read the pull request back for it."""
+        await self.request(
+            "PUT", f"repos/{repo}/pulls/{number}/update-branch", json={"expected_head_sha": sha}
+        )
+
+    async def commit_parents(self, repo: str, sha: str) -> list[str]:
+        """The parent commits of ``sha``, in order (the git data API: no diff, no files)."""
+        commit = await self.request("GET", f"repos/{repo}/git/commits/{sha}")
+        parents = commit.get("parents") if isinstance(commit, dict) else None
+        return [str(item.get("sha") or "") for item in parents or [] if isinstance(item, dict)]
+
+    async def job_log_tail(self, repo: str, job_id: int, *, max_bytes: int = 1_000_000) -> str | None:
+        """The end of a job's log, at most ``max_bytes`` bytes, or ``None`` when GitHub no
+        longer has it (HTTP 404 or 410). GitHub answers with a redirect to a short-lived
+        https address: exactly that one is followed, without the token, and a further
+        redirect is not followed (``None``)."""
+        path = f"repos/{repo}/actions/jobs/{job_id}/logs"
+        async with (
+            httpx.AsyncClient(
+                base_url="https://api.github.com/",
+                headers={
+                    "Authorization": f"Bearer {self.token()}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                timeout=40,
+            ) as client,
+            client.stream("GET", path) as response,
+        ):
+            if not response.is_redirect:
+                return await _log_tail(response, path, max_bytes)
+            location = response.headers.get("location") or ""
+        if not location.startswith("https://"):
+            raise RuntimeError("GitHub redirected a job log to an address that is not https")
+        # The storage address carries its own short-lived signature; never the token.
+        async with httpx.AsyncClient(timeout=40) as storage, storage.stream("GET", location) as response:
+            if response.is_redirect:
+                return None
+            return await _log_tail(response, path, max_bytes)
+
+    async def pull_diff(self, repo: str, number: int, *, max_bytes: int = 400_000) -> str:
+        """The start of a pull request's diff against its base, at most ``max_bytes`` bytes."""
+        path = f"repos/{repo}/pulls/{number}"
+        async with (
+            httpx.AsyncClient(
+                base_url="https://api.github.com/",
+                headers={
+                    "Authorization": f"Bearer {self.token()}",
+                    "Accept": "application/vnd.github.diff",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                timeout=40,
+            ) as client,
+            client.stream("GET", path) as response,
+        ):
+            if response.status_code >= 400:
+                raise GitHubError(response.status_code, "GET", path, retry_after(response.headers))
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data += chunk[: max_bytes - len(data)]
+                if len(data) >= max_bytes:
+                    break
+        return data.decode(errors="replace")
 
     async def create_branch(self, repo: str, branch: str, sha: str):
         await self.request("POST", f"repos/{repo}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": sha})

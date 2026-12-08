@@ -1,13 +1,21 @@
-"""Shared fixtures for the tracker and merge tests (plan 0002).
+"""Shared fixtures for the tracker, merge, diagnosis and remedy tests (plans 0002, 0003).
 
 :class:`LaneGitHub` extends the router's fake (``tests/test_lane_router.py``) with what
 tracking and merging need: ``PUT pulls/{n}/merge`` (409 when the ``sha`` is not the head,
 as GitHub answers), ``DELETE git/refs/heads/{branch}``, and REST reads of pull requests
 that are no longer open. Every request is recorded; any other path fails the test.
 Nothing reaches the network or reads a token file.
+
+For the diagnoser (plan 0003) :class:`LaneGitHub` also answers the two lane-only reads,
+``branch_checks`` (the staging branch tip's checks) and ``check_runs`` (a head's checks with
+their job and workflow-run ids), as methods: they are recorded in their own lists, not in
+``requests``, so ``writes()`` stays the list of mutations. :class:`RemedyGitHub` adds the
+two agent-free remedies, ``POST actions/runs/{id}/rerun-failed-jobs`` and
+``PUT pulls/{n}/update-branch``.
 """
 
 import asyncio
+import copy
 import json
 
 import httpx
@@ -47,6 +55,8 @@ def staged(number, *, checks=None, total=None, sha=None, labels=(), **fields):
     """An open pull request already on the deps lane's staging branch, with its own head."""
     sha = sha or head(number)
     contexts = [check()] if checks is None else checks
+    # A routed pull request's base commit is the staging branch's tip (plan 0003 reads it).
+    fields.setdefault("baseRefOid", STAGING_TIP)
     value = node(number, base=STAGING, labels=labels, **{"headRefOid": sha, **fields})
     if "commits" not in fields:
         value["commits"] = {
@@ -69,8 +79,11 @@ def staged(number, *, checks=None, total=None, sha=None, labels=(), **fields):
 
 def refactor_pr(number, **fields):
     """An open pull request of the refactor lane (a user's, labelled), on its staging branch."""
+    based = "baseRefOid" in fields
     value = staged(number, labels=("refactor",), login="octo-cat", typename="User", **fields)
     value["baseRefName"] = REFACTOR_STAGING
+    if not based:
+        value["baseRefOid"] = REFACTOR_TIP
     return value
 
 
@@ -103,6 +116,15 @@ class LaneGitHub(FakeGitHub):
         # Errors for the read of a pull request after its merge request.
         self.read_back_errors: dict[int, Exception] = {}
         self.merge_requested: set[int] = set()
+        # Plan 0003's lane-only reads. Failing checks on a branch tip, by branch name.
+        self.staging_outcomes: dict[str, list[tuple[str, str]]] = {}
+        # Job and workflow-run ids GitHub reports for a check run, by (head sha, check name).
+        self.workflow_runs: dict[tuple[str, str], tuple[int | None, int | None]] = {}
+        self.branch_check_reads: list[tuple[str, str]] = []
+        self.check_run_reads: list[tuple[str, str]] = []
+        # Exceptions the next reads raise, in order.
+        self.branch_check_errors: list[Exception] = []
+        self.check_run_errors: list[Exception] = []
 
     async def lane_candidates(self, repo, *, max_pages=20):
         # A copy of the list, as a real read is: merging below removes the pull request
@@ -111,6 +133,52 @@ class LaneGitHub(FakeGitHub):
         return repository_, list(prs)
 
     auto_merge_candidates = lane_candidates
+
+    async def branch_checks(self, repo, branch):
+        """The staging tip and its checks: ``{"oid": sha, "outcomes": [(name, outcome)]}``."""
+        self.branch_check_reads.append((repo, branch))
+        if self.branch_check_errors:
+            raise self.branch_check_errors.pop(0)
+        return {"oid": self.branches[repo][branch], "outcomes": list(self.staging_outcomes.get(branch, []))}
+
+    async def check_runs(self, repo, sha):
+        """The checks on an open pull request's head ``sha``, with ids from ``workflow_runs``:
+        ``[{"name", "type": "check" | "status", "outcome", "job_id", "run_id"}]``."""
+        self.check_run_reads.append((repo, sha))
+        if self.check_run_errors:
+            raise self.check_run_errors.pop(0)
+        # By commit, as GitHub reads it: a head someone has since replaced still has its checks.
+        known = self.prs[repo] + getattr(self, "snapshots", [])
+        pr = next((p for p in known if p["headRefOid"] == sha), None)
+        if pr is None:
+            return []
+        result = []
+        for item in pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]:
+            if item["__typename"] == "CheckRun":
+                outcome = (
+                    (item.get("conclusion") or "PENDING") if item["status"] == "COMPLETED" else "PENDING"
+                )
+                run_id, job_id = self.workflow_runs.get((sha, item["name"]), (None, None))
+                result.append(
+                    {
+                        "name": item["name"],
+                        "type": "check",
+                        "outcome": outcome,
+                        "job_id": job_id,
+                        "run_id": run_id,
+                    }
+                )
+            else:
+                result.append(
+                    {
+                        "name": item["context"],
+                        "type": "status",
+                        "outcome": item["state"],
+                        "job_id": None,
+                        "run_id": None,
+                    }
+                )
+        return result
 
     def merges(self):
         return [r for r in self.requests if r[0] == "PUT"]
@@ -175,6 +243,135 @@ def rest(pr: dict, *, merged: bool) -> dict:
         "base": {"ref": pr["baseRefName"], "repo": {"full_name": REPO}},
         "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"], "repo": {"full_name": REPO}},
     }
+
+
+def new_head(number: int) -> str:
+    """The head a branch update gives pull request ``number`` (distinct from ``head``)."""
+    return f"{number}" + "0" * 39
+
+
+def rollup(sha: str, contexts: list[dict]) -> dict:
+    return {
+        "nodes": [
+            {
+                "commit": {
+                    "oid": sha,
+                    "statusCheckRollup": {"contexts": {"totalCount": len(contexts), "nodes": contexts}},
+                }
+            }
+        ]
+    }
+
+
+class RemedyGitHub(LaneGitHub):
+    """:class:`LaneGitHub` plus the two remedies that need no agent (plan 0003).
+
+    ``POST repos/{repo}/actions/runs/{id}/rerun-failed-jobs`` answers 201 and puts every
+    check run of that workflow run (``workflow_runs``) back to ``IN_PROGRESS``.
+    ``PUT repos/{repo}/pulls/{n}/update-branch`` answers 422 when ``expected_head_sha`` is not
+    the head (as GitHub does), else 202: the pull request gets ``new_head(n)``, its base
+    commit becomes the base branch's tip and its checks start again. With ``n`` in
+    ``delayed_update`` the new head appears only at the next candidate read, as GitHub
+    updates the branch asynchronously. ``before_write`` is called with each remedy request
+    before it is answered, so a test can look at the store at that moment.
+    """
+
+    def __init__(self, prs, **kwargs):
+        super().__init__(prs, **kwargs)
+        self.rerun_errors: dict[int, list[Exception]] = {}
+        self.update_errors: dict[int, list[Exception]] = {}
+        self.delayed_update: set[int] = set()
+        self.pending_updates: list[int] = []
+        self.before_write = None
+        # Heads someone pushes right after the candidate read, by pull request number.
+        self.moves: dict[int, str] = {}
+        # Exceptions the REST read of an open pull request raises, in order, by number.
+        self.read_errors: dict[int, list[Exception]] = {}
+        # Pull requests as an earlier candidate read saw them, before ``moves``.
+        self.snapshots: list[dict] = []
+
+    def remedies(self):
+        return [r for r in self.requests if r[1].endswith(("/rerun-failed-jobs", "/update-branch"))]
+
+    def set_checks(self, number: int, contexts: list[dict]):
+        pr = self.pr(REPO, number)
+        pr["commits"] = rollup(pr["headRefOid"], contexts)
+
+    def apply_update(self, number: int):
+        pr = self.pr(REPO, number)
+        pr["headRefOid"] = new_head(number)
+        pr["baseRefOid"] = self.branches[REPO][pr["baseRefName"]]
+        pr["commits"] = rollup(new_head(number), [check(conclusion=None, status="IN_PROGRESS")])
+        self.branches[REPO][pr["headRefName"]] = new_head(number)
+
+    async def lane_candidates(self, repo, *, max_pages=20):
+        while self.pending_updates:
+            self.apply_update(self.pending_updates.pop(0))
+        repository_, prs = await super().lane_candidates(repo, max_pages=max_pages)
+        if not self.moves:
+            return repository_, prs
+        # The pass keeps what it read; the pull requests on GitHub move on.
+        read = [copy.deepcopy(pr) for pr in prs]
+        self.snapshots = read
+        for number, sha in self.moves.items():
+            self.pr(repo, number)["headRefOid"] = sha
+        self.moves = {}
+        return repository_, read
+
+    auto_merge_candidates = lane_candidates
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        parts = path.split("/")
+        repo = "/".join(parts[1:3])
+        rest_path = "/".join(parts[3:])
+        body = kwargs.get("json")
+        if (
+            method == "POST"
+            and rest_path.startswith("actions/runs/")
+            and rest_path.endswith("/rerun-failed-jobs")
+        ):
+            self.requests.append((method, path, body))
+            if self.before_write:
+                self.before_write(method, path, body)
+            run_id = int(rest_path.split("/")[2])
+            errors = self.rerun_errors.get(run_id) or []
+            if errors:
+                raise errors.pop(0)
+            for (sha, name), (run, _job) in self.workflow_runs.items():
+                if run != run_id:
+                    continue
+                for pr in self.prs[repo]:
+                    if pr["headRefOid"] != sha:
+                        continue
+                    for item in pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]:
+                        if item.get("__typename") == "CheckRun" and item["name"] == name:
+                            item["status"], item["conclusion"] = "IN_PROGRESS", None
+            return None
+        if method == "GET" and rest_path.startswith("pulls/") and rest_path.count("/") == 1:
+            errors = self.read_errors.get(int(rest_path.split("/")[1])) or []
+            if errors:
+                self.requests.append((method, path, body))
+                raise errors.pop(0)
+        if method == "PUT" and rest_path.startswith("pulls/") and rest_path.endswith("/update-branch"):
+            self.requests.append((method, path, body))
+            if self.before_write:
+                self.before_write(method, path, body)
+            number = int(rest_path.split("/")[1])
+            errors = self.update_errors.get(number) or []
+            if errors:
+                raise errors.pop(0)
+            pr = self.pr(repo, number)
+            if (body or {}).get("expected_head_sha") != pr["headRefOid"]:
+                raise GitHubError(422, method, path)
+            if number in self.delayed_update:
+                self.pending_updates.append(number)
+            else:
+                self.apply_update(number)
+            return {
+                "message": "Updating pull request branch.",
+                "url": f"https://github.com/{repo}/pull/{number}",
+            }
+        return await super().request(method, path, credential=credential, **kwargs)
 
 
 def make_store(tmp_path, *, lanes=None, enabled=False, watch_only=True, **config):
@@ -247,6 +444,7 @@ __all__ = [
     "STAGING",
     "STAGING_TIP",
     "LaneGitHub",
+    "RemedyGitHub",
     "check",
     "deps_lane",
     "head",
@@ -254,11 +452,13 @@ __all__ = [
     "lane_result",
     "make_engine",
     "make_store",
+    "new_head",
     "node",
     "refactor_lane",
     "refactor_pr",
     "repository",
     "rest",
+    "rollup",
     "rows",
     "run_pass",
     "seed",
