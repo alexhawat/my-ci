@@ -589,3 +589,122 @@ def test_a_head_my_ci_made_neither_resets_attempts_nor_unparks(tmp_path, kind):
         2,
         head(1),
     )
+
+
+# ------------------------------------------------- operator requests (spec §5 step 2)
+#
+# The dashboard's retry and release routes only set ``lane_prs.request``; the worker applies
+# the request at the start of the lane's next pass, before routing and tracking.
+
+
+def request(store, number, value):
+    store.execute("UPDATE lane_prs SET request=? WHERE repo=? AND number=?", (value, REPO, number))
+
+
+def test_a_retry_request_clears_the_attempts_and_takes_the_pr_out_of_parked(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    request(store, 1, "retry")
+    github = LaneGitHub([staged(1, checks=PENDING)])
+    track_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["request"]) == (
+        "waiting",
+        "checks pending or failing: lint pending",
+        0,
+        "",
+    )
+    assert github.writes() == []
+
+
+def test_a_retried_pr_is_judged_in_the_same_pass(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    request(store, 1, "retry")
+    track_pass(store, LaneGitHub([staged(1)]))
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["fix_attempts"], row["request"]) == (
+        "green",
+        "ready to merge",
+        0,
+        "",
+    )
+
+
+def test_a_release_request_releases_the_pr_and_leaves_it_on_the_staging_branch(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="green", reason="ready to merge")
+    request(store, 1, "release")
+    github = LaneGitHub([staged(1)])
+    run_pass(store, github)
+    row = rows(store)[1]
+    assert (row["state"], row["reason"], row["request"], row["base"]) == (
+        "released",
+        "released by the operator",
+        "",
+        STAGING,
+    )
+    # Not merged, not retargeted back, nothing sent: the PR simply stops being tracked.
+    assert github.writes() == []
+    run_pass(store, github)
+    assert state(store, 1) == ("released", "released by the operator")
+    assert github.writes() == []
+
+
+def test_requests_on_a_paused_lane_wait_until_it_is_resumed(tmp_path):
+    store = make_store(tmp_path, lanes=[deps_lane(paused=True), refactor_lane()])
+    seed(store, 1, state="parked", reason="fix budget spent", fix_attempts=3)
+    seed(store, 2)
+    request(store, 1, "retry")
+    request(store, 2, "release")
+    track_pass(store, LaneGitHub([staged(1, checks=PENDING), staged(2)], repo=repository()))
+    found = rows(store)
+    assert (found[1]["state"], found[1]["fix_attempts"], found[1]["request"]) == ("parked", 3, "retry")
+    assert (found[2]["state"], found[2]["request"]) == ("waiting", "release")
+
+
+# ------------------------------------- a removed lane releases its pull requests (F7)
+# The rules editor says a removed lane's routed pull requests "are released at the
+# worker's next pass". That holds when no enabled lane is left in the repository too.
+
+
+def set_lanes(store, lanes):
+    saved = json.loads(store.repo(REPO)["config"])
+    store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps({**saved, "lanes": lanes}), REPO))
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [[], [refactor_lane(enabled=False)], [refactor_lane(paused=True)], [refactor_lane()]],
+    ids=["no-lane-left", "only-an-off-lane-left", "only-a-paused-lane-left", "an-active-lane-left"],
+)
+def test_removing_a_lane_releases_its_prs_at_the_next_pass(tmp_path, remaining):
+    store = make_store(tmp_path, lanes=[deps_lane(), *remaining])
+    seed(store, 1, state="waiting")
+    seed(store, 2, state="parked", reason="fix budget spent", fix_attempts=3)
+    seed(store, 3, state="green", reason="ready to merge")
+    seed(store, 4, state="merged", reason="merged into dep_test")
+    if remaining:
+        seed(store, 5, lane_id="refactor", state="waiting", base=REFACTOR_STAGING)
+    set_lanes(store, remaining)
+    github = LaneGitHub([staged(1), staged(2), staged(3), refactor_pr(5)])
+    track_pass(store, github)
+    for number in (1, 2, 3):
+        assert state(store, number) == ("released", "its lane was removed"), number
+    # A finished row stays as it is, and the remaining lane's row is not touched.
+    assert state(store, 4) == ("merged", "merged into dep_test")
+    if remaining:
+        assert state(store, 5)[0] != "released"
+    # Nothing is sent to GitHub: the pull requests stay on their staging branch.
+    assert github.writes() == []
+    track_pass(store, github)
+    assert state(store, 1) == ("released", "its lane was removed")
+
+
+def test_an_unreadable_lane_list_releases_nothing(tmp_path):
+    """Fail closed: lanes that cannot be read are not lanes that were removed."""
+    store = make_store(tmp_path, lanes=[deps_lane()])
+    seed(store, 1, state="waiting")
+    set_lanes(store, [deps_lane(), {"id": "Not A Valid Id"}])
+    run_pass(store, LaneGitHub([staged(1)]))
+    assert state(store, 1)[0] == "waiting"

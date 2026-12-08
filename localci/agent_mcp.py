@@ -124,6 +124,34 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     ) -> str:
         return json.dumps(_service(controller).set_repo_review(repo, enabled=enabled, review=review))
 
+    @server.tool(
+        name="list_lanes",
+        description="Merge lanes per repository: rules, last pass result and routed pull requests with their states and reasons (read scope).",
+    )
+    async def list_lanes() -> str:
+        return json.dumps(_service(controller).list_lanes())
+
+    @server.tool(
+        name="get_lane_attempt",
+        description="One lane attempt with its summary, outcome, cost and the redacted end of its log (read scope).",
+    )
+    async def get_lane_attempt(attempt_id: str) -> str:
+        return json.dumps(_service(controller).get_lane_attempt(attempt_id))
+
+    @server.tool(
+        name="promote_lane",
+        description="Ask the worker to promote a lane's staging branch at its next pass; repo is owner/name (write-runs scope).",
+    )
+    async def promote_lane(repo: str, lane: str) -> str:
+        return json.dumps(_service(controller).promote_lane(repo, lane))
+
+    @server.tool(
+        name="retry_lane_pr",
+        description="Ask the worker to retry a parked pull request of a lane at its next pass, with its fix attempts reset (write-runs scope).",
+    )
+    async def retry_lane_pr(repo: str, lane: str, number: int) -> str:
+        return json.dumps(_service(controller).retry_lane_pr(repo, lane, number))
+
     core = server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,

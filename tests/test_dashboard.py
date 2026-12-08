@@ -959,7 +959,10 @@ def test_lanes_api_shape(client):
         "promotions",
         "paused_reasons",
         "promote_requested",
+        "staging_attempts",
+        "fix_spent_today",
     }
+    assert repo["staging_attempts"] == [] and repo["fix_spent_today"] == {"deps": 0.0}
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]
     (routed,) = repo["prs"]
@@ -1237,3 +1240,587 @@ def test_promote_now_checks_promotion_off_before_paused(client):
     response = http.post(PROMOTE)
     assert response.status_code == 409
     assert response.json() == {"detail": "Promotion is off for lane deps"}
+
+
+# ------------------------------------------------------------- lane controls (spec §11)
+
+
+def lanes_client(client, *, lanes=None):
+    """o/r watched, with the example lane and a second lane, and one routed PR per state."""
+    http, c = client
+    lanes = lanes or [lane_rule(), lane_rule(id="refactors", staging_branch="ref_test")]
+    assert http.put("/api/repos/o/r", json={"watch_only": True, "lanes": lanes}).status_code == 200
+    for number, state in ((151, "waiting"), (152, "red"), (154, "green"), (155, "parked"), (156, "merged")):
+        c.store.upsert_lane_pr(
+            "o/r",
+            number,
+            lane="deps",
+            state=state,
+            head="a" * 40,
+            base="dep_test",
+            reason=f"reason of {state}",
+            title=f"Bump {number}",
+            author="dependabot[bot]",
+        )
+    c.store.upsert_lane_pr("o/r", 157, lane="deps", state="released", reason="closed")
+    c.store.upsert_lane_pr("o/r", 158, lane="refactors", state="parked", base="ref_test")
+    c.store.execute("UPDATE lane_prs SET fix_attempts=3 WHERE repo='o/r' AND number IN (155, 158)")
+    # Nothing here may reach GitHub: the worker acts on the request at its next pass.
+    c.github.request = AsyncMock(side_effect=AssertionError("the dashboard must not call GitHub"))
+    c.github.graphql = AsyncMock(side_effect=AssertionError("the dashboard must not call GitHub"))
+    return http, c
+
+
+def lane_row(c, number):
+    (row,) = [row for row in c.store.lane_prs("o/r") if row["number"] == number]
+    return row
+
+
+def test_pausing_a_lane_saves_paused_in_the_repository_config_and_nothing_else(client):
+    http, c = lanes_client(client)
+    before = saved_config(c)
+    response = http.post("/api/repos/o/r/lanes/deps/pause")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": True}
+    after = saved_config(c)
+    assert after["lanes"][0]["paused"] is True
+    # Only that flag changed: the other lane, the rest of the rule and the config stay.
+    after["lanes"][0]["paused"] = False
+    assert after == before
+    assert c.store.repo("o/r")["enabled"] == 0
+    # Routed PRs are left as they were: pausing is not a request on any of them.
+    assert {row["number"]: (row["state"], row["request"]) for row in c.store.lane_prs("o/r")}[155] == (
+        "parked",
+        "",
+    )
+    c.github.request.assert_not_awaited()
+
+
+def test_resuming_a_lane_clears_paused(client):
+    http, c = lanes_client(client, lanes=[lane_rule(paused=True)])
+    response = http.post("/api/repos/o/r/lanes/deps/resume")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "paused": False}
+    assert saved_config(c)["lanes"][0]["paused"] is False
+    # Both are idempotent: the request states the wanted value.
+    assert http.post("/api/repos/o/r/lanes/deps/resume").json() == {"lane": "deps", "paused": False}
+    assert saved_config(c)["lanes"][0]["paused"] is False
+
+
+def test_pause_and_resume_reflect_in_the_lanes_payload_at_once(client):
+    http, c = lanes_client(client)
+    http.post("/api/repos/o/r/lanes/refactors/pause")
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert [(rule["id"], rule["paused"]) for rule in repo["lanes"]] == [("deps", False), ("refactors", True)]
+
+
+@pytest.mark.parametrize("action", ["pause", "resume", "promote"])
+def test_lane_controls_refuse_an_unknown_lane_or_repository(client, action):
+    http, c = lanes_client(client)
+    before = saved_config(c)
+    unknown = http.post(f"/api/repos/o/r/lanes/nope/{action}")
+    assert unknown.status_code == 404
+    assert unknown.json() == {"detail": "Unknown lane"}
+    assert http.post(f"/api/repos/o/missing/lanes/deps/{action}").status_code == 404
+    assert saved_config(c) == before
+
+
+def test_promote_now_is_a_request_and_sends_nothing_to_github(client):
+    """Promote now is a stored request (spec §11)."""
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    before = saved_config(c)
+    assert http.post("/api/repos/o/r/lanes/deps/promote").status_code == 200
+    assert saved_config(c) == before
+    assert lane_row(c, 155)["request"] == ""
+    c.github.request.assert_not_awaited()
+    c.github.graphql.assert_not_awaited()
+
+
+def test_retry_sets_the_request_and_nothing_else(client):
+    http, c = lanes_client(client)
+    before = lane_row(c, 155)
+    response = http.post("/api/repos/o/r/lanes/deps/prs/155/retry")
+    assert response.status_code == 200
+    assert response.json() == {"lane": "deps", "number": 155, "request": "retry"}
+    after = lane_row(c, 155)
+    assert after["request"] == "retry"
+    # The worker clears fix_attempts and takes it out of parked when it consumes the
+    # request; the route changes nothing else.
+    assert {k: v for k, v in after.items() if k not in ("request", "updated")} == {
+        k: v for k, v in before.items() if k not in ("request", "updated")
+    }
+    assert after["fix_attempts"] == 3 and after["state"] == "parked"
+    # The payload shows the pending request; the screen says so until the worker acts.
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    (routed,) = [row for row in repo["prs"] if row["number"] == 155]
+    assert (routed["state"], routed["request"], routed["fix_attempts"]) == ("parked", "retry", 3)
+    c.github.request.assert_not_awaited()
+
+
+def test_release_sets_the_request_and_nothing_else(client):
+    http, c = lanes_client(client)
+    for number in (151, 152, 154, 155):
+        before = lane_row(c, number)
+        response = http.post(f"/api/repos/o/r/lanes/deps/prs/{number}/release")
+        assert response.status_code == 200
+        assert response.json() == {"lane": "deps", "number": number, "request": "release"}
+        after = lane_row(c, number)
+        assert after["request"] == "release"
+        assert (after["state"], after["reason"], after["fix_attempts"], after["base"]) == (
+            before["state"],
+            before["reason"],
+            before["fix_attempts"],
+            before["base"],
+        )
+    c.github.request.assert_not_awaited()
+
+
+def test_only_a_parked_pr_can_be_retried(client):
+    http, c = lanes_client(client)
+    for number in (151, 152, 154, 156, 157):
+        response = http.post(f"/api/repos/o/r/lanes/deps/prs/{number}/retry")
+        assert response.status_code == 409
+        assert response.json() == {"detail": "Only a parked pull request can be retried"}
+        assert lane_row(c, number)["request"] == ""
+
+
+def test_a_pr_that_has_left_its_lane_cannot_be_released(client):
+    http, c = lanes_client(client)
+    for number in (156, 157):
+        response = http.post(f"/api/repos/o/r/lanes/deps/prs/{number}/release")
+        assert response.status_code == 409
+        assert response.json() == {"detail": "This pull request has already left the lane"}
+        assert lane_row(c, number)["request"] == ""
+
+
+@pytest.mark.parametrize("action", ["retry", "release"])
+def test_pr_controls_refuse_an_unknown_pr_lane_or_repository(client, action):
+    http, c = lanes_client(client)
+    missing = http.post(f"/api/repos/o/r/lanes/deps/prs/999/{action}")
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Unknown pull request"}
+    # A PR of another lane is not this lane's.
+    other = http.post(f"/api/repos/o/r/lanes/deps/prs/158/{action}")
+    assert other.status_code == 404
+    assert other.json() == {"detail": "Unknown pull request"}
+    unknown_lane = http.post(f"/api/repos/o/r/lanes/nope/prs/155/{action}")
+    assert unknown_lane.status_code == 404
+    assert unknown_lane.json() == {"detail": "Unknown lane"}
+    assert http.post(f"/api/repos/o/missing/lanes/deps/prs/155/{action}").status_code == 404
+    assert http.post(f"/api/repos/o/r/lanes/deps/prs/0/{action}").status_code == 422
+    assert {row["number"]: row["request"] for row in c.store.lane_prs("o/r")} == dict.fromkeys(
+        (151, 152, 154, 155, 156, 157, 158), ""
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/repos/o/r/lanes/deps/pause",
+        "/api/repos/o/r/lanes/deps/resume",
+        "/api/repos/o/r/lanes/deps/promote",
+        "/api/repos/o/r/lanes/deps/prs/155/retry",
+        "/api/repos/o/r/lanes/deps/prs/155/release",
+    ],
+)
+def test_lane_writes_are_refused_like_the_neighbouring_write_routes(client, path):
+    http, c = lanes_client(client)
+    before = (saved_config(c), lane_row(c, 155))
+    assert http.post(path, headers={"Tailscale-User-Login": "other"}).status_code == 403
+    assert http.post(path, headers={"Tailscale-User-Login": ""}).status_code == 403
+    assert http.post(path, headers={"Origin": "https://evil.example.com"}).status_code == 403
+    assert (saved_config(c), lane_row(c, 155)) == before
+
+
+def test_lane_writes_are_not_reachable_with_an_agent_token_alone(client):
+    """Agent tokens reach the agent API only; the dashboard routes need the dashboard login."""
+    http, c = lanes_client(client)
+    response = http.post(
+        "/api/repos/o/r/lanes/deps/prs/155/retry",
+        headers={"Tailscale-User-Login": "", "Authorization": "Bearer mci_" + "0" * 32 + ".secret"},
+    )
+    assert response.status_code in (401, 403)
+    assert lane_row(c, 155)["request"] == ""
+
+
+ATTEMPT = "a1" * 16
+
+
+def add_lane_attempt(c, attempt_id=ATTEMPT, **fields):
+    row = {
+        "id": attempt_id,
+        "repo": "o/r",
+        "number": 155,
+        "lane": "deps",
+        "kind": "fix",
+        "head_before": "a" * 40,
+        "head_after": "b" * 40,
+        "klass": "own",
+        "checks": json.dumps(["lint", "unit"]),
+        "summary": "Pin <x> to 2.1",
+        "outcome": "pushed",
+        "cost_usd": 0.42,
+        "started": 100.0,
+        "finished": 160.0,
+        **fields,
+    }
+    c.store.execute(
+        f"INSERT INTO lane_attempts({','.join(row)}) VALUES({','.join('?' * len(row))})",
+        tuple(row.values()),
+    )
+    return row
+
+
+def test_an_attempt_is_returned_with_its_summary_and_no_log_when_none_was_kept(client):
+    http, c = lanes_client(client)
+    row = add_lane_attempt(c)
+    response = http.get(f"/api/lanes/attempts/{ATTEMPT}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {**row, "checks": ["lint", "unit"], "log": ""}
+    c.github.request.assert_not_awaited()
+
+
+def test_an_attempt_log_is_bounded_to_its_end_and_redacted(client):
+    http, c = lanes_client(client)
+    add_lane_attempt(c)
+    for scope, value in (("review", "review-provider-key-value"), ("ci", "ci-only-secret-value")):
+        c.store.execute(
+            "INSERT INTO secrets VALUES(?,?,?)",
+            ("o/r", f"{scope}:FIXTURE_KEY", c.cipher.encrypt(value.encode()).decode()),
+        )
+    folder = c.root / "lanes" / ATTEMPT
+    folder.mkdir(parents=True)
+    lines = [f"line {n:06d} of the agent's output" for n in range(12_000)]
+    lines[11_990] = "used review-provider-key-value and ci-only-secret-value here"
+    (folder / "agent.log").write_text("\n".join(lines) + "\n")
+    log = http.get(f"/api/lanes/attempts/{ATTEMPT}").json()["log"]
+    assert len(log.encode()) <= 65_536 + 200
+    assert log.rstrip("\n").endswith(lines[-1])
+    assert "line 000000" not in log
+    assert "review-provider-key-value" not in log and "ci-only-secret-value" not in log
+    assert "[redacted]" in log
+
+
+def test_an_attempt_summary_is_redacted_like_its_log(client):
+    http, c = lanes_client(client)
+    add_lane_attempt(c, summary="Pinned with ci-only-secret-value")
+    c.store.execute(
+        "INSERT INTO secrets VALUES(?,?,?)",
+        ("o/r", "ci:FIXTURE_KEY", c.cipher.encrypt(b"ci-only-secret-value").decode()),
+    )
+    summary = http.get(f"/api/lanes/attempts/{ATTEMPT}").json()["summary"]
+    assert "ci-only-secret-value" not in summary
+    assert summary == "Pinned with [redacted]"
+
+
+def test_an_unknown_attempt_is_404_and_a_path_like_id_reads_no_file(client):
+    http, c = lanes_client(client)
+    outside = c.root / "lanes" / "secret.log"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("not an attempt")
+    add_lane_attempt(c)
+    # The route exists and serves a known attempt; only unknown or path-like ids are 404.
+    assert http.get(f"/api/lanes/attempts/{ATTEMPT}").status_code == 200
+    assert http.get(f"/api/lanes/attempts/{'f' * 32}").status_code == 404
+    # Encoded, so the client does not normalise the dot segments away before the route.
+    for value in ("..%2Fsecret.log", "%2E%2E", "%2E%2E%2Fsecret.log", "a" * 300):
+        response = http.get(f"/api/lanes/attempts/{value}")
+        assert response.status_code == 404, value
+        assert "not an attempt" not in response.text
+
+
+def test_the_attempt_route_needs_the_dashboard_login(client):
+    http, c = lanes_client(client)
+    add_lane_attempt(c)
+    assert (
+        http.get(f"/api/lanes/attempts/{ATTEMPT}", headers={"Tailscale-User-Login": "other"}).status_code
+        == 403
+    )
+
+
+# --------------------------------------------------- a save never changes a lane's pause
+
+
+def dialog_body(http, name="o/r"):
+    """The body the repository dialog sends: the config as /api/state showed it."""
+    (repo,) = [repo for repo in http.get("/api/state").json()["repos"] if repo["name"] == name]
+    return dict(repo["config"])
+
+
+def test_a_whole_config_save_keeps_each_lanes_stored_pause(client):
+    http, c = lanes_client(client)
+    stale = dialog_body(http)  # loaded before the pause, as an open dialog holds it
+    assert [lane["paused"] for lane in stale["lanes"]] == [False, False]
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    stale["timeout"] = 6000
+    assert http.put("/api/repos/o/r", json=stale).status_code == 200
+    after = saved_config(c)
+    assert after["timeout"] == 6000
+    assert [(lane["id"], lane["paused"]) for lane in after["lanes"]] == [("deps", True), ("refactors", False)]
+    # Nor can a request that asks for paused: true pause a lane: only pause and resume do.
+    asked = dialog_body(http)
+    asked["lanes"] = [{**lane, "paused": not lane["paused"]} for lane in asked["lanes"]]
+    assert http.put("/api/repos/o/r", json=asked).status_code == 200
+    assert [lane["paused"] for lane in saved_config(c)["lanes"]] == [True, False]
+    assert http.post("/api/repos/o/r/lanes/deps/resume").status_code == 200
+    assert [lane["paused"] for lane in saved_config(c)["lanes"]] == [False, False]
+    assert saved_config(c)["timeout"] == 6000
+
+
+def test_a_lane_new_in_a_save_starts_with_the_pause_it_is_sent_with(client):
+    http, c = lanes_client(client)
+    assert http.post("/api/repos/o/r/lanes/deps/pause").status_code == 200
+    body = dialog_body(http)
+    body["lanes"] = [
+        *body["lanes"],
+        lane_rule(id="held", staging_branch="held_test", paused=True),
+        lane_rule(id="open", staging_branch="open_test", paused=False),
+    ]
+    assert http.put("/api/repos/o/r", json=body).status_code == 200
+    assert [(lane["id"], lane["paused"]) for lane in saved_config(c)["lanes"]] == [
+        ("deps", True),
+        ("refactors", False),
+        ("held", True),
+        ("open", False),
+    ]
+
+
+def test_pause_and_resume_are_store_writes_that_change_only_paused(client):
+    http, c = lanes_client(client)
+    before = saved_config(c)
+    assert c.store.pause_lane("o/r", "refactors", reason="the staging branch conflicts with main") is True
+    after = saved_config(c)
+    assert after["lanes"][1]["paused"] is True
+    after["lanes"][1]["paused"] = False
+    assert after == before
+    assert c.store.pause_lane("o/r", "refactors") is True  # idempotent
+    assert c.store.resume_lane("o/r", "refactors") is True
+    assert saved_config(c) == before
+    assert c.store.resume_lane("o/r", "refactors") is True
+    # An unknown lane is reported, and nothing is written.
+    assert c.store.pause_lane("o/r", "nope") is False
+    assert c.store.resume_lane("o/r", "nope") is False
+    assert saved_config(c) == before
+
+
+@pytest.mark.parametrize("action", ["pause", "resume"])
+def test_a_save_that_lands_during_a_pause_or_resume_is_not_lost(client, monkeypatch, action):
+    """F2: the pause's read-modify-write is one transaction. A config save that commits
+    after the route has looked the lane up, but before the flag is written, is kept; and
+    the flag is kept by the save."""
+    from localci.agent_operations import persist_repo_config
+
+    http, c = lanes_client(client)
+    if action == "resume":
+        assert c.store.pause_lane("o/r", "deps") is True
+    stale = dialog_body(http)
+    original = c.store.repo
+    landed: list[int] = []
+
+    def repo_then_a_concurrent_save(name):
+        # Every lookup the route makes is raced by a save that commits right after it.
+        row = original(name)
+        landed.append(4800 + 60 * len(landed))
+        persist_repo_config(c, "o/r", {**stale, "timeout": landed[-1]})
+        return row
+
+    monkeypatch.setattr(c.store, "repo", repo_then_a_concurrent_save)
+    assert http.post(f"/api/repos/o/r/lanes/deps/{action}").status_code == 200
+    monkeypatch.setattr(c.store, "repo", original)
+    assert len(landed) >= 2
+    after = saved_config(c)
+    assert after["timeout"] == landed[-1]
+    assert after["lanes"][0]["paused"] is (action == "pause")
+
+
+def test_interleaved_pauses_resumes_and_saves_keep_every_write(client):
+    from localci.agent_operations import persist_repo_config
+
+    http, c = lanes_client(client)
+    body = dialog_body(http)
+    steps = [
+        ("pause", "deps"),
+        ("save", 600),
+        ("pause", "refactors"),
+        ("save", 1200),
+        ("resume", "deps"),
+        ("save", 1800),
+        ("resume", "refactors"),
+        ("pause", "deps"),
+        ("save", 2400),
+    ]
+    paused = {"deps": False, "refactors": False}
+    timeout = body["timeout"]
+    for kind, value in steps:
+        if kind == "save":
+            # Every save carries the stale lanes the dialog loaded first.
+            persist_repo_config(c, "o/r", {**body, "timeout": value})
+            timeout = value
+        else:
+            lane = str(value)
+            assert getattr(c.store, f"{kind}_lane")("o/r", lane) is True
+            paused[lane] = kind == "pause"
+        after = saved_config(c)
+        assert after["timeout"] == timeout
+        assert {lane["id"]: lane["paused"] for lane in after["lanes"]} == paused
+
+
+def promoting_lanes():
+    return [
+        lane_rule(promote={"enabled": True, "every_hours": 6}),
+        lane_rule(id="refactors", staging_branch="ref_test"),
+    ]
+
+
+def test_promote_now_is_refused_for_a_lane_that_does_not_promote(client):
+    http, c = lanes_client(client)
+    response = http.post("/api/repos/o/r/lanes/refactors/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Promotion is off for lane refactors"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+def test_promote_now_is_refused_for_a_paused_lane(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    assert c.store.pause_lane("o/r", "deps") is True
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is paused"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+def test_the_lanes_payload_shows_a_pending_promote_request_with_the_routed_prs(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": False, "refactors": False}
+    assert http.post("/api/repos/o/r/lanes/deps/promote").status_code == 200
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    assert repo["promote_requested"] == {"deps": True, "refactors": False}
+    # The lane objects stay the saved rules.
+    assert repo["lanes"] == saved_config(c)["lanes"]
+
+
+# ------------------------------------------- reconciled with the promoter and the diagnoser
+
+
+def test_promote_now_is_refused_for_a_lane_that_is_off(client):
+    http, c = lanes_client(client, lanes=[lane_rule(enabled=False, promote={"enabled": True})])
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Lane deps is off"}
+    assert c.store.lane_promotion_requests("o/r") == set()
+    c.github.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("fields", "detail"),
+    [
+        ({"enabled": False, "paused": True}, "Lane deps is off"),
+        ({"enabled": False, "promote": {"enabled": True}, "paused": True}, "Lane deps is off"),
+        ({"paused": True}, "Promotion is off for lane deps"),
+        ({"promote": {"enabled": True}, "paused": True}, "Lane deps is paused"),
+    ],
+    ids=["off-before-promotion-off", "off-before-paused", "promotion-off-before-paused", "paused"],
+)
+def test_promote_now_refusals_come_in_order(client, fields, detail):
+    http, c = lanes_client(client, lanes=[lane_rule(**fields)])
+    assert http.post("/api/repos/o/missing/lanes/deps/promote").json() == {"detail": "Unknown repository"}
+    assert http.post("/api/repos/o/r/lanes/nope/promote").json() == {"detail": "Unknown lane"}
+    response = http.post("/api/repos/o/r/lanes/deps/promote")
+    assert response.status_code == 409
+    assert response.json() == {"detail": detail}
+    assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_the_lanes_payload_carries_fix_attempts_staging_fixes_and_todays_spending(client):
+    http, c = lanes_client(client)
+    today = time.time()
+    # A fix of the staging branch that pushed nothing has no pull request (number 0); one
+    # that pushed is attached to its lane-fix pull request.
+    refused = add_lane_attempt(
+        c,
+        "d" * 32,
+        number=0,
+        kind="base-fix",
+        klass="base-wide",
+        outcome="refused",
+        cost_usd=2.0,
+        started=today,
+    )
+    pushed = add_lane_attempt(
+        c,
+        "e" * 32,
+        number=180,
+        kind="base-fix",
+        klass="base-wide",
+        outcome="pushed",
+        cost_usd=2.0,
+        started=today,
+    )
+    add_lane_attempt(c, "f" * 32, number=152, kind="fix", klass="own", cost_usd=2.0, started=today)
+    add_lane_attempt(
+        c, "9" * 32, number=152, kind="fix", klass="own", cost_usd=2.0, started=today - 2 * 86400
+    )
+    add_lane_attempt(
+        c, "8" * 32, number=0, lane="refactors", kind="base-fix", cost_usd=1.5, started=today + 1
+    )
+    c.store.upsert_lane_pr(
+        "o/r", 180, lane="deps", kind="base-fix", state="waiting", base="dep_test", reason="opened"
+    )
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    by_number = {pr["number"]: pr for pr in repo["prs"]}
+    assert by_number[180]["kind"] == "base-fix"
+    assert [a["id"] for a in by_number[180]["attempts"]] == [pushed["id"]]
+    assert [a["id"] for a in by_number[152]["attempts"]] == ["9" * 32, "f" * 32]
+    assert [(a["id"], a["lane"], a["number"]) for a in repo["staging_attempts"]] == [
+        (refused["id"], "deps", 0),
+        ("8" * 32, "refactors", 0),
+    ]
+    assert repo["staging_attempts"][0]["checks"] == ["lint", "unit"]
+    # Since midnight UTC: the attempt two days ago is not counted.
+    assert repo["fix_spent_today"] == {"deps": 6.0, "refactors": 1.5}
+
+
+def test_the_lanes_payload_carries_each_prs_attempts_and_the_promotions(client):
+    http, c = lanes_client(client, lanes=promoting_lanes())
+    later = add_lane_attempt(
+        c, "b" * 32, number=152, kind="update", klass="behind", started=300.0, finished=None
+    )
+    first = add_lane_attempt(c, "a" * 32, number=152, kind="rerun", klass="flaky", started=200.0)
+    add_lane_attempt(c, "c" * 32, number=999, lane="refactors")  # another PR's attempt
+    c.store.open_lane_promotion(
+        "o/r",
+        lane="deps",
+        branch="promote/dep_test-20261208",
+        number=170,
+        head="d" * 40,
+        included=[154, 156],
+        created=500.0,
+        pr_head="d" * 40,
+        base="main",
+        reason="checks pending",
+        title="Promote dep_test to main",
+    )
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    by_number = {pr["number"]: pr for pr in repo["prs"]}
+    assert [a["id"] for a in by_number[152]["attempts"]] == [first["id"], later["id"]]
+    (shown,) = [a for a in by_number[152]["attempts"] if a["id"] == first["id"]]
+    assert shown == {**{k: v for k, v in first.items() if k != "repo"}, "checks": ["lint", "unit"]}
+    assert by_number[151]["attempts"] == []
+    assert by_number[170]["kind"] == "promotion" and by_number[170]["attempts"] == []
+    (promotion,) = repo["promotions"]
+    assert "repo" not in promotion
+    assert {
+        k: promotion[k] for k in ("lane", "branch", "number", "state", "included", "created", "paused")
+    } == {
+        "lane": "deps",
+        "branch": "promote/dep_test-20261208",
+        "number": 170,
+        "state": "open",
+        "included": [154, 156],
+        "created": 500.0,
+        "paused": 0,
+    }
