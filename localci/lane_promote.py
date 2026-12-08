@@ -9,6 +9,13 @@ Intervals are counted from the stored ``lane_promotions.created`` wall-clock tim
 from process state, so a restarted worker opens no second promotion. Work started on
 GitHub but not yet recorded (a snapshot branch whose pull request is not read back yet) is
 stored before the write and finished by a later pass (:class:`LanePromoter`).
+
+When the staging branch refuses the direct merge that brings it level with the target
+after a promotion (a rule that requires pull requests on it), a snapshot branch
+``lane-sync/<staging>-<YYYYMMDD-HHMM>`` is created at the target's tip and one pull request
+opened from it into the staging branch (spec §10.5). It is tracked as ``kind = sync``, gated
+by the lane's own rules and merged with a merge commit; the target branch itself is never a
+pull request head and never deleted.
 """
 
 import asyncio
@@ -34,11 +41,23 @@ log = logging.getLogger(__name__)
 READY = "ready; waiting for the operator to merge"
 NOT_AHEAD = "nothing to promote: {staging} is not ahead of the target branch"
 CONFLICT = "staging branch conflicts with {target}; merge {target} into it by hand"
-# ``POST merges`` refused otherwise (403, 404, 422): recorded once, not sent again.
-SYNC_REFUSED = (
-    "staging branch {staging} could not be brought level with {target} (HTTP {status}): a rule that "
-    "requires pull requests on {staging} causes this; merge {target} into {staging} through a pull "
-    "request, or allow my-ci's login to bypass that rule"
+# Bringing the staging branch level through a pull request (spec §10.5).
+SYNC_PREFIX = "lane-sync/"
+SYNC_OPENED = "opened from {branch}; checks are read at the next pass"
+SYNC_NO_MERGE_COMMITS = (
+    "a sync pull request into {staging} needs merge commits, which the repository does not allow; "
+    "allow merge commits, or merge {target} into {staging} by hand"
+)
+# Recorded once, not sent again; shown until the next promotion opens.
+SYNC_PR_REFUSED = (
+    "GitHub refused to open the sync pull request from {branch} into {staging} (HTTP {status}); "
+    "merge {target} into {staging} by hand"
+)
+SYNC_BRANCH_REFUSED = (
+    "GitHub refused to create the sync branch {branch} (HTTP {status}); merge {target} into {staging} by hand"
+)
+SYNC_NAMES_TAKEN = (
+    "sync branch {branch} and its numbered variants all exist; merge {target} into {staging} by hand"
 )
 # Why a squash or rebase promotion's reset of the staging branch did not happen.
 RESET_OPEN = (
@@ -120,9 +139,10 @@ def next_promotion(lane: dict, promotions: list[dict], *, ahead_by: int | None, 
     return max(row["created"] for row in own) + lane["promote"]["every_hours"] * 3600
 
 
-def snapshot_name(staging: str, created: float, attempt: int) -> str:
-    """``promote/<staging>-<YYYYMMDD-HHMM>`` in UTC, with ``-<attempt>`` from the second."""
-    name = f"promote/{staging}-{time.strftime('%Y%m%d-%H%M', time.gmtime(created))}"
+def snapshot_name(staging: str, created: float, attempt: int, prefix: str = "promote/") -> str:
+    """``<prefix><staging>-<YYYYMMDD-HHMM>`` in UTC (``promote/`` or ``lane-sync/``), with
+    ``-<attempt>`` from the second."""
+    name = f"{prefix}{staging}-{time.strftime('%Y%m%d-%H%M', time.gmtime(created))}"
     return name if attempt == 1 else f"{name}-{attempt}"
 
 
@@ -174,6 +194,18 @@ def promotion_body(staging: str, target: str, branch: str, sha: str, rows: list[
     if len(rows) > MAX_LISTED:
         lines.append(f"- and {len(rows) - MAX_LISTED} more")
     return "\n".join([intro, "", f"Merged into `{staging}` since the last promotion:", "", *lines])
+
+
+def sync_title(lane_id: str, staging: str, target: str) -> str:
+    return f"chore({lane_id}): bring {staging} level with {target}"
+
+
+def sync_body(staging: str, target: str, branch: str, sha: str) -> str:
+    return (
+        f"Brings `{staging}` level with `{target}` from the snapshot branch `{branch}` at {sha}, "
+        f"after `{staging}` refused a direct merge. my-ci merges it with a merge commit once its "
+        "checks pass, and deletes the snapshot branch afterwards."
+    )
 
 
 def promotion_refusal(
@@ -300,7 +332,10 @@ class LanePromoter:
         # a transient failure raises and holds the lane until the next pass.
         await self.finish_reset(lane)
         await self.clean_up(lane_id)
-        if open_ is not None or lane_id in self.paused:
+        if lane_id in self.paused:
+            return
+        # A staging branch being brought level holds the next promotion (spec §10.5).
+        if await self.sync(lane, target) or open_ is not None:
             return
         pending = self.work["pending"].get(lane_id)
         if pending is not None and await self.resume(lane, target, pending, promotions):
@@ -461,6 +496,7 @@ class LanePromoter:
             reason=f"opened from {branch}; checks are read at the next pass",
             title=pending["title"],
         )
+        self.work["sync"].pop(lane_id, None)  # A refused sync is shown until now.
         await self.drop_pending(lane_id)
         await self.consume(lane_id)
         self.engine.log_once(
@@ -556,27 +592,201 @@ class LanePromoter:
     async def sync_back(self, lane: dict, target: str, promotion: dict, head: str):
         """``POST merges {base: staging, head: target}``: fix commits made on the snapshot
         and anything else that landed on the target reach the staging branch. A conflict
-        pauses the lane; another refusal is recorded and not sent again."""
+        pauses the lane. Another refusal (a rule that requires pull requests on the staging
+        branch) is not sent again: the staging branch is brought level through a sync pull
+        request instead (:meth:`sync`), whose need is stored with the settled promotion."""
         from localci.lane_engine import refused
 
         staging = lane["staging_branch"]
+        reason = ""
         try:
             await self.github.merge_branches(self.repo, staging, target)
         except GitHubError as exc:
             if exc.status == 409:
                 reason = CONFLICT.format(target=target)
             elif refused(exc):
-                reason = SYNC_REFUSED.format(staging=staging, target=target, status=exc.status)
+                self.work["sync"][lane["id"]] = {"target": target, "created": self.now}
+                self.engine.log_once(
+                    self.repo,
+                    promotion["number"],
+                    f"lane {lane['id']}: {staging} refused a direct merge of {target} (HTTP {exc.status}); "
+                    "bringing it level through a pull request",
+                )
             else:
                 raise
-        else:
-            reason = ""
         await self.settled(lane, promotion, head, "merged", reason, ("merged", f"merged into {target}"))
-        if reason == CONFLICT.format(target=target):
+        if reason:
             await self.pause(lane, reason, promotion=promotion)
-        elif reason:
-            self.current.errors[lane["id"]] = reason
-            self.engine.log_once(self.repo, promotion["number"], reason, warning=True)
+
+    # ---------------------------------------------------------------- sync by pull request (spec §10.5)
+
+    async def sync(self, lane: dict, target: str) -> bool:
+        """Bring the staging branch level with the target through a pull request when a
+        stored need says so: open it, or adopt the one an earlier pass opened. Returns
+        whether the lane's next promotion must wait for it."""
+        entry = self.work["sync"].get(lane["id"])
+        if entry is None:
+            return False
+        if entry.get("refused"):
+            self.current.errors.setdefault(lane["id"], str(entry["refused"]))
+            return False
+        target = str(entry.get("target") or target)
+        if isinstance(entry.get("number"), int):
+            return await self.watch_sync(lane, target, entry)
+        return await self.open_sync(lane, target, entry)
+
+    async def open_sync(self, lane: dict, target: str, entry: dict) -> bool:
+        """Create the ``lane-sync/`` snapshot at the target's tip under the first free name
+        and open its pull request into the staging branch. Every step is stored before its
+        write, so a restart finishes the same pull request, never a second one."""
+        lane_id, staging = lane["id"], lane["staging_branch"]
+        branch = str(entry.get("branch") or "")
+        if branch:
+            opened = next(
+                (
+                    pr
+                    for pr in self.current.prs
+                    if pr.get("headRefName") == branch and pr.get("baseRefName") == staging
+                ),
+                None,
+            )
+            if opened is not None:
+                await self.record_sync(lane, entry, opened["number"])
+                return True
+            tip = await self.tip(branch)
+            if tip and tip == entry.get("sha"):
+                await self.open_sync_pull(lane, target, entry)
+                return True
+            if tip:
+                self.engine.log_once(
+                    self.repo, 0, f"lane {lane_id} left sync branch {branch} alone: it moved", warning=True
+                )
+            entry.pop("branch", None)
+            entry.pop("sha", None)
+            await self.save()
+        if not self.current.repository.get("mergeCommitAllowed"):
+            reason = SYNC_NO_MERGE_COMMITS.format(staging=staging, target=target)
+            self.current.errors[lane_id] = reason
+            self.engine.log_once(self.repo, 0, f"lane {lane_id} {reason}", warning=True)
+            return True
+        compared = await self.github.compare(self.repo, target, staging)
+        behind = compared.get("behind_by")
+        if not isinstance(behind, int):
+            raise RuntimeError(f"GitHub reported no comparison of {target} and {staging}")
+        if behind <= 0:
+            # Nothing to bring level (spec §10.5, plan D6): the need is gone.
+            del self.work["sync"][lane_id]
+            await self.save()
+            self.engine.log_once(
+                self.repo, 0, f"lane {lane_id}: {staging} already has everything in {target}"
+            )
+            return False
+        sha = await self.github.branch_tip(self.repo, target)
+        created = entry.get("created")
+        created = float(created) if isinstance(created, int | float) else self.now
+        for attempt in range(1, MAX_NAMES + 1):
+            branch = snapshot_name(staging, created, attempt, SYNC_PREFIX)
+            entry.update(branch=branch, sha=sha)
+            await self.save()
+            try:
+                await self.github.create_branch(self.repo, branch, sha)
+            except GitHubError as exc:
+                if exc.status not in (409, 422):
+                    raise
+                if await self.tip(branch):
+                    continue  # The name is taken; never touch that branch.
+                await self.sync_refused(
+                    lane,
+                    SYNC_BRANCH_REFUSED.format(
+                        branch=branch, status=exc.status, target=target, staging=staging
+                    ),
+                )
+                return False
+            tip = await self.tip(branch)
+            if tip != sha:
+                entry.pop("branch", None)
+                entry.pop("sha", None)
+                await self.save()
+                self.engine.log_once(
+                    self.repo, 0, f"lane {lane_id} left sync branch {branch} alone: it moved", warning=True
+                )
+                return True
+            await self.open_sync_pull(lane, target, entry)
+            return True
+        first = snapshot_name(staging, created, 1, SYNC_PREFIX)
+        await self.sync_refused(lane, SYNC_NAMES_TAKEN.format(branch=first, target=target, staging=staging))
+        return False
+
+    async def open_sync_pull(self, lane: dict, target: str, entry: dict):
+        """Open the sync pull request from the stored snapshot, read it back, and record it.
+        A refusal deletes the snapshot and records why, once; any other failure leaves the
+        stored entry for the next pass."""
+        from localci.lane_engine import refused
+
+        lane_id, staging, branch = lane["id"], lane["staging_branch"], str(entry["branch"])
+        try:
+            opened = await self.github.open_pull(
+                self.repo,
+                head=branch,
+                base=staging,
+                title=sync_title(lane_id, staging, target),
+                body=sync_body(staging, target, branch, str(entry["sha"])),
+            )
+        except GitHubError as exc:
+            if not refused(exc):
+                raise
+            self.work["cleanup"][branch] = {"lane": lane_id, "head": entry["sha"]}
+            await self.sync_refused(
+                lane,
+                SYNC_PR_REFUSED.format(branch=branch, staging=staging, status=exc.status, target=target),
+            )
+            await self.clean_up(lane_id)
+            return
+        number = opened.get("number")
+        if not isinstance(number, int):
+            raise RuntimeError("GitHub answered opening the sync pull request without a number")
+        now = await self.github.pull(self.repo, number)
+        if (
+            now.get("state") != "open"
+            or (now.get("head") or {}).get("ref") != branch
+            or (now.get("base") or {}).get("ref") != staging
+        ):
+            raise RuntimeError(f"GitHub does not report pull request #{number} open from {branch}")
+        await self.record_sync(lane, entry, number)
+
+    async def record_sync(self, lane: dict, entry: dict, number: int):
+        """Track the sync pull request (``kind = sync``) at the snapshot's commit, then store
+        its number: a restart in between adopts it again, never opens a second one."""
+        lane_id, staging, branch = lane["id"], lane["staging_branch"], str(entry["branch"])
+        target = str(entry.get("target") or "")
+        await asyncio.to_thread(
+            self.store.upsert_lane_pr,
+            self.repo,
+            number,
+            lane=lane_id,
+            kind="sync",
+            state="waiting",
+            head=str(entry["sha"]),
+            base=staging,
+            reason=SYNC_OPENED.format(branch=branch),
+            title=sync_title(lane_id, staging, target),
+        )
+        entry["number"] = number
+        await self.save()
+        self.engine.log_once(self.repo, number, f"lane {lane_id} opened sync from {branch} into {staging}")
+
+    async def sync_refused(self, lane: dict, reason: str):
+        """GitHub refused part of opening a sync: recorded once, shown until the next
+        promotion opens, never sent again."""
+        self.work["sync"][lane["id"]] = {"refused": reason}
+        await self.save()
+        self.current.errors[lane["id"]] = reason
+        self.engine.log_once(self.repo, 0, f"lane {lane['id']} {reason}", warning=True)
+
+    async def watch_sync(self, lane: dict, target: str, entry: dict) -> bool:
+        """Placeholder until the sync's gate and settlement exist: an open sync holds the
+        lane's next promotion."""
+        return True
 
     async def reset(self, lane: dict, target: str, promotion: dict, head: str):
         """After a squash or rebase promotion, queue the staging branch's reset to the

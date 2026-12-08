@@ -281,8 +281,8 @@ class LaneEngine:
                 pr.get("isDraft")
                 or pr.get("isCrossRepository") is not False
                 or head_repo.casefold() != name.casefold()
-                # my-ci's own promotion and fix branches never go to a staging branch.
-                or (pr.get("headRefName") or "").startswith(("promote/", "lane-fix/"))
+                # my-ci's own promotion, fix and sync branches never go to a staging branch.
+                or (pr.get("headRefName") or "").startswith(("promote/", "lane-fix/", "lane-sync/"))
             ):
                 continue
             lane = lane_for(pr, current.lanes)

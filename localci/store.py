@@ -1167,7 +1167,8 @@ class Store:
         """Promotion work the lane engine has started on GitHub and not finished (see
         ``localci.lane_promote.LanePromoter``): ``pending`` snapshot branches by lane,
         ``cleanup`` snapshot branches to delete, ``reset`` staging branches to recreate by
-        lane. A corrupt value reads as no work."""
+        lane, ``sync`` staging branches to bring level through a pull request by lane. A
+        corrupt value reads as no work."""
         rows = self.rows("SELECT value FROM settings WHERE key=?", (f"lane_promotion_work:{repo}",))
         try:
             value = json.loads(rows[0]["value"]) if rows else {}
@@ -1179,7 +1180,7 @@ class Store:
             part: {key: entry for key, entry in (value.get(part) or {}).items() if isinstance(entry, dict)}
             if isinstance(value.get(part), dict)
             else {}
-            for part in ("pending", "cleanup", "reset")
+            for part in ("pending", "cleanup", "reset", "sync")
         }
 
     def pause_lane(self, repo: str, lane: str, reason: str = "") -> bool:
