@@ -144,6 +144,9 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
         const stagingFixRows = rows.filter(pr => pr.kind === 'base-fix' && !finished.has(pr.state))
           .sort((a, b) => b.number - a.number).map(pr => stagingFixRow(pr, lane));
         const staging = (repo.staging_attempts || []).filter(attempt => attempt.lane === lane.id);
+        // my-ci's pull request bringing the staging branch level with the target.
+        const syncRows = rows.filter(pr => pr.kind === 'sync' && !finished.has(pr.state))
+          .sort((a, b) => b.number - a.number).map(pr => ({...pr, target:pr.base || lane.staging_branch}));
         const promotionRows = rows.filter(pr => pr.kind === 'promotion' && !finished.has(pr.state))
           .sort((a, b) => b.number - a.number).map(pr => promotionRow(pr, lane, promotions, target));
         const pause = lane.paused ? repo.paused_reasons?.[lane.id] : null;
@@ -155,7 +158,7 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
           pauseReason, pausedAt:pauseReason && typeof pause.at === 'number' ? pause.at : null,
           nextPromotion:nextPromotionText({...lane, next_promotion:next, promotions}, now),
           canPromote:next != null && lane.enabled !== false && !lane.paused && !!lane.promote?.enabled,
-          groups:groups(routed), promotionRows, stagingFixRows,
+          groups:groups(routed), promotionRows, stagingFixRows, syncRows,
           attempts:attemptRows(rows, staging, repo.name),
           budget:budgetText(lane, Number(repo.fix_spent_today?.[lane.id]) || 0),
         };

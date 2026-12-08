@@ -65,6 +65,7 @@ from localci.lane_fix import (
 from localci.lane_promote import LanePromoter, promotion_refusal, promotion_state
 from localci.lanes import (
     author_login,
+    failing_checks,
     lane_branches,
     lane_for,
     lane_refusal,
@@ -99,7 +100,8 @@ ATTEMPT_IN_FLIGHT_FOR = 3600
 NO_FIX = "no automatic fix: fixing is off for this lane"
 NO_FIXER = "no automatic fix: fixing is not active yet"
 PENDING_NOTE = "diagnosis waits for pending checks and GitHub's mergeability"
-# Why ``act`` starts no fix agent for a pull request it would fix (spec §9.5; plan D4, D5).
+# Why ``act`` starts no fix agent for a pull request it would fix: the lane's daily budget,
+# missing model credentials, or a fix or queued runs already using the worker (spec §9.5).
 DAILY = "the lane's fix budget of ${limit:.2f} for today (UTC) is spent; fixing resumes after midnight UTC"
 NO_CREDENTIALS = "no model credentials are stored for this repository's review scope"
 NO_MODEL = (
@@ -157,6 +159,8 @@ class Pass:
     merge_requests: dict[str, dict] = field(default_factory=dict)
     # Green promotion pull requests of lanes with ``promote.auto_merge``, with their lane.
     green_promotions: list[tuple[dict, dict]] = field(default_factory=list)
+    # Green sync pull requests (spec §10.5), by number: merged with a merge commit.
+    syncs: set[int] = field(default_factory=set)
     # Per lane, when it may open its next promotion (see ``lane_promote.next_promotion``).
     next_promotion: dict[str, float | None] = field(default_factory=dict)
 
@@ -394,8 +398,8 @@ class LaneEngine:
                 pr.get("isDraft")
                 or pr.get("isCrossRepository") is not False
                 or head_repo.casefold() != name.casefold()
-                # my-ci's own promotion and fix branches never go to a staging branch.
-                or (pr.get("headRefName") or "").startswith(("promote/", "lane-fix/"))
+                # my-ci's own promotion, fix and sync branches never go to a staging branch.
+                or (pr.get("headRefName") or "").startswith(("promote/", "lane-fix/", "lane-sync/"))
             ):
                 continue
             lane = lane_for(pr, current.lanes)
@@ -579,7 +583,7 @@ class LaneEngine:
             row["number"]: row
             for row in known
             # my-ci's own fixes of the staging branch are gated and merged like routed ones.
-            if row["kind"] in ("routed", "base-fix", "promotion")
+            if row["kind"] in ("routed", "base-fix", "promotion", "sync")
             and row["state"] not in FINISHED
             and row["lane"] in lanes
             and row["number"] not in current.routed
@@ -595,8 +599,8 @@ class LaneEngine:
                 if row is not None:
                     await self.track_open(current, lanes[row["lane"]], row, pr, tips)
             for row in rows.values():  # No longer open.
-                # A promotion that is no longer open is settled by ``promote``.
-                if row["kind"] != "promotion":
+                # A promotion or sync that is no longer open is settled by ``promote``.
+                if row["kind"] not in ("promotion", "sync"):
                     await self.track_closed(current, lanes[row["lane"]], row)
         finally:
             if current.merge_requests != stored:
@@ -695,12 +699,16 @@ class LaneEngine:
         pushed = head != row["head"] and not await self.made_by_lane(name, number, row["head"], head)
         if pushed:
             await asyncio.to_thread(self.store.reset_lane_pr_attempts, name, number)
-        # A promotion is gated against its target branch with the promotion's method.
-        promotion = row["kind"] == "promotion"
+        # A promotion is gated against its target branch with the promotion's method; a
+        # sync by the lane's rules, always with a merge commit, at the commit it was opened at.
+        promotion, sync = row["kind"] == "promotion", row["kind"] == "sync"
         base = row["base"] if promotion else lane["staging_branch"]
-        method = lane["promote" if promotion else "merge"]["method"]
+        method = "merge" if sync else lane["promote" if promotion else "merge"]["method"]
         unsafe = current.head_refusal(pr, row["kind"])
-        if row["state"] == "parked" and not pushed:
+        if sync and head != row["head"]:
+            state, reason = "red", f"its head moved off {row['head'][:12]}, the commit my-ci opened it at"
+            head = row["head"]
+        elif row["state"] == "parked" and not pushed:
             state, reason = "parked", row["reason"]
         elif unsafe:
             # Routed before lanes refused such heads: never merged, so never deleted.
@@ -733,13 +741,17 @@ class LaneEngine:
             else:
                 refusal = lane_refusal(
                     pr,
-                    lane,
+                    {**lane, "merge": {**lane["merge"], "method": method}},
                     repo=name,
                     repository=current.repository,
                     local=local,
                     require_my_ci=current.runs_here,
                 )
                 state, reason = lane_state(pr, lane, refusal)
+                if sync and state == "waiting" and (failing := failing_checks(pr, lane)):
+                    # A sync is never fixed by my-ci: a failed check it needs is red even
+                    # when no other check has passed yet, so the lane pauses naming it.
+                    state, reason = "red", "checks failing: " + ", ".join(failing)
         await asyncio.to_thread(
             self.store.upsert_lane_pr,
             name,
@@ -753,7 +765,11 @@ class LaneEngine:
             title=pr.get("title") or "",
             author=author_login(pr),
         )
-        if state == "green" and not promotion:
+        if state == "green" and sync:
+            # Merged first: it brings the staging branch level with the target.
+            current.green.setdefault(lane["id"], []).insert(0, pr)
+            current.syncs.add(number)
+        elif state == "green" and not promotion:
             current.green.setdefault(lane["id"], []).append(pr)
         elif state == "green" and lane["promote"]["auto_merge"]:
             current.green_promotions.append((lane, pr))
@@ -1593,10 +1609,17 @@ class LaneEngine:
         moved, so the lane's other green pull requests wait for the next pass (spec §1.1)."""
         name = current.repo
         lanes = {lane["id"]: lane for lane in current.lanes}
+        # A staging branch whose reset after a squash or rebase promotion is still pending
+        # takes no merge: it would land on history the target no longer has.
+        resets = (await asyncio.to_thread(self.store.lane_promotion_work, name))["reset"]
         for lane_id, prs in current.green.items():
             requested = None
             for pr in prs:
-                if requested is not None:
+                if lane_id in resets:
+                    reason = "waiting for the staging branch's reset after the last promotion"
+                    current.errors.setdefault(lane_id, f"merges {reason}")
+                    await self.set_state(name, pr["number"], "green", reason)
+                elif requested is not None:
                     reason = f"#{requested} merged first; checking again next interval"
                     await self.set_state(name, pr["number"], "green", reason)
                 elif await self.merge_pr(current, lanes[lane_id], pr):
@@ -1614,7 +1637,10 @@ class LaneEngine:
         its head branch is left to ``promote``, which deletes it after the sync-back."""
         name, number = current.repo, pr["number"]
         staging = (pr.get("baseRefName") or "") if promotion else lane["staging_branch"]
-        method = lane["promote" if promotion else "merge"]["method"]
+        # A sync pull request is always merged with a merge commit (spec §10.5) and its
+        # snapshot branch is left to ``promote``.
+        sync = number in current.syncs
+        method = "merge" if sync else lane["promote" if promotion else "merge"]["method"]
         head = pr.get("headRefOid") or ""
         decision = {"pr": number, "title": pr.get("title") or "", "head": head, "merged": False}
         current.decisions.setdefault(lane["id"], []).append(decision)
@@ -1628,7 +1654,12 @@ class LaneEngine:
             current.merge_requests.pop(str(number), None)
             await self.save_merge_requests(current)
             decision["reason"] = merge_error(exc, name)
-            await self.set_state(name, number, "green", decision["reason"], warning=True)
+            # A sync GitHub refuses for good (required approvals, say) is red, so ``promote``
+            # pauses the lane naming it instead of the merge being sent every pass.
+            permanent = sync and ((exc.status == 405 and not exc.retryable) or refused(exc))
+            await self.set_state(
+                name, number, "red" if permanent else "green", decision["reason"], warning=True
+            )
             return False
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
             # The outcome is unknown: GitHub's own state below decides.
@@ -1661,7 +1692,7 @@ class LaneEngine:
             return True
         decision.update(merged=True, reason=f"merged into {staging}")
         await self.set_state(name, number, "merged", decision["reason"])
-        await self.merged(current, lane, number, pr, decision, delete=not promotion)
+        await self.merged(current, lane, number, pr, decision, delete=not (promotion or sync))
         return True
 
     async def merged(self, current: Pass, lane: dict, number: int, pr: dict, decision: dict, *, delete: bool):

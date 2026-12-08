@@ -469,3 +469,20 @@ test("a lane's fix spending today is shown against its daily budget, and not at 
   off.repos[0].fix_spent_today = {deps: 0};
   assert.equal(only(laneView(off, {now: NOW})).budget, '');
 });
+
+test("my-ci's sync pull request is shown apart, into the staging branch, with no Retry or Release", () => {
+  const prs = [
+    pr(152, 'waiting', {reason: 'checks pending or failing: unit pending'}),
+    pr(190, 'red', {kind: 'sync', author: '', title: 'chore(deps): bring dep_test level with main',
+      reason: 'checks failing: lint failure'}),
+    pr(185, 'merged', {kind: 'sync', reason: 'merged into dep_test'}),
+  ];
+  const deps = only(laneView(payload({prs}), {now: NOW}));
+  assert.deepEqual(deps.groups.flatMap(g => g.prs.map(p => p.number)), [152], 'not grouped with the routed pull requests');
+  assert.equal(deps.syncRows.length, 1, 'a merged sync is no longer listed');
+  const [row] = deps.syncRows;
+  assert.equal(row.number, 190);
+  assert.equal(row.target, 'dep_test');
+  assert.equal(row.stateText, 'red');
+  assert.deepEqual(row.actions, []);
+});

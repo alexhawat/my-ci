@@ -516,3 +516,20 @@ def test_a_promotion_created_in_the_future_blocks_at_most_one_interval(tmp_path)
     promote_pass(store, github, clock)
     assert github.writes()[0] == ref_post("promote/dep_test-20261207-1801")
     assert len(promotions(store, "open")) == 1
+
+
+def test_a_fork_pull_request_from_a_branch_of_the_pending_snapshots_name_is_never_adopted(tmp_path):
+    from tests.lane_sync_fakes import SyncGitHub, fork_pr
+
+    store = due_store(tmp_path)
+    github = SyncGitHub()
+    github.fail("POST", "pulls", GitHubError(502, "POST", "repos/o/r/pulls"))  # before GitHub acts
+    clock = WallClock()
+    promote_pass(store, github, clock)
+    assert promotions(store, "open") == []
+    github.prs[REPO].append(fork_pr(7, SNAPSHOT, "main", sha=STAGING_TIP))
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert 7 not in rows(store)
+    (row,) = promotions(store, "open")
+    assert (row["number"], row["branch"]) == (N, SNAPSHOT)

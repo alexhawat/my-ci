@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 AUTHOR_ONLY = "Title and branch name are written by the pull request's author; add an author or a label"
 EMPTY_MATCHER = "A matcher needs at least one of authors, labels, title_regex or head_prefix"
-RESERVED = "Staging branch names starting with promote/ or lane-fix/ are reserved for my-ci"
+RESERVED = "Staging branch names starting with promote/, lane-fix/ or lane-sync/ are reserved for my-ci"
 SAME_BRANCH = "The staging branch must differ from the target branch"
 BAD_REGEX = "title_regex is not a valid regular expression"
 BACKREFERENCE = "title_regex may not use backreferences"
@@ -162,7 +162,10 @@ def test_a_title_regex_with_backreferences_is_refused(pattern):
 # ---------------------------------------------------------------- lane refusals
 
 
-@pytest.mark.parametrize("staging", ["promote/x", "promote/dep_test-20261207-0000", "lane-fix/deps-1"])
+@pytest.mark.parametrize(
+    "staging",
+    ["promote/x", "promote/dep_test-20261207-0000", "lane-fix/deps-1", "lane-sync/dep_test-20261207-0000"],
+)
 def test_reserved_staging_prefixes_are_refused(staging):
     from localci.lanes import LaneConfig
 
