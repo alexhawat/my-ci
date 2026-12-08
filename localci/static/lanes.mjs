@@ -53,15 +53,23 @@ export function nextPromotionText(lane, now) {
   return 'Next promotion in ' + [hours && `${hours} h`, rest && `${rest} min`].filter(Boolean).join(' ');
 }
 
+// A routed pull request's fix attempts are counted against the lane's max_attempts; my-ci's
+// own pull requests (a promotion, a fix of the staging branch) are never fixed.
 function stateText(pr, lane) {
-  if (pr.state === 'fixing') return `fixing ${pr.fix_attempts}/${lane.fix?.max_attempts}`;
-  if (pr.state === 'red') return pr.klass ? `red (${pr.klass})` : 'red';
+  const used = Number(pr.fix_attempts) || 0, allowed = lane.fix?.max_attempts;
+  const routed = !pr.kind || pr.kind === 'routed';
+  if (pr.state === 'fixing' && routed) return allowed ? `fixing ${used}/${allowed}` : 'fixing';
+  if (pr.state === 'red') {
+    const red = pr.klass ? `red (${pr.klass})` : 'red';
+    return routed && used && allowed ? `${red}, ${used}/${allowed} fix attempts used` : red;
+  }
   return pr.state;
 }
 
-// Retry and Release are requests on routed pull requests; a promotion has neither.
+// Retry and Release are requests on routed pull requests; my-ci's own pull requests (a
+// promotion, a fix of the staging branch) have neither.
 function actions(pr) {
-  if (pr.kind === 'promotion' || pr.request || finished.has(pr.state)) return [];
+  if ((pr.kind && pr.kind !== 'routed') || pr.request || finished.has(pr.state)) return [];
   return pr.state === 'parked' ? ['retry', 'release'] : ['release'];
 }
 
@@ -93,6 +101,32 @@ function promotionRow(pr, lane, promotions, target) {
   return {...pr, isPromotion:true, branch:promotion.branch || '', target:pr.base || target, reason:waiting ? promotionReady : pr.reason};
 }
 
+// my-ci's fix of the staging branch: a pull request from a lane-fix/ branch into the
+// staging branch, gated and merged like a routed one but never fixed, retried or released.
+// Its branch is named after the attempt that pushed it.
+function stagingFixRow(pr, lane) {
+  const pushed = (pr.attempts || []).find(attempt => attempt.kind === 'base-fix' && typeof attempt.id === 'string');
+  return {...pr, branch:pushed ? `lane-fix/${lane.id}-${pushed.id.slice(0, 8)}` : '', target:pr.base || lane.staging_branch};
+}
+
+// Every attempt of the lane, oldest first: on its pull requests (routed, promotion and
+// staging-branch fixes) and on the staging branch itself (number 0: nothing was pushed).
+function attemptRows(rows, staging, repo) {
+  const onPrs = rows.flatMap(pr => (pr.attempts || []).map(attempt => ({repo, number:pr.number, attempt})));
+  const onBranch = staging.map(attempt => ({repo, number:attempt.number || null, attempt}));
+  return [...onPrs, ...onBranch].sort((a, b) => (a.attempt.started ?? 0) - (b.attempt.started ?? 0));
+}
+
+const money = value => '$' + Number(value || 0).toFixed(2);
+
+// Today's fix spending against the lane's daily budget; nothing while fixing is off and
+// nothing was charged.
+function budgetText(lane, spent) {
+  const fix = lane.fix || {};
+  if (!fix.enabled && !spent) return '';
+  return `Fix spending today (UTC): ${money(spent)} of ${money(fix.daily_usd)}`;
+}
+
 export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {}) {
   return (payload?.repos || []).map(repo => {
     const defaultBranch = defaultBranches[repo.name] || '';
@@ -106,7 +140,10 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
         const rows = (repo.prs || []).filter(pr => pr.lane === lane.id).map(pr => ({
           ...pr, repo:repo.name, stateText:stateText(pr, lane), requestText:requestTexts[pr.request] || '', actions:actions(pr),
         }));
-        const routed = rows.filter(pr => pr.kind !== 'promotion');
+        const routed = rows.filter(pr => !pr.kind || pr.kind === 'routed');
+        const stagingFixRows = rows.filter(pr => pr.kind === 'base-fix' && !finished.has(pr.state))
+          .sort((a, b) => b.number - a.number).map(pr => stagingFixRow(pr, lane));
+        const staging = (repo.staging_attempts || []).filter(attempt => attempt.lane === lane.id);
         const promotionRows = rows.filter(pr => pr.kind === 'promotion' && !finished.has(pr.state))
           .sort((a, b) => b.number - a.number).map(pr => promotionRow(pr, lane, promotions, target));
         const pause = lane.paused ? repo.paused_reasons?.[lane.id] : null;
@@ -118,7 +155,9 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
           pauseReason, pausedAt:pauseReason && typeof pause.at === 'number' ? pause.at : null,
           nextPromotion:nextPromotionText({...lane, next_promotion:next, promotions}, now),
           canPromote:next != null && lane.enabled !== false && !lane.paused && !!lane.promote?.enabled,
-          groups:groups(routed), promotionRows,
+          groups:groups(routed), promotionRows, stagingFixRows,
+          attempts:attemptRows(rows, staging, repo.name),
+          budget:budgetText(lane, Number(repo.fix_spent_today?.[lane.id]) || 0),
         };
       }),
     };

@@ -713,6 +713,60 @@ test('a classed red pull request, its attempts, the promotion and the next promo
   expect(writes(fixture)).toEqual([]);
 });
 
+// ------------------------------------------------------------------- the fixer is live
+test("fix attempts, my-ci's fix of the staging branch and today's fix spending are shown", async ({page}) => {
+  const fixture = makeLiveLanesFixture();
+  const repo = fixture.lanes.repos[0], now = Date.now() / 1000;
+  const fixAttempt = (id, number, kind, fields) => ({id, number, lane: 'deps', kind, head_before: '3'.repeat(40), head_after: '',
+    klass: 'base-wide', checks: ['lint'], summary: '', outcome: 'pushed', cost_usd: 2, started: now - 600, finished: now - 500, ...fields});
+  const ownFix = fixAttempt('1a2b3c4d5e6f708192a3b4c5d6e7f809', 153, 'fix', {klass: 'own', outcome: 'running', finished: null, started: now - 120});
+  const pushed = fixAttempt('c0ffee12aabbccddeeff00112233445f', 180, 'base-fix', {summary: 'Fix the shared lint failure', head_after: '4'.repeat(40)});
+  const refused = fixAttempt('deadbeef00112233445566778899aabb', 0, 'base-fix', {outcome: 'refused', started: now - 1200, finished: now - 1100,
+    summary: 'fix refused: a changed path is under .github/workflows/'});
+  repo.prs.push(
+    lanePr(153, 'fixing', {fix_attempts: 1, reason: 'an agent is working on a fix (attempt 1a2b3c4d)', attempts: [ownFix]}),
+    lanePr(180, 'waiting', {kind: 'base-fix', author: '', title: 'fix(deps): Fix the shared lint failure', attempts: [pushed],
+      reason: 'opened to fix the staging branch dep_test; checks are read at the next pass'}),
+  );
+  repo.staging_attempts = [refused];
+  repo.fix_spent_today = {deps: 6, tooling: 0, refactors: 0};
+  const attempts = [ownFix, pushed, refused];
+  await openLanes(page, {fixture, setup: async page => {
+    await page.route('**/api/lanes/attempts/*', route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop();
+      return route.fulfill({json: {...attempts.find(item => item.id === id), repo: REPO, log: ''}});
+    });
+  }});
+  await expect(row(page, 153)).toContainText('fixing 1/3');
+  await expect(row(page, 153)).toContainText('an agent is working on a fix (attempt 1a2b3c4d)');
+  // my-ci's own fix pull request is shown apart, with its branch and no Retry or Release.
+  const grouped = await panel(page).locator('.lane-group .lane-pr').evaluateAll(rows => rows.map(r => Number(r.dataset.number)));
+  expect(grouped).not.toContain(180);
+  const fix = panel(page).locator('.lane-staging-fixes .lane-staging-fix[data-number="180"]');
+  await expect(fix).toContainText('Staging-branch fix');
+  await expect(fix).toContainText('fix(deps): Fix the shared lint failure');
+  await expect(fix).toContainText('from lane-fix/deps-c0ffee12 into dep_test');
+  await expect(fix).toContainText('waiting');
+  await expect(fix.getByRole('button')).toHaveCount(0);
+  await expect(panel(page).locator('.lane-budget')).toHaveText('Fix spending today (UTC): $6.00 of $10.00');
+  // The attempts list has the fix, the staging-branch fixes and the earlier re-run and update.
+  const list = panel(page).locator('.lane-attempts');
+  await list.locator('summary').click();
+  await expect(list.locator('tbody tr')).toHaveCount(5);
+  await expect(list.locator('tbody tr').first()).toContainText('staging branch dep_test');
+  await list.getByRole('button', {name: 'View base-fix attempt on the staging branch dep_test', exact: true}).click();
+  const inspector = page.locator('#lane-inspector');
+  await expect(inspector).toContainText('staging branch');
+  await expect(inspector).toContainText('fix refused: a changed path is under .github/workflows/');
+  await expect(inspector).not.toContainText('#0');
+  await page.locator('[data-lane-inspector-close]').click();
+  await list.getByRole('button', {name: `View fix attempt on ${REPO} #153`, exact: true}).click();
+  await expect(inspector).toContainText('fix attempt · running');
+  const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
+  expect(fits, 'the Lanes view fits the viewport').toBe(true);
+  expect(writes(fixture)).toEqual([]);
+});
+
 test('a paused lane shows its stored reason first in its panel, and Resume says what it does not check', async ({page}) => {
   const fixture = makeLiveLanesFixture();
   await openLanes(page, {fixture});

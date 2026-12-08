@@ -420,3 +420,52 @@ test('a red PR with a class and attempts reads "red (class)" and keeps its attem
   assert.equal(row.stateText, 'red (flaky)');
   assert.deepEqual(row.attempts.map(a => a.id), ['r1', 'u1']);
 });
+
+test('a red PR with fix attempts used says how many of the lane allows; a fixing one counts the same way', () => {
+  const deps = only(laneView(payload({prs: [pr(152, 'red', {klass: 'own', fix_attempts: 1}), pr(153, 'fixing', {fix_attempts: 2})]}), {now: NOW}));
+  const rows = deps.groups.flatMap(g => g.prs);
+  assert.equal(rows.find(r => r.number === 152).stateText, 'red (own), 1/3 fix attempts used');
+  assert.equal(rows.find(r => r.number === 153).stateText, 'fixing 2/3');
+});
+
+test("my-ci's fix of the staging branch is shown apart, from its lane-fix branch, with no Retry or Release", () => {
+  const pushed = {id: 'c0ffee12' + '0'.repeat(24), lane: 'deps', number: 180, kind: 'base-fix', outcome: 'pushed', klass: 'base-wide',
+    summary: 'Fix the shared lint failure', cost_usd: 2, started: 5, finished: 6, head_before: 'a', head_after: 'b', checks: ['lint']};
+  const prs = [
+    pr(152, 'red', {klass: 'base-wide', reason: 'checks failing: lint; waiting for the staging-branch fix #180'}),
+    pr(180, 'waiting', {kind: 'base-fix', author: '', title: 'fix(deps): Fix the shared lint failure', attempts: [pushed],
+      reason: 'opened to fix the staging branch dep_test; checks are read at the next pass'}),
+    pr(175, 'merged', {kind: 'base-fix', reason: 'merged'}),
+  ];
+  const deps = only(laneView(payload({prs}), {now: NOW}));
+  assert.deepEqual(deps.groups.flatMap(g => g.prs.map(p => p.number)), [152], 'not grouped with the routed pull requests');
+  assert.equal(deps.stagingFixRows.length, 1, 'a merged fix is no longer listed');
+  const [row] = deps.stagingFixRows;
+  assert.equal(row.number, 180);
+  assert.equal(row.branch, 'lane-fix/deps-c0ffee12');
+  assert.equal(row.target, 'dep_test');
+  assert.equal(row.stateText, 'waiting');
+  assert.deepEqual(row.actions, []);
+  assert.deepEqual(deps.attempts.map(a => [a.number, a.attempt.id]), [[180, pushed.id]]);
+});
+
+test('a fix attempt on the staging branch that opened no pull request is listed with the lane, without a number', () => {
+  const refused = {id: 'd1', lane: 'deps', number: 0, kind: 'base-fix', outcome: 'refused', klass: 'base-wide', summary: 'refused',
+    cost_usd: 2, started: 4, finished: 5, head_before: 'a', head_after: '', checks: ['lint']};
+  const other = {...refused, id: 'd2', lane: 'docs'};
+  const fix = {id: 'f1', lane: 'deps', number: 152, kind: 'fix', outcome: 'pushed', klass: 'own', summary: 'x',
+    cost_usd: 2, started: 6, finished: 7, head_before: 'a', head_after: 'b', checks: ['unit']};
+  const view = payload({prs: [pr(152, 'fixing', {fix_attempts: 1, attempts: [fix]})]});
+  view.repos[0].staging_attempts = [refused, other];
+  const deps = only(laneView(view, {now: NOW}));
+  assert.deepEqual(deps.attempts.map(a => [a.number, a.attempt.id]), [[null, 'd1'], [152, 'f1']], 'oldest first, this lane only');
+});
+
+test("a lane's fix spending today is shown against its daily budget, and not at all while fixing is off and nothing was spent", () => {
+  const view = payload();
+  view.repos[0].fix_spent_today = {deps: 4};
+  assert.equal(only(laneView(view, {now: NOW})).budget, 'Fix spending today (UTC): $4.00 of $10.00');
+  const off = payload({lanes: [lane({fix: {...lane().fix, enabled: false}})]});
+  off.repos[0].fix_spent_today = {deps: 0};
+  assert.equal(only(laneView(off, {now: NOW})).budget, '');
+});

@@ -959,7 +959,10 @@ def test_lanes_api_shape(client):
         "promotions",
         "paused_reasons",
         "promote_requested",
+        "staging_attempts",
+        "fix_spent_today",
     }
+    assert repo["staging_attempts"] == [] and repo["fix_spent_today"] == {"deps": 0.0}
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]
     (routed,) = repo["prs"]
@@ -1730,6 +1733,55 @@ def test_promote_now_refusals_come_in_order(client, fields, detail):
     assert response.status_code == 409
     assert response.json() == {"detail": detail}
     assert c.store.lane_promotion_requests("o/r") == set()
+
+
+def test_the_lanes_payload_carries_fix_attempts_staging_fixes_and_todays_spending(client):
+    http, c = lanes_client(client)
+    today = time.time()
+    # A fix of the staging branch that pushed nothing has no pull request (number 0); one
+    # that pushed is attached to its lane-fix pull request.
+    refused = add_lane_attempt(
+        c,
+        "d" * 32,
+        number=0,
+        kind="base-fix",
+        klass="base-wide",
+        outcome="refused",
+        cost_usd=2.0,
+        started=today,
+    )
+    pushed = add_lane_attempt(
+        c,
+        "e" * 32,
+        number=180,
+        kind="base-fix",
+        klass="base-wide",
+        outcome="pushed",
+        cost_usd=2.0,
+        started=today,
+    )
+    add_lane_attempt(c, "f" * 32, number=152, kind="fix", klass="own", cost_usd=2.0, started=today)
+    add_lane_attempt(
+        c, "9" * 32, number=152, kind="fix", klass="own", cost_usd=2.0, started=today - 2 * 86400
+    )
+    add_lane_attempt(
+        c, "8" * 32, number=0, lane="refactors", kind="base-fix", cost_usd=1.5, started=today + 1
+    )
+    c.store.upsert_lane_pr(
+        "o/r", 180, lane="deps", kind="base-fix", state="waiting", base="dep_test", reason="opened"
+    )
+    (repo,) = http.get("/api/lanes").json()["repos"]
+    by_number = {pr["number"]: pr for pr in repo["prs"]}
+    assert by_number[180]["kind"] == "base-fix"
+    assert [a["id"] for a in by_number[180]["attempts"]] == [pushed["id"]]
+    assert [a["id"] for a in by_number[152]["attempts"]] == ["9" * 32, "f" * 32]
+    assert [(a["id"], a["lane"], a["number"]) for a in repo["staging_attempts"]] == [
+        (refused["id"], "deps", 0),
+        ("8" * 32, "refactors", 0),
+    ]
+    assert repo["staging_attempts"][0]["checks"] == ["lint", "unit"]
+    # Since midnight UTC: the attempt two days ago is not counted.
+    assert repo["fix_spent_today"] == {"deps": 6.0, "refactors": 1.5}
 
 
 def test_the_lanes_payload_carries_each_prs_attempts_and_the_promotions(client):

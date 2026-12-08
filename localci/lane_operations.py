@@ -14,6 +14,7 @@ import re
 
 from fastapi import HTTPException
 
+from localci.lane_engine import utc_midnight
 from localci.lanes import repo_lanes
 from localci.runner import redact, redaction_values
 
@@ -30,9 +31,11 @@ STILL_IN_THE_LANE = ("waiting", "red", "fixing", "green", "parked")
 def lanes_payload(store) -> dict:
     """``GET /api/lanes``, for the dashboard and the agent API alike: per repository with
     lanes, its lanes, the last pass result, the routed pull requests (and promotion pull
-    requests) each with its attempts, the promotions, why each paused lane was paused and
-    which lanes have a promote-now request waiting."""
+    requests, and my-ci's fixes of the staging branch) each with its attempts, the attempts
+    tied to no pull request, the promotions, why each paused lane was paused, which lanes have
+    a promote-now request waiting and what each lane's attempts were charged today (UTC)."""
     results = store.lane_results()
+    midnight = utc_midnight()
     repos = []
     for repo in store.rows("SELECT name,config FROM repos ORDER BY name"):
         rules = repo_lanes(json.loads(repo["config"]))
@@ -44,10 +47,12 @@ def lanes_payload(store) -> dict:
             attempts.setdefault(row["number"], []).append(
                 {**{k: v for k, v in row.items() if k != "repo"}, "checks": json_list(row["checks"])}
             )
+        rows = store.lane_prs(name)
         prs = [
             {**{k: v for k, v in row.items() if k != "repo"}, "attempts": attempts.get(row["number"], [])}
-            for row in store.lane_prs(name)
+            for row in rows
         ]
+        numbers = {row["number"] for row in rows}
         promotions = [
             {**{k: v for k, v in row.items() if k != "repo"}, "included": json_list(row["included"])}
             for row in store.lane_promotions(name)
@@ -67,6 +72,19 @@ def lanes_payload(store) -> dict:
                 },
                 # Per lane: a promote-now request waits for the worker's promote step.
                 "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
+                # Attempts tied to no tracked pull request: a fix of the staging branch
+                # (number 0) that pushed nothing, or is still running.
+                "staging_attempts": [
+                    attempt
+                    for number, items in attempts.items()
+                    if number not in numbers
+                    for attempt in items
+                ],
+                # Per lane: what its attempts were charged since midnight UTC, against
+                # ``fix.daily_usd``.
+                "fix_spent_today": {
+                    lane["id"]: store.lane_spent_since(name, lane["id"], midnight) for lane in rules
+                },
             }
         )
     return {"settings": store.lane_settings(), "repos": repos}

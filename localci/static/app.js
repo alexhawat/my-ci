@@ -211,17 +211,35 @@ function lanePromotions(lane) {
     `<h4><span class="state-label status-running">Promotion</span> <span class="lane-count">${lane.promotionRows.length}</span></h4>` +
     `<ul class="lane-prs">${lane.promotionRows.map(lanePromotionRow).join('')}</ul></section>`;
 }
+// my-ci's fix of the staging branch: a lane-fix/ pull request into the staging branch. It
+// has no Retry or Release; the lane gates and merges it like a routed pull request.
+function laneStagingFixRow(pr) {
+  const route = pr.branch ? `from <code>${esc(pr.branch)}</code> into <code>${esc(pr.target)}</code>` : `into <code>${esc(pr.target)}</code>`;
+  return `<li class="lane-pr lane-staging-fix" data-number="${esc(pr.number)}"><div class="row-copy"><strong class="lane-pr-title"><span class="lane-kind">Staging-branch fix</span> ${esc(pr.title || 'Fix #' + pr.number)}</strong>` +
+    `<div class="row-meta">${prLinks.prLink(pr.repo, pr.number)} · ${route}</div><p class="lane-reason"><span class="state-label ${laneStateClass[pr.state] || ''}">${esc(pr.stateText)}</span>${pr.reason ? ' · ' + esc(pr.reason) : ''}</p></div></li>`;
+}
+function laneStagingFixes(lane) {
+  if (!lane.stagingFixRows.length) return '';
+  return `<section class="lane-staging-fixes" aria-label="Staging-branch fix: ${lane.stagingFixRows.length}">` +
+    `<h4><span class="state-label status-running">Staging-branch fix</span> <span class="lane-count">${lane.stagingFixRows.length}</span></h4>` +
+    `<ul class="lane-prs">${lane.stagingFixRows.map(laneStagingFixRow).join('')}</ul></section>`;
+}
 function lanePauseNotice(lane) {
   if (!lane.paused || !lane.pauseReason) return '';
   const since = lane.pausedAt ? ` since ${date(lane.pausedAt)}` : '';
   return `<p class="lane-notice lane-pause-notice"><strong>Paused${esc(since)}:</strong> ${esc(lane.pauseReason)}</p>`;
 }
 function laneAttempts(lane) {
-  const rows = lane.groups.flatMap(group => group.prs.flatMap(pr => (pr.attempts || []).map(attempt => ({pr, attempt}))));
+  const rows = lane.attempts;
   if (!rows.length) return '';
-  const body = rows.map(({pr, attempt}) => `<tr><td>${prLinks.prLink(pr.repo, pr.number)}</td><td>${esc(attempt.kind)}</td><td>${esc(attempt.outcome)}</td>` +
-    `<td>${esc(attempt.klass || '—')}</td><td>${esc(laneCost(attempt.cost_usd))}</td><td>${esc(date(attempt.started))}</td>` +
-    `<td><button type="button" class="text-button" data-lane-attempt="${esc(attempt.id)}" aria-label="View ${esc(attempt.kind)} attempt on ${esc(pr.repo)} #${esc(pr.number)}">View attempt</button></td></tr>`).join('');
+  // An attempt on the staging branch that opened no pull request has no number.
+  const body = rows.map(({repo, number, attempt}) => {
+    const where = number ? prLinks.prLink(repo, number) : `staging branch <code>${esc(lane.staging)}</code>`;
+    const on = number ? `${repo} #${number}` : `the staging branch ${lane.staging}`;
+    return `<tr><td>${where}</td><td>${esc(attempt.kind)}</td><td>${esc(attempt.outcome)}</td>` +
+      `<td>${esc(attempt.klass || '—')}</td><td>${esc(laneCost(attempt.cost_usd))}</td><td>${esc(date(attempt.started))}</td>` +
+      `<td><button type="button" class="text-button" data-lane-attempt="${esc(attempt.id)}" aria-label="View ${esc(attempt.kind)} attempt on ${esc(on)}">View attempt</button></td></tr>`;
+  }).join('');
   return `<details class="lane-attempts" data-disclosure="attempts:${esc(lane.repo)}/${esc(lane.id)}"><summary>Attempts (${rows.length})</summary>` +
     `<div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Kind</th><th>Outcome</th><th>Class</th><th>Cost</th><th>Started</th><th aria-label="Actions"></th></tr></thead><tbody>${body}</tbody></table></div></details>`;
 }
@@ -245,10 +263,11 @@ function lanePanel(lane) {
   return `<article class="lane-panel" data-repo="${esc(lane.repo)}" data-lane="${esc(lane.id)}" aria-label="Lane ${esc(lane.id)} in ${esc(lane.repo)}">` +
     lanePauseNotice(lane) + lane.notices.map(text => `<p class="lane-notice">${esc(text)}</p>`).join('') +
     `<div class="lane-head"><div class="row-copy"><h3 tabindex="-1" data-lane-heading="${esc(lane.repo)}/${esc(lane.id)}">Lane ${esc(lane.id)} <span class="lane-switch" data-switch="${switchText.toLowerCase()}">${switchText}</span></h3>` +
-    `<p class="lane-rule">${esc(lane.sentence)}</p><p class="lane-next-promotion">${esc(lane.nextPromotion)}</p></div>` +
+    `<p class="lane-rule">${esc(lane.sentence)}</p><p class="lane-next-promotion">${esc(lane.nextPromotion)}</p>` +
+    (lane.budget ? `<p class="lane-budget">${esc(lane.budget)}</p>` : '') + '</div>' +
     (controls.length ? `<div class="button-row">${controls.join('')}</div>` : '') + '</div>' +
     pending.map(text => `<p class="lane-request" role="status">${esc(text)}</p>`).join('') + laneRefusal(lane.repo, lane.id) +
-    lanePromotions(lane) + (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
+    lanePromotions(lane) + laneStagingFixes(lane) + (groups || '<p class="lane-empty muted">No pull requests are routed to this lane right now.</p>') + laneAttempts(lane) + '</article>';
 }
 function renderLanes() {
   settleLanePending();
@@ -354,7 +373,8 @@ async function openLaneAttempt(id) {
     if (request !== laneAttemptRequest) return;
     const fact = (name, value) => '<div><dt>' + esc(name) + '</dt><dd>' + value + '</dd></div>';
     const checks = Array.isArray(a.checks) && a.checks.length ? a.checks.map(esc).join(', ') : 'None recorded';
-    html = '<div class="evidence-top"><span class="evidence-kicker">Lane attempt</span>' + prLinks.prLink(a.repo, a.number) + '</div>' +
+    const where = a.number ? prLinks.prLink(a.repo, a.number) : esc(a.repo) + ' · staging branch';
+    html = '<div class="evidence-top"><span class="evidence-kicker">Lane attempt</span>' + where + '</div>' +
       '<h2 tabindex="-1">' + esc(a.kind) + ' attempt · ' + esc(a.outcome) + '</h2><p class="evidence-meta">' + esc(a.id) + '</p>' +
       '<dl>' + fact('Summary', esc(a.summary || 'No summary recorded')) + fact('Lane', esc(a.lane)) + fact('Outcome', esc(a.outcome)) +
       fact('Class', esc(a.klass || '—')) + fact('Failing checks', checks) + fact('Cost', esc(laneCost(a.cost_usd))) +

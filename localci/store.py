@@ -1276,6 +1276,15 @@ class Store:
         """Every attempt on the repository's lane pull requests, oldest first."""
         return self.rows("SELECT * FROM lane_attempts WHERE repo=? ORDER BY started,id", (repo,))
 
+    def lane_spent_since(self, repo: str, lane: str, since: float) -> float:
+        """What the lane's attempts started at or after ``since`` were charged, in dollars:
+        the daily fix budget's measure (``LaneEngine.fix_held``) and the Lanes screen's."""
+        rows = self.rows(
+            "SELECT COALESCE(SUM(cost_usd),0) AS spent FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
+            (repo, lane, since),
+        )
+        return float(rows[0]["spent"])
+
     def lane_attempt(self, attempt_id: str) -> dict | None:
         rows = self.rows("SELECT * FROM lane_attempts WHERE id=?", (attempt_id,))
         return rows[0] if rows else None

@@ -90,7 +90,7 @@ const descriptions = {
   'lane-merge-method':'How the worker merges a green pull request into the staging branch. The repository must allow this method.',
   'lane-ignore-checks':'Exact check or status names a routed pull request does not need to pass, one per line, such as a review that only runs against the default branch.',
   'lane-merge-delete':'Delete a merged pull request’s branch when no other open pull request uses it and nobody pushed to it after the merged commit.',
-  'lane-fix-enabled':'Let a headless agent propose a fix for a red pull request. Its patch is checked by the worker’s guard before anything is pushed.',
+  'lane-fix-enabled':'Let a headless agent propose a fix for a red pull request. Its patch is checked by the worker’s guard before anything is pushed. Keep this off until the live check in docs/lanes.md has been run once, and give the repository’s review scope a dedicated model key with a spend limit set at the provider.',
   'lane-fix-attempts':'How many fix attempts one pull request gets before it is parked for you. Retry on the Lanes screen starts the count again.',
   'lane-promote-enabled':'Open a pull request from a snapshot of the staging branch to the target branch on the interval below, when the staging branch is ahead.',
   'lane-promote-hours':'Hours between promotions, from 1 to 168. Promote now on the Lanes screen skips the wait once.',
@@ -266,10 +266,10 @@ const headings = {
 export const laneStateHelp = {
   waiting:'Its checks are still running or have not reported yet, so the lane cannot judge it.',
   red:'A required check failed, so the lane does not merge it until the checks pass again.',
-  fixing:'An agent is working on a fix for its failing checks right now.',
+  fixing:'my-ci re-ran its interrupted jobs, updated its branch or pushed a fix and waits for those checks, or an agent is working on a fix right now.',
   green:'Every required check passed, so the lane merges it into the staging branch, one per pass.',
   merged:'It was merged into the staging branch and has left the lane.',
-  parked:'Its fix attempts are used up, so the lane leaves it alone until you retry or release it.',
+  parked:'The guard refused the agent’s fix, or its fix attempts are used up, so the lane leaves it alone until someone pushes to it, or you retry or release it.',
   released:'The lane stopped tracking it; it stays on the staging branch as its base.',
 };
 function plainLabel(el) {

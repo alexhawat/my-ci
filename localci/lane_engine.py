@@ -186,6 +186,11 @@ class Pass:
         return decision
 
 
+def utc_midnight(now: float | None = None) -> float:
+    """The start of the current UTC day: when the lanes' daily fix budgets start again."""
+    return (time.time() if now is None else now) // 86400 * 86400
+
+
 class LaneEngine:
     def __init__(
         self,
@@ -1153,13 +1158,8 @@ class LaneEngine:
         """Why no fix agent may start for the lane now, or ``""``: the lane's spending since
         midnight UTC (read from the stored attempts, so a restart does not reset it), no
         review credential or model, another fix of this worker, or runs waiting to run."""
-        midnight = time.time() // 86400 * 86400
-        spent = await asyncio.to_thread(
-            self.store.rows,
-            "SELECT COALESCE(SUM(cost_usd),0) AS spent FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
-            (name, lane["id"], midnight),
-        )
-        if spent[0]["spent"] >= lane["fix"]["daily_usd"]:
+        spent = await asyncio.to_thread(self.store.lane_spent_since, name, lane["id"], utc_midnight())
+        if spent >= lane["fix"]["daily_usd"]:
             return DAILY.format(limit=lane["fix"]["daily_usd"])
         if not env:
             return NO_CREDENTIALS
