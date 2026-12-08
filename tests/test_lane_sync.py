@@ -1,4 +1,4 @@
-"""Bringing the staging branch level through a pull request (spec §10.5; W1.1).
+"""Bringing the staging branch level through a pull request (spec §10.5).
 
 After a promotion merged with ``promote.method: merge``, the direct ``POST merges`` stays the
 first attempt. When the staging branch's rules refuse it permanently (403, 404 or 422 that
@@ -310,3 +310,82 @@ def test_the_sync_pass_uses_the_injected_wall_clock(tmp_path):
     store, github, _ = refused_then_merged(tmp_path)
     promote_pass(store, github, WallClock(1796648400.0))  # 2026-12-07 13:00 UTC
     assert ref_post("lane-sync/dep_test-20261207-1300", PROMOTED) in github.writes()
+
+
+# ---------------------------------------------------------------- adoption is only of my-ci's own head
+
+
+def test_a_fork_pull_request_from_a_branch_of_the_stored_name_is_never_adopted(tmp_path):
+    from tests.lane_sync_fakes import fork_pr
+
+    store, github, clock = refused_then_merged(tmp_path)
+    github.fail("POST", "pulls", GitHubError(502, "POST", "repos/o/r/pulls"))  # before GitHub acts
+    promote_pass(store, github, clock)
+    assert github.sync_prs() == []
+    github.prs[REPO].append(fork_pr(7, SYNC_BRANCH, STAGING, sha=PROMOTED))
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert 7 not in rows(store)
+    own = [pr["number"] for pr in github.sync_prs() if not pr.get("isCrossRepository")]
+    assert own == [SYNC_PR]
+    assert work(store)["sync"]["deps"]["number"] == SYNC_PR
+    assert (rows(store)[SYNC_PR]["kind"], rows(store)[SYNC_PR]["head"]) == ("sync", PROMOTED)
+
+
+def test_a_pull_request_from_the_stored_branch_at_another_commit_is_never_adopted(tmp_path):
+    from tests.lane_fakes import staged
+
+    store, github, clock = refused_then_merged(tmp_path)
+    github.fail("POST", "pulls", GitHubError(502, "POST", "repos/o/r/pulls"))
+    promote_pass(store, github, clock)
+    # Someone pushed to the snapshot and opened a pull request from it.
+    github.branches[REPO][SYNC_BRANCH] = "4" * 40
+    github.prs[REPO].append(
+        staged(
+            7, login="octo-cat", typename="User", baseRefName=STAGING, headRefName=SYNC_BRANCH, sha="4" * 40
+        )
+    )
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert 7 not in rows(store)
+    assert saved_lane(store).get("paused", False) is False
+    (post,) = [r for r in github.pulls_posts() if r[2]["head"] != SYNC_BRANCH]
+    assert post[2]["head"] == f"{SYNC_BRANCH}-2"
+    assert github.branches[REPO][SYNC_BRANCH] == "4" * 40
+
+
+# ---------------------------------------------------------------- no promotion of merge history alone
+
+
+def test_no_promotion_opens_when_the_staging_branch_differs_only_by_merge_history(tmp_path):
+    store, github, clock = refused_then_merged(tmp_path)
+    promote_pass(store, github, clock)
+    github.set_checks(SYNC_PR, [check()])
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert rows(store)[SYNC_PR]["state"] == "merged"
+    github.history_only.add(STAGING)  # its only commits ahead are merges of the target
+    github.requests.clear()
+    for _ in range(2):
+        clock.advance(7 * HOUR)
+        promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert len(promotions(store)) == 1
+    assert lane_result(store)["next_promotion"] is None
+
+
+# ---------------------------------------------------------------- public repository hygiene
+
+
+def test_product_code_names_no_plan_ids():
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "localci"
+    hits = [
+        f"{path.name}:{number}"
+        for path in sorted(root.glob("*.py"))
+        for number, text in enumerate(path.read_text().splitlines(), 1)
+        if re.search(r"\bplan (D\d+|\d{4})\b", text)
+    ]
+    assert hits == []

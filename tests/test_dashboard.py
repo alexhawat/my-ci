@@ -906,7 +906,7 @@ def test_repo_config_round_trips_lanes_and_keeps_them_for_clients_that_omit_them
         ),
         (
             [lane_rule(staging_branch="promote/x")],
-            "Staging branch names starting with promote/ or lane-fix/ are reserved for my-ci",
+            "Staging branch names starting with promote/, lane-fix/ or lane-sync/ are reserved for my-ci",
         ),
         (
             [lane_rule(match=[{"authors": ["a"], "title_regex": "("}])],

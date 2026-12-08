@@ -384,3 +384,29 @@ def test_a_due_promotion_without_a_request_does_not_sync_first(tmp_path):
     promote_pass(store, github, WallClock())
     assert [r[:2] for r in github.writes()] == [("POST", "repos/o/r/git/refs"), ("POST", "repos/o/r/pulls")]
     assert github.writes()[0][2]["ref"].startswith("refs/heads/promote/")
+
+
+# ---------------------------------------------------------------- merge history alone is nothing to promote
+
+HISTORY_ONLY = f"nothing to promote: {STAGING} differs from the target branch only by merge history"
+
+
+def test_a_staging_branch_ahead_only_by_merge_history_is_not_due():
+    from localci.lane_promote import due as due_
+
+    assert due_(full_lane(), [], [], ahead_by=2, now=T0, changed=False) == HISTORY_ONLY
+    assert due_(full_lane(), [], [], ahead_by=2, now=T0, requested=True, changed=False) == HISTORY_ONLY
+    assert due_(full_lane(), [], [], ahead_by=2, now=T0, changed=True) is None
+
+
+def test_promote_now_on_merge_history_alone_answers_nothing_to_promote(tmp_path):
+    store = ahead_store(tmp_path)
+    store.request_lane_promotion(REPO, "deps")
+    github = PromoteGitHub()
+    github.history_only.add(STAGING)
+    promote_pass(store, github, WallClock())
+    assert github.writes() == []
+    assert store.lane_promotion_requests(REPO) == set()
+    from tests.lane_fakes import lane_result
+
+    assert lane_result(store)["next_promotion"] is None

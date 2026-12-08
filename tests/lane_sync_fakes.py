@@ -76,6 +76,14 @@ class SyncGitHub(PromoteGitHub):
 
     async def promote_request(self, method, path, *, credential=None, **kwargs):
         rest_path = "/".join(path.split("?")[0].split("/")[3:])
+        if method == "POST" and rest_path == "pulls":
+            # A pull request from a fork's branch of the same name is no duplicate on GitHub.
+            forks = [pr for pr in self.prs[REPO] if pr.get("isCrossRepository")]
+            self.prs[REPO] = [pr for pr in self.prs[REPO] if pr not in forks]
+            try:
+                return await super().promote_request(method, path, credential=credential, **kwargs)
+            finally:
+                self.prs[REPO].extend(forks)
         result = await super().promote_request(method, path, credential=credential, **kwargs)
         if method == "GET" and rest_path.startswith("compare/") and isinstance(result, dict):
             head_ref = rest_path.removeprefix("compare/").partition("...")[2]
@@ -149,3 +157,14 @@ def sync_open(tmp_path, **kwargs):
 
 def work(store) -> dict:
     return store.lane_promotion_work(REPO)
+
+
+def fork_pr(number, branch, base, *, sha, owner="evil"):
+    """A pull request from a fork whose head branch has ``branch``'s name."""
+    from tests.lane_fakes import staged
+
+    pr = staged(number, login=owner, typename="User", baseRefName=base, headRefName=branch, sha=sha)
+    pr["isCrossRepository"] = True
+    pr["headRepository"] = {"nameWithOwner": f"{owner}/r"}
+    pr["baseRefOid"] = "0" * 40
+    return pr

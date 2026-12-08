@@ -617,7 +617,7 @@ def test_resume_clears_the_pause_reason_from_the_lane_error(tmp_path, method, ca
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == message
     if method != "merge":
-        # A pending reset survives the pause (plan D10): the operator fixes the branch first.
+        # A pending reset survives the pause: the operator fixes the branch first.
         github.branches[REPO][STAGING] = PROMOTED
         for pr in list(github.prs[REPO]):
             if pr["baseRefName"] == STAGING:
@@ -652,7 +652,7 @@ def test_the_next_promotion_waits_for_the_sync_pull_request(tmp_path, status):
     assert lane_result(store)["error"] == ""
 
 
-# ---------------------------------------------------------------- plan D10: a pending reset survives a pause
+# ---------------------------------------------------------------- a pending reset survives a pause
 
 
 def pause_by_unread_reset(github):
@@ -731,3 +731,52 @@ def test_no_routed_pull_request_is_merged_while_a_reset_is_pending(tmp_path):
     assert github.merges() == []
     assert saved_lane(store)["paused"] is True
     assert github.branches[REPO][STAGING] == STAGING_TIP
+
+
+def set_promote(store, **promote):
+    saved = config(store)
+    saved["lanes"][0]["promote"].update(promote)
+    store.execute("UPDATE repos SET config=? WHERE name=?", (json.dumps(saved), REPO))
+
+
+def green_routed(store, github, number=3):
+    pr = staged(number)
+    github.prs[REPO].append(pr)
+    github.branches[REPO][pr["headRefName"]] = pr["headRefOid"]
+    store.upsert_lane_pr(REPO, number, lane="deps", state="waiting", head=pr["headRefOid"], base=STAGING)
+
+
+def test_a_pending_reset_done_by_hand_is_cleared_after_promotion_was_turned_off(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    pause_by_moved_staging(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    github.branches[REPO][STAGING] = PROMOTED  # reset by hand
+    set_promote(store, enabled=False)
+    assert store.resume_lane(REPO, "deps") is True
+    green_routed(store, github)
+    for _ in range(2):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+    assert rows(store)[3]["state"] == "merged"
+    assert store.lane_promotion_work(REPO)["reset"] == {}
+    assert saved_lane(store).get("paused", False) is False
+    assert all(r[0] != "PATCH" for r in github.writes())
+
+
+def test_a_pending_reset_still_pauses_the_lane_after_promotion_was_turned_off(tmp_path):
+    store, github, clock = opened(tmp_path, method="squash")
+    message = pause_by_moved_staging(github)
+    github.merge_promotion(N)
+    promote_pass(store, github, clock)
+    set_promote(store, enabled=False)
+    assert store.resume_lane(REPO, "deps") is True
+    green_routed(store, github)
+    github.requests.clear()
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == message
+    assert github.merges() == []
+    assert github.writes() == []

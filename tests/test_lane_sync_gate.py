@@ -1,4 +1,4 @@
-"""The sync pull request's gate, merge and settlement (spec §10.5; W1.2).
+"""The sync pull request's gate, merge and settlement (spec §10.5).
 
 The sync pull request (``kind = sync``) is judged by the lane's own ``green`` rules,
 ``ignore_checks`` included, and merged with a merge commit whatever the lane's merge
@@ -9,6 +9,9 @@ deleted. Only the ``lane-sync/`` branch the engine stored is ever deleted.
 
 import json
 
+import pytest
+
+from localci.github import GitHubError
 from tests.lane_fakes import (
     MY_CI,
     PROMOTED,
@@ -223,3 +226,63 @@ def test_a_pr_from_a_lane_sync_branch_is_never_routed(tmp_path):
     promote_pass(store, github, WallClock())
     assert github.writes() == []
     assert 8 not in rows(store)
+
+
+# ---------------------------------------------------------------- failing checks alone, refused merges
+
+
+def test_a_sync_whose_only_check_failed_is_red_and_pauses_the_lane(tmp_path):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check(conclusion="FAILURE")])
+    promote_pass(store, github, clock)
+    assert github.writes() == []
+    assert rows(store)[SYNC_PR]["state"] == "red"
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason("checks failing: CI / test failure")
+    assert_never_remedied(store, github)
+
+
+def test_a_routed_pull_request_whose_only_check_failed_is_still_judged_as_before(tmp_path):
+    from tests.lane_fakes import seed, track_pass
+
+    store = make_store(tmp_path, lanes=[sync_lane()])
+    seed(store, 3)
+    github = SyncGitHub([staged(3, checks=[check(conclusion="FAILURE")])])
+    track_pass(store, github)
+    assert rows(store)[3]["state"] == "waiting"
+
+
+@pytest.mark.parametrize("status", [405, 403, 422])
+def test_a_permanently_refused_sync_merge_pauses_the_lane_once(tmp_path, status):
+    from localci.auto_merge import merge_error
+
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check()])
+    error = GitHubError(status, "PUT", f"repos/o/r/pulls/{SYNC_PR}/merge")
+    github.merge_errors[SYNC_PR] = [error, error, error]
+    for _ in range(3):
+        promote_pass(store, github, clock)
+        clock.advance(60)
+    assert github.merges() == [merge_put()]
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == red_reason(merge_error(error, REPO))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GitHubError(502, "PUT", f"repos/o/r/pulls/{SYNC_PR}/merge"),
+        GitHubError(403, "PUT", f"repos/o/r/pulls/{SYNC_PR}/merge", retry_after=30.0),
+    ],
+    ids=["502", "403-rate-limited"],
+)
+def test_a_transient_sync_merge_failure_is_retried(tmp_path, error):
+    store, github, clock = sync_open(tmp_path)
+    github.set_checks(SYNC_PR, [check()])
+    github.merge_errors[SYNC_PR] = [error]
+    promote_pass(store, github, clock)
+    assert saved_lane(store).get("paused", False) is False
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert github.merges() == [merge_put(), merge_put()]
+    assert rows(store)[SYNC_PR]["state"] == "merged"
