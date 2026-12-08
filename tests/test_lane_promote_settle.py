@@ -31,6 +31,7 @@ from tests.lane_fakes import (
     T0,
     PromoteGitHub,
     WallClock,
+    check,
     lane_result,
     make_store,
     merged_row,
@@ -91,6 +92,30 @@ def promotion_row(store) -> dict:
 
 def config(store) -> dict:
     return json.loads(store.repo(REPO)["config"])
+
+
+# ---------------------------------------------------------------- red, not diagnosed
+
+
+def test_a_red_promotion_is_neither_diagnosed_nor_remedied(tmp_path):
+    """The diagnoser (``act``) judges routed pull requests against the staging branch and the
+    lane's ignore list; a promotion's gate is the target branch with none, so ``act`` leaves
+    it alone: no read of the staging tip or of its check runs, no re-run of an interrupted
+    job, no update of a snapshot branch that is behind the target, and no class stored."""
+    store, github, clock = opened(tmp_path)
+    pr = github.pr(REPO, N)
+    github.set_checks(N, [check(), check("e2e", "CANCELLED")])
+    github.workflow_runs[(pr["headRefOid"], "e2e")] = (501, 601)
+    pr["baseRefOid"] = "0" * 40  # behind the target's tip
+    for _ in range(2):
+        promote_pass(store, github, clock)
+        clock.advance(60)
+    row = rows(store)[N]
+    assert (row["kind"], row["state"], row["klass"]) == ("promotion", "red", "")
+    assert row["reason"] == "checks failing: e2e cancelled"
+    assert github.writes() == []
+    assert github.branch_check_reads == [] and github.check_run_reads == []
+    assert store.rows("SELECT * FROM lane_attempts WHERE repo=? AND number=?", (REPO, N)) == []
 
 
 # ---------------------------------------------------------------- merged, method merge
@@ -430,10 +455,10 @@ def test_a_reset_github_does_not_read_back_pauses_the_lane(tmp_path):
     )
 
 
-async def test_update_branch_sends_a_forced_ref_update(tmp_path):
+async def test_force_update_ref_sends_a_forced_ref_update(tmp_path):
     github = GitHub(tmp_path / "token")
     github.request = AsyncMock(return_value={"ref": f"refs/heads/{STAGING}", "object": {"sha": PROMOTED}})
-    await github.update_branch(REPO, STAGING, PROMOTED, force=True)
+    await github.force_update_ref(REPO, STAGING, PROMOTED)
     github.request.assert_awaited_once_with(
         "PATCH", f"repos/o/r/git/refs/heads/{STAGING}", json={"sha": PROMOTED, "force": True}
     )

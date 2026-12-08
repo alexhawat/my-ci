@@ -645,7 +645,7 @@ class LanePromoter:
                 extra=log_context("lanes", repo=self.repo),
             )
             try:
-                await self.github.update_branch(self.repo, staging, new, force=True)
+                await self.github.force_update_ref(self.repo, staging, new)
             except GitHubError as exc:
                 if not permanent(exc):
                     raise

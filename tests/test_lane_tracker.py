@@ -37,6 +37,9 @@ from tests.lane_fakes import (
 IGNORE = {"green": {"ignore_checks": ["mergecraft review", "mergecraft-approval"]}}
 UNKNOWN = "GitHub has not worked out whether it can merge yet (UNKNOWN); retrying next interval"
 OVER_100 = "more than 100 checks on the head; cannot confirm them all"
+# What plan 0003's diagnoser adds to a red pull request it can do nothing about here.
+NO_FIX = "; no automatic fix: fixing is off for this lane"
+PENDING_NOTE = "; diagnosis waits for pending checks and GitHub's mergeability"
 
 
 def tracked(tmp_path, pr, *, lanes=None, repo=None):
@@ -64,19 +67,28 @@ def tracked(tmp_path, pr, *, lanes=None, repo=None):
             {},
             ("waiting", "checks pending or failing: lint pending"),
         ),
-        (staged(1, checks=[check(), check("lint", "FAILURE")]), {}, ("red", "checks failing: lint failure")),
+        (
+            staged(1, checks=[check(), check("lint", "FAILURE")]),
+            {},
+            ("red", f"checks failing: lint failure{NO_FIX}"),
+        ),
         # Only the failing checks are named; a pending one does not make it waiting.
         (
             staged(1, checks=[check(), check("lint", "FAILURE"), check("e2e", None, "QUEUED")]),
             {},
-            ("red", "checks failing: lint failure"),
+            # Red by the gate; the diagnoser (plan 0003) waits for the pending check.
+            ("waiting", f"checks failing: lint failure{PENDING_NOTE}"),
         ),
         (
             staged(1, checks=[check(), check("lint", "FAILURE"), check("e2e", "TIMED_OUT")]),
             {},
-            ("red", "checks failing: e2e timed_out, lint failure"),
+            ("red", f"checks failing: e2e timed_out, lint failure{NO_FIX}"),
         ),
-        (staged(1, checks=[check(), status("deploy", "ERROR")]), {}, ("red", "checks failing: deploy error")),
+        (
+            staged(1, checks=[check(), status("deploy", "ERROR")]),
+            {},
+            ("red", f"checks failing: deploy error{NO_FIX}"),
+        ),
         # An ignored failure is not a failure; what is left is pending.
         (
             staged(1, checks=[check(), check("mergecraft review", "FAILURE"), check("lint", None, "QUEUED")]),
@@ -90,7 +102,7 @@ def tracked(tmp_path, pr, *, lanes=None, repo=None):
         ),
         (staged(1, checks=[]), {}, ("waiting", "no check has passed yet")),
         (staged(1, mergeable="UNKNOWN"), {}, ("waiting", UNKNOWN)),
-        (staged(1, mergeable="CONFLICTING"), {}, ("red", "GitHub reports it CONFLICTING")),
+        (staged(1, mergeable="CONFLICTING"), {}, ("red", f"GitHub reports it CONFLICTING{NO_FIX}")),
         (staged(1, isDraft=True), {}, ("waiting", "draft")),
         # A draft is never red, whatever its checks say.
         (staged(1, isDraft=True, checks=[check("lint", "FAILURE")]), {}, ("waiting", "draft")),
@@ -138,7 +150,7 @@ def test_track_records_the_head_and_base_it_decided_for(tmp_path):
 def test_a_red_pr_stays_red_and_untouched_in_this_plan(tmp_path):
     store, github = tracked(tmp_path, staged(1, checks=[check(), check("lint", "FAILURE")]))
     track_pass(store, github)
-    assert state(store, 1) == ("red", "checks failing: lint failure")
+    assert state(store, 1) == ("red", f"checks failing: lint failure{NO_FIX}")
     assert github.writes() == []
     assert rows(store)[1]["fix_attempts"] == 0
 
@@ -421,7 +433,7 @@ def test_my_cis_run_must_be_of_the_staging_branchs_current_tip(tmp_path):
     store = local_store(tmp_path)
     seed(store, 1)
     add_run(store, base="b" * 40)  # The candidate's baseRefOid: an older staging tip.
-    github = LaneGitHub([staged(1, checks=LOCALLY_GREEN)])
+    github = LaneGitHub([staged(1, checks=LOCALLY_GREEN, baseRefOid="b" * 40)])
     track_pass(store, github)
     assert state(store, 1) == ("waiting", "my-ci has not finished a run of head 1111111 on base eeeeeee yet")
     assert ("GET", "repos/o/r/git/ref/heads/dep_test", None) in github.requests
@@ -551,7 +563,7 @@ def test_an_attempt_left_open_by_an_earlier_worker_is_not_in_flight(tmp_path):
     open_attempt(store, 1, started=time.time() - 60)
     github = LaneGitHub([staged(1, checks=[check(), check("lint", "FAILURE")])])
     engine_pass(store, github)
-    assert state(store, 1) == ("red", "checks failing: lint failure")
+    assert state(store, 1) == ("red", f"checks failing: lint failure{NO_FIX}")
 
 
 def test_an_attempt_on_another_pr_does_not_hold_a_fixing_row(tmp_path):
@@ -559,7 +571,7 @@ def test_an_attempt_on_another_pr_does_not_hold_a_fixing_row(tmp_path):
     seed(store, 1, state="fixing", reason=FIXING)
     github = LaneGitHub([staged(1, checks=[check(), check("lint", "FAILURE")])])
     engine_pass(store, github, before=lambda: open_attempt(store, 2))
-    assert state(store, 1) == ("red", "checks failing: lint failure")
+    assert state(store, 1) == ("red", f"checks failing: lint failure{NO_FIX}")
 
 
 @pytest.mark.parametrize("kind", ["fix", "update", "base-fix"])
