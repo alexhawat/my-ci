@@ -6,7 +6,6 @@ import re
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from localci.agent_service import AgentService
@@ -47,7 +46,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
 
     # Imported here, not at module import: ``localci.app`` imports this module before its
     # own ``RepoConfig`` exists, and the editor API reads that class at import time.
-    from localci.editor_api import EditorError, gate_mergecraft, render_editor_error
+    from localci.editor_api import EditorError, render_editor_error
 
     async def refuse_large_body(request: Request) -> None:
         """Refuse a request body over 1 MiB on the two body-carrying routes (D9)."""
@@ -239,17 +238,6 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         redoc_url=None,
         openapi_url=None,
     )
-
-    # Registered before the Agent-access middleware so that add-on wins when both are
-    # off, keeping the existing "Agent access is disabled" answer (D3).
-    gate_mergecraft(agent_app, controller, f"{MOUNT}/editor")
-
-    @agent_app.middleware("http")
-    async def gate_addons(request: Request, call_next):
-        """Agent access off is absent before FastAPI parses a body."""
-        if not addon_enabled():
-            return JSONResponse({"detail": "Agent access is disabled"}, status_code=404)
-        return await call_next(request)
 
     agent_app.include_router(router)
     # FastAPI's handler union is invariant on the exception parameter; the function is

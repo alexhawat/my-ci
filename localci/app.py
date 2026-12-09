@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from localci import github_status
-from localci.agent_api import register_agent_api
+from localci.agent_api import MOUNT, register_agent_api
 from localci.agent_dashboard import register_agent_dashboard
 from localci.agent_mcp import build_mcp_app
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
@@ -140,6 +140,8 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         raise ValueError("Execution is a separate service; run python -m localci.worker")
     controller = Controller(root)
     token_store = token_store_from_controller(controller)
+    # Imported inside create_app: localci.editor_api reads RepoConfig from this module.
+    from localci.editor_api import PREFIX as EDITOR_PREFIX
 
     def addon_enabled() -> bool:
         return bool(controller.store.integrations().get("agent_access", False))
@@ -175,6 +177,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             controller=controller,
             auth=auth,
             addon_enabled=addon_enabled,
+            editor_prefixes=(EDITOR_PREFIX, f"{MOUNT}/editor"),
         )
         response = denied if denied is not None else await call_next(request)
         response.headers["Cache-Control"] = "no-store"

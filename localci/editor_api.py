@@ -149,22 +149,6 @@ def mergecraft_enabled(controller) -> bool:
     return bool(controller.store.integrations().get("mergecraft"))
 
 
-def gate_mergecraft(app, controller, prefix: str) -> None:
-    """Off is the unknown-path 404, before FastAPI reads a body or matches a method (D3).
-
-    A router dependency runs after the request body is parsed, so an absent surface
-    would still answer 422 for a malformed body and 405 for a wrong method.  This
-    middleware is the one gate for the dashboard editor prefix and the agent mirror.
-    """
-
-    @app.middleware("http")
-    async def _gate(request: Request, call_next):
-        path = request.scope.get("path", "")
-        if (path == prefix or path.startswith(prefix + "/")) and not mergecraft_enabled(controller):
-            return JSONResponse({"detail": "Not Found"}, status_code=404)
-        return await call_next(request)
-
-
 def resolve_repository(controller, name: str) -> str:
     """The repository of a request, or ``404 unknown-repo`` (never from a body)."""
     try:
@@ -443,7 +427,6 @@ def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict
 def register_editor_api(app, controller) -> None:
     """Register the editor routes with their add-on gate and their refusal handler."""
 
-    gate_mergecraft(app, controller, PREFIX)
     router = APIRouter(prefix=PREFIX)
 
     @router.get("")

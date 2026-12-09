@@ -22,6 +22,11 @@ def _agent_path(path: str) -> bool:
     return path.startswith("/api/agent/") or path.startswith("/agent/mcp")
 
 
+def _editor_path(path: str, prefixes: tuple[str, ...]) -> bool:
+    """Whether the path belongs to the mergeCraft editor surface of either app."""
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
 def _wants_html(request: Request) -> bool:
     accept = request.headers.get("accept", "")
     return "text/html" in accept and "application/json" not in accept
@@ -46,8 +51,14 @@ async def enforce_dashboard_access(
     controller,
     auth: AuthService | None,
     addon_enabled,
+    editor_prefixes: tuple[str, ...] = (),
 ) -> Response | None:
     path = request.url.path
+    editor_off = (
+        bool(editor_prefixes)
+        and not controller.store.integrations().get("mergecraft")
+        and _editor_path(path, editor_prefixes)
+    )
     if path == "/healthz":
         return None
     if auth is not None and (path.startswith("/static/") or path.startswith("/auth/")):
@@ -66,8 +77,12 @@ async def enforce_dashboard_access(
                 if parse_agent_token(raw):
                     token_store = token_store_from_controller(controller)
                     if await token_store.verify_async(raw):
+                        if editor_off:
+                            return JSONResponse({"detail": "Not Found"}, status_code=404)
                         return None
         else:
+            if editor_off:
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
             return None
 
     if auth is None:
@@ -79,6 +94,8 @@ async def enforce_dashboard_access(
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             if request.headers.get("origin", "").rstrip("/") != controller.base_url:
                 return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
+        if editor_off:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
         return None
 
     session = session_from_request(request, auth.config, auth.store)
@@ -104,5 +121,7 @@ async def enforce_dashboard_access(
         if origin and origin != controller.base_url:
             return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
 
+    if editor_off:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
     request.state.auth_session = session
     return None
