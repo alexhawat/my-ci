@@ -53,6 +53,12 @@ function reply(harness, index = 0) {
   return harness.frame.messages[index];
 }
 
+function replyFor(harness, id) {
+  const found = harness.frame.messages.find(({message}) => message.id === id);
+  assert.ok(found, `no reply for id ${id}`);
+  return found;
+}
+
 function assertEnvelope(message, id) {
   assert.deepEqual(Object.keys(message).sort(), ['friend', 'id', 'ok', 'payload'].sort());
   assert.equal(message.friend, 1);
@@ -340,7 +346,7 @@ test('a second write while one is pending is busy, including during the dry run'
   assert.equal(confirmations.length, 1);
   release();
   await first;
-  assertRefusal(reply(harness).message, 11, 'cancelled');
+  assertRefusal(replyFor(harness, 11).message, 11, 'cancelled');
 
   // The dry run alone is a write: a second write before the dialog opens is busy too.
   let releaseDry;
@@ -376,19 +382,27 @@ test('a read-only shell answers read-only and requests nothing', async () => {
 });
 
 test('summary lines and the returned diff reach the UI as plain strings', async () => {
-  let details;
-  const harness = makeShell({
-    api: async (path, options = {}) => JSON.parse(options.body).dryRun
+  let summaryDetails;
+  const save = makeShell({ui: {confirm: async (action, explanation, options) => {
+    summaryDetails = options.details; return false;
+  }}});
+  await send(save, data('save-my-ci', {
+    revision: REVISION, settings: SETTINGS, pipeline: PIPELINE,
+    summary: ['<img src=x onerror=alert(1)>'],
+  }));
+  assert.equal(typeof summaryDetails, 'string');
+  assert.ok(summaryDetails.includes('<img src=x onerror=alert(1)>'));
+
+  let diffDetails;
+  const base = makeShell({
+    api: async (path, options) => JSON.parse(options.body).dryRun
       ? {diff: 'line <b>one</b>\nline two', branch: 'main'}
       : {url: 'u', number: 1},
-    ui: {confirm: async (action, explanation, options) => { details = options.details; return false; }},
+    ui: {confirm: async (action, explanation, options) => { diffDetails = options.details; return false; }},
   });
-  await send(harness, data('save-base', {
-    baseCommit: COMMIT, configText: 'a\n', summary: ['<img src=x onerror=alert(1)>'],
-  }));
-  assert.equal(typeof details, 'string');
-  assert.ok(details.includes('line <b>one</b>\nline two'));
-  assert.ok(details.includes('<img src=x onerror=alert(1)>'));
+  await send(base, data('save-base', {baseCommit: COMMIT, configText: 'a\n', summary: ['plain']}));
+  assert.equal(typeof diffDetails, 'string');
+  assert.ok(diffDetails.includes('line <b>one</b>\nline two'));
 });
 
 // ---------------------------------------------------- keys, open, dirty (W1.6)
