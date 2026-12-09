@@ -988,8 +988,9 @@ class GitHub:
         return result if isinstance(result, dict) else {}
 
     async def merge_branches(self, repo: str, base: str, head: str) -> dict | None:
-        """Merge ``head`` into ``base`` on GitHub. None (HTTP 204) when there was nothing to
-        merge; HTTP 409 is a conflict."""
+        """Merge ``head`` (a branch name or a commit) into the branch ``base`` on GitHub: the
+        new merge commit, with its ``sha`` and ``parents``, which GitHub creates on ``base``.
+        None (HTTP 204) when there was nothing to merge; HTTP 409 is a conflict."""
         return await self.request("POST", f"repos/{repo}/merges", json={"base": base, "head": head})
 
     async def force_update_ref(self, repo: str, branch: str, sha: str):

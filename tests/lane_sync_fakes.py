@@ -22,6 +22,7 @@ from tests.lane_fakes import (
     REPO,
     STAGING,
     STAGING_TIP,
+    SYNCED,
     PromoteGitHub,
     WallClock,
     make_store,
@@ -44,6 +45,10 @@ SYNC_PR = FIRST_PROMOTION + 1
 # The pass that finds promotion #100 merged runs at T0 + 60: 2026-12-07 12:02 UTC.
 SYNC_BRANCH = "lane-sync/dep_test-20261207-1202"
 DIRECT = ("POST", "repos/o/r/merges", {"base": STAGING, "head": "main"})
+# The sync branch's head: the fake's merge of the target (at ``PROMOTED``) into it.
+SYNC_HEAD = SYNCED
+# Merging the target's commit into the sync branch, which starts at the staging tip.
+SYNC_MERGE = ("POST", "repos/o/r/merges", {"base": SYNC_BRANCH, "head": PROMOTED})
 RESUME = "; then resume the lane with Resume on the Lanes screen or POST /api/repos/o/r/lanes/deps/resume"
 
 
@@ -55,7 +60,7 @@ def ref_delete(branch):
     return ("DELETE", f"repos/o/r/git/refs/heads/{branch}", None)
 
 
-def merge_put(number=SYNC_PR, sha=PROMOTED, method="merge"):
+def merge_put(number=SYNC_PR, sha=SYNC_HEAD, method="merge"):
     return ("PUT", f"repos/o/r/pulls/{number}/merge", {"sha": sha, "merge_method": method})
 
 

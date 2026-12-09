@@ -3,7 +3,8 @@
 After a promotion merged with ``promote.method: merge``, the direct ``POST merges`` stays the
 first attempt. When the staging branch's rules refuse it permanently (403, 404 or 422 that
 is not a rate limit), my-ci creates ``lane-sync/<staging>-<YYYYMMDD-HHMM>`` (UTC) at the
-target's tip and opens one pull request from it into the staging branch. A 409 still
+staging branch's tip, merges the target into it and opens one pull request from it into
+the staging branch (more in ``tests/test_lane_sync_staging_tip.py``). A 409 still
 pauses the lane; a transient failure is retried and opens nothing. Every pass runs on a new
 engine object over the same store, as after a worker restart.
 """
@@ -19,6 +20,7 @@ from tests.lane_fakes import (
     REPO,
     SNAPSHOT,
     STAGING,
+    STAGING_TIP,
     WallClock,
     lane_result,
     promote_pass,
@@ -31,6 +33,8 @@ from tests.lane_sync_fakes import (
     HOUR,
     RESUME,
     SYNC_BRANCH,
+    SYNC_HEAD,
+    SYNC_MERGE,
     SYNC_PR,
     N,
     merge_put,
@@ -57,9 +61,9 @@ def test_done_when_a_refused_direct_merge_is_followed_by_one_sync_pull_request(t
     store, github, clock = refused_then_merged(tmp_path, 422)
     promote_pass(store, github, clock)
     writes = github.writes()
-    assert writes[:3] == [DIRECT, ref_delete(SNAPSHOT), ref_post(SYNC_BRANCH, PROMOTED)]
-    assert [r[:2] for r in writes[3:]] == [("POST", "repos/o/r/pulls")]
-    post = writes[3][2]
+    assert writes[:4] == [DIRECT, ref_delete(SNAPSHOT), ref_post(SYNC_BRANCH, STAGING_TIP), SYNC_MERGE]
+    assert [r[:2] for r in writes[4:]] == [("POST", "repos/o/r/pulls")]
+    post = writes[4][2]
     assert (post["head"], post["base"]) == (SYNC_BRANCH, STAGING)
     assert post["title"] == f"chore(deps): bring {STAGING} level with main"
     assert SYNC_BRANCH in post["body"] and PROMOTED in post["body"]
@@ -70,7 +74,7 @@ def test_done_when_a_refused_direct_merge_is_followed_by_one_sync_pull_request(t
     opened_at = requests.index(("POST", "repos/o/r/pulls"))
     assert ("GET", f"repos/o/r/pulls/{SYNC_PR}") in requests[opened_at + 1 :]
     row = rows(store)[SYNC_PR]
-    assert (row["kind"], row["state"], row["base"], row["head"]) == ("sync", "waiting", STAGING, PROMOTED)
+    assert (row["kind"], row["state"], row["base"], row["head"]) == ("sync", "waiting", STAGING, SYNC_HEAD)
     assert row["lane"] == "deps"
     # The refused direct merge leaves no error behind; the promotion is settled.
     assert lane_result(store)["error"] == ""
@@ -190,7 +194,7 @@ def test_the_sync_stamp_is_utc(tmp_path, monkeypatch):
     try:
         store, github, clock = refused_then_merged(tmp_path)
         promote_pass(store, github, clock)  # 12:02 UTC, 04:02 local
-        assert ref_post(SYNC_BRANCH, PROMOTED) in github.writes()
+        assert ref_post(SYNC_BRANCH, STAGING_TIP) in github.writes()
     finally:
         monkeypatch.delenv("TZ")
         time.tzset()
@@ -205,7 +209,7 @@ def test_a_sync_stamp_collision_takes_the_next_name_and_leaves_the_other_branch_
     (pr,) = github.sync_prs()
     assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
     assert github.branches[REPO][SYNC_BRANCH] == "4" * 40
-    assert github.branches[REPO][f"{SYNC_BRANCH}-2"] == PROMOTED
+    assert github.branches[REPO][f"{SYNC_BRANCH}-2"] == SYNC_HEAD
     assert ref_delete(SYNC_BRANCH) not in github.writes()
 
 
@@ -309,7 +313,7 @@ def test_a_lost_sync_pull_request_is_adopted_only_from_the_stored_branch(tmp_pat
 def test_the_sync_pass_uses_the_injected_wall_clock(tmp_path):
     store, github, _ = refused_then_merged(tmp_path)
     promote_pass(store, github, WallClock(1796648400.0))  # 2026-12-07 13:00 UTC
-    assert ref_post("lane-sync/dep_test-20261207-1300", PROMOTED) in github.writes()
+    assert ref_post("lane-sync/dep_test-20261207-1300", STAGING_TIP) in github.writes()
 
 
 # ---------------------------------------------------------------- adoption is only of my-ci's own head
@@ -322,14 +326,14 @@ def test_a_fork_pull_request_from_a_branch_of_the_stored_name_is_never_adopted(t
     github.fail("POST", "pulls", GitHubError(502, "POST", "repos/o/r/pulls"))  # before GitHub acts
     promote_pass(store, github, clock)
     assert github.sync_prs() == []
-    github.prs[REPO].append(fork_pr(7, SYNC_BRANCH, STAGING, sha=PROMOTED))
+    github.prs[REPO].append(fork_pr(7, SYNC_BRANCH, STAGING, sha=SYNC_HEAD))
     clock.advance(60)
     promote_pass(store, github, clock)
     assert 7 not in rows(store)
     own = [pr["number"] for pr in github.sync_prs() if not pr.get("isCrossRepository")]
     assert own == [SYNC_PR]
     assert work(store)["sync"]["deps"]["number"] == SYNC_PR
-    assert (rows(store)[SYNC_PR]["kind"], rows(store)[SYNC_PR]["head"]) == ("sync", PROMOTED)
+    assert (rows(store)[SYNC_PR]["kind"], rows(store)[SYNC_PR]["head"]) == ("sync", SYNC_HEAD)
 
 
 def test_a_pull_request_from_the_stored_branch_at_another_commit_is_never_adopted(tmp_path):

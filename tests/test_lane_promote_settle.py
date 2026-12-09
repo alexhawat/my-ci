@@ -480,11 +480,11 @@ async def test_open_pulls_into_lists_the_open_pull_requests_into_a_branch(tmp_pa
 def test_a_refused_sync_back_opens_a_sync_pull_request_instead_of_an_error(tmp_path, status):
     """Superseded by spec §10.5: a permanent refusal of the direct merge is followed by one
     sync pull request; the refusal is not an error and is not sent again."""
-    from tests.lane_sync_fakes import SYNC_BRANCH, refused_then_merged
+    from tests.lane_sync_fakes import SYNC_BRANCH, SYNC_MERGE, refused_then_merged
 
     store, github, clock = refused_then_merged(tmp_path, status)
     promote_pass(store, github, clock)
-    assert github.writes()[:3] == [SYNC, ref_delete(), ref_post(SYNC_BRANCH, PROMOTED)]
+    assert github.writes()[:4] == [SYNC, ref_delete(), ref_post(SYNC_BRANCH, STAGING_TIP), SYNC_MERGE]
     assert [r[2]["head"] for r in github.pulls_posts()] == [SYNC_BRANCH]
     row = promotion_row(store)
     assert (row["state"], row["reason"]) == ("merged", "")

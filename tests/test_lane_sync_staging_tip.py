@@ -374,9 +374,7 @@ def test_a_sync_branch_someone_pushed_to_before_the_merge_is_left_alone(tmp_path
     promote_pass(store, github, clock)
     assert github.branches[REPO][SYNC_BRANCH] == pushed
     assert ref_delete(SYNC_BRANCH) not in github.writes()
-    clock.advance(60)
-    promote_pass(store, github, clock)
-    pr = only_sync(github)
+    pr = only_sync(github)  # a new branch, opened in the same pass
     assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
     assert not github.behind_base(pr["number"])
     assert "moved" in rows(store)[pr["number"]]["reason"]
