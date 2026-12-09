@@ -783,7 +783,8 @@ class LanePromoter:
         The stored entry holds ``branch``; ``base``, the staging commit it was created at;
         ``head``, the target commit merged into it; ``sha``, its tip as GitHub last named it
         to my-ci; ``merging``, a commit whose merge into ``sha`` was asked for and not
-        answered; ``level`` once ``head`` is merged; and ``rebuilt``, how many sync pull
+        answered (a record for whoever reads the stored work; never a reason to take up
+        another commit); ``level`` once ``head`` is merged; and ``rebuilt``, how many sync pull
         requests of this need were closed for falling behind the staging branch."""
         lane_id, staging = lane["id"], lane["staging_branch"]
         if entry.get("branch") and "base" not in entry:
