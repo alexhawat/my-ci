@@ -64,7 +64,7 @@ def test_the_doctor_asks_the_state_command_through_compose(tmp_path, monkeypatch
     _, _, seen = _run(tmp_path, monkeypatch, capsys, {"addon": True, "state": "ready", "detail": ""})
     [command] = [entry for entry in seen if "localci.editor_proxy" in entry]
     assert command[:6] == ["docker", "compose", "exec", "-T", "app", "python"]
-    assert command[-3:] == ["localci.editor_proxy", "--state"]
+    assert command[-3:] == ["-m", "localci.editor_proxy", "--state"]
 
 
 def test_a_missing_answer_is_reported_without_failing_the_doctor(tmp_path, monkeypatch, capsys):

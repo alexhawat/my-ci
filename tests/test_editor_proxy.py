@@ -112,10 +112,12 @@ def test_meta_is_a_get_with_no_body(tmp_path, monkeypatch):
         response = harness.http.get("/api/editor/v1/compute/meta", headers={"Tailscale-User-Login": LOGIN})
         assert response.status_code == 200
         assert response.json()["contract"] == 1
-        [call] = harness.stub.calls("/api/hosted/meta")
+        calls = harness.stub.calls("/api/hosted/meta")
+        assert len(calls) == 2  # the state probe and the forwarded GET
+        call = calls[-1]
         assert call.method == "GET"
         assert call.body == b""
-        assert call.headers["authorization"] == f"Bearer {token()}"
+        assert all(entry.headers["authorization"] == f"Bearer {token()}" for entry in calls)
         assert "cookie" not in call.headers
 
 

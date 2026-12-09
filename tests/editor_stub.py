@@ -214,6 +214,8 @@ class EditorStub:
             if not self._authorized(headers):
                 await self._json(send, 401, {"error": {"code": "unauthorized", "message": "unauthorized"}})
                 return
+            if self.slow_seconds:
+                await asyncio.sleep(self.slow_seconds)
             if path == "/api/hosted/meta":
                 if not self.serve_meta:
                     await self._json(send, 404, {"error": {"code": "not-found", "message": "not found"}})
@@ -227,8 +229,6 @@ class EditorStub:
                     {"contract": self.contract, "version": "stub", "features": ["check", "edit"]},
                 )
                 return
-            if self.slow_seconds:
-                await asyncio.sleep(self.slow_seconds)
             if self.oversized_bytes:
                 await self._bytes(
                     send,
