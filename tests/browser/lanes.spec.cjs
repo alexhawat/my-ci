@@ -31,7 +31,7 @@ async function openRepo(page, name) {
 test('Lanes is a top-level destination between Pull requests and Run history', async ({page}) => {
   const fixture = await openDashboard(page, {fixture: makeLanesFixture()});
   const topLevel = await page.locator('#primary-nav > a').evaluateAll(links => links.map(link => link.dataset.view));
-  expect(topLevel).toEqual(['overview', 'prs', 'lanes', 'runs', 'logs']);
+  expect(topLevel).toEqual(['overview', 'prs', 'lanes', 'mergecraft', 'runs', 'logs']);
   await expect(page.locator('#admin-menu [data-view="lanes"]')).toHaveCount(0);
   await navigate(page, 'lanes');
   await expect(page).toHaveURL(/[?]view=lanes$/);
