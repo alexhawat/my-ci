@@ -65,9 +65,9 @@ logger = logging.getLogger(__name__)
 EDITOR_CONTRACT = 1
 
 PREFIX = "/api/editor/v1"
-# The one sentence an oversized base configuration is refused with, from the one place the
-# cap is measured, so the load path and the preview path cannot drift apart (spec §3).
-BASE_TOO_LARGE = TOO_LARGE
+# The one sentence an oversized base configuration is refused with lives with the cap it
+# is formatted from (``localci.editor_base_pull.TOO_LARGE``), so the load path and the
+# preview path cannot drift apart (spec §3).
 
 # One real base-config pull request per repository per window (D10). The dashboard is one
 # process, so the times live here, keyed by the repository of the request.
@@ -232,7 +232,7 @@ def _over_base_limit(text: str) -> bool:
     """Whether a base configuration is larger than ``MAX_BASE_BYTES``, in UTF-8 bytes.
 
     The one place the cap is measured: the load path reports the refusal in ``base.error``
-    (D10) and the preview path refuses the body with ``BASE_TOO_LARGE`` (spec §3).
+    (D10) and the preview path refuses the body with ``TOO_LARGE`` (spec §3).
     """
     return len(text.encode("utf-8")) > MAX_BASE_BYTES
 
@@ -358,7 +358,7 @@ async def _base_file(controller, name: str, branch: str) -> tuple[str | None, di
         )
         return None, base
     if _over_base_limit(text):
-        base["error"] = BASE_TOO_LARGE
+        base["error"] = TOO_LARGE
         return None, base
     return text, base
 
@@ -467,7 +467,7 @@ def register_editor_api(app, controller, repo_name) -> None:
         if body.base_text is not None and _over_base_limit(body.base_text):
             # The cap and the sentence the load path applies to the base file, so the
             # preview never hands an unbounded text to the parser (spec §3, F8).
-            raise EditorError(422, "invalid", BASE_TOO_LARGE)
+            raise EditorError(422, "invalid", TOO_LARGE)
         record = controller.store.editor_load(name)
         if record is None:
             raise EditorError(409, "not-loaded", "Load the repository before previewing a review")
@@ -538,8 +538,8 @@ def register_editor_api(app, controller, repo_name) -> None:
         token: float | None = None
         try:
             # The three network-free refusals happen before the rate limit and before any
-            # GitHub call (D2, D4).
-            data = validate_text(body.config_text)
+            # GitHub call (D2, D4); ``open_base_pull`` validates again for a direct caller.
+            validate_text(body.config_text)
             if not body.dry_run:
                 wait = base_pull_wait(name)
                 if wait is not None:
@@ -561,7 +561,6 @@ def register_editor_api(app, controller, repo_name) -> None:
                 body.config_text,
                 body.summary,
                 dry_run=body.dry_run,
-                data=data,
             )
             return answer
         except BasePullRefused as exc:

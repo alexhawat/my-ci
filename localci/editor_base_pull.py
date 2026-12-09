@@ -48,9 +48,9 @@ NO_CHANGE = "The base configuration has not changed"
 STALE = "The base branch moved since the configuration was loaded"
 READ_ONLY = "Only a repository my-ci runs can open a pull request"
 NOT_UTF8_CURRENT_NOTE = "The current base configuration is not valid UTF-8; the diff is from an empty file."
-CUT_NOTE = "\n... the diff is longer than 60,000 characters and was cut.\n"
+CUT_NOTE = f"\n... the diff is longer than {DIFF_LIMIT:,} characters and was cut.\n"
 BODY_CUT_NOTE = (
-    "\n... the diff was cut further to keep the pull request under GitHub's 65,536-character limit.\n"
+    f"\n... the diff was cut to keep the pull request under GitHub's {BODY_LIMIT:,}-character limit.\n"
 )
 
 
@@ -128,26 +128,13 @@ def pull_body(summary: list[str], diff: str) -> str:
     listed = "\n".join(f"- {_escape_summary(line)}" for line in summary[:MAX_SUMMARY_LINES])
     head = f"{listed}\n\n{MADE_IN}\n\n" if listed else f"{MADE_IN}\n\n"
     cut = _cut(diff, DIFF_LIMIT, CUT_NOTE)
-    # The fence depends on the text that is actually published, and the published text
-    # depends on the fence: shrink until both fit. A pathological backtick run is cut
-    # away rather than allowed to push the body over GitHub's limit.
-    for _ in range(6):
-        fence = "`" * max(3, _longest_backtick_run(cut) + 1)
-        budget = BODY_LIMIT - 1 - len(head) - 2 * len(fence) - 6
-        if len(cut) <= budget:
-            break
-        smaller = _cut(cut, budget, BODY_CUT_NOTE)
-        if len(smaller) >= len(cut):
-            break
-        cut = smaller
-    else:
-        cut = BODY_CUT_NOTE.strip()
     fence = "`" * max(3, _longest_backtick_run(cut) + 1)
-    body = f"{head}{fence}diff\n{cut}\n{fence}"
-    if len(body) >= BODY_LIMIT:  # pragma: no cover - the loop leaves room unless head changed
-        cut = BODY_CUT_NOTE.strip()
-        body = f"{head}```diff\n{cut}\n```"
-    return body
+    budget = BODY_LIMIT - 1 - len(head) - 2 * len(fence) - 6
+    # A cut only shortens the text, and neither note contains a backtick, so the second
+    # fence is never longer than the first: one budget cut is enough.
+    cut = _cut(cut, budget, BODY_CUT_NOTE)
+    fence = "`" * max(3, _longest_backtick_run(cut) + 1)
+    return f"{head}{fence}diff\n{cut}\n{fence}"
 
 
 def _github_refused(exc: GitHubError, branch: str | None = None) -> BasePullRefused:
@@ -191,17 +178,14 @@ async def open_base_pull(
     summary: list[str],
     *,
     dry_run: bool,
-    data: bytes | None = None,
 ) -> dict:
     """Run spec §3.2 steps 1–5 and answer the dry-run diff or the pull request.
 
     ``github`` is the dashboard's ``controller.github``. The route has already checked
     the add-on, the session, the repository mode and the body shape; the rate limit is
-    the route's because it is process state, not a step. ``data`` is the route's already
-    validated UTF-8 bytes, so a request parses and encodes its text once.
+    the route's because it is process state, not a step.
     """
-    if data is None:
-        data = validate_text(text)
+    data = validate_text(text)
 
     try:
         tip = await github.branch_tip(repo, branch)
