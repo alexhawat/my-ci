@@ -29,6 +29,8 @@ Assume anyone who can reach the dashboard origin on your tailnet can attempt aut
 
 Interactive OpenAPI docs are intentionally disabled on this surface.
 
+An agent token does not open the mergeCraft tab: the tab and its editor routes are dashboard-session paths only, so a bearer token reaches no part of them.
+
 Example (set `MY_CI_TOKEN` to the value from the dashboard; do not commit it):
 
 ```sh

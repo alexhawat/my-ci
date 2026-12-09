@@ -3,6 +3,7 @@ const views = {
   overview:'Scan recent attempts, select runs and inspect the check that needs attention.',
   prs:'Compare local CI and GitHub checks for each pull request, inspect its revision and choose a merge method.',
   lanes:'Watch each merge lane: its rule, its routed pull requests by state with the reason for each, its attempts and when it next promotes. Pause a lane, retry or release a pull request, or promote now; the worker applies each request at its next pass.',
+  mergecraft:'Review every repository my-ci knows: where its reviewers come from, what would block the next review, and the editor for one repository. A save to my-ci settings applies at once; a base-config save opens a pull request.',
   runs:'Search attempts by repository, revision or result and open the evidence for one exact run.',
   logs:'Filter retained service and workflow events or read and export their raw output.',
   repositories:'Choose which repositories to watch or run, and configure their workflows, credentials and automation.',

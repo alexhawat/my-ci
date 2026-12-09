@@ -23,9 +23,9 @@ test('attention and active use latest PR attempts, leaving history available in 
 });
 
 test('direct historical run links survive; navigation whitelists destinations', () => {
-  assert.deepEqual(routeFrom('?run=abc'), {view:'overview', run:'abc'});
-  assert.deepEqual(routeFrom('?view=constructor'), {view:'overview', run:null});
-  assert.deepEqual(routeFrom('?view=logs'), {view:'logs', run:null});
+  assert.deepEqual(routeFrom('?run=abc'), {view:'overview', run:'abc', repo:null});
+  assert.deepEqual(routeFrom('?view=constructor'), {view:'overview', run:null, repo:null});
+  assert.deepEqual(routeFrom('?view=logs'), {view:'logs', run:null, repo:null});
   assert.equal(routeHref('prs', 'a b'), '?view=prs&run=a+b');
 });
 

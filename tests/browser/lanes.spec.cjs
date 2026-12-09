@@ -31,7 +31,7 @@ async function openRepo(page, name) {
 test('Lanes is a top-level destination between Pull requests and Run history', async ({page}) => {
   const fixture = await openDashboard(page, {fixture: makeLanesFixture()});
   const topLevel = await page.locator('#primary-nav > a').evaluateAll(links => links.map(link => link.dataset.view));
-  expect(topLevel).toEqual(['overview', 'prs', 'lanes', 'runs', 'logs']);
+  expect(topLevel).toEqual(['overview', 'prs', 'lanes', 'mergecraft', 'runs', 'logs']);
   await expect(page.locator('#admin-menu [data-view="lanes"]')).toHaveCount(0);
   await navigate(page, 'lanes');
   await expect(page).toHaveURL(/[?]view=lanes$/);
@@ -358,7 +358,7 @@ test('the signed-in app bar fits with Sign out on one line and every link shown 
     expect(bar.scroll, `${width}: page width`).toBeLessThanOrEqual(width);
     for (const part of bar.parts) expect(part.right, `${width}: ${part.name} inside the bar`).toBeLessThanOrEqual(bar.right + 0.5);
     expect(bar.signOutLines, `${width}: Sign out on one line`).toBe(1);
-    expect(bar.links.map(link => link.view)).toEqual(['overview', 'prs', 'lanes', 'runs', 'logs', 'manage']);
+    expect(bar.links.map(link => link.view)).toEqual(['overview', 'prs', 'lanes', 'mergecraft', 'runs', 'logs', 'manage']);
     for (const link of bar.links) {
       expect(link.visible, `${width}: ${link.view} shown`).toBe(true);
       expect(link.lines, `${width}: ${link.view} on one line`).toBe(1);
