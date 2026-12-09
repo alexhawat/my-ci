@@ -18,6 +18,7 @@ import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
 import {mergecraftPrSummary} from './mergecraft-ui.mjs';
+import {editorRows} from './editor-list.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
 // Native dialogs restore their invoker while it remains connected. A polled list can
@@ -37,6 +38,7 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
+let mergecraftData = {editor: null, repos: [], rows: [], routeRepo: null, selected: null, error: '', request: 0};
 let openPRs = [], prMode = 'open', prRequest = 0;
 const defaultRunSort = {key:'created', direction:'desc'};
 const historySort = {...defaultRunSort}, overviewSort = {...defaultRunSort};
@@ -97,15 +99,17 @@ function prepareView(name) {
   $('admin-menu').classList.toggle('current', !!$('admin-menu').querySelector('[aria-current]'));
   $('section-label').textContent = 'Workspace / ' + (name === 'overview' ? 'Overview' : destinations[name]);
   $('heading').textContent = destinations[name];
+  showMergecraftLink();
   titlePage();
 }
-async function view(name) {
+async function view(name, repo = null) {
   prepareView(name);
   renderCurrentList();
   if (name === 'preferences') renderPreferences();
   if (name === 'logs') await loadLogs({reloadRuns:true});
   if (name === 'prs') await loadPRs();
   if (name === 'lanes') await loadLanes();
+  if (name === 'mergecraft') await loadMergecraft(repo);
   if (name === 'execution') await loadExecution();
   if (name === 'analytics') await loadAnalytics();
 }
@@ -832,6 +836,64 @@ function filterRepos() {
 const watchOnly = r => effectiveMode(r) === 'watch';
 const mergecraft=()=>!!state.integrations?.mergecraft;
 const agentAccess=()=>!!state.integrations?.agent_access;
+function showMergecraftLink() {
+  const link = $('primary-nav').querySelector('[data-view="mergecraft"]');
+  if (link) link.hidden = !mergecraft();
+}
+function mergecraftReviewerCount(name) {
+  const config = state.repos.find(repo => repo.name === name)?.config;
+  return Array.isArray(config?.review_pipeline) ? config.review_pipeline.length : 0;
+}
+function mergecraftRow() {
+  return mergecraftData.rows.find(row => row.repo === mergecraftData.selected) || null;
+}
+async function loadMergecraft(repo = null) {
+  if (!mergecraft()) return;
+  const request = ++mergecraftData.request;
+  try {
+    const [editor, repos] = await Promise.all([api('/editor/v1'), api('/editor/v1/repos')]);
+    if (request !== mergecraftData.request || currentView !== 'mergecraft') return;
+    mergecraftData.editor = editor;
+    mergecraftData.repos = repos;
+    mergecraftData.rows = editorRows(repos.map(row => ({...row, reviewerCount: mergecraftReviewerCount(row.repo)})));
+    mergecraftData.error = '';
+  } catch (error) {
+    if (request !== mergecraftData.request || currentView !== 'mergecraft') return;
+    mergecraftData.error = error.message;
+  }
+  mergecraftData.routeRepo = repo;
+  mergecraftData.selected = repo || null;
+  renderMergecraft();
+}
+function renderMergecraft() {
+  if (!mergecraft()) return;
+  $('mergecraft-status').textContent = mergecraftData.error;
+  const selected = mergecraftData.selected;
+  const list = mergecraftData.rows.map(row => `<button type="button" class="button${row.repo === selected ? ' primary' : ''}" data-mergecraft-repo="${esc(row.repo)}" aria-pressed="${row.repo === selected}">
+    <strong>${esc(row.repo)}</strong><small>${esc(row.sentence)} · ${esc(row.threshold || 'No threshold')}${row.blocker ? ' · ' + esc(row.blocker) : ''}</small></button>`).join('');
+  replaceHTML($('mergecraft-list'), list ? `<div class="button-row">${list}</div>` : '<p class="muted">No repositories.</p>');
+  $('mergecraft-banner').hidden = !mergecraftRow()?.readOnly;
+  renderMergecraftPanel();
+}
+function renderMergecraftPanel() {
+  const panel = $('mergecraft-panel');
+  const row = mergecraftRow();
+  if (!row) {
+    replaceHTML(panel, '<p class="muted">Choose a repository to open its review pipeline.</p>');
+    return;
+  }
+  if (!mergecraftData.editor || mergecraftData.editor.editor?.state !== 'ready') {
+    replaceHTML(panel, '<p class="muted">Loading the editor state…</p>');
+    return;
+  }
+  replaceHTML(panel, '<p class="muted">Opening the editor…</p>');
+}
+$('mergecraft-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-mergecraft-repo]');
+  if (!button) return;
+  history.pushState({}, '', routeHref('mergecraft', null, button.dataset.mergecraftRepo));
+  applyRoute().catch(error => notice(error.message));
+});
 const dateHint = 'Choose one date for a single day, or both for a date range.';
 function periodFilter(prefix) {
   const period = $(prefix+'-period').value;
@@ -924,7 +986,7 @@ function render() {
   $('updated').textContent=state.last_poll?'Synced '+date(state.last_poll):'Waiting for first sync';
   if (state.last_poll && Date.now()/1000 - state.last_poll > 3 * (state.poll_seconds || 60)) $('updated').textContent += ' · sync overdue';
   renderCurrentList();
-  showIntegrations(); if(currentView==='preferences') renderPreferences();
+  showIntegrations(); showMergecraftLink(); if(currentView==='preferences') renderPreferences();
   // The worker's own error is shown while it lasts and cleared when it ends, without
   // replacing a message from an action the operator has just taken in a dialog.
   if(state.error){if(state.error!==workerError){workerError=state.error;$('notice').textContent=workerError;$('notice').hidden=false;}}
@@ -2113,17 +2175,22 @@ function closeMenus() {
   $('menu-toggle').setAttribute('aria-expanded','false');
 }
 async function applyRoute({initial = false, restore = false} = {}) {
-  const {view:name,run} = routeFrom(location.search);
+  let {view:name, run, repo} = routeFrom(location.search);
   const saved = history.state?.dashboardContext;
   closeMenus();
+  // Off means absent: the mergeCraft tab is not a destination while the add-on is off.
+  if (name === 'mergecraft' && !mergecraft()) {
+    name = 'overview'; repo = null;
+    history.replaceState({...history.state}, '', routeHref('overview'));
+  }
   if (!run && $('run-detail').open) $('run-detail').close();
-  const change = currentView !== name || initial;
+  const change = currentView !== name || initial || (name === 'mergecraft' && repo !== mergecraftData.routeRepo);
   if (change) {
     if (restore && name === 'prs' && saved?.prMode) {
       prMode = saved.prMode; updatePRMode();
     }
     if (restore && name === 'analytics' && saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
-    await view(name);
+    await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
   }
   if (run) {
