@@ -352,3 +352,68 @@ def test_serve_offers_login_when_auth_supported(tmp_path):
         with patch.object(auth_gate, "offer_dashboard_login", return_value=False) as offer:
             auth_gate.gate_tailscale_exposure(tmp_path, config, yes=True, accept_public_funnel=False)
             offer.assert_called_once()
+
+
+class EditorPlan(CommandPlan):
+    """A non-dry plan whose editor state command and editor start have chosen exits."""
+
+    def __init__(self, *, addon_exit: int = 0, editor_exit: int = 0):
+        super().__init__(dry_run=False)
+        self.addon_exit = addon_exit
+        self.editor_exit = editor_exit
+
+    def run(self, args, *, cwd=None, env=None, input_text=None, check=True, **kwargs):
+        import subprocess
+
+        self.commands.append(args)
+        if "localci.editor_proxy" in args:
+            return subprocess.CompletedProcess(args, self.addon_exit, "", "")
+        if args[-1] == "editor":
+            return subprocess.CompletedProcess(args, self.editor_exit, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def _editor_commands(plan):
+    return [
+        command for command in plan.commands if "localci.editor_proxy" in command or command[-1] == "editor"
+    ]
+
+
+def test_local_target_starts_the_editor_only_when_the_add_on_is_on(tmp_path):
+    config = SetupConfig(build_review_image=False)
+    on = EditorPlan(addon_exit=0)
+    LocalTarget().deploy(on, tmp_path, config)
+    assert ["docker", "compose", "--profile", "mergecraft", "up", "-d", "editor"] in on.commands
+    assert [
+        "docker",
+        "compose",
+        "exec",
+        "-T",
+        "app",
+        "python",
+        "-m",
+        "localci.editor_proxy",
+        "--state",
+        "--require-addon",
+    ] in on.commands
+
+    off = EditorPlan(addon_exit=3)
+    lines = LocalTarget().deploy(off, tmp_path, config)
+    assert lines
+    assert ["docker", "compose", "--profile", "mergecraft", "up", "-d", "editor"] not in off.commands
+    assert not [command for command in off.commands if command[-1] == "editor"]
+
+
+def test_local_target_survives_an_editor_that_will_not_start(tmp_path):
+    config = SetupConfig(build_review_image=False)
+    plan = EditorPlan(addon_exit=0, editor_exit=1)
+    lines = LocalTarget().deploy(plan, tmp_path, config)
+    assert lines
+    assert ["docker", "compose", "--profile", "mergecraft", "up", "-d", "editor"] in plan.commands
+
+
+def test_a_dry_run_records_neither_editor_command(tmp_path):
+    plan = CommandPlan(dry_run=True)
+    config = SetupConfig(build_review_image=False)
+    LocalTarget().deploy(plan, tmp_path, config)
+    assert _editor_commands(plan) == []

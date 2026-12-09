@@ -236,3 +236,58 @@ def test_helper_script_fast_forwards_and_rebuilds(tmp_path):
     (checkout / "file").write_text("local edit\n")
     result = subprocess.run(["sh", "-c", updater.SCRIPT], env=env, capture_output=True, text=True)
     assert result.returncode == 3 and "uncommitted changes" in result.stderr
+
+
+def _fake_compose(path):
+    path.write_text(
+        "#!/bin/sh\n"
+        'echo "$@" >> "$COMPOSE_LOG"\n'
+        'case "$*" in\n'
+        '  *"--state --require-addon") exit "${ADDON_EXIT:-0}" ;;\n'
+        '  *"--profile mergecraft up"*) exit "${EDITOR_EXIT:-0}" ;;\n'
+        "esac\n"
+        "exit 0\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _run_editor_block(tmp_path, *, addon_exit: int, editor_exit: int):
+    compose = _fake_compose(tmp_path / "compose")
+    log = tmp_path / "compose.log"
+    env = {
+        **os.environ,
+        "LOCALCI_COMPOSE": str(compose),
+        "COMPOSE_LOG": str(log),
+        "ADDON_EXIT": str(addon_exit),
+        "EDITOR_EXIT": str(editor_exit),
+    }
+    result = subprocess.run(["sh", "-c", updater.EDITOR_BLOCK], env=env, capture_output=True, text=True)
+    return result, log.read_text() if log.exists() else ""
+
+
+def test_the_helper_script_ends_with_the_guarded_editor_block():
+    assert updater.EDITOR_BLOCK.strip() in updater.SCRIPT
+    assert updater.SCRIPT.rstrip().endswith(updater.EDITOR_BLOCK.strip())
+    assert updater.SERVICES == ("app", "worker")
+
+
+def test_the_editor_block_starts_the_editor_when_the_add_on_is_on(tmp_path):
+    result, log = _run_editor_block(tmp_path, addon_exit=0, editor_exit=0)
+    assert result.returncode == 0
+    assert "exec -T app python -m localci.editor_proxy --state --require-addon" in log
+    assert "--profile mergecraft up -d --no-build editor" in log
+
+
+def test_the_editor_block_does_nothing_when_the_add_on_is_off(tmp_path):
+    result, log = _run_editor_block(tmp_path, addon_exit=3, editor_exit=0)
+    assert result.returncode == 0
+    assert "localci.editor_proxy --state --require-addon" in log
+    assert "--profile mergecraft up" not in log
+
+
+def test_a_failure_to_start_the_editor_does_not_fail_the_update(tmp_path):
+    result, log = _run_editor_block(tmp_path, addon_exit=0, editor_exit=1)
+    assert result.returncode == 0
+    assert "--profile mergecraft up -d --no-build editor" in log
+    assert "editor" in (result.stderr + result.stdout).lower()
