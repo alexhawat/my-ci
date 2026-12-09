@@ -90,10 +90,11 @@ h1{font-size:clamp(29px,3.5vw,49px);line-height:1.06;letter-spacing:-.045em;marg
 @media(max-width:960px){
   .bar-inner{gap:12px}#primary-nav{gap:2px}#primary-nav a,#admin-menu>summary{padding:8px 7px}.appearance{gap:5px}
 }
-@media(min-width:761px) and (max-width:960px){
+@media(min-width:761px) and (max-width:1100px){
   /* Six links share the bar here. The theme select keeps its label for assistive
      technology; only the word is hidden until the links move into the menu. */
   .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .bar-inner{gap:8px}
   #primary-nav a,#admin-menu>summary{padding:8px 5px;font-size:13px}
 }
 @media(max-width:870px){
@@ -189,5 +190,5 @@ svg.timing-bar{display:block;width:100%}
 @media(max-width:480px),(min-width:761px) and (max-width:1100px){
   .bar-inner:has(#logout-dashboard:not([hidden])) .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 }
-@media(min-width:961px) and (max-width:1100px){.bar-inner:has(#logout-dashboard:not([hidden])){gap:16px}}
+@media(min-width:961px) and (max-width:1100px){.bar-inner:has(#logout-dashboard:not([hidden])){gap:8px}}
 @media(max-width:400px),(min-width:761px) and (max-width:820px){.bar-inner:has(#logout-dashboard:not([hidden])) .brand{font-size:0;gap:0}}
