@@ -69,6 +69,7 @@ input[type=radio]{accent-color:var(--green);width:15px;height:15px;margin:0;padd
 
 #mergecraft-list .button{display:grid;gap:4px;text-align:left;max-width:100%}
 #mergecraft-list .button small{color:var(--muted);font-size:11px}
+#mergecraft-list .button.primary small{color:var(--primary-text)}
 #mergecraft-panel iframe{width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
 #mergecraft-panel>p{margin:0;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--panel);line-height:1.8}
 .confirmation-details{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;background:var(--log-bg);border:1px solid var(--line);border-radius:6px;padding:12px;font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--log-text)}
