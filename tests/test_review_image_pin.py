@@ -11,8 +11,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).parents[1]
 NEW_REVISION = "f6599f88c683b52a972cac5097d599e9c467c5a2"
 OLD_REVISION = "6dc67ab3ce873a4b313553d5e1ac9e469295eb03"
@@ -61,10 +59,6 @@ def review_build_commands(script: str) -> list[str]:
     return commands
 
 
-@pytest.mark.xfail(
-    reason="green after W2: the revision moves to the mergeCraft commit with hosted mode",
-    strict=False,
-)
 def test_the_revision_is_one_value_in_the_four_places():
     script = read("scripts/build_review.sh")
     dockerfile = read("Dockerfile.review")
@@ -74,16 +68,11 @@ def test_the_revision_is_one_value_in_the_four_places():
     assert HEX40.findall(readme) == [NEW_REVISION]
 
 
-@pytest.mark.xfail(reason="green after W2: the old pin is replaced everywhere", strict=False)
 def test_the_revision_is_not_the_previous_pin():
     for name in ("scripts/build_review.sh", "Dockerfile.review", "README.md"):
         assert OLD_REVISION not in read(name), name
 
 
-@pytest.mark.xfail(
-    reason="green after W2: the published image of the new revision is pinned by digest",
-    strict=False,
-)
 def test_the_base_image_is_digest_pinned_to_the_verified_release():
     dockerfile = read("Dockerfile.review")
     [base] = re.findall(r"^ARG BASE_IMAGE=(\S+)$", dockerfile, re.M)
@@ -98,10 +87,6 @@ def test_the_cosign_lines_are_byte_equal_to_the_baseline():
     assert script.count("--certificate-oidc-issuer") == 1
 
 
-@pytest.mark.xfail(
-    reason="green after W3: the script labels both review builds with the contract",
-    strict=False,
-)
 def test_both_dockerfile_builds_carry_the_editor_contract_label():
     commands = review_build_commands(read("scripts/build_review.sh"))
     assert len(commands) == 2, commands
@@ -110,10 +95,6 @@ def test_both_dockerfile_builds_carry_the_editor_contract_label():
         assert CONTRACT_LABEL in command, command
 
 
-@pytest.mark.xfail(
-    reason="green after W3: the script reads the label before and verifies it after the build",
-    strict=False,
-)
 def test_the_script_verifies_the_contract_after_the_build():
     script = read("scripts/build_review.sh")
     reads = [match.start() for match in re.finditer("--print-contract", script)]

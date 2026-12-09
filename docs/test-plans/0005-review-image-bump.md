@@ -6,9 +6,11 @@
 This is the contract-to-test map for the W1 red suite. The suite was written before W2 and
 W3 exist: it collects and lints clean, the files it reads are the real repository files, and
 the tests that pin the new revision, digest, label and state machine fail on the base revision
-as expected. Every test whose behaviour a later wave adds carries a non-strict
-`@pytest.mark.xfail(..., strict=False)` tagged with the wave that greens it. No test starts
-Docker, contacts github.com or a provider, or reads `LOCALCI_TOKEN_FILE`.
+as expected. Every test whose behaviour a later wave adds carried a non-strict
+`@pytest.mark.xfail(..., strict=False)` tagged with the wave that greens it; **all of those
+markers were removed at W2.R and W3.R** and the tests below now run as ordinary tests
+(no xfail, xpass, skip or todo). No test starts Docker, contacts github.com or a provider, or
+reads `LOCALCI_TOKEN_FILE`.
 
 Baseline for this plan: `main` @ `e9bdbce`. New pin from W0.2: mergeCraft
 `f6599f88c683b52a972cac5097d599e9c467c5a2`, published image
@@ -57,13 +59,13 @@ socket the label is irrelevant and `meta` decides `ready`/`contract-mismatch`.
 
 | Contract | Test | Observable |
 |----------|------|------------|
-| Socket absent, no `review_image` / no label / null label | `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[no-review-image,no-label,null-label]` *(W3)* | `editor.state == "image-too-old"`, `contract is None` |
-| Socket absent, label not an integer | `::test_a_missing_socket_uses_the_reported_review_image_label[not-an-integer,float-string,float]` *(W3)* | `image-too-old` |
+| Socket absent, no `review_image` / no label / null label | `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[no-review-image,no-label,null-label]` | `editor.state == "image-too-old"`, `contract is None` |
+| Socket absent, label not an integer | `::test_a_missing_socket_uses_the_reported_review_image_label[not-an-integer,float-string,float]` | `image-too-old` |
 | Socket absent, label present | `::test_a_missing_socket_uses_the_reported_review_image_label[label-present]` | `not-running` |
 | No status record | `::test_a_missing_socket_uses_the_reported_review_image_label[no-status-record]` | `not-running` (the raw row is absent, not merely empty) |
 | The label never overrides `meta` | `::test_the_review_image_label_never_overrides_the_meta_contract` (contract 1/7 × label `None`/`"1"`/`"not-a-number"`) | `ready`+1 or `contract-mismatch`+7 |
 | `--state` reports the same label-driven state | `::test_the_state_command_reports_the_same_label_driven_state` (the same table) | one JSON line, the same state as the API |
-| The heartbeat carries the label and re-reads it on a new image id | `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` *(W3)* | `worker_status.review_image == {"id": …, "editor_contract": "1"}` then `"2"`, at least two faked `docker … inspect` calls |
+| The heartbeat carries the label and re-reads it on a new image id | `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` | `worker_status.review_image == {"id": …, "editor_contract": "1"}` then `"2"`, at least two faked `docker … inspect` calls |
 | The doctor row for a stale image names the rebuild | `test_doctor_editor.py::test_the_image_too_old_row_names_the_rebuild_command` | `mergeCraft editor: image-too-old. Rebuild it with scripts/build_review.sh, then start the editor service` |
 
 The Docker call in the heartbeat test is faked at `asyncio.create_subprocess_exec` (the house
@@ -74,34 +76,56 @@ common `--format`/`-f` templates. No Docker daemon is reached.
 
 | Contract | Test | Observable |
 |----------|------|------------|
-| `1.23.0` is accepted and preserves bound findings | `test_review_startup.py::test_new_image_evidence_schema_preserves_bound_findings[1.23.0]` *(W2)* | `recover_findings` returns the change-scoped findings for a bound packet |
+| `1.23.0` is accepted and preserves bound findings | `test_review_startup.py::test_new_image_evidence_schema_preserves_bound_findings[1.23.0]` | `recover_findings` returns the change-scoped findings for a bound packet |
 | Older versions keep working | `::test_new_image_evidence_schema_preserves_bound_findings[1.19.0,1.21.0]` | unchanged, pass before and after |
 | An unknown or missing version fails closed | `test_review_evidence.py::test_an_unknown_or_missing_evidence_schema_is_refused` (`1.24.0`, missing) | `ValueError("Unsupported or missing evidence schema")` |
 
-## Expected-failure markers and the wave that clears each
+## Reconciliation record (W2.R, W3.R, W4.R)
 
-| Marker reason | Tests | Greens at |
-|---------------|-------|-----------|
-| `green after W2: the revision moves to the mergeCraft commit with hosted mode` | `test_review_image_pin.py::test_the_revision_is_one_value_in_the_four_places` | W2 |
-| `green after W2: the old pin is replaced everywhere` | `test_review_image_pin.py::test_the_revision_is_not_the_previous_pin` | W2 |
-| `green after W2: the published image of the new revision is pinned by digest` | `test_review_image_pin.py::test_the_base_image_is_digest_pinned_to_the_verified_release` | W2 |
-| `green after W2: PACKET_SCHEMA_VERSION 1.23.0 joins the accepted set` | `test_review_startup.py::test_new_image_evidence_schema_preserves_bound_findings[1.23.0]` | W2 |
-| `green after W3: the script labels both review builds with the contract` | `test_review_image_pin.py::test_both_dockerfile_builds_carry_the_editor_contract_label` | W3 |
-| `green after W3: the script reads the label before and verifies it after the build` | `test_review_image_pin.py::test_the_script_verifies_the_contract_after_the_build` | W3 |
-| `green after W3: editor_state reads the review image label from worker_status` | `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[no-review-image,no-label,null-label,not-an-integer,float-string,float]`, `::test_the_state_command_reports_the_same_label_driven_state[same ids]` | W3 |
-| `green after W3: the heartbeat reports the review image editor contract label` | `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` | W3 |
+All expected-failure markers from W1 are gone; no test in this plan's scope is xfail, xpass,
+skipped or todo. Only `tests/test_review_image_pin.py`, `tests/test_editor_state.py`,
+`tests/test_worker.py` and `tests/test_review_startup.py` changed (the marker removals), plus
+the now-unused `import pytest` in `test_review_image_pin.py`.
 
-`W2.R` removes the four W2 markers and runs those tests unmarked. `W3.R` removes the four W3
-markers (including the per-parameter marks in `test_editor_state.py`). This plan splits W1.1
-because the revision/digest half is W2's and the label half is W3's, even though the plan's
-W2.R text names W1.1 as a whole; the W3 half cannot pass at W2 by construction.
+| Wave | Unmarked tests | Command | Outcome |
+|------|----------------|---------|---------|
+| W2.R | `test_review_image_pin.py::test_the_revision_is_one_value_in_the_four_places`, `::test_the_revision_is_not_the_previous_pin`, `::test_the_base_image_is_digest_pinned_to_the_verified_release`, `test_review_startup.py::test_new_image_evidence_schema_preserves_bound_findings[1.23.0]` | `uv run pytest -q <four node ids>` | 4 passed |
+| W2.R | the whole of W1.3 (`tests/test_review_startup.py`, `tests/test_review_evidence.py`) | `uv run pytest -q tests/test_review_startup.py tests/test_review_evidence.py` | 83 passed |
+| W3.R | the whole of W1.1 (`tests/test_review_image_pin.py`), W1.2's state tables and the heartbeat | `uv run pytest -q tests/test_review_image_pin.py tests/test_editor_state.py tests/test_worker.py` | 55 passed |
+| W3.R | `test_review_image_pin.py::test_both_dockerfile_builds_carry_the_editor_contract_label`, `::test_the_script_verifies_the_contract_after_the_build`, `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label` (all 8 params: `no-status-record,no-review-image,no-label,null-label,label-present,not-an-integer,float-string,float`), `::test_the_state_command_reports_the_same_label_driven_state` (same 8), `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` | `uv run pytest -q tests/test_review_image_pin.py tests/test_editor_state.py tests/test_worker.py` | 55 passed |
+| W4.R | full list from `AGENTS.md` § Commands | see below | **not met** — one product-code defect |
+
+W2.R also verified from `.ignorelocal/evidence/0005-review-image-bump/w2-build2.log` that the
+build ended `EXIT=0`, built `localci-review:1` from mergeCraft `f6599f88…`, and that all
+fourteen `patches/test_*.py` files ran (`--network=none`) and printed 23 `PASS` lines, and that
+`git diff e9bdbce -- patches/test_*.py` is only the D5 `1.21.0` → `1.23.0` literal in
+`patches/test_review_config.py`.
+
+W4.R command outcomes: `uv run ruff check .` 0, `uv run ruff format --check .` 0,
+`uv run pyright -p pyproject.toml` 0 (0 errors), `node --check localci/static/app.js` 0,
+`node --test tests/*.mjs` 144 pass, `uv run pytest -q tests/test_public_release.py` 13 pass,
+and `uv run pytest -q` 2663 passed, 1 skipped, **1 failed**:
+`tests/test_lane_sync.py::test_product_code_names_no_plan_ids` reports
+`controller.py:116` because the W3 docstring in `localci/controller.py::read_review_image`
+says `plan 0005 D7`, which the repo-wide hygiene guard forbids. That is product code (added
+by commit `22ff076`), not a test defect, so W4.R is left open for `wave-plan-executor`; no
+test was weakened. Failure output:
+`.ignorelocal/evidence/0005-review-image-bump/w4r-lane-sync-failure.log`, full run:
+`.ignorelocal/evidence/0005-review-image-bump/w4r-full-pytest.log`.
+
+How to run a contract by hand: the URL-read contracts use
+`uv run pytest -q tests/test_review_image_pin.py` (files only), the state contracts
+`uv run pytest -q tests/test_editor_state.py tests/test_worker.py tests/test_doctor_editor.py`
+(fake Docker at `asyncio.create_subprocess_exec`, no daemon), and the schema contracts
+`uv run pytest -q tests/test_review_startup.py tests/test_review_evidence.py`.
 
 ## W1.4 baseline failures and characterisations
 
 Baseline failures (observed on `e9bdbce`, each xfail as above): the five `test_review_image_pin`
 contracts that name the new revision/digest/label, the `1.23.0` schema case, the twelve
 label-driven state cases (API and `--state`), and the heartbeat label case. 19 xfailed in the
-targeted W1 run.
+targeted W1 run. At W2.R/W3.R all 19 pass unmarked; W4.R's full run confirms the
+characterisations below still pass, with no test amended.
 
 Characterisations and guards that already pass and must keep passing, unedited:
 

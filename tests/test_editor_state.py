@@ -283,25 +283,18 @@ def test_the_state_command_reads_the_database_without_migrating(tmp_path, monkey
 # ------------------------------------------------ the review image label (plan 0005, W1.2, D7)
 
 
-W3_LABEL = pytest.mark.xfail(
-    reason="green after W3: editor_state reads the review image label from worker_status",
-    strict=False,
-)
-
 # D7's table.  The cases that already answer `not-running` are guards: the label may
 # make a dead socket `image-too-old`, but it may never change that answer to something
 # else, and no status record stays `not-running`.
 ABSENT_SOCKET_CASES = [
     pytest.param(None, "not-running", id="no-status-record"),
-    pytest.param({"heartbeat": 1.0}, "image-too-old", id="no-review-image", marks=W3_LABEL),
-    pytest.param({"review_image": {"id": REVIEW_IMAGE_ID}}, "image-too-old", id="no-label", marks=W3_LABEL),
-    pytest.param({"review_image": _review_image(None)}, "image-too-old", id="null-label", marks=W3_LABEL),
+    pytest.param({"heartbeat": 1.0}, "image-too-old", id="no-review-image"),
+    pytest.param({"review_image": {"id": REVIEW_IMAGE_ID}}, "image-too-old", id="no-label"),
+    pytest.param({"review_image": _review_image(None)}, "image-too-old", id="null-label"),
     pytest.param({"review_image": _review_image("1")}, "not-running", id="label-present"),
-    pytest.param(
-        {"review_image": _review_image("one")}, "image-too-old", id="not-an-integer", marks=W3_LABEL
-    ),
-    pytest.param({"review_image": _review_image("1.0")}, "image-too-old", id="float-string", marks=W3_LABEL),
-    pytest.param({"review_image": _review_image(1.5)}, "image-too-old", id="float", marks=W3_LABEL),
+    pytest.param({"review_image": _review_image("one")}, "image-too-old", id="not-an-integer"),
+    pytest.param({"review_image": _review_image("1.0")}, "image-too-old", id="float-string"),
+    pytest.param({"review_image": _review_image(1.5)}, "image-too-old", id="float"),
 ]
 
 

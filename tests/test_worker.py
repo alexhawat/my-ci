@@ -227,10 +227,6 @@ def _inspect_output(args, image: dict) -> bytes:
     return image["id"].encode()
 
 
-@pytest.mark.xfail(
-    reason="green after W3: the heartbeat reports the review image editor contract label",
-    strict=False,
-)
 async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, monkeypatch):
     """D7: the worker reads the label and reports it; the image id change refreshes it."""
     image = {"id": "sha256:" + "1" * 64, "label": "1"}
