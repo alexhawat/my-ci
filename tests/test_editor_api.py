@@ -6,10 +6,12 @@ middleware, so the 404-when-off gate, the Tailscale/origin checks, the
 them.
 """
 
+import asyncio
 import json
 import secrets
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from editor_base_pull_support import BasePullGitHub, base_pull_harness
 from editor_base_pull_support import body as base_pull_body
@@ -28,6 +30,8 @@ from editor_support import (
     reviewed,
     url,
 )
+
+import localci.editor_api as editor_api
 
 BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
 WRITE_BODY = {"revision": "0" * 16, **BODY}
@@ -815,12 +819,6 @@ def test_a_no_change_real_request_does_not_start_the_window(tmp_path, monkeypatc
 
 
 async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeypatch):
-    import asyncio
-
-    import httpx
-
-    import localci.editor_api as editor_api
-
     now = [100.0]
     monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
     entered = asyncio.Event()
@@ -843,7 +841,6 @@ async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeyp
             first = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
             await asyncio.wait_for(entered.wait(), 5)
             second = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
-            await asyncio.sleep(0.1)
             release.set()
             first_response = await first
             second_response = await second
