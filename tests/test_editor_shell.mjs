@@ -476,6 +476,18 @@ test('dirty sets and clears the guard', async () => {
   assert.deepEqual(reply(harness, 1).message.payload, {dirty: false});
 });
 
+test('theme, reload and closing events go to the frame window with "*"', () => {
+  const harness = makeShell();
+  harness.shell.sendTheme('light');
+  harness.shell.reload();
+  harness.shell.closing();
+  assert.deepEqual(harness.frame.messages.map(({message, target}) => ({message, target})), [
+    {message: {friend: 1, type: 'theme', payload: {theme: 'light'}}, target: '*'},
+    {message: {friend: 1, type: 'reload', payload: {}}, target: '*'},
+    {message: {friend: 1, type: 'closing', payload: {}}, target: '*'},
+  ]);
+});
+
 test('every reply goes to the frame window with "*" and only the D6 keys', async () => {
   const harness = makeShell();
   await send(harness, data('ready', {contract: 1}, 24));
