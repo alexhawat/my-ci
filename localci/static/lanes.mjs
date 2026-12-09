@@ -15,7 +15,7 @@ function alternatives(values) {
   return values.length < 2 ? values.join('') : values.slice(0, -1).join(', ') + ' or ' + values.at(-1);
 }
 
-function matcherPhrase(match) {
+export function matcherPhrase(match) {
   const parts = [];
   if (match.authors?.length) parts.push('by ' + alternatives(match.authors));
   if (match.labels?.length) parts.push('labelled ' + match.labels.join(' and '));

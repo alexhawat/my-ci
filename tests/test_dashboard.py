@@ -1826,3 +1826,72 @@ def test_the_lanes_payload_carries_each_prs_attempts_and_the_promotions(client):
         "created": 500.0,
         "paused": 0,
     }
+
+
+# ---------------------------------------------------------------- lane rules editor choices
+
+
+def test_lane_choices_offer_branches_labels_and_recent_authors(client):
+    http, c = client
+    paths = []
+
+    async def pages(path, **kwargs):
+        paths.append((path, kwargs))
+        if path.endswith("/branches"):
+            return [{"name": "main"}, {"name": "dep_test"}, {"name": "Release"}, {"name": "main"}]
+        return [{"name": "refactor"}, {"name": "dependencies"}]
+
+    c.github.pages = pages
+    c.github.request = AsyncMock(side_effect=AssertionError("lane choices only read pages"))
+    c.store.replace_prs(
+        "o/r", [{**pr(1), "user": {"login": "older-dev"}}, {**pr(7), "user": {"login": "dependabot[bot]"}}]
+    )
+    c.store.upsert_lane_pr(
+        "o/r",
+        3,
+        lane="deps",
+        state="merged",
+        head="a" * 40,
+        base="dep_test",
+        title="Bump x",
+        author="renovate[bot]",
+    )
+    value = http.get("/api/repos/o/r/lane-choices").json()
+    assert value == {
+        "default_branch": "main",
+        "branches": ["dep_test", "main", "Release"],
+        "labels": ["dependencies", "refactor"],
+        "authors": ["dependabot[bot]", "older-dev", "renovate[bot]"],
+        "error": "",
+    }
+    # Bounded reads with the login my-ci already uses; a long list is cut, never refused.
+    assert sorted(paths) == [
+        ("repos/o/r/branches", {"max_pages": 3, "truncate": True}),
+        ("repos/o/r/labels", {"max_pages": 3, "truncate": True}),
+    ]
+
+
+def test_lane_choices_say_why_github_was_not_read_and_still_offer_authors(client):
+    http, c = client
+
+    async def pages(path, **kwargs):
+        if path.endswith("/labels"):
+            raise GitHubError(403, "GET", path)
+        return [{"name": "main"}]
+
+    c.github.pages = pages
+    c.store.replace_prs("o/r", [{**pr(2), "user": {"login": "octo-dev"}}])
+    value = http.get("/api/repos/o/r/lane-choices").json()
+    assert value["branches"] == ["main"] and value["labels"] == [] and value["authors"] == ["octo-dev"]
+    assert value["error"] == "GitHub returned HTTP 403 for GET repos/o/r/labels"
+
+
+def test_lane_choices_are_read_only_need_the_dashboard_login_and_a_known_repository(client):
+    http, c = client
+    c.github.pages = AsyncMock(side_effect=AssertionError("refused before GitHub is read"))
+    assert (
+        http.get("/api/repos/o/r/lane-choices", headers={"Tailscale-User-Login": "stranger"}).status_code
+        == 403
+    )
+    assert http.get("/api/repos/o/missing/lane-choices").json() == {"detail": "Unknown repository"}
+    assert http.post("/api/repos/o/r/lane-choices").status_code == 405

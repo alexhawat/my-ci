@@ -205,6 +205,9 @@ function getResponse(fixture, url) {
     case '/api/agent-tokens': return [];
     case '/api/agent-access': return { http_base: origin + '/api/agent/v1', mcp_url: origin + '/agent/mcp', mcp_config_cursor: {}, mcp_config_claude: {}, tailscale: { summary: 'Fixture connection' } };
   }
+  // The lane rules editor's choices: branches and labels as GitHub lists them, and the
+  // authors of pull requests my-ci has seen.
+  if (pathname.endsWith('/lane-choices')) return fixture.laneChoices || { default_branch: 'main', branches: ['dep_test', 'dependabot/npm/lodash-4.17.21', 'factory/report-export', 'main', 'release'], labels: ['dependencies', 'refactor', 'security'], authors: ['dependabot[bot]', 'octo-dev'], error: '' };
   if (pathname.endsWith('/workflows')) return [{ name: 'CI', path: '.github/workflows/ci.yml', pr: true, source: 'workflows', jobs: ['unit'], secrets: [], variables: [] }];
   if (pathname.endsWith('/workflow')) return { path: '.github/workflows/ci.yml', version: 0, versions: [], content: 'name: CI\non: pull_request\n', source_ref: 'a'.repeat(40) };
   const editorRepo = pathname.match(/^\/api\/editor\/v1\/repos\/([^/]+)\/([^/]+)$/);
@@ -292,6 +295,7 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
     }
     const value = getResponse(fixture, url);
     if (value === undefined) return route.fulfill({ status: 404, json: { detail: 'Resource unavailable' } });
+    if (value?.httpStatus) return route.fulfill({ status: value.httpStatus, json: value.json });
     return typeof value === 'string' ? route.fulfill({ contentType: 'text/plain', body: value }) : route.fulfill({ json: value });
   });
   if (setup) await setup(page);

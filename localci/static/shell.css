@@ -179,9 +179,33 @@ svg.timing-bar{display:block;width:100%}
 .field-error{margin:6px 0 0;color:var(--failure-text);font-size:12px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
 #lane-settings [aria-invalid=true]{border-color:var(--failure-text)}
 #lane-effect p{margin:0 0 6px}#lane-effect p:last-child{margin:0}
-#lane-id-hint{display:block;margin:-4px 0 10px;color:var(--muted);font-size:12px;line-height:1.5}
+/* Each part of the editor says what it does in one line (.lane-why); fields carry an
+   example placeholder and a short hint (.lane-hint) under them. */
+.lane-intro{max-width:78ch}
+.lane-hint{display:block;margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.5}
+.lane-note:empty{display:none}.lane-note{color:var(--secondary)}
+.lane-field{min-width:0}.lane-field>label{display:block}.lane-field>select{display:block;width:100%;margin-top:7px}
+.lane-editor-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.lane-editor-head h4{margin:0}
+.lane-editor-head .lane-switch[data-switch=off]{color:var(--muted)}
+.lane-summary{margin:12px 0 4px;padding:12px 14px;border:1px solid var(--help-border);border-left:3px solid var(--green);border-radius:6px;background:var(--help-bg);color:var(--help-strong);font-size:14px;font-weight:550;line-height:1.55;overflow-wrap:anywhere}
+.lane-step{border-top:1px solid var(--line);margin-top:16px;padding-top:2px}
+.lane-why{margin:0 0 4px;color:var(--muted);font-size:12px;line-height:1.6;max-width:80ch}
+.lane-templates{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--detail-bg)}
+.lane-templates-title{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--secondary)}
+.lane-template-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}
+.lane-template{display:flex;flex-direction:column;gap:4px;text-align:left;padding:12px;border:1px solid var(--button-border);border-radius:7px;background:var(--button-bg);color:var(--button-text);font-size:12px;line-height:1.45}
+.lane-template:hover{background:var(--button-hover)}.lane-template strong{font-size:13px;color:var(--text)}.lane-template span{color:var(--muted)}
+.lane-tokens{list-style:none;margin:7px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
+.lane-token{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border:1px solid var(--chip-border);border-radius:99px;background:var(--chip-bg);color:var(--chip-text);font:12px/1.3 var(--mono,ui-monospace,monospace);max-width:100%;overflow-wrap:anywhere;text-align:left}
+.lane-token span{font-family:inherit;font-size:14px;line-height:1;opacity:.8}.lane-token:hover span{opacity:1}
+.lane-token-field input{display:block;width:100%;margin-top:7px}
+.lane-suggestions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:7px;font-size:11px;color:var(--muted)}
+.lane-suggestion{padding:3px 8px;border:1px dashed var(--button-border);border-radius:99px;background:transparent;color:var(--secondary);font:11px/1.3 var(--mono,ui-monospace,monospace);overflow-wrap:anywhere;text-align:left}
+.lane-suggestion:hover{border-style:solid;background:var(--button-hover);color:var(--text)}
+.lane-empty-rules{padding:4px 0}
+#lane-settings ::placeholder{color:var(--muted);font-style:italic;opacity:.75}
 #lane-id[readonly]{background:transparent;border-style:dashed;color:var(--secondary);cursor:default}
-@media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}}
+@media(max-width:700px){.lane-rule-item{flex-direction:column;align-items:stretch}.lane-editor{padding:12px}.lane-summary{font-size:13px}}
 /* With dashboard login on, Sign out joins the bar. It stays on one line, and the bar
    makes room for it where it is tight: the word "Theme" is hidden visually (the select
    keeps it as its label), and at the narrowest widths the brand shows its logo only (the

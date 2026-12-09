@@ -283,6 +283,7 @@ test('the rules editor shows the server\'s refusal of a title-only matcher besid
   const section = settings.locator('#lane-settings');
   await expect(section.locator('#lane-advanced')).not.toHaveAttribute('open', /.*/);
   await section.getByRole('button', {name: 'Add lane', exact: true}).click();
+  await section.getByRole('button', {name: 'Blank lane', exact: true}).click();
   await section.getByLabel('Lane id', {exact: true}).fill('titles');
   await section.getByLabel('Staging branch', {exact: true}).fill('title_test');
   const matcher = section.getByRole('group', {name: 'Matcher 1', exact: true});
@@ -833,6 +834,7 @@ test('the rules editor keeps a saved lane id and lets a new lane have one', asyn
   await expect(section.locator('#lane-id-hint')).toBeVisible();
   await expect(section.locator('#lane-id-hint')).toContainText('releases its pull requests');
   await section.getByRole('button', {name: 'Add lane', exact: true}).click();
+  await section.getByRole('button', {name: 'Blank lane', exact: true}).click();
   await expect(id).toHaveValue('');
   await expect(id).not.toHaveAttribute('readonly', /.*/);
   await expect(section.locator('#lane-id-hint')).toBeHidden();
@@ -876,4 +878,188 @@ test('sync branches my-ci left alone are named in a notice on the lane panel', a
   const notice = panel(page).locator('.lane-notice');
   await expect(notice).toHaveCount(1);
   await expect(notice).toHaveText('my-ci left these sync branches alone because it could not prove it made their last commit; delete them when convenient: lane-sync/dep_test-20261207-1202');
+});
+
+// ------------------------------------------- the rules editor: templates, choices, hints
+
+async function openLaneSection(page, {fixture = makeLanesFixture(), saves} = {}) {
+  await openDashboard(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}`, route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      saves?.push(route.request().postDataJSON());
+      return route.fulfill({json: {ok: true}});
+    });
+  }});
+  const settings = await openRepo(page, REPO);
+  await settings.getByRole('button', {name: 'Lanes', exact: true}).click();
+  return {fixture, settings, section: settings.locator('#lane-settings')};
+}
+
+test('Add lane offers templates; Dependency updates fills a lane that saves in the stored shape', async ({page}) => {
+  const saves = [];
+  const {fixture, settings, section} = await openLaneSection(page, {saves});
+  const add = section.getByRole('button', {name: 'Add lane', exact: true});
+  await expect(add).toHaveAttribute('aria-expanded', 'false');
+  await add.click();
+  await expect(add).toHaveAttribute('aria-expanded', 'true');
+  const templates = section.getByRole('group', {name: 'Start the new lane from:'});
+  await expect(templates.getByRole('button')).toHaveText([/^Dependency updates/, /^Agent branches/, /^Blank lane/]);
+  await expect(templates.getByRole('button', {name: 'Agent branches', exact: true})).toHaveAccessibleDescription(/factory\//);
+  await templates.getByRole('button', {name: 'Dependency updates', exact: true}).click();
+  await expect(templates).toBeHidden();
+  // The example lane already uses the id deps; the template takes the next free one.
+  await expect(section.getByLabel('Lane id', {exact: true})).toHaveValue('deps-2');
+  await expect(section.getByLabel('Lane id', {exact: true})).toBeFocused();
+  await expect(section.getByLabel('Staging branch', {exact: true})).toHaveValue('deps-staging');
+  await expect(section.locator('#lane-staging-note')).toHaveText("deps-staging does not exist yet: my-ci creates it from main's tip when the lane first runs.");
+  await expect(section.locator('#lane-summary')).toHaveText(
+    'Pull requests by dependabot[bot] or renovate[bot] opened against main merge into deps-staging once their checks pass, then promote to main every 6 hours (you merge each promotion).');
+  await expect(section.locator('#lane-editor-state')).toHaveText('Off');
+  await expect(section.locator('#lane-advanced')).not.toHaveAttribute('open', /.*/);
+  await section.getByLabel('Lane on', {exact: true}).check();
+  await expect(section.locator('#lane-editor-state')).toHaveText('On');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves).toHaveLength(1);
+  expect(saves[0].lanes).toEqual([exampleLane(), {
+    id: 'deps-2', enabled: true, paused: false, staging_branch: 'deps-staging', target_branch: '', create_branch: true,
+    match: [{authors: ['dependabot[bot]', 'renovate[bot]'], labels: [], title_regex: '', head_prefix: ''}],
+    green: {ignore_checks: []}, merge: {method: 'squash', delete_branch: true},
+    fix: {enabled: false, max_attempts: 3, max_usd_per_attempt: 2, daily_usd: 10, deny_paths: ['.github/workflows/'], max_files: 30, max_bytes: 200000, base_wide_threshold: 3},
+    promote: {enabled: true, every_hours: 6, method: 'merge', auto_merge: false},
+  }]);
+  expect(writes(fixture).map(r => r.method + ' ' + r.path)).toEqual([`PUT /api/repos/${REPO}`]);
+});
+
+test('the agent template pairs the factory/ prefix with the worker login', async ({page}) => {
+  const {section} = await openLaneSection(page);
+  await section.getByRole('button', {name: 'Add lane', exact: true}).click();
+  await section.getByRole('button', {name: 'Agent branches', exact: true}).click();
+  const matcher = section.getByRole('group', {name: 'Matcher 1', exact: true});
+  await expect(matcher.getByRole('button', {name: 'Remove author example-operator', exact: true})).toBeVisible();
+  await expect(matcher.getByLabel('Branch prefix', {exact: true})).toHaveValue('factory/');
+  await expect(section.locator('#lane-summary')).toContainText('by example-operator and from a branch starting with "factory/"');
+});
+
+test('opening and closing a saved lane changes nothing, so its rule is not sent', async ({page}) => {
+  const saves = [];
+  const {settings, section} = await openLaneSection(page, {saves});
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  await expect(section.locator('#lane-target option')).toHaveText(['Default branch (main)', 'dep_test', 'dependabot/npm/lodash-4.17.21', 'factory/report-export', 'release']);
+  await expect(section.getByLabel('Target branch', {exact: true})).toHaveValue('');
+  await expect(section.locator('#lane-staging-note')).toHaveText('dep_test exists: pull requests will be merged into it as it is.');
+  await expect(settings.locator('#repo-draft')).toHaveText('No pending changes.');
+  await section.getByRole('button', {name: 'Close lane editor', exact: true}).click();
+  await settings.locator('#repo-timeout').fill('100');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect('lanes' in saves[0], 'an opened but unchanged lane is not sent').toBe(false);
+});
+
+test('branches, labels and authors are offered as choices and saved as the same lists', async ({page}) => {
+  const saves = [];
+  const {settings, section} = await openLaneSection(page, {saves});
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  await section.getByLabel('Target branch', {exact: true}).selectOption('release');
+  await expect(section.locator('#lane-summary')).toContainText('opened against release');
+  await expect(section.locator('#lane-branch-options option')).toHaveCount(5);
+  const first = section.getByRole('group', {name: 'Matcher 1', exact: true});
+  await expect(first.getByRole('button', {name: 'Remove author dependabot[bot]', exact: true})).toBeVisible();
+  // A chosen author is not suggested again; the other common bot and recent authors are.
+  await expect(first.getByRole('button', {name: 'Add author dependabot[bot]', exact: true})).toHaveCount(0);
+  await first.getByRole('button', {name: 'Add author renovate[bot]', exact: true}).click();
+  await expect(first.getByLabel('Authors', {exact: true})).toBeFocused();
+  await first.getByLabel('Authors', {exact: true}).fill('octo-reviewer');
+  await first.getByLabel('Authors', {exact: true}).press('Enter');
+  await expect(settings).toBeVisible();
+  await expect(first.getByRole('button', {name: 'Remove author octo-reviewer', exact: true})).toBeVisible();
+  await first.getByRole('button', {name: 'Remove author dependabot[bot]', exact: true}).click();
+  await first.getByRole('button', {name: 'Add label dependencies', exact: true}).click();
+  await expect(first.locator('.lane-token')).toHaveText(['renovate[bot]×', 'octo-reviewer×', 'dependencies×']);
+  await expect(section.locator('#lane-summary')).toContainText('by renovate[bot] or octo-reviewer and labelled dependencies');
+  // Text left in a box is added when the box loses focus, before Save is handled.
+  await section.getByRole('group', {name: 'Matcher 2', exact: true}).getByLabel('Labels', {exact: true}).fill('security');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves[0].lanes).toEqual([exampleLane({target_branch: 'release', match: [
+    {authors: ['renovate[bot]', 'octo-reviewer'], labels: ['dependencies'], title_regex: '', head_prefix: ''},
+    {authors: [], labels: ['refactor', 'security'], title_regex: '', head_prefix: ''},
+  ]})]);
+});
+
+test('every section explains itself and every remaining text box shows an example', async ({page}) => {
+  const {section} = await openLaneSection(page);
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  for (const name of ['Name and branches', 'Which pull requests', 'When a pull request is green', 'Merging into the staging branch',
+    'Fixing failing pull requests', 'Promoting to the target']) {
+    const step = section.getByRole('region', {name, exact: true});
+    await expect(step.locator('.lane-why')).not.toBeEmpty();
+  }
+  const matcher = section.getByRole('group', {name: 'Matcher 1', exact: true});
+  for (const [field, example] of [[matcher.getByLabel('Title pattern', {exact: true}), '^Bump '], [matcher.getByLabel('Branch prefix', {exact: true}), 'factory/'],
+    [section.getByLabel('Checks not required (one per line)', {exact: true}), 'mergecraft review\nlicense/cla'],
+    [section.getByLabel('Paths a fix may not change (one prefix per line)', {exact: true}), '.github/workflows/\ndeploy/'],
+    [section.getByLabel('Staging branch', {exact: true}), 'deps-staging'], [section.getByLabel('Lane id', {exact: true}), 'deps']]) {
+    await expect(field).toHaveAttribute('placeholder', example);
+    await expect(field).toHaveAccessibleDescription(/\w/);
+  }
+  await expect(section.getByLabel('Merge method', {exact: true}).locator('option')).toHaveText(
+    ['Squash: one commit per pull request', 'Merge commit: keep every commit', 'Rebase: replay the commits']);
+  await expect(section.getByLabel('Promotion merge method', {exact: true}).locator('option')).toHaveText(['Merge commit (recommended)', 'Squash', 'Rebase']);
+});
+
+test('without GitHub the editor says so, keeps the stored target and accepts typed values', async ({page}) => {
+  const fixture = makeLanesFixture({lane: exampleLane({target_branch: 'stable'})});
+  fixture.laneChoices = {httpStatus: 502, json: {detail: 'GitHub returned HTTP 502 for GET repos/example/atlas/branches'}};
+  const saves = [];
+  const {settings, section} = await openLaneSection(page, {fixture, saves});
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  await expect(section.locator('#lane-choices-status')).toContainText('could not all be read from GitHub');
+  await expect(section.getByLabel('Target branch', {exact: true})).toHaveValue('stable');
+  await expect(section.locator('#lane-target option')).toHaveText(['Default branch (main)', 'stable (not found on GitHub)']);
+  await expect(section.locator('#lane-staging-note')).toBeEmpty();
+  const first = section.getByRole('group', {name: 'Matcher 1', exact: true});
+  await first.getByLabel('Labels', {exact: true}).fill('deps, security,');
+  await expect(first.locator('.lane-token')).toHaveText(['dependabot[bot]×', 'deps×', 'security×']);
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves[0].lanes[0].target_branch).toBe('stable');
+  expect(saves[0].lanes[0].match[0]).toEqual({authors: ['dependabot[bot]'], labels: ['deps', 'security'], title_regex: '', head_prefix: ''});
+});
+
+test('a refused staging branch and a refused author are shown beside their fields', async ({page}) => {
+  const fixture = makeLanesFixture();
+  await openDashboard(page, {fixture, setup: async page => {
+    await page.route(`**/api/repos/${REPO}`, route => route.request().method() !== 'PUT' ? route.fallback() :
+      route.fulfill({status: 422, json: {detail: [
+        {type: 'value_error', loc: ['body', 'lanes', 0, 'staging_branch'], msg: 'Value error, Enter a valid git branch name'},
+        {type: 'too_long', loc: ['body', 'lanes', 0, 'match', 1, 'authors'], msg: 'List should have at most 20 items after validation, not 21'},
+      ]}}));
+  }});
+  const settings = await openRepo(page, REPO);
+  await settings.getByRole('button', {name: 'Lanes', exact: true}).click();
+  const section = settings.locator('#lane-settings');
+  await section.getByRole('button', {name: 'Edit lane deps', exact: true}).click();
+  await section.getByLabel('Staging branch', {exact: true}).fill('bad..name');
+  await settings.locator('#repo-save').click();
+  const staging = section.getByLabel('Staging branch', {exact: true});
+  await expect(staging).toHaveAttribute('aria-invalid', 'true');
+  await expect(staging).toHaveAccessibleDescription(/Enter a valid git branch name/);
+  const authors = section.getByRole('group', {name: 'Matcher 2', exact: true}).getByLabel('Authors', {exact: true});
+  await expect(authors).toHaveAttribute('aria-invalid', 'true');
+  await expect(authors).toHaveAccessibleDescription(/at most 20 items/);
+  await expect(settings).toBeVisible();
+});
+
+test('the lane editor fits the dialog without sideways scrolling and keeps its text readable', async ({page}) => {
+  const {settings, section} = await openLaneSection(page);
+  await section.getByRole('button', {name: 'Add lane', exact: true}).click();
+  await expect(section.locator('.lane-template').first()).toBeVisible();
+  const templates = await page.evaluate(lowestContrast, '#lane-templates');
+  expect(templates.ratio, `lowest contrast "${templates.sample}"`).toBeGreaterThanOrEqual(4.5);
+  await section.getByRole('button', {name: 'Dependency updates', exact: true}).click();
+  await expect(section.locator('.lane-suggestion').first()).toBeVisible();
+  expect(await settings.evaluate(dialog => dialog.scrollWidth - dialog.clientWidth)).toBeLessThanOrEqual(1);
+  const editor = await page.evaluate(lowestContrast, '#lane-editor');
+  expect(editor.ratio, `lowest contrast "${editor.sample}"`).toBeGreaterThanOrEqual(4.5);
 });
