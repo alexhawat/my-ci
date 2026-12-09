@@ -20,10 +20,10 @@ addEventListener('message', event => {
   const data = event.data;
   if (!data || data.friend !== 1) return;
   log('REPLY', {origin: event.origin, data});
-  if (data.id === 1 && data.ok) drive();
+  if (data.id === 1 && data.ok) drive(data.payload);
 });
 
-function drive() {
+function drive(ready) {
   switch (scenario) {
     case 'ready-only':
       break;
@@ -58,7 +58,12 @@ function drive() {
       send('nope', {});
       break;
     case 'dirty':
+      if (!ready?.readOnly) send('dirty', {dirty: true});
+      break;
+    case 'dirty-open-relay-run':
+      if (ready?.readOnly) break;
       send('dirty', {dirty: true});
+      send('open', {target: 'run', id: '9'.repeat(32)});
       break;
     default:
       break;

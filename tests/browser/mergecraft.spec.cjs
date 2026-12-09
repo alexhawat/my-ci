@@ -320,6 +320,75 @@ test('the dirty guard asks before a nav click and before Back', async ({page}) =
   await expect(page.locator('#mergecraft')).toBeVisible();
 });
 
+test('switching repositories while dirty asks before dropping the frame', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  const beforeUnload = () => page.evaluate(() => {
+    const event = new Event('beforeunload', {cancelable: true});
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(await beforeUnload()).toBe(true);
+
+  const relay = page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]');
+  await relay.click();
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+  expect(await beforeUnload()).toBe(true);
+
+  await relay.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page).toHaveURL(/repo=example%2Frelay/);
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#mergecraft-banner')).toBeVisible();
+  expect(await beforeUnload()).toBe(false);
+});
+
+test('an Edit in mergeCraft link also asks before dropping a dirty frame', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty-open-relay-run');
+  const fixture = makeFixture();
+  const relayRun = {...fixture.runs[0], id: '9'.repeat(32), repo: 'example/relay', pr: 7, title: 'Relay run'};
+  fixture.runs.push(relayRun);
+  fixture.state.runs.push(relayRun);
+  fixture.state.latest_runs.push(relayRun);
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  await expect(page.locator('#run-detail')).toBeVisible();
+  const link = page.locator('#run-mergecraft-link a');
+  await expect(link).toBeVisible();
+
+  await link.click();
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+
+  await link.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page).toHaveURL(/repo=example%2Frelay/);
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('a ready frame stays mounted past the no-answer timeout', async ({page}) => {
+  const seen = replies(page);
+  await page.clock.install();
+  await script(page, 'ready-only');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+  await expect.poll(() => seen.some(reply => reply.id === 1 && reply.ok)).toBe(true);
+  await page.clock.fastForward(11_000);
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+  await expect(page.locator('#mergecraft-panel')).not.toContainText('The editor did not answer');
+});
+
 test('the Configure summary and its Edit in mergeCraft link open the tab', async ({page}) => {
   await script(page, 'ready-only');
   const fixture = withReviewers(makeFixture());

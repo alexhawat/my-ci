@@ -123,6 +123,15 @@ test('ready answers the contract, theme, repository and read-only flag', async (
     {contract: 1, theme: 'light', repo: REPO, readOnly: true});
 });
 
+test('a contract-1 ready announces a working frame; a mismatch does not', async () => {
+  let calls = 0;
+  const harness = makeShell({ui: {ready: () => { calls += 1; }}});
+  await send(harness, data('ready', {contract: 1}));
+  assert.equal(calls, 1);
+  await send(harness, data('ready', {contract: 2}));
+  assert.equal(calls, 1);
+});
+
 test('another contract number is answered contract-mismatch and names both numbers', async () => {
   const harness = makeShell();
   await send(harness, data('ready', {contract: 2}));
