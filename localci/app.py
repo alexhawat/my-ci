@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from localci import github_status
-from localci.agent_api import register_agent_api
+from localci.agent_api import EDITOR_MOUNT, register_agent_api
 from localci.agent_dashboard import register_agent_dashboard
 from localci.agent_mcp import build_mcp_app
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
@@ -136,15 +136,13 @@ class IntegrationsUpdate(BaseModel):
     agent_access: bool | None = None
 
 
-def _agent_path(path: str) -> bool:
-    return path.startswith("/api/agent/") or path.startswith("/agent/mcp")
-
-
 def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
     if background:
         raise ValueError("Execution is a separate service; run python -m localci.worker")
     controller = Controller(root)
     token_store = token_store_from_controller(controller)
+    # Imported inside create_app: localci.editor_api reads RepoConfig from this module.
+    from localci.editor_api import PREFIX as EDITOR_PREFIX
 
     def addon_enabled() -> bool:
         return bool(controller.store.integrations().get("agent_access", False))
@@ -180,6 +178,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             controller=controller,
             auth=auth,
             addon_enabled=addon_enabled,
+            editor_prefixes=(EDITOR_PREFIX, EDITOR_MOUNT),
         )
         response = denied if denied is not None else await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -523,11 +522,11 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
 
     editor = editor_proxy.configure(editor_proxy.editor_directory())
     app.state.editor_proxy = editor
-    register_editor_api(app, controller, repo_name)
+    register_editor_api(app, controller)
     editor_proxy.register_editor_proxy(app, controller, editor)
 
     register_agent_dashboard(app, controller)
-    register_agent_api(app, controller, token_store, addon_enabled=addon_enabled)
+    register_agent_api(app, controller, token_store)
     app.mount("/agent/mcp", mcp_asgi)
     if auth is not None:
         app.state.auth = auth

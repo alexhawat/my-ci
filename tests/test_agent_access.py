@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 from urllib.parse import urlparse
 
 import pytest
+from agent_editor_support import agent_editor_harness, agent_url, auth, materialize
+from editor_support import PIPELINE, SETTINGS
 from fastapi.testclient import TestClient
 
 from localci.agent_service import AgentService
@@ -16,6 +18,7 @@ from localci.agent_tokens import (
     token_store_from_controller,
 )
 from localci.app import create_app
+from localci.editor_model import review_revision
 
 WORKFLOW = (
     "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hello\n"
@@ -763,3 +766,112 @@ def test_agent_promote_is_refused_for_a_lane_that_is_off(env):
     assert response.status_code == 409
     assert response.json() == {"detail": "Lane deps is off"}
     assert controller.store.lane_promotion_requests("o/r") == set()
+
+
+# ------------------------------------------------ editor review pipeline (plan 0008)
+
+
+def test_mcp_lists_the_two_review_pipeline_tools_and_no_forbidden_name(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch) as env:
+        raw, _ = env.token(["read", "write-config"], "mcp")
+        headers = mcp_headers(env.controller, raw)
+        assert env.http.post("/agent/mcp/", json=_MCP_INIT, headers=headers).status_code == 200
+        tools = env.http.post(
+            "/agent/mcp/",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers=headers,
+        )
+        listed = {tool["name"]: tool for tool in tools.json()["result"]["tools"]}
+        assert {"get_review_pipeline", "set_review_pipeline"} <= set(listed)
+        assert set(listed["get_review_pipeline"]["inputSchema"]["properties"]) == {"repo"}
+        assert set(listed["set_review_pipeline"]["inputSchema"]["properties"]) == {
+            "repo",
+            "revision",
+            "settings",
+            "pipeline",
+        }
+        forbidden = ("secret", "key", "pull", "try", "compute")
+        new_tools = {"get_review_pipeline", "set_review_pipeline"}
+        assert not [name for name in new_tools if any(word in name for word in forbidden)]
+
+
+@pytest.mark.parametrize("repo", ["o", "o/r/extra", "/o/r", "o/r\n", "o//r"])
+def test_mcp_review_pipeline_repo_must_be_owner_slash_name(tmp_path, monkeypatch, repo):
+    with agent_editor_harness(tmp_path, monkeypatch) as env:
+        raw, _ = env.token(["read", "write-config"], "mcp")
+        for name, arguments in (
+            ("get_review_pipeline", {"repo": repo}),
+            (
+                "set_review_pipeline",
+                {"repo": repo, "revision": "0" * 16, "settings": SETTINGS, "pipeline": PIPELINE},
+            ),
+        ):
+            result = mcp_call(env.http, env.controller, raw, name, arguments)
+            assert result.get("isError") is True
+            assert "owner/name" in result["content"][0]["text"]
+        assert env.controller.store.editor_audit("o/r") == []
+
+
+def test_mcp_get_review_pipeline_is_the_http_answer(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch) as env:
+        raw, _ = env.token(["read"], "reader")
+        http_answer = env.http.get(agent_url("o/r"), headers=auth(raw))
+        assert http_answer.status_code == 200
+        result = mcp_call(env.http, env.controller, raw, "get_review_pipeline", {"repo": "o/r"})
+        assert not result.get("isError")
+        assert json.loads(result["content"][0]["text"]) == http_answer.json()
+
+
+def test_mcp_set_review_pipeline_needs_write_config_and_saves(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch) as env:
+        controller = env.controller
+        materialize(controller, "o/r")
+        revision = review_revision(json.loads(controller.store.repo("o/r")["config"]))
+        arguments = {
+            "repo": "o/r",
+            "revision": revision,
+            "settings": SETTINGS,
+            "pipeline": PIPELINE,
+        }
+        reader, _ = env.token(["read"], "reader")
+        reader_result = mcp_call(env.http, env.controller, reader, "set_review_pipeline", arguments)
+        assert reader_result.get("isError") is True
+        assert "Scope 'write-config' required" in reader_result["content"][0]["text"]
+        assert controller.store.editor_audit("o/r") == []
+
+        writer, meta = env.token(["write-config"], "writer")
+        result = mcp_call(env.http, env.controller, writer, "set_review_pipeline", arguments)
+        assert not result.get("isError"), result
+        saved = json.loads(result["content"][0]["text"])
+        assert set(saved) == {"revision"}
+        assert saved["revision"] == review_revision(json.loads(controller.store.repo("o/r")["config"]))
+        assert json.loads(controller.store.repo("o/r")["config"])["review_pipeline"] == PIPELINE
+        rows = controller.store.editor_audit("o/r")
+        assert [(row["action"], row["result"]) for row in rows] == [("save-review", "ok")]
+        assert rows[0]["actor"] == f"agent:{meta['id']}"
+
+
+def test_editor_routes_add_no_new_scope():
+    from localci.agent_tokens import VALID_SCOPES
+
+    assert VALID_SCOPES == frozenset({"read", "write-config", "write-runs"})
+
+
+def test_mcp_review_pipeline_tools_are_absent_with_mergecraft_off(tmp_path, monkeypatch):
+    """The mergeCraft add-on gates the MCP tools too: off is the unknown-path refusal (D3)."""
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        raw, _ = env.token(["read", "write-config"], "all")
+        before = json.loads(env.controller.store.repo("o/r")["config"])
+        revision = review_revision(before)
+        for name, arguments in (
+            ("get_review_pipeline", {"repo": "o/r"}),
+            (
+                "set_review_pipeline",
+                {"repo": "o/r", "revision": revision, "settings": SETTINGS, "pipeline": PIPELINE},
+            ),
+        ):
+            result = mcp_call(env.http, env.controller, raw, name, arguments)
+            assert result.get("isError") is True
+            assert "Not Found" in result["content"][0]["text"]
+        assert env.controller.store.editor_audit("o/r") == []
+        assert json.loads(env.controller.store.repo("o/r")["config"]) == before

@@ -7,10 +7,10 @@ the Configure dialog (spec §1.1 principle 2).
 
 Three rules shape this module:
 
-- With the mergeCraft add-on off the router's dependency answers exactly what an
+- With the mergeCraft add-on off the dashboard access guard answers exactly what an
   unknown path answers, so the tab and its API are absent together (principle 1).
-- The repository of a request is always the one in its address, resolved through the
-  dashboard's own ``repo_name``; no body names a repository (principle 4).
+- The repository of a request is always the one in its address, resolved through
+  :func:`resolve_repository`; no body names a repository (principle 4).
 - A save goes through ``RepoConfig`` and ``persist_repo_config`` like the Configure
   dialog (principle 5), and its audit row names keys, never values (spec §2).
 """
@@ -25,7 +25,7 @@ from time import monotonic
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
 
@@ -172,7 +172,7 @@ async def editor_state() -> dict:
     return await editor_proxy.configured().state()
 
 
-def _body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
+def parse_body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
     """Validate a request body with its model, refusing anything else as ``422 invalid``.
 
     The body is read raw and validated here so that every refusal carries a ``code``
@@ -192,12 +192,18 @@ def _body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
         raise EditorError(422, "invalid", f"{where}: {message}" if where else message) from None
 
 
-def _repository(repo_name, owner: str, repo: str) -> str:
-    """The repository named in the address, or ``404 unknown-repo`` (never from a body)."""
+def mergecraft_enabled(controller) -> bool:
+    """Whether the mergeCraft add-on is on; one read for every gate and answer (D3)."""
+    return bool(controller.store.integrations().get("mergecraft"))
+
+
+def resolve_repository(controller, name: str) -> str:
+    """The repository of a request, or ``404 unknown-repo`` (never from a body)."""
     try:
-        return repo_name(owner, repo)
-    except HTTPException:
+        controller.store.repo(name)
+    except KeyError:
         raise EditorError(404, "unknown-repo", "Unknown repository") from None
+    return name
 
 
 def _mode(config: dict) -> str:
@@ -293,7 +299,8 @@ def _audit_safely(controller, actor: str, repo: str, result: str) -> None:
         )
 
 
-def _detail(exc: HTTPException) -> str:
+def detail_text(exc: HTTPException | EditorError) -> str:
+    """A refusal's sentence, from an HTTP or an editor exception."""
     return exc.detail if isinstance(exc.detail, str) else str(exc.detail)
 
 
@@ -357,14 +364,129 @@ async def _base_file(controller, name: str, branch: str) -> tuple[str | None, di
     return text, base
 
 
-def register_editor_api(app, controller, repo_name) -> None:
-    """Register the editor routes with their add-on gate and their refusal handler."""
+async def index_answer() -> dict:
+    """The editor's state answer (spec §3), shared with the agent API (D2)."""
+    return {"contract": EDITOR_CONTRACT, "editor": await editor_state()}
 
-    def require_mergecraft() -> None:
-        if not controller.store.integrations().get("mergecraft"):
-            raise HTTPException(404)
 
-    router = APIRouter(prefix=PREFIX, dependencies=[Depends(require_mergecraft)])
+def repos_answer(controller) -> list[dict]:
+    """The repository list the tab and an agent read (spec §3, D2)."""
+    items: list[dict] = []
+    for row in controller.store.rows("SELECT name,config FROM repos ORDER BY name"):
+        config = json.loads(row["config"])
+        settings = settings_from_config(config)
+        pipeline = pipeline_from_config(config)
+        record = controller.store.editor_load(row["name"])
+        blockers: list[str] = []
+        # A recorded blocker belongs to the revision it was computed for (spec §3).
+        if record is not None and record.get("revision") == review_revision(config):
+            blockers = record.get("blockers") or []
+        items.append(
+            {
+                "repo": row["name"],
+                "mode": _mode(config),
+                "review": settings.review,
+                "reviewers": "my-ci" if pipeline.root else "base" if settings.review else "none",
+                "threshold": settings.failure_threshold,
+                "blockers": blockers,
+            }
+        )
+    return items
+
+
+async def load_answer(controller, name: str) -> dict:
+    """What the tab loads for one repository (spec §3), shared with the agent API (D2, D9)."""
+    record = controller.store.repo(name)
+    stored = json.loads(record["config"])
+    branch = (json.loads(record["data"]) or {}).get("default_branch") or ""
+    settings = settings_from_config(stored)
+    pipeline = pipeline_from_config(stored)
+    secret_names = _secret_names(controller, name)
+    base_text, base = await _base_file(controller, name, branch)
+    revision = review_revision(stored)
+    effective = effective_review_config(
+        _base_mapping(base_text),
+        pipeline=pipeline.model_dump(),
+        secret_names=set(secret_names),
+        token_ceiling=settings.token_ceiling,
+    )
+    controller.store.record_editor_load(
+        name,
+        {
+            "revision": revision,
+            "branch": branch,
+            "commit": base["commit"],
+            "present": base["present"],
+            "blockers": [blocker.message for blocker in effective.blockers],
+        },
+    )
+    return {
+        "repo": name,
+        "revision": revision,
+        "settings": settings.model_dump(by_alias=True),
+        "pipeline": pipeline.model_dump(),
+        "secretNames": secret_names,
+        "baseText": base_text,
+        "base": base,
+    }
+
+
+async def effective_answer(controller, name: str, body: EffectiveBody) -> dict:
+    """The preview of a draft (spec §3), shared with the agent API (D2)."""
+    if body.base_text is not None and _over_base_limit(body.base_text):
+        # The cap and the sentence the load path applies to the base file, so the
+        # preview never hands an unbounded text to the parser (spec §3, F8).
+        raise EditorError(422, "invalid", TOO_LARGE)
+    record = controller.store.editor_load(name)
+    if record is None:
+        raise EditorError(409, "not-loaded", "Load the repository before previewing a review")
+    secret_names = _secret_names(controller, name)
+    # No network: the base this answer reports is the one the last load read (D11).
+    result = effective_review_config(
+        _base_mapping(body.base_text),
+        pipeline=body.pipeline.model_dump(),
+        secret_names=set(secret_names),
+        token_ceiling=body.settings.token_ceiling,
+    )
+    base = {"branch": record["branch"], "commit": record["commit"], "present": record["present"]}
+    return _effective_answer(result, secret_names, base)
+
+
+def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict:
+    """The review save (spec §3, D5), shared with the agent API (D2, D6)."""
+    stored = json.loads(controller.store.repo(name)["config"])
+    keys = review_keys(body.settings, body.pipeline)
+    changed = changed_review_keys(stored, {**stored, **keys})
+    if _mode(stored) != "run":
+        _audit(controller, actor, name, "save-review", changed, "refused:read-only")
+        raise EditorError(409, "read-only", "Only a repository my-ci runs can change its review settings")
+    try:
+        config = RepoConfig(**{**stored, **keys})
+    except ValidationError:
+        _audit(controller, actor, name, "save-review", changed, "refused:invalid")
+        raise EditorError(422, "invalid", "The review settings are not valid for this repository") from None
+    try:
+        persist_repo_config(
+            controller, name, config, expected_review_revision=body.revision, only_keys=REVIEW_KEYS
+        )
+    except ReviewRevisionChanged as exc:
+        _audit(controller, actor, name, "save-review", changed, "refused:stale")
+        raise EditorError(
+            409, "stale", "The review settings changed since they were loaded", revision=exc.current
+        ) from None
+    except HTTPException as exc:
+        # The Configure path's own refusal: its status and its sentence, unchanged (D8).
+        _audit(controller, actor, name, "save-review", changed, "refused:refused")
+        raise EditorError(exc.status_code, "refused", detail_text(exc)) from None
+    saved = json.loads(controller.store.repo(name)["config"])
+    _audit(controller, actor, name, "save-review", changed_review_keys(stored, saved), "ok")
+    return {"revision": review_revision(saved)}
+
+
+def register_editor_api(app, controller) -> None:
+    """Register the editor routes and their refusal handler; the access guard gates them."""
+
+    router = APIRouter(prefix=PREFIX)
 
     # D10: a dictionary of monotonic times in the one dashboard process, keyed by repository.
     base_pull_times: dict[str, float] = {}
@@ -391,129 +513,29 @@ def register_editor_api(app, controller, repo_name) -> None:
     @router.get("")
     @router.get("/")
     async def index() -> dict:
-        return {"contract": EDITOR_CONTRACT, "editor": await editor_state()}
+        return await index_answer()
 
     @router.get("/repos")
     async def repos() -> list[dict]:
-        items: list[dict] = []
-        for row in controller.store.rows("SELECT name,config FROM repos ORDER BY name"):
-            config = json.loads(row["config"])
-            settings = settings_from_config(config)
-            pipeline = pipeline_from_config(config)
-            record = controller.store.editor_load(row["name"])
-            blockers: list[str] = []
-            # A recorded blocker belongs to the revision it was computed for (spec §3).
-            if record is not None and record.get("revision") == review_revision(config):
-                blockers = record.get("blockers") or []
-            items.append(
-                {
-                    "repo": row["name"],
-                    "mode": _mode(config),
-                    "review": settings.review,
-                    "reviewers": "my-ci" if pipeline.root else "base" if settings.review else "none",
-                    "threshold": settings.failure_threshold,
-                    "blockers": blockers,
-                }
-            )
-        return items
+        return repos_answer(controller)
 
     @router.get("/repos/{owner}/{repo}")
     async def load(owner: str, repo: str) -> dict:
-        name = _repository(repo_name, owner, repo)
-        record = controller.store.repo(name)
-        stored = json.loads(record["config"])
-        branch = (json.loads(record["data"]) or {}).get("default_branch") or ""
-        settings = settings_from_config(stored)
-        pipeline = pipeline_from_config(stored)
-        secret_names = _secret_names(controller, name)
-        base_text, base = await _base_file(controller, name, branch)
-        revision = review_revision(stored)
-        effective = effective_review_config(
-            _base_mapping(base_text),
-            pipeline=pipeline.model_dump(),
-            secret_names=set(secret_names),
-            token_ceiling=settings.token_ceiling,
-        )
-        controller.store.record_editor_load(
-            name,
-            {
-                "revision": revision,
-                "branch": branch,
-                "commit": base["commit"],
-                "present": base["present"],
-                "blockers": [blocker.message for blocker in effective.blockers],
-            },
-        )
-        return {
-            "repo": name,
-            "revision": revision,
-            "settings": settings.model_dump(by_alias=True),
-            "pipeline": pipeline.model_dump(),
-            "secretNames": secret_names,
-            "baseText": base_text,
-            "base": base,
-        }
+        return await load_answer(controller, resolve_repository(controller, f"{owner}/{repo}"))
 
     @router.post("/repos/{owner}/{repo}/effective")
     async def effective(owner: str, repo: str, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        body = _body(EffectiveBody, payload)
-        if body.base_text is not None and _over_base_limit(body.base_text):
-            # The cap and the sentence the load path applies to the base file, so the
-            # preview never hands an unbounded text to the parser (spec §3, F8).
-            raise EditorError(422, "invalid", TOO_LARGE)
-        record = controller.store.editor_load(name)
-        if record is None:
-            raise EditorError(409, "not-loaded", "Load the repository before previewing a review")
-        secret_names = _secret_names(controller, name)
-        # No network: the base this answer reports is the one the last load read (D11).
-        result = effective_review_config(
-            _base_mapping(body.base_text),
-            pipeline=body.pipeline.model_dump(),
-            secret_names=set(secret_names),
-            token_ceiling=body.settings.token_ceiling,
-        )
-        base = {"branch": record["branch"], "commit": record["commit"], "present": record["present"]}
-        return _effective_answer(result, secret_names, base)
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        return await effective_answer(controller, name, parse_body(EffectiveBody, payload))
 
     @router.put("/repos/{owner}/{repo}/review")
     async def save(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        body = _body(ReviewSaveBody, payload)
-        stored = json.loads(controller.store.repo(name)["config"])
-        keys = review_keys(body.settings, body.pipeline)
-        changed = changed_review_keys(stored, {**stored, **keys})
-        actor = _actor(request)
-        if _mode(stored) != "run":
-            _audit(controller, actor, name, "save-review", changed, "refused:read-only")
-            raise EditorError(409, "read-only", "Only a repository my-ci runs can change its review settings")
-        try:
-            config = RepoConfig(**{**stored, **keys})
-        except ValidationError:
-            _audit(controller, actor, name, "save-review", changed, "refused:invalid")
-            raise EditorError(
-                422, "invalid", "The review settings are not valid for this repository"
-            ) from None
-        try:
-            persist_repo_config(
-                controller, name, config, expected_review_revision=body.revision, only_keys=REVIEW_KEYS
-            )
-        except ReviewRevisionChanged as exc:
-            _audit(controller, actor, name, "save-review", changed, "refused:stale")
-            raise EditorError(
-                409, "stale", "The review settings changed since they were loaded", revision=exc.current
-            ) from None
-        except HTTPException as exc:
-            # The Configure path's own refusal: its status and its sentence, unchanged (D8).
-            _audit(controller, actor, name, "save-review", changed, "refused:refused")
-            raise EditorError(exc.status_code, "refused", _detail(exc)) from None
-        saved = json.loads(controller.store.repo(name)["config"])
-        _audit(controller, actor, name, "save-review", changed_review_keys(stored, saved), "ok")
-        return {"revision": review_revision(saved)}
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        return save_answer(controller, name, _actor(request), parse_body(ReviewSaveBody, payload))
 
     @router.post("/repos/{owner}/{repo}/base-pull")
     async def base_pull(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
+        name = resolve_repository(controller, f"{owner}/{repo}")
         record = controller.store.repo(name)
         stored = json.loads(record["config"])
         data = json.loads(record["data"]) or {}
@@ -526,7 +548,7 @@ def register_editor_api(app, controller, repo_name) -> None:
             if not dry_run:
                 _audit_safely(controller, actor, name, "refused:read-only")
             raise EditorError(409, "read-only", READ_ONLY)
-        body = _body(BasePullBody, payload)
+        body = parse_body(BasePullBody, payload)
 
         result = "ok"
         token: float | None = None
@@ -575,8 +597,8 @@ def register_editor_api(app, controller, repo_name) -> None:
 
     @router.post("/repos/{owner}/{repo}/key-audit")
     async def key_audit(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        body = _body(KeyAuditBody, payload)
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        body = parse_body(KeyAuditBody, payload)
         actor = _actor(request)
         if not _SECRET_NAME.fullmatch(body.name) or not _stored_key(controller, name, body.name):
             # The action vocabulary of spec §2 has no separate code for this refusal (D13).
@@ -586,11 +608,11 @@ def register_editor_api(app, controller, repo_name) -> None:
         return {"ok": True}
 
     app.include_router(router)
-    app.add_exception_handler(EditorError, _render_editor_error)
+    app.add_exception_handler(EditorError, render_editor_error)
 
 
-async def _render_editor_error(_request: Request, exc: EditorError) -> JSONResponse:
-    """``{"detail", "code"}``, plus ``revision`` for ``stale`` and the route's extra fields."""
+async def render_editor_error(_request: Request, exc: EditorError) -> JSONResponse:
+    """``{"detail", "code"}``, plus ``stale``'s revision and the route's extra fields."""
     body: dict = {"detail": exc.detail, "code": exc.code}
     if exc.revision is not None:
         body["revision"] = exc.revision
