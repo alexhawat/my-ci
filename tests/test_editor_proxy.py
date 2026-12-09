@@ -261,7 +261,7 @@ def test_static_files_carry_the_upstream_policy_and_cors(tmp_path, monkeypatch):
         assert response.status_code == 200
         assert "STUB" in response.text
         assert response.headers["content-type"].startswith("text/javascript")
-        assert response.headers["content-security-policy"] == CSP
+        assert response.headers["content-security-policy"] == CSP + "; sandbox allow-scripts"
         assert response.headers["access-control-allow-origin"] == "*"
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["cache-control"] == "no-store"
@@ -269,6 +269,40 @@ def test_static_files_carry_the_upstream_policy_and_cors(tmp_path, monkeypatch):
         assert call.path == "/hosted.js"
         assert call.method == "GET"
         assert "cookie" not in call.headers
+
+
+def test_static_csp_has_exactly_one_sandbox_directive(tmp_path, monkeypatch):
+    with editor_app(tmp_path, monkeypatch) as harness:
+        response = harness.http.get("/mergecraft/static/hosted.html", headers={"Tailscale-User-Login": LOGIN})
+        assert response.status_code == 200
+        directives = [part.strip() for part in response.headers["content-security-policy"].split(";")]
+        sandboxes = [part for part in directives if part.lower().startswith("sandbox")]
+        assert sandboxes == ["sandbox allow-scripts"]
+
+
+def test_an_upstream_sandbox_directive_is_overridden(tmp_path, monkeypatch):
+    upstream = (
+        "default-src 'none'; sandbox allow-scripts allow-same-origin; frame-ancestors http://localhost:8787"
+    )
+    with editor_app(tmp_path, monkeypatch, static_csp=upstream) as harness:
+        response = harness.http.get("/mergecraft/static/hosted.html", headers={"Tailscale-User-Login": LOGIN})
+        assert response.status_code == 200
+        csp = response.headers["content-security-policy"]
+        directives = [part.strip() for part in csp.split(";")]
+        assert [part for part in directives if part.lower().startswith("sandbox")] == [
+            "sandbox allow-scripts"
+        ]
+        assert "allow-same-origin" not in csp
+        assert "default-src 'none'" in csp
+        assert "frame-ancestors http://localhost:8787" in csp
+
+
+def test_static_without_upstream_csp_still_gets_the_sandbox(tmp_path, monkeypatch):
+    with editor_app(tmp_path, monkeypatch, static_csp="") as harness:
+        response = harness.http.get("/mergecraft/static/hosted.html", headers={"Tailscale-User-Login": LOGIN})
+        assert response.status_code == 200
+        assert response.headers["content-security-policy"] == "sandbox allow-scripts"
+        assert response.headers["access-control-allow-origin"] == "*"
 
 
 def test_static_head_has_no_body(tmp_path, monkeypatch):

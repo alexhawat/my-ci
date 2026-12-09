@@ -130,6 +130,7 @@ class EditorStub:
         oversized_bytes: int = 0,
         answer_status: int | None = None,
         answer_body: Any = None,
+        static_csp: str | None = None,
     ):
         self.directory = directory
         self._owns_directory = False
@@ -147,6 +148,7 @@ class EditorStub:
         self.oversized_bytes = oversized_bytes
         self.answer_status = answer_status
         self.answer_body = answer_body
+        self.static_csp = static_csp
         self.requests: list[RecordedCall] = []
         self.answers = recorded_answers()
         self._server: uvicorn.Server | None = None
@@ -276,16 +278,21 @@ class EditorStub:
         )
 
     def _static_headers(self) -> dict[str, str]:
-        return {
-            "Content-Security-Policy": (
-                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-                f"connect-src 'none'; frame-ancestors {self.frame_ancestor}; base-uri 'none'; "
-                "form-action 'none'"
-            ),
+        headers = {
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
         }
+        csp = self.static_csp
+        if csp is None:
+            csp = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                f"connect-src 'none'; frame-ancestors {self.frame_ancestor}; base-uri 'none'; "
+                "form-action 'none'"
+            )
+        if csp:
+            headers["Content-Security-Policy"] = csp
+        return headers
 
     async def _json(self, send, status: int, payload: Any) -> None:
         await self._bytes(
