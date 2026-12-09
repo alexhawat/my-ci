@@ -1002,7 +1002,11 @@ function goMergecraft(repo) {
   applyRoute().catch(error => notice(error.message));
 }
 window.addEventListener('message', event => {
-  if (mergecraftData.shell) mergecraftData.shell.handle(event).catch(error => notice(error.message));
+  // The shell checks the same pair; repeat it here so the handler never hands an
+  // event from another window or origin to the contract code.
+  if (!mergecraftData.shell || event.origin !== 'null'
+    || event.source !== mergecraftData.frame?.contentWindow) return;
+  mergecraftData.shell.handle(event).catch(error => notice(error.message));
 });
 let observedTheme = document.documentElement.dataset.theme;
 new MutationObserver(() => {

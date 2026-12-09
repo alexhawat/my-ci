@@ -4,6 +4,9 @@
 import {PROBE} from '/mergecraft/static/host-origin.js';
 
 const scenario = window.__mergecraftScenario || 'ready-only';
+// The fixture and the WV runtime serve the dashboard at this one origin; a message from
+// anywhere else is ignored, as the real hosted page ignores a foreign parent.
+const PARENT_ORIGIN = 'https://dashboard.example.com';
 const settings = {
   review: true, failureThreshold: 'minor', ciRequiresReview: false,
   timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
@@ -13,6 +16,7 @@ const send = (type, payload) => parent.postMessage({friend: 1, id: nextId++, typ
 const log = (label, value) => console.log('MERGE_' + label + ' ' + JSON.stringify(value));
 
 addEventListener('message', event => {
+  if (event.origin !== PARENT_ORIGIN || event.source !== parent) return;
   const data = event.data;
   if (!data || data.friend !== 1) return;
   log('REPLY', {origin: event.origin, data});
