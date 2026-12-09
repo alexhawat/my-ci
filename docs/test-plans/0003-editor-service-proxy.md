@@ -160,3 +160,23 @@ The non-strict marker keeps the complete assertion; W3.R removes it and the test
 ## Baseline red split (W1.7)
 
 Command and output: `.ignorelocal/evidence/0003-editor-service/w1-red.txt`.
+
+## W3.R reconciliation (2026-12-09)
+
+The `xfail` marker on `test_the_recorded_index_answer_equals_the_live_answer` is gone; the two
+plan-0001 stub assertions in `test_editor_api.py` now assert the real `not-running` answer and
+the async state function. Run as ordinary tests:
+`uv run pytest -q tests/test_editor_state.py tests/test_editor_proxy.py tests/test_editor_contract.py tests/test_editor_api.py tests/test_service.py tests/test_auth.py` → **194 passed**,
+no xfail, xpass or skip. `tests/test_service.py` and `tests/test_auth.py` are unedited.
+Evidence: `.ignorelocal/evidence/0003-editor-service/w3-r.txt`.
+
+## W4.R reconciliation (2026-12-09)
+
+No marker remained for W4; the W1.7 cases were ordinary tests after the implementation. Three
+test-only adjustments: the stub delays its `meta` answer too (so the state timeout is real), the
+`meta` probe test counts the state probe and the forwarded GET, and the doctor command assertion
+includes the `-m` flag. Run: `uv run pytest -q tests/test_doctor_editor.py tests/test_updater.py
+tests/test_setup_wizard.py` → **49 passed, 1 skipped** (the pre-existing root-only helper test).
+Full command list: ruff and format clean, pyright 0 errors, `node --check` ok, `node --test`
+93 pass 0 fail, `uv run pytest -q` → **2373 passed, 1 skipped**. Evidence:
+`.ignorelocal/evidence/0003-editor-service/w4-tests.txt`, `w4-r-gates.txt`, `w4-r.txt`.
