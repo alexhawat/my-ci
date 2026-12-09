@@ -35,22 +35,22 @@ def editor(tmp_path, monkeypatch):
         yield harness
 
 
-def test_index_reports_the_contract_and_a_stub_editor_state(editor):
+def test_index_reports_the_contract_and_the_editor_state(editor):
     body = editor.http.get(f"{API}/").json()
     assert body["contract"] == 1
     assert body["editor"] == {
         "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
+        "detail": "The editor socket is not there",
         "contract": None,
     }
 
 
-def test_the_editor_state_stub_is_the_installed_function():
+async def test_the_editor_state_comes_from_the_proxy():
     from localci.editor_api import editor_state
 
-    assert editor_state() == {
+    assert await editor_state() == {
         "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
+        "detail": "The editor socket is not there",
         "contract": None,
     }
 

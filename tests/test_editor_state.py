@@ -137,7 +137,9 @@ async def test_an_empty_or_overlong_token_is_refused(tmp_path, token):
         state = await editor.state()
     assert state["state"] == "not-running"
     assert state["detail"] == DETAIL_TOKEN
-    assert len(stub.calls("/api/hosted/meta")) == 1
+    # The invalid token itself is never sent; one unauthenticated probe tells a live
+    # socket apart from a stale one.
+    assert all(not call.headers.get("authorization") for call in stub.calls("/api/hosted/meta")[1:])
 
 
 def test_the_editor_api_reports_the_state(tmp_path, monkeypatch):

@@ -10,7 +10,6 @@ import json
 import re
 from pathlib import Path
 
-import pytest
 from editor_support import (
     API,
     API_KEY,
@@ -73,7 +72,6 @@ def test_no_fixture_holds_a_value_that_looks_like_a_credential():
     assert not failures, "Credential-shaped fixture values:\n" + "\n".join(failures)
 
 
-@pytest.mark.xfail(reason="green after W3: editor_state() proxies to the socket", strict=False)
 def test_the_recorded_index_answer_equals_the_live_answer(tmp_path, monkeypatch):
     with editor_harness(tmp_path, monkeypatch) as harness:
         answer = harness.http.get(f"{API}/").json()
