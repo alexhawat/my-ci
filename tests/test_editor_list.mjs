@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+const load = () => import('../localci/static/editor-list.mjs');
+
+const repo = (name, fields = {}) => ({
+  repo: name, mode: 'run', review: true, reviewers: 'base', threshold: 'major', blockers: [], ...fields,
+});
+
+test('reviewed repositories come first, then watch, run without review and off', async () => {
+  const {editorRows} = await load();
+  const rows = editorRows([
+    repo('o/off', {mode: 'off', review: false, reviewers: 'none'}),
+    repo('o/watch', {mode: 'watch', review: false, reviewers: 'none'}),
+    repo('o/run-off', {mode: 'run', review: false, reviewers: 'none'}),
+    repo('o/reviewed-b', {reviewers: 'my-ci', reviewerCount: 2}),
+    repo('o/reviewed-a'),
+  ]);
+  assert.deepEqual(rows.map(row => row.repo),
+    ['o/reviewed-a', 'o/reviewed-b', 'o/watch', 'o/run-off', 'o/off']);
+  assert.deepEqual(editorRows([]), []);
+});
+
+test('the three reviewer sentences use singular and plural', async () => {
+  const {reviewersSentence} = await load();
+  assert.equal(reviewersSentence({reviewers: 'my-ci', reviewerCount: 1}), 'my-ci pipeline · 1 reviewer');
+  assert.equal(reviewersSentence({reviewers: 'my-ci', reviewerCount: 2}), 'my-ci pipeline · 2 reviewers');
+  assert.equal(reviewersSentence({reviewers: 'my-ci', reviewerCount: 0}), 'my-ci pipeline');
+  assert.equal(reviewersSentence({reviewers: 'my-ci'}), 'my-ci pipeline');
+  assert.equal(reviewersSentence({reviewers: 'base'}), 'base config');
+  assert.equal(reviewersSentence({reviewers: 'none'}), 'review off');
+});
+
+test('each row carries the threshold label, the first blocker and the read-only flag', async () => {
+  const {editorRows} = await load();
+  const [reviewed, watched, off] = editorRows([
+    repo('o/r', {reviewers: 'my-ci', reviewerCount: 1, threshold: 'minor',
+      blockers: ['missing-credential: OPENAI_API_KEY', 'second blocker']}),
+    repo('o/w', {mode: 'watch', review: false, reviewers: 'none', threshold: 'trivial'}),
+    repo('o/f', {mode: 'off', review: false, reviewers: 'none', threshold: 'major'}),
+  ]);
+  assert.equal(reviewed.sentence, 'my-ci pipeline · 1 reviewer');
+  assert.equal(reviewed.threshold, 'Minor and above');
+  assert.equal(reviewed.blocker, 'missing-credential: OPENAI_API_KEY');
+  assert.equal(reviewed.readOnly, false);
+  assert.equal(reviewed.href, '?view=mergecraft&repo=o%2Fr');
+  assert.equal(watched.threshold, 'Any finding');
+  assert.equal(watched.blocker, null);
+  assert.equal(watched.readOnly, true);
+  assert.equal(off.threshold, 'Major or Critical');
+  assert.equal(off.readOnly, true);
+  assert.equal(off.href, '?view=mergecraft&repo=o%2Ff');
+});
+
+test('editorRows leaves the input untouched', async () => {
+  const {editorRows} = await load();
+  const input = [repo('o/b'), repo('o/a')];
+  const before = JSON.parse(JSON.stringify(input));
+  editorRows(input);
+  assert.deepEqual(input, before);
+});

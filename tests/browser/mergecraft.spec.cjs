@@ -1,0 +1,437 @@
+const {test, expect, makeFixture, openDashboard} = require('./fixture.cjs');
+const {lowestContrast} = require('./contrast.cjs');
+
+const REPO = 'example/atlas';
+const WATCH = 'example/relay';
+
+function script(page, scenario) {
+  return page.addInitScript(value => { window.__mergecraftScenario = value; }, scenario);
+}
+
+function replies(page) {
+  const seen = [];
+  page.on('console', message => {
+    const text = message.text();
+    if (text.startsWith('MERGE_REPLY ')) seen.push(JSON.parse(text.slice('MERGE_REPLY '.length)).data);
+  });
+  return seen;
+}
+
+function withReviewers(fixture) {
+  fixture.state.repos[0].config.review_pipeline = [
+    [{label: 'Primary', model: 'openai/gpt-5', credential: 'OPENAI_API_KEY'}],
+    [{label: 'Second', model: 'anthropic/claude-sonnet', credential: 'ANTHROPIC_API_KEY'}],
+  ];
+  return fixture;
+}
+
+async function openTab(page, {fixture = makeFixture(), repo = REPO, query} = {}) {
+  await openDashboard(page, {fixture, query: query || '?view=mergecraft&repo=' + encodeURIComponent(repo)});
+  return fixture;
+}
+
+const editorRequests = fixture => fixture.requests.filter(row => row.path.startsWith('/api/editor/'));
+
+async function navClick(page, view) {
+  const toggle = page.locator('#menu-toggle');
+  if (await toggle.isVisible() && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await page.locator(`#primary-nav a[data-view="${view}"]`).click();
+}
+
+test('the done-when list and sandboxed frame hold at both colour schemes', async ({page}) => {
+  for (const scheme of ['light', 'dark']) {
+    await script(page, 'ready-only');
+    const fixture = withReviewers(makeFixture());
+    await page.emulateMedia({colorScheme: scheme});
+    await openTab(page, {fixture});
+
+    const list = page.locator('#mergecraft-list');
+    await expect(list).toContainText(REPO);
+    await expect(list).toContainText('my-ci pipeline · 2 reviewers');
+    await expect(list).toContainText('Minor and above');
+    await expect(list).toContainText('missing-credential: OPENAI_API_KEY');
+    await expect(list).toContainText('review off');
+    await expect(list.locator('[data-mergecraft-repo="' + WATCH + '"]')).toContainText('review off');
+
+    const frame = page.locator('#mergecraft-panel iframe');
+    await expect(frame).toHaveCount(1);
+    await expect(frame).toHaveAttribute('sandbox', 'allow-scripts');
+    await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+    await expect(frame).toHaveAttribute('src', '/mergecraft/static/hosted.html');
+    await expect(frame).toHaveAttribute('title', 'mergeCraft pipeline editor');
+    expect(await frame.evaluate(element => element.getAttributeNames().sort()))
+      .toEqual(['referrerpolicy', 'sandbox', 'src', 'title']);
+    await expect(frame.contentFrame().locator('body')).toContainText('mergeCraft stub');
+
+    const contrast = await page.evaluate(lowestContrast, '#mergecraft');
+    expect(contrast.ratio, `${scheme}: lowest contrast "${contrast.sample}"`).toBeGreaterThanOrEqual(4.5);
+
+    expect(editorRequests(fixture).some(row => row.path.includes('/example/relay'))).toBe(false);
+  }
+});
+
+test('the list names every repository and where its reviewers come from', async ({page}) => {
+  await script(page, 'ready-only');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const list = page.locator('#mergecraft-list');
+  await expect(list).toContainText('example/atlas');
+  await expect(list).toContainText('my-ci pipeline · 2 reviewers');
+  await expect(list).toContainText('Minor and above');
+  await expect(list).toContainText('missing-credential: OPENAI_API_KEY');
+  await expect(list).toContainText('example/relay');
+  await expect(list).toContainText('review off');
+  await expect(list.locator('[data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('save-my-ci confirms the repository and sends exactly one review PUT', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'save-my-ci');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const dialog = page.locator('#confirm-action');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText(REPO);
+  await expect(dialog.locator('#confirmation-details')).toContainText('Raise the review budget');
+  await expect(dialog.locator('#confirmation-details')).toContainText('<img src=x onerror="window.__frameXss=1">');
+  expect(await page.locator('#confirm-action img').count()).toBe(0);
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(() => seen.some(reply => reply.id === 2 && reply.ok)).toBe(true);
+  const writes = fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/review');
+  expect(writes).toHaveLength(1);
+  expect(writes[0].method).toBe('PUT');
+  const body = JSON.parse(writes[0].body);
+  expect(Object.keys(body).sort()).toEqual(['pipeline', 'revision', 'settings']);
+  expect(body.revision).toBe('a4ff1559f95837bf');
+  expect(await page.evaluate(() => window.__frameXss)).toBeUndefined();
+});
+
+test('cancelling save-my-ci sends nothing', async ({page}) => {
+  await script(page, 'save-my-ci');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await page.locator('#confirmation-cancel').click();
+  await page.waitForTimeout(300);
+  expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
+});
+
+test('save-base shows my-ci\'s dry-run diff, then sends the same body with dryRun false', async ({page}) => {
+  await script(page, 'save-base');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  const details = page.locator('#confirmation-details');
+  await expect(details).toContainText('--- a/.mergecraft/config.yaml');
+  await expect(details).toContainText('+  verifier: {role: verifier, model: openai/gpt-5}');
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(() => fixture.requests.filter(row => row.path.endsWith('/base-pull')).length).toBe(2);
+  const calls = fixture.requests.filter(row => row.path.endsWith('/base-pull'));
+  const dry = JSON.parse(calls[0].body), real = JSON.parse(calls[1].body);
+  expect(dry.dryRun).toBe(true);
+  expect(real.dryRun).toBe(false);
+  expect(real.baseCommit).toBe(dry.baseCommit);
+  expect(real.configText).toBe(dry.configText);
+  expect(real.summary).toEqual(dry.summary);
+});
+
+test('a refused dry run reports the server code and opens no dialog', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'save-base');
+  const fixture = makeFixture();
+  fixture.editor.basePullRefusal = {status: 409, code: 'stale', detail: 'The default branch moved'};
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  const refusal = seen.find(reply => reply.id === 2);
+  expect(refusal.ok).toBe(false);
+  expect(refusal.error.code).toBe('stale');
+  expect(refusal.error.message).toBe('The default branch moved');
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/base-pull'))).toHaveLength(1);
+});
+
+test('a diff key from the frame is refused and never shown or sent', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'save-base-diff-key');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  expect(seen.find(reply => reply.id === 2).error.code).toBe('bad-payload');
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/base-pull'))).toEqual([]);
+  expect(await page.evaluate(() => window.__frameXss)).toBeUndefined();
+});
+
+test('a repository named in a payload causes no request for it', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'foreign-repo');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  expect(seen.find(reply => reply.id === 2).error.code).toBe('bad-payload');
+  expect(fixture.requests.some(row => row.path.includes('example/relay'))).toBe(false);
+});
+
+test('a valid message from a second, non-sandboxed frame is ignored', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'ready-only');
+  const fixture = makeFixture();
+  await openDashboard(page, {fixture, query: '?view=mergecraft&repo=' + encodeURIComponent(REPO), setup: async page => {
+    await page.route('**/attacker.html', route => route.fulfill({contentType: 'text/html',
+      body: '<!doctype html><html><body><script src="/attacker.js"></script></body></html>'}));
+    await page.route('**/attacker.js', route => route.fulfill({contentType: 'text/javascript',
+      body: "parent.postMessage({friend:1,id:99,type:'save-my-ci',payload:{revision:'x',settings:{},pipeline:[],summary:['attacker']}},'*');"}));
+  }});
+  await page.evaluate(() => {
+    const frame = document.createElement('iframe');
+    frame.src = '/attacker.html';
+    document.body.append(frame);
+  });
+  await page.waitForTimeout(500);
+  expect(seen.some(reply => reply.id === 99)).toBe(false);
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
+});
+
+test('set-key stores the typed value, audits the name and never posts it', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'set-key');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  const dialog = page.locator('#mergecraft-key-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('OPENAI_API_KEY');
+  await page.locator('#mergecraft-key-value').fill('sk-live-secret');
+  await page.locator('#mergecraft-key-save').click();
+  await expect.poll(() => seen.some(reply => reply.id === 2 && reply.ok)).toBe(true);
+  const secrets = fixture.requests.filter(row => row.path === '/api/repos/example/atlas/secrets');
+  expect(secrets).toHaveLength(1);
+  expect(JSON.parse(secrets[0].body)).toEqual({name: 'OPENAI_API_KEY', value: 'sk-live-secret', scope: 'review'});
+  const audit = fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/key-audit');
+  expect(audit).toHaveLength(1);
+  expect(JSON.parse(audit[0].body)).toEqual({name: 'OPENAI_API_KEY'});
+  expect(JSON.stringify(seen)).not.toContain('sk-live-secret');
+  expect(seen.find(reply => reply.id === 2).payload).toEqual({stored: true});
+});
+
+test('cancelling the key dialog stores nothing and replies stored false', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'set-key');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect(page.locator('#mergecraft-key-dialog')).toBeVisible();
+  await page.locator('#mergecraft-key-cancel').click();
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  expect(seen.find(reply => reply.id === 2).payload).toEqual({stored: false});
+  expect(fixture.requests.filter(row => row.path.endsWith('/secrets') || row.path.endsWith('/key-audit'))).toEqual([]);
+});
+
+test('a key named GITHUB_TOKEN is refused before any dialog', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'set-key-forbidden');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  expect(seen.find(reply => reply.id === 2).error.code).toBe('bad-payload');
+  await expect(page.locator('#mergecraft-key-dialog')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/secrets'))).toEqual([]);
+});
+
+test('markup returned as the dry-run diff is shown as text', async ({page}) => {
+  await script(page, 'save-base');
+  const fixture = makeFixture();
+  fixture.editor.diff = '<img src=x onerror="window.__frameXss=1">\n+line\n';
+  await openTab(page, {fixture});
+  const details = page.locator('#confirmation-details');
+  await expect(details).toContainText('<img src=x onerror="window.__frameXss=1">');
+  expect(await page.locator('#confirm-action img').count()).toBe(0);
+  await page.locator('#confirmation-cancel').click();
+  expect(await page.evaluate(() => window.__frameXss)).toBeUndefined();
+});
+
+test('a watched repository is read-only, shows the banner and refuses every write', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'save-my-ci');
+  const fixture = makeFixture();
+  await openTab(page, {fixture, repo: WATCH});
+  await expect(page.locator('#mergecraft-banner')).toBeVisible();
+  await expect(page.locator('#mergecraft-banner')).toContainText('my-ci does not review this repository; nothing can be saved from here');
+  await expect.poll(() => seen.some(reply => reply.id === 1)).toBe(true);
+  expect(seen.find(reply => reply.id === 1).payload.readOnly).toBe(true);
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  expect(seen.find(reply => reply.id === 2).error.code).toBe('read-only');
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
+});
+
+for (const [state, text, command] of [
+  ['not-running', 'The editor service is not running. Start it on the my-ci host:', 'docker compose --profile mergecraft up -d editor'],
+  ['image-too-old', 'The review image is older than the editor. Rebuild it with', 'scripts/build_review.sh'],
+  ['contract-mismatch', 'my-ci speaks editor contract', 'Update my-ci, or rebuild the review image, so that they match'],
+]) {
+  test(`the ${state} panel keeps the list and shows the command`, async ({page}) => {
+    await script(page, 'ready-only');
+    const fixture = makeFixture();
+    fixture.editor.state = {state, detail: '', contract: state === 'contract-mismatch' ? 2 : null};
+    await openTab(page, {fixture});
+    const panel = page.locator('#mergecraft-panel');
+    await expect(panel).toContainText(text);
+    await expect(panel.locator('code')).toContainText(command);
+    await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(0);
+    await expect(page.locator('#mergecraft-list')).toContainText(REPO);
+  });
+}
+
+test('the editor that never answers is replaced by the no-answer panel', async ({page}) => {
+  await script(page, 'never-ready');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect(page.locator('#mergecraft-panel')).toContainText('The editor did not answer', {timeout: 15_000});
+  await expect(page.locator('#mergecraft-panel')).toContainText('LOCALCI_URL');
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(0);
+  await expect(page.locator('#mergecraft-list')).toContainText(REPO);
+});
+
+test('the dirty guard asks before a nav click and before Back', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+
+  await navClick(page, 'prs');
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft')).toBeVisible();
+
+  await navClick(page, 'prs');
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#prs')).toBeVisible();
+
+  // Back: return to mergeCraft on the repository, mark it dirty, then go Back and cancel.
+  await navClick(page, 'mergecraft');
+  await expect(page.locator('#mergecraft')).toBeVisible();
+  await page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]').click();
+  await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThanOrEqual(2);
+  await page.evaluate(() => history.pushState({}, '', '?view=mergecraft&repo=example/atlas'));
+  await page.goBack();
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft')).toBeVisible();
+});
+
+test('switching repositories while dirty asks before dropping the frame', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  const beforeUnload = () => page.evaluate(() => {
+    const event = new Event('beforeunload', {cancelable: true});
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(await beforeUnload()).toBe(true);
+
+  const relay = page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]');
+  await relay.click();
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+  expect(await beforeUnload()).toBe(true);
+
+  await relay.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page).toHaveURL(/repo=example%2Frelay/);
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#mergecraft-banner')).toBeVisible();
+  expect(await beforeUnload()).toBe(false);
+});
+
+test('an Edit in mergeCraft link also asks before dropping a dirty frame', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty-open-relay-run');
+  const fixture = makeFixture();
+  const relayRun = {...fixture.runs[0], id: '9'.repeat(32), repo: 'example/relay', pr: 7, title: 'Relay run'};
+  fixture.runs.push(relayRun);
+  fixture.state.runs.push(relayRun);
+  fixture.state.latest_runs.push(relayRun);
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  await expect(page.locator('#run-detail')).toBeVisible();
+  const link = page.locator('#run-mergecraft-link a');
+  await expect(link).toBeVisible();
+
+  await link.click();
+  await expect(page.locator('#confirm-action')).toBeVisible();
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+
+  await link.click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page).toHaveURL(/repo=example%2Frelay/);
+  await expect(page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('a ready frame stays mounted past the no-answer timeout', async ({page}) => {
+  const seen = replies(page);
+  await page.clock.install();
+  await script(page, 'ready-only');
+  const fixture = makeFixture();
+  await openTab(page, {fixture});
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+  await expect.poll(() => seen.some(reply => reply.id === 1 && reply.ok)).toBe(true);
+  await page.clock.fastForward(11_000);
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+  await expect(page.locator('#mergecraft-panel')).not.toContainText('The editor did not answer');
+});
+
+test('the Configure summary and its Edit in mergeCraft link open the tab', async ({page}) => {
+  await script(page, 'ready-only');
+  const fixture = withReviewers(makeFixture());
+  await openDashboard(page, {fixture, query: '?view=repositories'});
+  await page.locator('[data-repo="example/atlas"]').click();
+  await expect(page.locator('#settings')).toBeVisible();
+  await expect(page.locator('#repo-mergecraft-summary')).toContainText('my-ci pipeline · 2 reviewers');
+  await page.locator('#repo-mergecraft-edit').click();
+  await expect(page.locator('#mergecraft')).toBeVisible();
+  await expect(page).toHaveURL(/view=mergecraft.*repo=example%2Fatlas/);
+});
+
+test('the pull request row links to the same repository in the tab', async ({page}) => {
+  await script(page, 'ready-only');
+  const fixture = makeFixture();
+  await openDashboard(page, {fixture, query: '?view=prs'});
+  const link = page.locator('#pr-list a[data-mergecraft-repo="example/atlas"]').first();
+  await expect(link).toBeVisible();
+  await link.click();
+  await expect(page.locator('#mergecraft')).toBeVisible();
+  await expect(page).toHaveURL(/view=mergecraft.*repo=example%2Fatlas/);
+});
+
+test('the run detail links to the same repository in the tab', async ({page}) => {
+  await script(page, 'ready-only');
+  const fixture = makeFixture();
+  const run = fixture.runs[0];
+  await openDashboard(page, {fixture, query: '?view=prs&run=' + run.id});
+  await expect(page.locator('#run-detail')).toBeVisible();
+  const link = page.locator('#run-mergecraft-link a');
+  await expect(link).toBeVisible();
+  await link.click();
+  await expect(page.locator('#mergecraft')).toBeVisible();
+  await expect(page).toHaveURL(/view=mergecraft.*repo=example%2Fatlas/);
+});
+
+test('with the add-on off the tab is absent and its address shows Overview', async ({page}) => {
+  const fixture = makeFixture();
+  fixture.state.integrations.mergecraft = false;
+  await openDashboard(page, {fixture, query: '?view=mergecraft&repo=' + encodeURIComponent(REPO)});
+  await expect(page.locator('#heading')).toHaveText('Build activity');
+  await expect(page.locator('#mergecraft')).toBeHidden();
+  await expect(page.locator('#primary-nav a[data-view="mergecraft"]')).toBeHidden();
+  expect(fixture.requests.some(row => row.path.startsWith('/api/editor/'))).toBe(false);
+  expect(fixture.requests.some(row => row.path.startsWith('/mergecraft/'))).toBe(false);
+});
