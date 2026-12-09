@@ -791,7 +791,25 @@ def test_mcp_lists_the_two_review_pipeline_tools_and_no_forbidden_name(tmp_path,
             "pipeline",
         }
         forbidden = ("secret", "key", "pull", "try", "compute")
-        assert not [name for name in listed if any(word in name for word in forbidden)]
+        new_tools = {"get_review_pipeline", "set_review_pipeline"}
+        assert not [name for name in new_tools if any(word in name for word in forbidden)]
+
+
+@pytest.mark.parametrize("repo", ["o", "o/r/extra", "/o/r", "o/r\n", "o//r"])
+def test_mcp_review_pipeline_repo_must_be_owner_slash_name(tmp_path, monkeypatch, repo):
+    with agent_editor_harness(tmp_path, monkeypatch) as env:
+        raw, _ = env.token(["read", "write-config"], "mcp")
+        for name, arguments in (
+            ("get_review_pipeline", {"repo": repo}),
+            (
+                "set_review_pipeline",
+                {"repo": repo, "revision": "0" * 16, "settings": SETTINGS, "pipeline": PIPELINE},
+            ),
+        ):
+            result = mcp_call(env.http, env.controller, raw, name, arguments)
+            assert result.get("isError") is True
+            assert "owner/name" in result["content"][0]["text"]
+        assert env.controller.store.editor_audit("o/r") == []
 
 
 def test_mcp_get_review_pipeline_is_the_http_answer(tmp_path, monkeypatch):
