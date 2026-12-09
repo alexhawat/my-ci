@@ -63,6 +63,8 @@ class Controller:
         self.host_label = os.environ.get("LOCALCI_HOST_LABEL", "local worker")
         # Set by the execution worker once it has inspected its own container.
         self.deployment: dict | None = None
+        # The review image the worker runs, with the editor contract it speaks (spec §5.3).
+        self.review_image: dict | None = None
         self.update_unavailable = "The execution worker has not started yet."
 
     @property
@@ -107,6 +109,36 @@ class Controller:
                 )
         self.wake.set()
 
+    async def read_review_image(self) -> dict | None:
+        """Inspect ``LOCALCI_REVIEW_IMAGE`` for its id and editor contract label.
+
+        The dashboard has no Docker socket; this record is how ``editor_state()``
+        learns that the image predates hosted mode (spec §5.3, plan 0005 D7).
+        """
+        ref = os.environ.get("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                '{{.Id}} {{index .Config.Labels "org.my-ci.editor-contract"}}',
+                ref,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            output, _ = await proc.communicate()
+        except OSError:
+            return None
+        if proc.returncode != 0:
+            return None
+        image_id, _, label = output.decode(errors="replace").strip().partition(" ")
+        label = label.strip()
+        return {
+            "id": image_id,
+            "editor_contract": label if label and label != "<no value>" else None,
+        }
+
     async def heartbeat(self):
         seen = {}
         while True:
@@ -119,6 +151,7 @@ class Controller:
                     if row["key"] == "worker_sync":
                         self.last_discovery = 0
                     self.wake.set()
+            self.review_image = await self.read_review_image()
             await asyncio.to_thread(
                 self.store.execute,
                 "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -131,6 +164,7 @@ class Controller:
                             "capacity": self.capacity,
                             "version": updater.version(),
                             "update_unavailable": self.update_unavailable,
+                            "review_image": self.review_image,
                             "heartbeat": time.time(),
                         }
                     ),

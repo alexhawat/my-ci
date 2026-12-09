@@ -109,6 +109,43 @@ def _not_running(detail: str, *, contract: int | None = None) -> dict:
     return {"state": "not-running", "detail": detail, "contract": contract}
 
 
+CONTRACT_LABEL = re.compile(r"^[0-9]{1,4}$")
+
+
+def _worker_status(database: Path) -> dict | None:
+    """The worker's last status record, or ``None`` when it has not written one.
+
+    A read-only connection: the dashboard never migrates or writes this record.
+    """
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    try:
+        row = connection.execute("SELECT value FROM settings WHERE key='worker_status'").fetchone()
+        return json.loads(row[0]) if row and isinstance(json.loads(row[0]), dict) else None
+    finally:
+        connection.close()
+
+
+def _reported_contract(database: Path) -> tuple[bool, bool]:
+    """``(record, label)``: whether a status record exists and whether it names a valid label.
+
+    D7: the worker reports the review image's ``org.my-ci.editor-contract`` label; a
+    value that is not an integer is treated as missing.
+    """
+    try:
+        status = _worker_status(database)
+    except (OSError, sqlite3.Error, ValueError):
+        return False, False
+    if status is None:
+        return False, False
+    review_image = status.get("review_image")
+    contract = review_image.get("editor_contract") if isinstance(review_image, dict) else None
+    if isinstance(contract, int) and not isinstance(contract, bool):
+        return True, contract >= 0
+    if isinstance(contract, str):
+        return True, CONTRACT_LABEL.fullmatch(contract) is not None
+    return True, False
+
+
 def _ready(contract: int) -> dict:
     return {"state": "ready", "detail": "", "contract": contract}
 
@@ -154,6 +191,14 @@ class EditorProxy:
 
     async def _probe(self) -> dict:
         if not self.socket_path.exists():
+            # Spec §5.3: with no socket the worker's reported image label decides
+            # whether the image is older than the editor. The dashboard has no
+            # Docker socket, so this field is the only evidence available.
+            record, label = await asyncio.to_thread(
+                _reported_contract, Path(os.environ.get("LOCALCI_DATA", "/data")) / "localci.db"
+            )
+            if record and not label:
+                return {"state": "image-too-old", "detail": DETAIL_OLD_IMAGE, "contract": None}
             return _not_running(DETAIL_MISSING)
         token = self._read_token()
         if token is None:
