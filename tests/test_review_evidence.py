@@ -162,6 +162,21 @@ def test_primary_valid_empty_result_takes_precedence(tmp_path):
     assert report["findings_source"] == "primary" and report["finding_count"] == 0
 
 
+@pytest.mark.parametrize("version", ["1.24.0", None], ids=["unknown", "missing"])
+def test_an_unknown_or_missing_evidence_schema_is_refused(tmp_path, version):
+    """D5 adds 1.23.0 to the accepted set; every other value keeps failing closed."""
+    from localci.review_evidence import bound_packet
+
+    _, run, directory, packet, _ = evidence_fixture(tmp_path)
+    if version is None:
+        del packet["schema_version"]
+    else:
+        packet["schema_version"] = version
+    (directory / "mergecraft-evidence.json").write_text(json.dumps(packet))
+    with pytest.raises(ValueError, match="Unsupported or missing evidence schema"):
+        bound_packet(run, directory)
+
+
 def test_terminal_capture_survives_retention_caps_and_ignores_ci_lane(tmp_path):
     from localci.github import GitHub
     from localci.runner import Runner

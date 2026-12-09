@@ -188,3 +188,86 @@ async def test_execution_finishes_across_dashboard_restarts(tmp_path, monkeypatc
         shutdown.set()
         await asyncio.wait_for(task, 3)
         owner.store.close()
+
+
+# ---------------------------------------- the review image label (plan 0005, W1.2, D7)
+
+CONTRACT_LABEL = "org.my-ci.editor-contract"
+
+
+class _FakeProcess:
+    """The parts of ``asyncio.subprocess.Process`` the worker uses, over fixed output."""
+
+    def __init__(self, output: bytes):
+        self._output = output
+        self.returncode = 0
+
+    async def communicate(self):
+        return self._output, b""
+
+    async def wait(self):
+        return self.returncode
+
+
+def _inspect_output(args, image: dict) -> bytes:
+    """Answer ``docker image inspect`` for the format the worker asks for."""
+
+    def formatted(flag: str) -> str:
+        return str(args[args.index(flag) + 1]) if flag in args else ""
+
+    template = formatted("--format") or formatted("-f")
+    labels = {CONTRACT_LABEL: image["label"]}
+    document = [{"Id": image["id"], "Config": {"Labels": labels}}]
+    if "json" in template or not template:
+        return json.dumps(document).encode()
+    if ".Id" in template and "Labels" in template:
+        return f"{image['id']} {image['label']}".encode()
+    if "Labels" in template:
+        return str(image["label"]).encode()
+    return image["id"].encode()
+
+
+@pytest.mark.xfail(
+    reason="green after W3: the heartbeat reports the review image editor contract label",
+    strict=False,
+)
+async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, monkeypatch):
+    """D7: the worker reads the label and reports it; the image id change refreshes it."""
+    image = {"id": "sha256:" + "1" * 64, "label": "1"}
+    calls: list[tuple] = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        output = b""
+        if args and args[0] == "docker" and "inspect" in args:
+            output = _inspect_output(args, image)
+        return _FakeProcess(output)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+
+    async def wait_for_image(image_id: str) -> dict:
+        for _ in range(500):
+            status = dashboard.status()
+            if status.get("review_image", {}).get("id") == image_id:
+                return status
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"worker_status never reported image {image_id}")
+
+    try:
+        status = await wait_for_image(image["id"])
+        assert status["review_image"]["editor_contract"] == "1"
+
+        image.update(id="sha256:" + "2" * 64, label="2")
+        status = await wait_for_image(image["id"])
+        assert status["review_image"]["editor_contract"] == "2"
+        inspected = [args for args in calls if args and args[0] == "docker" and "inspect" in args]
+        assert len(inspected) >= 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()

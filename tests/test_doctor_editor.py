@@ -71,3 +71,13 @@ def test_a_missing_answer_is_reported_without_failing_the_doctor(tmp_path, monke
     ok, out, _ = _run(tmp_path, monkeypatch, capsys, None, code=1)
     assert ok is True
     assert "mergeCraft editor: unknown" in out
+
+
+def test_the_image_too_old_row_names_the_rebuild_command(tmp_path, monkeypatch, capsys):
+    """D7/spec §7.4: a stale review image is fixed by rebuilding it, and the row says so."""
+    ok, out, _ = _run(tmp_path, monkeypatch, capsys, {"addon": True, "state": "image-too-old", "detail": "x"})
+    assert ok is True
+    assert (
+        "mergeCraft editor: image-too-old. Rebuild it with scripts/build_review.sh, "
+        "then start the editor service"
+    ) in out
