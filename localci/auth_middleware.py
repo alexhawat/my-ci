@@ -45,20 +45,31 @@ def tailscale_denied(request: Request) -> JSONResponse | None:
     return None
 
 
+def _editor_absent(controller, path: str, prefixes: tuple[str, ...]) -> JSONResponse | None:
+    """The mergeCraft editor surface when its add-on is off: the unknown-path 404.
+
+    Called only after a path has passed the same access checks an unknown path passes,
+    so the answer, its status and the response headers cannot differ from that path.  It
+    reads the add-on only for an editor path; every other request does no extra query.
+    """
+    if not _editor_path(path, prefixes):
+        return None
+    from localci.editor_api import mergecraft_enabled
+
+    if mergecraft_enabled(controller):
+        return None
+    return JSONResponse({"detail": "Not Found"}, status_code=404)
+
+
 async def enforce_dashboard_access(
     request: Request,
     *,
     controller,
     auth: AuthService | None,
     addon_enabled,
-    editor_prefixes: tuple[str, ...] = (),
+    editor_prefixes: tuple[str, ...],
 ) -> Response | None:
     path = request.url.path
-    editor_off = (
-        bool(editor_prefixes)
-        and not controller.store.integrations().get("mergecraft")
-        and _editor_path(path, editor_prefixes)
-    )
     if path == "/healthz":
         return None
     if auth is not None and (path.startswith("/static/") or path.startswith("/auth/")):
@@ -77,13 +88,9 @@ async def enforce_dashboard_access(
                 if parse_agent_token(raw):
                     token_store = token_store_from_controller(controller)
                     if await token_store.verify_async(raw):
-                        if editor_off:
-                            return JSONResponse({"detail": "Not Found"}, status_code=404)
-                        return None
+                        return _editor_absent(controller, path, editor_prefixes)
         else:
-            if editor_off:
-                return JSONResponse({"detail": "Not Found"}, status_code=404)
-            return None
+            return _editor_absent(controller, path, editor_prefixes)
 
     if auth is None:
         if not tailscale_login_required():
@@ -94,9 +101,7 @@ async def enforce_dashboard_access(
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             if request.headers.get("origin", "").rstrip("/") != controller.base_url:
                 return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
-        if editor_off:
-            return JSONResponse({"detail": "Not Found"}, status_code=404)
-        return None
+        return _editor_absent(controller, path, editor_prefixes)
 
     session = session_from_request(request, auth.config, auth.store)
     if session is None:
@@ -121,7 +126,8 @@ async def enforce_dashboard_access(
         if origin and origin != controller.base_url:
             return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
 
-    if editor_off:
-        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    absent = _editor_absent(controller, path, editor_prefixes)
+    if absent is not None:
+        return absent
     request.state.auth_session = session
     return None

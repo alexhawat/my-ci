@@ -12,6 +12,7 @@ from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, AuditAction, VerifiedToken
 
 MOUNT = "/api/agent/v1"
+EDITOR_MOUNT = f"{MOUNT}/editor"
 # The two body-carrying editor routes refuse a request larger than this (D9).
 MAX_AGENT_BODY_BYTES = 1024 * 1024
 BODY_TOO_LARGE = "The request body is larger than 1 MiB"
@@ -28,7 +29,7 @@ def _bearer(authorization: Annotated[str | None, Header()] = None) -> str:
     return authorization[7:].strip()
 
 
-def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, addon_enabled) -> None:
+def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> None:
     router = APIRouter()
 
     async def require_token(raw: str = Depends(_bearer)) -> VerifiedToken:
