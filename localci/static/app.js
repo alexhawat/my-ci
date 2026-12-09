@@ -17,8 +17,8 @@ import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
-import {mergecraftPrSummary} from './mergecraft-ui.mjs';
-import {editorRows} from './editor-list.mjs';
+import {mergecraftPrSummary, reviewThresholdLabel} from './mergecraft-ui.mjs';
+import {editorRows, reviewersSentence} from './editor-list.mjs';
 import {createShell, EDITOR_CONTRACT} from './editor-shell.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
@@ -649,7 +649,7 @@ function renderPullRequests(prs) {
       repository:prLinks.prLink(pr.repo,pr.number), state:esc(pr.author || '—') + '<small>' + notes.map(esc).join(' · ') + '</small>',
       branch:esc(pr.branch || '—') + ' → ' + esc(pr.base_branch || '—') + '<small>' + esc(pr.head?.slice(0,8)) + '</small>',
       local:esc(localEvidence(pr)) + '<small>' + esc(pr.ci_eligibility || '') + '</small>' + (pr.sync_error ? '<small>Sync needs attention</small>' : ''),
-      mergecraft:`${badge(mcBadge)}<small>${esc(mc.line)}</small>`,
+      mergecraft:`${badge(mcBadge)}<small>${esc(mc.line)}</small>` + (mergecraft() ? ` <a class="text-button" href="${esc(routeHref('mergecraft', null, pr.repo))}" data-view="mergecraft" data-mergecraft-repo="${esc(pr.repo)}">Edit in mergeCraft</a>` : ''),
       checks:esc(checks), github:esc(github) + incidentNotes(pr) + (pr.state === 'open' && pr.github ? '<small>' + githubNotes(pr.github).map(esc).join(' · ') + '</small>' : '') + reportedChecks(pr),
       updated:esc(date(Date.parse(pr.updated)/1000)), created:esc(date(Date.parse(pr.created)/1000)),
       head:esc(pr.head || '—'), review:esc(pr.github?.review_decision || '—'),
@@ -997,6 +997,10 @@ $('mergecraft-list').addEventListener('click', event => {
   history.pushState({}, '', routeHref('mergecraft', null, button.dataset.mergecraftRepo));
   applyRoute().catch(error => notice(error.message));
 });
+function goMergecraft(repo) {
+  history.pushState({}, '', routeHref('mergecraft', null, repo));
+  applyRoute().catch(error => notice(error.message));
+}
 window.addEventListener('message', event => {
   if (mergecraftData.shell) mergecraftData.shell.handle(event).catch(error => notice(error.message));
 });
@@ -1151,6 +1155,10 @@ async function configure(name) {
   $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';
   $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
   $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  const reviewPipeline=r.config.review_pipeline||[];
+  $('repo-mergecraft-summary').textContent=`${reviewersSentence({reviewers:reviewPipeline.length?'my-ci':r.config.review?'base':'none',reviewerCount:reviewPipeline.length})} · ${reviewThresholdLabel(r.config.review_failure_threshold)||'Major or Critical'}`;
+  $('repo-mergecraft-edit').dataset.mergecraftRepo=name;
+  $('repo-mergecraft-edit').href=routeHref('mergecraft',null,name);
   $('repo-require-previous').checked=!!r.config.require_previous_workflow_success;
   $('repo-ci-requires-review').checked=!!r.config.ci_requires_review;
   const merge=r.config.auto_merge||{};$('repo-auto-merge').checked=!!merge.enabled;$('repo-auto-merge-label').value=merge.label||'execution-files';$('repo-auto-merge-prefix').value=merge.path_prefix||'';$('repo-auto-merge-method').value=merge.method||'merge';$('repo-auto-merge-delete-branch').checked=merge.delete_branch??true;$('auto-merge-options').open=!!merge.enabled;$('repo-auto-merge-result').textContent=merge.enabled||r.auto_merge_result?autoMergeSummary(r.auto_merge_result):'';
@@ -1353,7 +1361,8 @@ async function openRun(id) {
 }
 $('run-detail').addEventListener('close', () => { if (!$('run-detail').open) selectedRun = null; });
 const investigator = investigationView({get:$, api, host:() => state.host || 'configured worker',
-  refreshDashboard:refresh, esc, badge, date, elapsed, fixed, memory});
+  refreshDashboard:refresh, esc, badge, date, elapsed, fixed, memory,
+  mergecraft, mergecraftHref: repo => routeHref('mergecraft', null, repo)});
 function refreshRun() { return investigator.refresh(); }
 let executionRequest=0, executionCapacity=null, savedAllocation=null;
 async function loadExecution() {
@@ -2326,10 +2335,16 @@ async function navigate(name,run = null,invoker) {
   history.pushState({dashboardRunEntry:!!run},'',routeHref(name,run));
   await applyRoute();
 }
-document.addEventListener('click', event => {
+document.addEventListener('click', async event => {
   const link = event.target.closest('a[data-view],a[data-run]');
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
+  if (link.dataset.mergecraftRepo) {
+    if ($('settings').open && !await mayDiscardRepo()) return;
+    if ($('settings').open) $('settings').close();
+    goMergecraft(link.dataset.mergecraftRepo);
+    return;
+  }
   navigate(link.dataset.view || currentView,link.dataset.run || null,link).catch(error => notice(error.message));
 });
 window.addEventListener('popstate', async () => {

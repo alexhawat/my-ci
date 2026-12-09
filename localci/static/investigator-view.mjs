@@ -5,7 +5,8 @@ import {prLink} from './pr-link.mjs';
 import {hasMergecraftVerdict, verdictCardMarkup} from './mergecraft-ui.mjs';
 import {replaceHTML} from './render.mjs';
 
-export function investigationView({get, api, host, refreshDashboard, esc, badge, date, elapsed, fixed, memory}) {
+export function investigationView({get, api, host, refreshDashboard, esc, badge, date, elapsed, fixed, memory,
+  mergecraft = () => false, mergecraftHref = () => '?view=mergecraft'}) {
   let record, reports, events, observation;
   const htmlByPanel = new WeakMap();
   const show = (id, html) => {
@@ -63,6 +64,14 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
   function paintRecord(run) {
     record = run;
     get('run-title').textContent = run.title || run.repo + ' #' + run.pr;
+    const mergecraftLink = get('run-mergecraft-link');
+    if (mergecraftLink) {
+      const shown = mergecraft() && run.repo;
+      mergecraftLink.hidden = !shown;
+      mergecraftLink.innerHTML = shown
+        ? `<a class="text-button" href="${esc(mergecraftHref(run.repo))}" data-view="mergecraft" data-mergecraft-repo="${esc(run.repo)}">Edit in mergeCraft</a>`
+        : '';
+    }
     show('run-summary', `<div class="attempt-identity">${badge(run.state)} ${prLink(run.repo,run.pr)}<span>Attempt ${esc(run.attempt || 1)}</span>
       <code title="${esc(run.head)}">${esc(run.head?.slice(0,8) || 'No head recorded')}</code></div>` +
       (run.publish_error ? '<p>GitHub reporting: ' + esc(run.publish_error) + '</p>' : ''));
@@ -182,11 +191,12 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     record = undefined; reports = {}; events = null; observation = null;
     get('run-title').textContent = 'Run ' + id.slice(0,8);
     get('run-verdict').hidden = true;
-    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-verdict','run-metadata','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
+    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-verdict','run-mergecraft-link','run-metadata','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
       const el = get(name);
       el.replaceChildren();
       htmlByPanel.delete(el);
     }
+    get('run-mergecraft-link').hidden = true;
     for (const panel of get('run-detail').querySelectorAll('details')) panel.open = false;
     get('run-content').hidden = true;
     get('run-detail').scrollTop = 0;
