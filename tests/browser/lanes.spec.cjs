@@ -358,7 +358,7 @@ test('the signed-in app bar fits with Sign out on one line and every link shown 
     expect(bar.scroll, `${width}: page width`).toBeLessThanOrEqual(width);
     for (const part of bar.parts) expect(part.right, `${width}: ${part.name} inside the bar`).toBeLessThanOrEqual(bar.right + 0.5);
     expect(bar.signOutLines, `${width}: Sign out on one line`).toBe(1);
-    expect(bar.links.map(link => link.view)).toEqual(['overview', 'prs', 'lanes', 'runs', 'logs', 'manage']);
+    expect(bar.links.map(link => link.view)).toEqual(['overview', 'prs', 'lanes', 'mergecraft', 'runs', 'logs', 'manage']);
     for (const link of bar.links) {
       expect(link.visible, `${width}: ${link.view} shown`).toBe(true);
       expect(link.lines, `${width}: ${link.view} on one line`).toBe(1);
