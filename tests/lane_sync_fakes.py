@@ -99,12 +99,16 @@ class SyncGitHub(PromoteGitHub):
         if method == "GET" and rest_path.startswith("git/matching-refs/heads/"):
             # Every branch whose name starts with the prefix, in one answer.
             self.requests.append((method, path, kwargs.get("json")))
+            # Paginated as GitHub does: ``per_page`` (30 by default, at most 100) and ``page``.
             prefix = rest_path.removeprefix("git/matching-refs/heads/")
-            return [
+            query = dict(part.split("=", 1) for part in path.partition("?")[2].split("&") if "=" in part)
+            size, page = min(int(query.get("per_page", 30)), 100), int(query.get("page", 1))
+            refs = [
                 {"ref": f"refs/heads/{name}", "object": {"sha": sha, "type": "commit"}}
                 for name, sha in sorted(self.branches[REPO].items())
                 if name.startswith(prefix)
             ]
+            return refs[(page - 1) * size : page * size]
         if method == "PATCH" and rest_path.startswith("pulls/") and (kwargs.get("json") or {}).get("state"):
             # ``PATCH pulls/{n} {state: closed}``: GitHub closes it, unmerged.
             self.requests.append((method, path, kwargs.get("json")))

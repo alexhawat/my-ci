@@ -931,12 +931,29 @@ def test_a_branch_left_alone_stays_listed_until_it_is_gone(tmp_path):
     clock.advance(2 * HOUR)
     promote_pass(store, github, clock)
     assert [r[1] for r in github.requests if "matching-refs" in r[1]] == [
-        "repos/o/r/git/matching-refs/heads/lane-sync/"
+        "repos/o/r/git/matching-refs/heads/lane-sync/?per_page=100&page=1"
     ]
     assert work(store)["left"] == {}
     (repo,) = [item for item in lanes_payload(store)["repos"] if item["name"] == REPO]
     assert repo["left_branches"] == {}
     assert all(r[0] != "DELETE" or "lane-sync" not in r[1] for r in github.writes())
+
+
+def test_a_branch_left_alone_past_the_first_page_of_branches_stays_listed(tmp_path):
+    store, github, clock = refused(tmp_path)
+    github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+    promote_pass(store, github, clock)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert SYNC_BRANCH in work(store)["left"]
+    for n in range(150):  # other lane-sync/ branches that sort before it
+        github.branches[REPO][f"lane-sync/a-{n:03d}"] = "c" * 40
+    github.requests.clear()
+    clock.advance(2 * HOUR)
+    promote_pass(store, github, clock)
+    pages = [r[1] for r in github.requests if "matching-refs" in r[1]]
+    assert len(pages) == 2
+    assert SYNC_BRANCH in work(store)["left"]
 
 
 def test_when_every_name_is_taken_the_refusal_counts_the_branches_left_alone(tmp_path):
