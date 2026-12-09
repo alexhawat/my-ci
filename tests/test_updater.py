@@ -284,6 +284,15 @@ def test_the_editor_block_does_nothing_when_the_add_on_is_off(tmp_path):
     assert result.returncode == 0
     assert "localci.editor_proxy --state --require-addon" in log
     assert "--profile mergecraft up" not in log
+    assert result.stderr == ""
+
+
+def test_a_failed_state_question_prints_the_hint_and_starts_nothing(tmp_path):
+    result, log = _run_editor_block(tmp_path, addon_exit=1, editor_exit=0)
+    assert result.returncode == 0
+    assert "localci.editor_proxy --state --require-addon" in log
+    assert "--profile mergecraft up" not in log
+    assert "docker compose --profile mergecraft up -d editor" in result.stderr
 
 
 def test_a_failure_to_start_the_editor_does_not_fail_the_update(tmp_path):
