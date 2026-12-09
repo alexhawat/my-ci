@@ -29,6 +29,11 @@ PUBLISH_ATTEMPTS = 3  # Only permanent failures of a final publication count tow
 NETWORK_SWEEP_SECONDS = 600
 
 
+# The review-image probe is a heartbeat step: bound it, and do not repeat it every pass.
+REVIEW_IMAGE_TIMEOUT = 5.0
+REVIEW_IMAGE_REFRESH_SECONDS = 30.0
+
+
 class Controller:
     def __init__(self, root: Path):
         self.root = root
@@ -64,7 +69,10 @@ class Controller:
         # Set by the execution worker once it has inspected its own container.
         self.deployment: dict | None = None
         # The review image the worker runs, with the editor contract it speaks (spec §5.3).
+        # None means "not known": no probe has succeeded yet, or the image reference changed.
         self.review_image: dict | None = None
+        self._review_image_ref: str | None = None
+        self._review_image_at = 0.0
         self.update_unavailable = "The execution worker has not started yet."
 
     @property
@@ -109,13 +117,14 @@ class Controller:
                 )
         self.wake.set()
 
-    async def read_review_image(self) -> dict | None:
-        """Inspect ``LOCALCI_REVIEW_IMAGE`` for its id and editor contract label.
+    async def read_review_image(self, ref: str) -> dict | None:
+        """Inspect ``ref`` for its id and editor contract label, or ``None``.
 
-        The dashboard has no Docker socket; this record is how ``editor_state()``
-        learns that the image predates hosted mode (spec §5.3).
+        ``None`` means "could not inspect" (missing CLI, daemon error, non-zero exit,
+        or a probe that outlived its deadline), which is not the same as "inspected,
+        no label". The dashboard has no Docker socket; this record is how
+        ``editor_state()`` learns that the image predates hosted mode (spec §5.3).
         """
-        ref = os.environ.get("LOCALCI_REVIEW_IMAGE", "localci-review:1")
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker",
@@ -127,7 +136,12 @@ class Controller:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            output, _ = await proc.communicate()
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout=REVIEW_IMAGE_TIMEOUT)
+        except TimeoutError:
+            # A wedged daemon must not hold the heartbeat: stop the probe and reap it.
+            proc.kill()
+            await proc.wait()
+            return None
         except OSError:
             return None
         if proc.returncode != 0:
@@ -138,6 +152,26 @@ class Controller:
             "id": image_id,
             "editor_contract": label if label and label != "<no value>" else None,
         }
+
+    async def refresh_review_image(self, *, force: bool = False) -> None:
+        """Refresh the reported image at most once per interval, or when ``ref`` changes.
+
+        A failed probe never downgrades a successful observation: the last value is
+        kept. When the reference itself changed, the old value belongs to another
+        image, so it becomes unknown until the new one answers.
+        """
+        ref = os.environ.get("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+        now = time.monotonic()
+        changed = ref != self._review_image_ref
+        if not force and not changed and now - self._review_image_at < REVIEW_IMAGE_REFRESH_SECONDS:
+            return
+        if changed:
+            self.review_image = None
+        record = await self.read_review_image(ref)
+        self._review_image_ref = ref
+        self._review_image_at = now
+        if record is not None:
+            self.review_image = record
 
     async def heartbeat(self):
         seen = {}
@@ -151,7 +185,7 @@ class Controller:
                     if row["key"] == "worker_sync":
                         self.last_discovery = 0
                     self.wake.set()
-            self.review_image = await self.read_review_image()
+            await self.refresh_review_image()
             await asyncio.to_thread(
                 self.store.execute,
                 "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
