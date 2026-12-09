@@ -13,6 +13,7 @@ import pytest
 from agent_editor_support import (
     AGENT,
     EDITOR,
+    agent_audit_count,
     agent_editor_harness,
     agent_url,
     auth,
@@ -583,3 +584,39 @@ def test_an_unknown_repository_is_404_before_the_body_is_parsed(harness):
     )
     assert response.status_code == 404
     assert response.json()["code"] == "unknown-repo"
+
+
+def test_the_shared_gate_hides_the_dashboard_editor_too(tmp_path, monkeypatch):
+    """The same middleware gates the dashboard prefix: off means absent there as well."""
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        headers = {"Content-Type": "application/json"}
+        malformed = env.http.put(f"{EDITOR}/repos/o/r/review", content=b'{"revision":', headers=headers)
+        assert malformed.status_code == 404
+        assert malformed.json() == {"detail": "Not Found"}
+        wrong_method = env.http.patch(f"{EDITOR}/repos/o/r")
+        assert wrong_method.status_code == 404
+        assert wrong_method.json() == {"detail": "Not Found"}
+
+
+def test_mergecraft_off_leaves_the_other_agent_routes_alone(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        raw, _ = env.token(["read"], "reader")
+        response = env.http.get(f"{AGENT}/repos", headers=auth(raw))
+        assert response.status_code == 200
+        assert {repo["name"] for repo in response.json()} == {"o/off", "o/other", "o/r", "o/watch"}
+
+
+def test_an_absent_editor_surface_writes_no_audit(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        raw, _ = env.token(["read", "write-config"], "all")
+        before = agent_audit_count(env.controller)
+        assert env.http.get(f"{AGENT}/editor", headers=auth(raw)).status_code == 404
+        assert agent_audit_count(env.controller) == before
+
+
+def test_agent_access_off_wins_when_both_addons_are_off(tmp_path, monkeypatch):
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False, agent_access=False) as env:
+        raw, _ = env.token(["read"], "reader")
+        response = env.http.get(f"{AGENT}/editor", headers=auth(raw))
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Agent access is disabled"}
