@@ -220,12 +220,12 @@ def test_the_state_command_reads_the_database_without_migrating(tmp_path, monkey
         connection.execute("PRAGMA journal_mode=DELETE")
         connection.execute("PRAGMA user_version=12")
         connection.commit()
-    os.chmod(database, 0o444)
+    os.chmod(database, 0o400)
     try:
         with EditorStub(tmp_path / "editor") as stub:
             result = _state_command(tmp_path, monkeypatch, editor_directory=stub.directory, seed=False)
     finally:
-        os.chmod(database, 0o644)
+        os.chmod(database, 0o600)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload["addon"] is True and payload["state"] == "ready"
