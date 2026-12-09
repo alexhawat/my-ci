@@ -23,7 +23,7 @@ editor contract `1`, packet schema `1.23.0`.
 |------|------|
 | `tests/test_review_image_pin.py` | new: the revision in its four places, the base digest, the unchanged Cosign block, the contract label on both review builds, the offline patch tests |
 | `tests/test_editor_state.py` | extended: the label-driven `image-too-old`/`not-running` split, read through the dashboard API and `--state` |
-| `tests/test_worker.py` | extended: the heartbeat reports `review_image` and refreshes it when the image id changes |
+| `tests/test_worker.py` | extended: the heartbeat reports `review_image`, refreshes it when the image id changes, and survives a hung or failed probe (PR 112 findings MC-327ce2, MC-7e973e) |
 | `tests/test_doctor_editor.py` | extended: the `image-too-old` row names the rebuild command |
 | `tests/test_review_startup.py` | extended: `1.23.0` is an accepted evidence schema that preserves bound findings |
 | `tests/test_review_evidence.py` | extended: an unknown or missing version still raises `Unsupported or missing evidence schema` |
@@ -70,7 +70,30 @@ socket the label is irrelevant and `meta` decides `ready`/`contract-mismatch`.
 
 The Docker call in the heartbeat test is faked at `asyncio.create_subprocess_exec` (the house
 seam `tests/test_runner_regressions.py` uses); the fake answers `docker … inspect` for the
-common `--format`/`-f` templates. No Docker daemon is reached.
+common `--format`/`-f` templates. No Docker daemon is reached. `_FakeProcess` also models a
+failed exit, a pipe that never closes and `kill()`/`wait()` reaping, for the two review
+findings below.
+
+### Heartbeat robustness against a stuck or failed image probe (review of PR 112)
+
+Two findings from the PR 112 review are pinned here. Both tests are ordinary tests — no
+expected-failure marker, no skip — so they are **red on `09d38c3`** until the fix lands, and
+they cover the guard itself: deleting the timeout, or overwriting the record with a failed
+read, fails them.
+
+| Contract | Test | Observable |
+|----------|------|------------|
+| MC-327ce2: a hung `docker image inspect` is bounded by `localci.controller.REVIEW_IMAGE_TIMEOUT`, and the timed-out process is killed | `test_worker.py::test_a_hung_review_image_probe_does_not_stall_the_heartbeat` | with the constant monkeypatched to 0.05 s, a later heartbeat pass still advances `worker_status.heartbeat` within the `wait_for` bound, keeps the previous `review_image` id/label, and every fake that blocked `communicate()` was `kill()`ed |
+| MC-7e973e: a non-zero exit keeps the last inspected image | `test_worker.py::test_a_failed_review_image_probe_keeps_the_last_label[nonzero-exit]` | after the second pass, `worker_status.review_image` is still `{"id": …, "editor_contract": "1"}`, not `null`; at least two probes ran |
+| MC-7e973e: an `OSError` keeps the last inspected image | `::test_a_failed_review_image_probe_keeps_the_last_label[oserror]` | same observable, with `create_subprocess_exec` raising `FileNotFoundError` |
+| The distinction: nothing inspected yet is still `null` | `::test_a_first_failed_review_image_probe_reports_no_image` | `review_image is None` in the first written record, so `editor_state()` can still answer `image-too-old` |
+
+Current-code failure modes (recorded before the fix): the hung case raises `TimeoutError` from
+the 8 s `asyncio.wait_for` around the pump — the heartbeat never writes its second record
+because `await proc.communicate()` never returns; both failed-probe cases assert
+`None == {"id": …, "editor_contract": "1"}`, because `heartbeat` assigns the `None` of a
+failed read over `self.review_image`. The first-failed-probe test passes on both revisions
+(characterisation).
 
 ### §10 evidence schema (D5)
 

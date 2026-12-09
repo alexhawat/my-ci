@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from localci import controller as controller_module
 from localci.app import Controller, create_app
 from localci.worker import healthy, serve, worker_lock
 from tests.test_service import pr, repo
@@ -196,16 +197,31 @@ CONTRACT_LABEL = "org.my-ci.editor-contract"
 
 
 class _FakeProcess:
-    """The parts of ``asyncio.subprocess.Process`` the worker uses, over fixed output."""
+    """The parts of ``asyncio.subprocess.Process`` the worker uses, over fixed output.
 
-    def __init__(self, output: bytes):
+    ``returncode`` models a failed ``docker``; ``hang`` models one whose output pipe never
+    closes, so ``communicate()`` (and an unkilled ``wait()``) block until the event is set.
+    ``kill()`` releases both, like the real process a timeout path reaps (MC-327ce2).
+    """
+
+    def __init__(self, output: bytes = b"", *, returncode: int = 0, hang: asyncio.Event | None = None):
         self._output = output
-        self.returncode = 0
+        self._hang = hang
+        self.returncode = returncode
+        self.killed = False
 
     async def communicate(self):
+        if self._hang is not None:
+            await self._hang.wait()
         return self._output, b""
 
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
     async def wait(self):
+        if self._hang is not None and not self.killed:
+            await self._hang.wait()
         return self.returncode
 
 
@@ -262,6 +278,146 @@ async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, m
         assert status["review_image"]["editor_contract"] == "2"
         inspected = [args for args in calls if args and args[0] == "docker" and "inspect" in args]
         assert len(inspected) >= 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()
+
+
+async def _status_until(dashboard: Controller, reached, *, attempts: int = 800) -> dict:
+    """Poll the dashboard's view until ``reached(status)``; callers bound this with wait_for."""
+    for _ in range(attempts):
+        status = dashboard.status()
+        if reached(status):
+            return status
+        await asyncio.sleep(0.01)
+    raise AssertionError("worker_status never reached the expected state")
+
+
+async def test_a_hung_review_image_probe_does_not_stall_the_heartbeat(tmp_path, monkeypatch):
+    """MC-327ce2: a wedged ``docker image inspect`` must time out, not stop the heartbeat.
+
+    The heartbeat runs every two seconds with no other deadline; without a timeout around the
+    probe a single stuck pipe means the ``worker_status`` write never happens and the worker
+    looks dead. The fake process blocks ``communicate()`` forever, and only ``kill()`` releases
+    ``wait()``, so the pass can finish only by reaping the probe it gave up on.
+    """
+    image = {"id": "sha256:" + "3" * 64, "label": "1"}
+    hang = asyncio.Event()
+    hung: list[_FakeProcess] = []
+    probes = 0
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal probes
+        if args and args[0] == "docker" and "inspect" in args:
+            probes += 1
+            if probes == 1:
+                return _FakeProcess(_inspect_output(args, image))
+            process = _FakeProcess(hang=hang)
+            hung.append(process)
+            return process
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    # The fix introduces the constant. On the current code it is unused, so the second pass
+    # hangs and the bounded waits below are what fail the test instead of the suite.
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+    try:
+        first = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
+            5,
+        )
+        assert first["review_image"] == {"id": image["id"], "editor_contract": "1"}
+
+        # The next pass finds the image inspect wedged; the heartbeat must still write a record
+        # and keep the image it last read rather than nulling a field the tab depends on.
+        later = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status["heartbeat"] > first["heartbeat"]),
+            8,
+        )
+        assert later["review_image"] == first["review_image"]
+        assert hung, "the second heartbeat pass never reached the wedged image inspect"
+        assert all(process.killed for process in hung), "the timed-out inspect was left running"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()
+
+
+@pytest.mark.parametrize("failure", ["nonzero-exit", "oserror"])
+async def test_a_failed_review_image_probe_keeps_the_last_label(tmp_path, monkeypatch, failure):
+    """MC-7e973e: a transient Docker failure must not erase the last inspected image.
+
+    ``read_review_image()`` answers ``None`` for "could not read"; the heartbeat must not
+    overwrite the record it already knows with that ``None``, or one hiccup makes the tab say
+    ``image-too-old`` until the next successful pass.
+    """
+    image = {"id": "sha256:" + "4" * 64, "label": "1"}
+    inspected = 0
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal inspected
+        if not (args and args[0] == "docker" and "inspect" in args):
+            return _FakeProcess(b"")
+        inspected += 1
+        if inspected == 1:
+            return _FakeProcess(_inspect_output(args, image))
+        if failure == "oserror":
+            raise FileNotFoundError(2, "No such file or directory", "docker")
+        return _FakeProcess(returncode=125)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+    try:
+        first = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
+            5,
+        )
+        assert first["review_image"] == {"id": image["id"], "editor_contract": "1"}
+
+        later = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status["heartbeat"] > first["heartbeat"]),
+            8,
+        )
+        assert inspected >= 2, f"the second pass never repeated the probe ({failure})"
+        assert later["review_image"] == {"id": image["id"], "editor_contract": "1"}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()
+
+
+async def test_a_first_failed_review_image_probe_reports_no_image(tmp_path, monkeypatch):
+    """The other half of MC-7e973e: nothing inspected yet stays ``review_image: null``.
+
+    With no earlier success there is no label to keep, and ``editor_state()`` must still be able
+    to answer ``image-too-old`` from the record rather than from an absent field.
+    """
+
+    async def fake_exec(*args, **kwargs):
+        if args and args[0] == "docker" and "inspect" in args:
+            return _FakeProcess(returncode=125)
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+    try:
+        status = await asyncio.wait_for(_status_until(dashboard, lambda status: "review_image" in status), 5)
+        assert status["review_image"] is None
+        assert worker.review_image is None
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
