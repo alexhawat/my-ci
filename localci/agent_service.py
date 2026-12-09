@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.dashboard import enrich_run
 from localci.lane_operations import lane_attempt, lanes_payload, request_lane_pr, request_promotion
+
+if TYPE_CHECKING:
+    from localci.editor_api import EffectiveBody, ReviewSaveBody
 
 FORBIDDEN_KEYS = frozenset(
     {
@@ -25,9 +28,11 @@ FORBIDDEN_KEYS = frozenset(
 
 
 class AgentService:
-    def __init__(self, controller, scopes: frozenset[str]):
+    def __init__(self, controller, scopes: frozenset[str], *, actor: str | None = None):
         self.controller = controller
         self.scopes = scopes
+        # ``agent:<token id>`` on every editor_audit row this service writes (D6).
+        self.actor = actor
 
     def _need(self, scope: str) -> None:
         if scope not in self.scopes:
@@ -186,6 +191,40 @@ class AgentService:
         parsed = RepoConfig(**config)
         persist_repo_config(self.controller, name, parsed)
         return self.public_view({"name": name, "enabled": parsed.enabled, "review": parsed.review})
+
+    def _editor(self):
+        """The editor module's shared handlers (D1); imported here to avoid a cycle."""
+        from localci import editor_api
+
+        return editor_api
+
+    def _editor_repo(self, name: str) -> str:
+        return self._editor().resolve_repository(self.controller, name)
+
+    def editor_status(self) -> dict:
+        self._need("read")
+        return self._editor().index_answer()
+
+    def editor_repos(self) -> list[dict]:
+        self._need("read")
+        return self._editor().repos_answer(self.controller)
+
+    async def get_review_pipeline(self, name: str) -> dict:
+        """The load route's answer: state, stored review settings and pipeline (D2, D9)."""
+        self._need("read")
+        return await self._editor().load_answer(self.controller, self._editor_repo(name))
+
+    async def effective_review(self, name: str, body: EffectiveBody) -> dict:
+        """The effective route's answer for a draft (D2)."""
+        self._need("read")
+        return await self._editor().effective_answer(self.controller, self._editor_repo(name), body)
+
+    def set_review_pipeline(self, name: str, body: ReviewSaveBody) -> dict:
+        """The save route, recorded as the agent that made it (D2, D6)."""
+        self._need("write-config")
+        return self._editor().save_answer(
+            self.controller, self._editor_repo(name), self.actor or "agent", body
+        )
 
     def list_lanes(self) -> dict:
         """The dashboard's ``GET /api/lanes``: lanes, pass results and routed pull requests."""

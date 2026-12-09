@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel
 
 from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, AuditAction, VerifiedToken
+
+# The two body-carrying editor routes refuse a request larger than this (D9).
+MAX_AGENT_BODY_BYTES = 1024 * 1024
+BODY_TOO_LARGE = "The request body is larger than 1 MiB"
 
 
 class AgentRepoPatch(BaseModel):
@@ -42,10 +46,85 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         return verified
 
     def service(token: VerifiedToken = Depends(require_token)) -> AgentService:
-        return AgentService(controller, token.scopes)
+        return AgentService(controller, token.scopes, actor=f"agent:{token.id}")
 
     def audit(token: VerifiedToken, request: Request, action: AuditAction, detail: str = "") -> None:
         token_store.audit(token.id, action, request.url.path, detail)
+
+    # Imported here, not at module import: ``localci.app`` imports this module before its
+    # own ``RepoConfig`` exists, and the editor API reads that class at import time.
+    from localci.editor_api import (
+        EditorError,
+        EffectiveBody,
+        ReviewSaveBody,
+        _body,
+        render_editor_error,
+    )
+
+    def require_mergecraft() -> None:
+        """The mergeCraft add-on, before any scope check; off is the unknown-path 404 (D3)."""
+        if not controller.store.integrations().get("mergecraft"):
+            raise HTTPException(404)
+
+    async def refuse_large_body(request: Request) -> None:
+        """Refuse a request body over 1 MiB on the two body-carrying routes (D9)."""
+        if len(await request.body()) > MAX_AGENT_BODY_BYTES:
+            raise EditorError(413, "too-large", BODY_TOO_LARGE)
+
+    @router.get("/editor", dependencies=[Depends(require_mergecraft)])
+    def editor_status(
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.editor_status()
+
+    @router.get("/editor/repos", dependencies=[Depends(require_mergecraft)])
+    def editor_repos(
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.editor_repos()
+
+    @router.get("/editor/repos/{owner}/{repo}", dependencies=[Depends(require_mergecraft)])
+    async def editor_load(
+        owner: str,
+        repo: str,
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return await svc.get_review_pipeline(f"{owner}/{repo}")
+
+    @router.post("/editor/repos/{owner}/{repo}/effective", dependencies=[Depends(require_mergecraft)])
+    async def editor_effective(
+        owner: str,
+        repo: str,
+        request: Request,
+        payload: Any = Body(default=None),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        await refuse_large_body(request)
+        return await svc.effective_review(f"{owner}/{repo}", _body(EffectiveBody, payload))
+
+    @router.put("/editor/repos/{owner}/{repo}/review", dependencies=[Depends(require_mergecraft)])
+    async def editor_save(
+        owner: str,
+        repo: str,
+        request: Request,
+        payload: Any = Body(default=None),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "write", "review pipeline")
+        await refuse_large_body(request)
+        return svc.set_review_pipeline(f"{owner}/{repo}", _body(ReviewSaveBody, payload))
 
     @router.get("/repos")
     def list_repos(
@@ -178,4 +257,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         openapi_url=None,
     )
     agent_app.include_router(router)
+    # FastAPI's handler union is invariant on the exception parameter; the function is
+    # exactly this exception's handler, as the dashboard app registers it.
+    agent_app.add_exception_handler(EditorError, cast(Any, render_editor_error))
     main_app.mount("/api/agent/v1", agent_app)
