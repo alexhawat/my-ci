@@ -17,6 +17,7 @@ import {pipelineEditor} from './pipeline.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
+import {MAX_LANES, MAX_MATCHERS, addValues, authorSuggestions, emptyMatcher, labelSuggestions, laneStatus, laneSummary, laneTemplates, prefixSuggestions, splitValues, stagingNote, targetOptions, templateLane} from './lane-editor.mjs';
 import {mergecraftPrSummary, reviewThresholdLabel} from './mergecraft-ui.mjs';
 import {editorRows, reviewersSentence} from './editor-list.mjs';
 import {createShell, EDITOR_CONTRACT} from './editor-shell.mjs';
@@ -1187,7 +1188,7 @@ async function configure(name) {
   variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
   $('add-workflow').open=false;for(const id of ['add-path','add-name','add-yaml','add-file'])$(id).value='';$('add-workflow-result').textContent='';
   pipeline.reset(r.config.review_pipeline);$('base-credentials').open=false;
-  resetLanes(r);
+  resetLanes(r);loadLaneChoices(r);
   renderSecrets();credentialChoices();showLocalSettings();draftBase=Object.fromEntries(Object.entries(readDraft()).map(([key,value])=>[key,JSON.stringify(value)]));updateDraft();$('settings').showModal();
   await loadWorkflowChoices(r.config.workflows||[]);
 }
@@ -2034,15 +2035,16 @@ $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-
 // ------------------------------------------------------------------ Lane rules editor
 // The repository dialog's Lanes section edits the draft's lanes directly; Save repository
 // settings sends them with the rest of the configuration, and the server's refusal is
-// shown beside the field it names.
+// shown beside the field it names. The editor only offers choices (branches, labels,
+// authors, templates): every lane it loads is saved exactly as it was unless the user
+// changes a field.
 let laneDraft = [], laneStored = [], laneEditing = null;
 // The draft lanes that are saved already: their id is fixed, because the worker would read a
 // new id as a removed lane (its pull requests released) plus a new one.
 let laneSaved = new WeakSet();
-const newLane = () => ({id:'', enabled:false, paused:false, staging_branch:'', target_branch:'', create_branch:true,
-  match:[{authors:[], labels:[], title_regex:'', head_prefix:''}], green:{ignore_checks:[]}, merge:{method:'squash', delete_branch:true},
-  fix:{enabled:false, max_attempts:3, max_usd_per_attempt:2, daily_usd:10, deny_paths:['.github/workflows/'], max_files:30, max_bytes:200000, base_wide_threshold:3},
-  promote:{enabled:false, every_hours:6, method:'merge', auto_merge:false}});
+// What GET /api/repos/{repo}/lane-choices offered; null lists are unknown (GitHub unread).
+const noLaneChoices = () => ({loading:true, branches:null, labels:null, authors:[], error:''});
+let laneChoices = noLaneChoices(), laneChoicesRequest = 0;
 // Each editor field: its id, where it lives in a lane, and how its value is read.
 const laneFields = [
   ['lane-id', ['id'], 'text'], ['lane-staging', ['staging_branch'], 'text'], ['lane-target', ['target_branch'], 'text'],
@@ -2055,8 +2057,13 @@ const laneFields = [
   ['lane-fix-files', ['fix', 'max_files'], 'number'], ['lane-fix-bytes', ['fix', 'max_bytes'], 'number'],
   ['lane-fix-base-wide', ['fix', 'base_wide_threshold'], 'number'], ['lane-deny-paths', ['fix', 'deny_paths'], 'lines'],
 ];
-const matcherFields = [['authors', 'Authors', 'lane-match-authors'], ['labels', 'Labels', 'lane-match-labels'],
-  ['title_regex', 'Title pattern', 'lane-match-title'], ['head_prefix', 'Branch prefix', 'lane-match-prefix']];
+// The author and label boxes hold a list of chosen values ("tokens") and a box to add more.
+const tokenKinds = {
+  authors:{label:'Authors', one:'author', list:'lane-author-options', placeholder:'dependabot[bot]',
+    hint:'GitHub logins; a bot ends in [bot]. Press Enter or type a comma after each one.'},
+  labels:{label:'Labels', one:'label', list:'lane-label-options', placeholder:'dependencies',
+    hint:'The pull request must carry every label listed. Press Enter or type a comma after each one.'},
+};
 const methodNames = {merge:'a merge commit', squash:'squash', rebase:'rebase'};
 const fieldValue = (lane, path) => path.reduce((value, key) => value?.[key], lane);
 function setFieldValue(lane, path, value) {
@@ -2064,17 +2071,58 @@ function setFieldValue(lane, path, value) {
   for (const key of path.slice(0, -1)) target = target[key] ??= {};
   target[path.at(-1)] = value;
 }
+const laneDefaultBranch = () => selectedRepo?.default_branch || '';
 function resetLanes(repo) {
   laneStored = structuredClone(repo.config.lanes || []);
   laneDraft = structuredClone(laneStored);
   laneSaved = new WeakSet(laneDraft);
   laneEditing = null;
+  showLaneTemplates(false);
   clearLaneErrors();
   renderLaneRules();
   renderLaneEditor();
 }
+async function loadLaneChoices(repo) {
+  const request = ++laneChoicesRequest, session = repoSession;
+  laneChoices = noLaneChoices();
+  renderLaneChoices();
+  let value;
+  try { value = await api(`/repos/${repo.name}/lane-choices`); }
+  catch (error) { value = {error:error.message}; }
+  if (request !== laneChoicesRequest || session !== repoSession) return;
+  const list = items => Array.isArray(items) ? items.filter(item => typeof item === 'string') : [];
+  const error = typeof value?.error === 'string' ? value.error : '';
+  const branches = list(value?.branches), labels = list(value?.labels);
+  // A repository always has a branch, so none means GitHub was not read; labels may be none.
+  laneChoices = {loading:false, branches:branches.length ? branches : null, labels:error && !labels.length ? null : labels,
+    authors:list(value?.authors), error};
+  renderLaneChoices();
+}
+const options = values => values.map(value => `<option value="${esc(value)}"></option>`).join('');
+function renderLaneChoices() {
+  $('lane-branch-options').innerHTML = options(laneChoices.branches || []);
+  $('lane-label-options').innerHTML = options(laneChoices.labels || []);
+  $('lane-author-options').innerHTML = options(authorSuggestions(laneChoices.authors));
+  $('lane-prefix-options').innerHTML = options(prefixSuggestions(laneChoices.branches || []));
+  const status = $('lane-choices-status');
+  status.textContent = laneChoices.loading ? 'Loading branches and labels from GitHub…' : laneChoices.error || !laneChoices.branches ?
+    `Branches and labels could not all be read from GitHub${laneChoices.error ? ` (${laneChoices.error})` : ''}, so type any that are missing.` : '';
+  status.hidden = !status.textContent;
+  if (laneDraft[laneEditing]) { renderTargetOptions(laneDraft[laneEditing]); rerenderMatchers(); renderLaneEffect(); }
+}
+function renderTargetOptions(lane) {
+  $('lane-target').innerHTML = targetOptions(lane.target_branch, {branches:laneChoices.branches || [], defaultBranch:laneDefaultBranch()})
+    .map(option => `<option value="${esc(option.value)}">${esc(option.text)}</option>`).join('');
+  $('lane-target').value = lane.target_branch ?? '';
+}
+function showLaneTemplates(open) {
+  $('lane-templates').hidden = !open;
+  $('lane-add').setAttribute('aria-expanded', String(open));
+}
+$('lane-template-list').innerHTML = laneTemplates.map(template => `<button type="button" class="lane-template" data-lane-template="${template.key}" aria-label="${esc(template.title)}" aria-describedby="lane-template-${template.key}">` +
+  `<strong>${esc(template.title)}</strong><span id="lane-template-${template.key}">${esc(template.detail)}</span></button>`).join('');
 function renderLaneRules() {
-  const branch = selectedRepo?.default_branch || '';
+  const branch = laneDefaultBranch();
   const removed = laneStored.filter(old => !laneDraft.some(lane => lane.id === old.id)).map(lane => lane.id);
   $('lane-rules').innerHTML = laneDraft.map((lane, index) => {
     const status = !lane.enabled ? 'Off' : lane.paused ? 'Paused' : 'On';
@@ -2082,17 +2130,58 @@ function renderLaneRules() {
     return `<li class="lane-rule-item${index === laneEditing ? ' selected' : ''}"><div class="row-copy"><strong>Lane ${esc(name)}</strong> <span class="lane-switch" data-switch="${status === 'On' ? 'active' : status.toLowerCase()}">${status}</span>` +
       `<p class="lane-rule">${esc(ruleSentence(lane, branch))}</p></div><button type="button" class="button" data-lane-rule="${index}" aria-label="Edit lane ${esc(name)}"${index === laneEditing ? ' aria-pressed="true"' : ''}>Edit</button></li>`;
   }).join('') + removed.map(id => `<li class="lane-rule-item"><p class="lane-rule">Lane ${esc(id)} will be removed when you save: its routed pull requests are released at the worker's next pass and stay on their staging branch.</p></li>`).join('') ||
-    '<li class="muted">No lanes in this repository.</li>';
-  $('lane-add').disabled = laneDraft.length >= 4;
-  $('lane-add').title = laneDraft.length >= 4 ? 'A repository has at most four lanes' : '';
+    '<li class="muted lane-empty-rules">No lanes yet. Add one to batch dependency updates or agent pull requests on a staging branch.</li>';
+  const full = laneDraft.length >= MAX_LANES;
+  $('lane-add').disabled = full;
+  $('lane-add').title = full ? 'A repository has at most four lanes' : '';
+  if (full) showLaneTemplates(false);
 }
+function tokenField(j, key, values, suggestions) {
+  const kind = tokenKinds[key], id = `lane-match-${j}-${key}`;
+  const chips = values.map(value => `<li><button type="button" class="lane-token" data-remove-token="${key}" data-value="${esc(value)}" aria-label="Remove ${kind.one} ${esc(value)}">${esc(value)}<span aria-hidden="true">×</span></button></li>`).join('');
+  const offers = suggestions.slice(0, 6).map(value => `<button type="button" class="lane-suggestion" data-add-token="${key}" data-value="${esc(value)}" aria-label="Add ${kind.one} ${esc(value)}">+ ${esc(value)}</button>`).join('');
+  const none = key === 'labels' && Array.isArray(laneChoices.labels) && !laneChoices.labels.length ? ' This repository has no labels yet.' : '';
+  return `<div class="lane-field lane-token-field" data-token-box="${j}-${key}"><label for="${id}">${kind.label}</label>` +
+    (chips ? `<ul class="lane-tokens" aria-label="${kind.label} chosen">${chips}</ul>` : '') +
+    `<input id="${id}" name="lane-match-${key}" data-match-field="${key}" data-token-field="${key}"${values.length ? ' data-filled="true"' : ''} list="${kind.list}" placeholder="${values.length ? '' : esc(kind.placeholder)}" spellcheck="false" autocomplete="off" aria-describedby="${id}-hint">` +
+    (offers ? `<div class="lane-suggestions"><span>Suggested:</span> ${offers}</div>` : '') +
+    `<small id="${id}-hint" class="field-hint lane-hint">${kind.hint}${none}</small></div>`;
+}
+function textMatchField(j, key, name, label, placeholder, hint, list = '') {
+  const id = `lane-match-${j}-${key}`, match = laneDraft[laneEditing].match[j];
+  return `<div class="lane-field"><label>${label}<input id="${id}" name="${name}" data-match-field="${key}" value="${esc(match[key] || '')}"${list ? ` list="${list}"` : ''} placeholder="${esc(placeholder)}" spellcheck="false" autocomplete="off" aria-describedby="${id}-hint"></label>` +
+    `<small id="${id}-hint" class="field-hint lane-hint">${hint}</small></div>`;
+}
+const tokenSuggestions = (key, chosen) => key === 'authors' ? authorSuggestions(laneChoices.authors, chosen) : labelSuggestions(laneChoices.labels || [], chosen);
 function renderMatchers(lane) {
   $('lane-matchers').innerHTML = lane.match.map((match, j) => `<fieldset class="lane-matcher" data-matcher="${j}"><legend>Matcher ${j + 1}</legend><div class="field-grid">` +
-    matcherFields.map(([key, label, name]) => {
-      const value = Array.isArray(match[key]) ? match[key].join(', ') : match[key] || '';
-      return `<label>${label}<input id="lane-match-${j}-${key}" name="${name}" data-match-field="${key}" value="${esc(value)}" spellcheck="false" autocomplete="off"></label>`;
-    }).join('') + `</div><p class="field-error" id="lane-match-${j}-error" hidden></p>` +
+    tokenField(j, 'authors', match.authors || [], tokenSuggestions('authors', match.authors || [])) +
+    tokenField(j, 'labels', match.labels || [], tokenSuggestions('labels', match.labels || [])) +
+    textMatchField(j, 'title_regex', 'lane-match-title', 'Title pattern', '^Bump ', 'Optional. A regular expression searched in the title, for example ^chore\\(deps\\): or ^Bump .') +
+    textMatchField(j, 'head_prefix', 'lane-match-prefix', 'Branch prefix', 'factory/', 'Optional. The branch name starts with this, for example dependabot/ or factory/.', 'lane-prefix-options') +
+    `</div><p class="field-error" id="lane-match-${j}-error" hidden></p>` +
     (lane.match.length > 1 ? `<button type="button" class="text-button" data-remove-matcher="${j}">Remove matcher ${j + 1}</button>` : '') + '</fieldset>').join('');
+}
+// Re-render the matchers keeping what is being typed and where: a token box's text is not
+// part of the lane until it is added.
+function rerenderMatchers(focusId = document.activeElement?.id) {
+  const lane = laneDraft[laneEditing];
+  if (!lane) return;
+  const typed = Object.fromEntries([...$('lane-matchers').querySelectorAll('[data-token-field]')].map(input => [input.id, input.value]));
+  const invalid = [...$('lane-matchers').querySelectorAll('[aria-invalid]')].length > 0;
+  if (invalid) clearLaneErrors();
+  renderMatchers(lane);
+  for (const [id, value] of Object.entries(typed)) if ($(id)) $(id).value = value;
+  if (focusId && $('lane-matchers').contains($(focusId))) $(focusId).focus({preventScroll:true});
+}
+// Re-render one author or label box after its list changed, keeping its typed text.
+function rerenderToken(j, key, focus) {
+  const box = $('lane-matchers').querySelector(`[data-token-box="${j}-${key}"]`), id = `lane-match-${j}-${key}`;
+  if (!box) return;
+  const typed = $(id).value, values = laneDraft[laneEditing].match[j][key] || [];
+  box.outerHTML = tokenField(j, key, values, tokenSuggestions(key, values));
+  $(id).value = typed;
+  if (focus) $(id).focus({preventScroll:true});
 }
 function renderLaneEditor() {
   const lane = laneDraft[laneEditing];
@@ -2103,13 +2192,16 @@ function renderLaneEditor() {
   $('lane-editor-title').textContent = 'Lane ' + (lane.id || '(new)');
   $('lane-id').readOnly = laneSaved.has(lane);
   $('lane-id-hint').hidden = !laneSaved.has(lane);
-  $('lane-target').placeholder = 'Empty: ' + (selectedRepo?.default_branch ? 'the default branch, ' + selectedRepo.default_branch : 'the default branch');
+  $('lane-id-rule').hidden = laneSaved.has(lane);
+  renderTargetOptions(lane);
   for (const [id, path, kind] of laneFields) {
+    if (id === 'lane-target') continue;
     const value = fieldValue(lane, path);
     if (kind === 'check') $(id).checked = !!value;
     else if (kind === 'lines') $(id).value = (value || []).join('\n');
     else $(id).value = value ?? '';
   }
+  $('lane-advanced').open = false;
   renderMatchers(lane);
   renderLaneEffect();
 }
@@ -2120,18 +2212,31 @@ function readLaneField(id) {
     kind === 'number' ? (el.value.trim() !== '' && Number.isFinite(Number(el.value)) ? Number(el.value) : el.value) : el.value.trim();
   setFieldValue(laneDraft[laneEditing], path, value);
 }
+const matcherOf = input => laneDraft[laneEditing].match[Number(input.closest('[data-matcher]').dataset.matcher)];
 function readMatcherField(input) {
-  const j = Number(input.closest('[data-matcher]').dataset.matcher), key = input.dataset.matchField;
-  const match = laneDraft[laneEditing].match[j];
-  if (key === 'authors') match.authors = input.value.split(/[\s,]+/).filter(Boolean);
-  else if (key === 'labels') match.labels = input.value.split(',').map(v => v.trim()).filter(Boolean);
-  else match[key] = input.value; // A pattern's spaces are part of it.
+  matcherOf(input)[input.dataset.matchField] = input.value; // A pattern's spaces are part of it.
+}
+// Add what is typed in a token box to the matcher's list; `render` false leaves the box as
+// it is, for a click inside it that re-renders it itself.
+function commitToken(input, render = true) {
+  const key = input.dataset.tokenField, values = splitValues(input.value, key);
+  input.value = '';
+  if (!values.length) return false;
+  const match = matcherOf(input);
+  match[key] = addValues(match[key] || [], values, key);
+  if (render) rerenderToken(Number(input.closest('[data-matcher]').dataset.matcher), key, document.activeElement === input);
+  return true;
 }
 function renderLaneEffect() {
   const lane = laneDraft[laneEditing];
   if (!lane) return;
-  const mode = repositoryMode(), branch = selectedRepo?.default_branch || '';
+  const mode = repositoryMode(), branch = laneDefaultBranch();
   const target = lane.target_branch || branch || 'the default branch', staging = lane.staging_branch || 'its staging branch';
+  const status = laneStatus(lane);
+  $('lane-editor-state').textContent = status.key === 'active' ? 'On' : status.key === 'paused' ? 'Paused' : 'Off';
+  $('lane-editor-state').dataset.switch = status.key;
+  $('lane-summary').textContent = laneSummary(lane, branch);
+  $('lane-staging-note').textContent = stagingNote(lane.staging_branch, {branches:laneChoices.branches, target, create:lane.create_branch});
   const who = (lane.match || []).some(m => m.authors?.length || m.labels?.length || m.title_regex || m.head_prefix);
   const lines = [];
   if (!lane.enabled) lines.push('This lane is off: saving it routes, merges and promotes nothing until you turn it on.');
@@ -2183,7 +2288,7 @@ function showLaneErrors(detail) {
       message.textContent = text; message.hidden = false;
       const inputs = [...message.closest('fieldset').querySelectorAll('input')];
       const named = inputs.filter(input => input.dataset.matchField === path[2]);
-      const filled = inputs.filter(input => input.value.trim());
+      const filled = inputs.filter(input => input.value.trim() || input.dataset.filled);
       for (const input of named.length ? named : filled.length ? filled : inputs.slice(0, 1)) markLaneField(input, message);
       first ??= (named[0] || filled[0] || inputs[0]);
       continue;
@@ -2192,7 +2297,7 @@ function showLaneErrors(detail) {
     if (field) {
       const message = document.createElement('p');
       message.className = 'field-error'; message.id = field[0] + '-error'; message.dataset.for = field[0]; message.textContent = text;
-      $(field[0]).closest('label').after(message);
+      ($(field[0]).closest('label') || $(field[0])).after(message);
       markLaneField($(field[0]), message);
       if (field[0].startsWith('lane-fix-') && $(field[0]).closest('#lane-advanced')) $('lane-advanced').open = true;
       first ??= $(field[0]);
@@ -2206,23 +2311,43 @@ function showLaneErrors(detail) {
   return true;
 }
 function laneChanged() { renderLaneRules(); renderLaneEffect(); updateDraft(); }
+function openLane(index, focus = 'lane-id') {
+  laneEditing = index;
+  renderLaneRules(); renderLaneEditor();
+  $('lane-editor').scrollIntoView({block:'start'});
+  $(focus).focus({preventScroll:true});
+}
 $('lane-add').addEventListener('click', () => {
-  if (laneDraft.length >= 4) return;
-  laneDraft.push(newLane()); laneEditing = laneDraft.length - 1;
-  renderLaneRules(); renderLaneEditor(); updateDraft();
-  $('lane-id').focus();
+  if (laneDraft.length >= MAX_LANES) return;
+  const open = $('lane-templates').hidden;
+  showLaneTemplates(open);
+  if (open) $('lane-template-list').querySelector('button')?.focus();
+});
+$('lane-template-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-lane-template]');
+  if (!button || laneDraft.length >= MAX_LANES) return;
+  laneDraft.push(templateLane(button.dataset.laneTemplate, {lanes:laneDraft, login:state.login || ''}));
+  showLaneTemplates(false);
+  openLane(laneDraft.length - 1);
+  updateDraft();
+});
+$('lane-templates').addEventListener('keydown', event => {
+  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); showLaneTemplates(false); $('lane-add').focus(); }
 });
 $('lane-rules').addEventListener('click', event => {
   const button = event.target.closest('[data-lane-rule]');
-  if (!button) return;
-  laneEditing = Number(button.dataset.laneRule);
-  renderLaneRules(); renderLaneEditor();
-  $('lane-editor').scrollIntoView({block:'start'});
-  $('lane-id').focus({preventScroll:true});
+  if (button) { showLaneTemplates(false); openLane(Number(button.dataset.laneRule)); }
 });
 $('lane-editor').addEventListener('input', event => {
   if (laneEditing === null) return;
   const target = event.target;
+  if (target.dataset.tokenField) {
+    // Picking a suggestion, or typing a separator, adds the value; the rest waits for
+    // Enter or for the box to lose focus.
+    const separator = target.dataset.tokenField === 'authors' ? /[\s,]/ : /,/;
+    if ((event.inputType === 'insertReplacementText' || !event.inputType || separator.test(target.value)) && commitToken(target)) laneChanged();
+    return;
+  }
   if (target.dataset.matchField) readMatcherField(target);
   else if (laneFields.some(field => field[0] === target.id)) readLaneField(target.id);
   else return;
@@ -2230,21 +2355,53 @@ $('lane-editor').addEventListener('input', event => {
   if (target.id === 'lane-id') $('lane-editor-title').textContent = 'Lane ' + (laneDraft[laneEditing].id || '(new)');
   laneChanged();
 });
+// A token box's leftover text is added when focus leaves it (before Save's click is handled).
+// Moving to one of its own buttons leaves the box in place, so that click is not lost.
+$('lane-editor').addEventListener('focusout', event => {
+  const input = event.target;
+  if (laneEditing === null || !input.dataset?.tokenField || !input.value.trim()) return;
+  const inside = event.relatedTarget && input.closest('[data-token-box]').contains(event.relatedTarget);
+  if (commitToken(input, !inside)) laneChanged();
+});
 $('lane-editor').addEventListener('change', event => {
-  if (laneEditing !== null && laneFields.some(field => field[0] === event.target.id)) { readLaneField(event.target.id); laneChanged(); }
+  if (laneEditing === null || event.target.dataset.tokenField) return;
+  if (laneFields.some(field => field[0] === event.target.id)) { readLaneField(event.target.id); laneChanged(); }
+});
+$('lane-editor').addEventListener('keydown', event => {
+  const input = event.target;
+  if (laneEditing === null || !input.dataset?.tokenField) return;
+  if (event.key === 'Enter') {
+    // Enter adds the value instead of submitting the settings form.
+    event.preventDefault();
+    if (commitToken(input)) laneChanged();
+  } else if (event.key === 'Backspace' && !input.value) {
+    const match = matcherOf(input), key = input.dataset.tokenField;
+    if (!match[key]?.length) return;
+    event.preventDefault();
+    match[key] = match[key].slice(0, -1);
+    rerenderToken(Number(input.closest('[data-matcher]').dataset.matcher), key, true); laneChanged();
+  }
 });
 $('lane-editor').addEventListener('click', event => {
+  if (laneEditing === null) return;
   const remove = event.target.closest('[data-remove-matcher]');
   if (remove) {
     laneDraft[laneEditing].match.splice(Number(remove.dataset.removeMatcher), 1);
     clearLaneErrors(); renderMatchers(laneDraft[laneEditing]); laneChanged();
     $('lane-add-matcher').focus();
+    return;
   }
+  const token = event.target.closest('[data-remove-token],[data-add-token]');
+  if (!token) return;
+  const key = token.dataset.removeToken || token.dataset.addToken, match = matcherOf(token);
+  match[key] = token.dataset.removeToken ? match[key].filter(value => value !== token.dataset.value) : addValues(match[key] || [], [token.dataset.value], key);
+  rerenderToken(Number(token.closest('[data-matcher]').dataset.matcher), key, true);
+  laneChanged();
 });
 $('lane-add-matcher').addEventListener('click', () => {
   const lane = laneDraft[laneEditing];
-  if (!lane || lane.match.length >= 8) return;
-  lane.match.push({authors:[], labels:[], title_regex:'', head_prefix:''});
+  if (!lane || lane.match.length >= MAX_MATCHERS) return;
+  lane.match.push(emptyMatcher());
   renderMatchers(lane); laneChanged();
   $('lane-match-' + (lane.match.length - 1) + '-authors').focus();
 });

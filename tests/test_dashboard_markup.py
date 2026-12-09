@@ -136,7 +136,7 @@ def test_the_lane_id_help_says_it_is_fixed_once_saved_and_what_removing_a_lane_d
     assert "cannot be changed after saving" in entry
     assert "removing a lane releases its pull requests" in entry
     page = (STATIC / "index.html").read_text()
-    assert 'aria-describedby="lane-id-hint"' in page
+    assert re.search(r'id="lane-id"[^>]*aria-describedby="[^"]*\blane-id-hint\b', page)
     assert re.search(r'id="lane-id-hint"[^>]*hidden', page)
 
 

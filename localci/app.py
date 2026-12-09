@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -387,6 +388,50 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 }
             )
         return result
+
+    @app.get("/api/repos/{owner}/{repo}/lane-choices")
+    async def lane_choices(owner: str, repo: str):
+        """What the lane rules editor offers as choices: the repository's branches and labels
+        (read from GitHub with the login my-ci already uses), and the authors of the pull
+        requests my-ci has seen, newest first. Read-only. When GitHub cannot be read, the
+        lists it would fill are empty and ``error`` says why, so the editor falls back to
+        free text."""
+        name = repo_name(owner, repo)
+        errors: list[str] = []
+
+        async def names(path: str) -> list[str]:
+            try:
+                items = await controller.github.pages(f"repos/{name}/{path}", max_pages=3, truncate=True)
+            except (RuntimeError, httpx.HTTPError) as exc:
+                errors.append(
+                    str(exc) if isinstance(exc, RuntimeError) else f"GitHub could not be reached for {path}"
+                )
+                return []
+            return sorted(
+                {item["name"] for item in items if isinstance(item, dict) and item.get("name")},
+                key=str.casefold,
+            )
+
+        branches, labels = await asyncio.gather(names("branches"), names("labels"))
+        authors: dict[str, None] = {}
+        pulls = [
+            json.loads(row["data"])
+            for row in controller.store.rows("SELECT data FROM prs WHERE repo=?", (name,))
+        ]
+        for pull in sorted(pulls, key=lambda pull: pull.get("number", 0), reverse=True):
+            login = (pull.get("user") or {}).get("login")
+            if isinstance(login, str) and login:
+                authors.setdefault(login, None)
+        for row in reversed(controller.store.lane_prs(name)):
+            if row.get("author"):
+                authors.setdefault(row["author"], None)
+        return {
+            "default_branch": json.loads(controller.store.repo(name)["data"])["default_branch"],
+            "branches": branches,
+            "labels": labels,
+            "authors": list(authors)[:30],
+            "error": "; ".join(errors),
+        }
 
     @app.put("/api/repos/{owner}/{repo}")
     def configure(owner: str, repo: str, config: RepoConfig):
