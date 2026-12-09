@@ -874,6 +874,7 @@ def test_a_rebuild_closes_only_the_lanes_own_recorded_sync_pull_request(tmp_path
         ),
     ]
     github.prs[REPO].extend(others)
+    github.branches[REPO]["lane-sync/other"] = "c" * 40
     promote_pass(store, github, clock)
     closes = [r for r in github.writes() if r[0] == "PATCH"]
     assert closes == [close_pull(SYNC_PR)]

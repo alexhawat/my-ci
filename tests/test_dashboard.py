@@ -958,10 +958,12 @@ def test_lanes_api_shape(client):
         "prs",
         "promotions",
         "paused_reasons",
+        "left_branches",
         "promote_requested",
         "staging_attempts",
         "fix_spent_today",
     }
+    assert repo["left_branches"] == {}
     assert repo["staging_attempts"] == [] and repo["fix_spent_today"] == {"deps": 0.0}
     assert repo["name"] == "o/r" and repo["result"] == pass_result and repo["promotions"] == []
     assert repo["lanes"] == saved_config(c)["lanes"]

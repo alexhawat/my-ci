@@ -88,10 +88,15 @@ function groups(prs) {
 // settled while it is paused, even when someone merges or closes one.
 export const pausedHolds = 'While the lane is paused, its promotion and sync pull requests are left as they are: one merged or closed meanwhile is settled at the first pass after Resume.';
 
+// Sync branches my-ci left alone because it could not prove it made their last commit:
+// listed until they are gone from GitHub. my-ci never deletes them itself.
+export const leftBranchesText = branches => 'my-ci left these sync branches alone because it could not prove it made their last commit; delete them when convenient: ' + branches.join(', ');
+
 // A paused lane's stored reason is shown once, as the pause notice, not again as an error.
-function notices(result, id, pauseReason = '', held = false) {
+function notices(result, id, pauseReason = '', held = false, left = []) {
   const found = result ? [result.permission, result.error, result.lanes?.[id]?.error].filter(text => typeof text === 'string' && text && text !== pauseReason) : [];
-  return [...new Set(found), ...(held ? [pausedHolds] : [])];
+  const branches = (Array.isArray(left) ? left : []).map(item => item?.branch).filter(name => typeof name === 'string' && name);
+  return [...new Set(found), ...(branches.length ? [leftBranchesText(branches)] : []), ...(held ? [pausedHolds] : [])];
 }
 
 export const promotionReady = 'ready; waiting for the operator to merge';
@@ -157,7 +162,7 @@ export function laneView(payload, {now = Date.now(), defaultBranches = {}} = {})
         return {
           repo:repo.name, id:lane.id, enabled:lane.enabled, paused:lane.paused, staging:lane.staging_branch,
           target, sentence:ruleSentence(lane, defaultBranch),
-          notices:notices(repo.result, lane.id, pauseReason, !!lane.paused && (promotionRows.length + syncRows.length) > 0),
+          notices:notices(repo.result, lane.id, pauseReason, !!lane.paused && (promotionRows.length + syncRows.length) > 0, repo.left_branches?.[lane.id]),
           pauseReason, pausedAt:pauseReason && typeof pause.at === 'number' ? pause.at : null,
           nextPromotion:nextPromotionText({...lane, next_promotion:next, promotions}, now),
           canPromote:next != null && lane.enabled !== false && !lane.paused && !!lane.promote?.enabled,
