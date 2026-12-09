@@ -102,6 +102,14 @@ def _refusal(exc: HTTPException | EditorError) -> ToolError:
     return ToolError(detail_text(exc))
 
 
+def _require_mergecraft(controller) -> None:
+    """The mergeCraft add-on, before any scope or body check; off is "Not Found" (D3)."""
+    from localci.editor_api import mergecraft_enabled
+
+    if not mergecraft_enabled(controller):
+        raise ToolError("Not Found")
+
+
 def _service(controller) -> AgentService:
     verified = _agent_token.get()
     if not verified:
@@ -111,7 +119,7 @@ def _service(controller) -> AgentService:
 
 def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     # Deferred: localci.app imports this module before its own RepoConfig exists.
-    from localci.editor_api import EditorError, mergecraft_enabled
+    from localci.editor_api import EditorError
 
     server = MCPServer(
         "my-ci",
@@ -186,9 +194,8 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         description="Editor state, stored review settings, reviewer pipeline and the names of stored review credentials for one repo (read scope).",
     )
     async def get_review_pipeline(repo: str) -> str:
+        _require_mergecraft(controller)
         try:
-            if not mergecraft_enabled(controller):
-                raise ToolError("Not Found")
             return json.dumps(await _service(controller).get_review_pipeline(_repo(repo)))
         except (HTTPException, EditorError) as exc:
             raise _refusal(exc) from None
@@ -203,9 +210,8 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         settings: dict,
         pipeline: list,
     ) -> str:
+        _require_mergecraft(controller)
         try:
-            if not mergecraft_enabled(controller):
-                raise ToolError("Not Found")
             payload = {"revision": revision, "settings": settings, "pipeline": pipeline}
             return json.dumps(_service(controller).set_review_pipeline(_repo(repo), payload))
         except (HTTPException, EditorError) as exc:

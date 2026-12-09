@@ -23,7 +23,7 @@ import re
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -149,14 +149,20 @@ def mergecraft_enabled(controller) -> bool:
     return bool(controller.store.integrations().get("mergecraft"))
 
 
-def mergecraft_gate(controller):
-    """The router dependency of the editor surface: off answers like an unknown path."""
+def gate_mergecraft(app, controller, prefix: str) -> None:
+    """Off is the unknown-path 404, before FastAPI reads a body or matches a method (D3).
 
-    def _check() -> None:
-        if not mergecraft_enabled(controller):
-            raise HTTPException(404)
+    A router dependency runs after the request body is parsed, so an absent surface
+    would still answer 422 for a malformed body and 405 for a wrong method.  This
+    middleware is the one gate for the dashboard editor prefix and the agent mirror.
+    """
 
-    return _check
+    @app.middleware("http")
+    async def _gate(request: Request, call_next):
+        path = request.scope.get("path", "")
+        if (path == prefix or path.startswith(prefix + "/")) and not mergecraft_enabled(controller):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return await call_next(request)
 
 
 def resolve_repository(controller, name: str) -> str:
@@ -251,7 +257,7 @@ def _audit(controller, actor: str, repo: str, action: str, changed: list[str], r
 
 
 def detail_text(exc: HTTPException | EditorError) -> str:
-    """A refusal's sentence, from either the dashboard's or the agent's exception."""
+    """A refusal's sentence, from an HTTP or an editor exception."""
     return exc.detail if isinstance(exc.detail, str) else str(exc.detail)
 
 
@@ -437,7 +443,8 @@ def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict
 def register_editor_api(app, controller) -> None:
     """Register the editor routes with their add-on gate and their refusal handler."""
 
-    router = APIRouter(prefix=PREFIX, dependencies=[Depends(mergecraft_gate(controller))])
+    gate_mergecraft(app, controller, PREFIX)
+    router = APIRouter(prefix=PREFIX)
 
     @router.get("")
     @router.get("/")

@@ -212,7 +212,11 @@ class AgentService:
         return await self._editor().load_answer(self.controller, self._editor_repo(name))
 
     async def effective_review(self, name: str, payload: object) -> dict:
-        """The effective route's answer for a draft, in the dashboard's order (D2)."""
+        """The effective route's answer for a draft, in the dashboard's order (D2).
+
+        ``payload`` is the raw ``EffectiveBody`` JSON; the shared editor parser
+        validates it after the repository is resolved, as the dashboard does.
+        """
         self._need("read")
         editor = self._editor()
         repo = self._editor_repo(name)
@@ -221,7 +225,10 @@ class AgentService:
         )
 
     def set_review_pipeline(self, name: str, payload: object) -> dict:
-        """The save route, recorded as the agent that made it (D2, D6)."""
+        """The save route, recorded as the agent that made it (D2, D6).
+
+        ``payload`` is the raw ``ReviewSaveBody`` JSON, validated by the shared parser.
+        """
         self._need("write-config")
         editor = self._editor()
         repo = self._editor_repo(name)
