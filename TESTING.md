@@ -55,6 +55,31 @@ docker run --rm --platform linux/arm64 --network none --user mergecraft --entryp
 
 The architecture output should be `linux/arm64`. The offline check refuses to run as root, validates the binary architecture of TruffleHog, OSV-Scanner and `semgrep-core`, checks the TruffleHog and OSV-Scanner versions, runs Semgrep against a local fixture, and exercises platform selection, catalog provenance, and checksum rejection. Managed analyzers outside the warm-up list retain on-demand provisioning. This check covers the review image. Full deployment and the jobs image require an x86-64 host.
 
+Verify the hosted editor end to end on the host that runs the dashboard:
+
+```sh
+docker image inspect --format '{{ index .Config.Labels "org.my-ci.editor-contract" }}' localci-review:1
+docker compose --profile mergecraft up -d editor
+docker compose exec -T app python -m localci.editor_proxy --state
+```
+
+The label must be the contract number the base image printed (`1` for this release), and the state must be `{"state": "ready"}` once the editor is up. Then send one compute request through the proxy and confirm it reaches the hosted app's answer:
+
+```sh
+docker compose exec -T app python - <<'PYX'
+import json, urllib.request
+request = urllib.request.Request(
+    "http://localhost:8787/api/editor/v1/compute/check",
+    data=json.dumps({"configText": None}).encode(),
+    headers={"Content-Type": "application/json", "Tailscale-User-Login": "owner@example.com"},
+    method="POST",
+)
+print(urllib.request.urlopen(request).read().decode())
+PYX
+```
+
+With an image built before hosted mode (no `org.my-ci.editor-contract` label), the same state command reports `image-too-old` and the tab shows its rebuild command; that is the expected contrast, not a defect. A review on the scratch pull request is the operator-run acceptance check.
+
 Live GitHub reporting and paid provider reviews are optional acceptance checks, not prerequisites for the unit suite. Use dedicated test repositories and narrow credentials if you choose to run them.
 
 ## Compatibility limits

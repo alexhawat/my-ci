@@ -52,6 +52,11 @@ The last panel is the usual symptom of opening the dashboard under a hostname th
 `LOCALCI_URL`: the editor allows framing by that one origin only. Open the dashboard through the
 address in `LOCALCI_URL` (the same address the rest of the dashboard uses) and reload.
 
+my-ci reads the review image's `org.my-ci.editor-contract` label through the execution worker and
+never talks to Docker from the dashboard. After a my-ci update that moves the pinned mergeCraft
+revision, rebuild the image with `scripts/build_review.sh` and start the editor service again;
+until then the tab shows `image-too-old` and reviews keep running on the old image.
+
 ## Links
 
 **Repositories → Configure → mergeCraft** shows the same reviewer summary as the list and an

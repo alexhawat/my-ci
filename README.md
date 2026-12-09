@@ -261,6 +261,8 @@ The update needs:
 
 Git runs as the checkout's owner. The update fast-forwards only; a checkout with local commits is refused rather than merged. It rebuilds only the dashboard and execution worker images. When a release changes `Dockerfile.worker`, `Dockerfile.jobs` or the review build, rebuild those by hand as in the quick start; the release notes say when. Images built by hand show an unrecorded version until the first dashboard update, unless built with `--build-arg LOCALCI_VERSION=$(git rev-parse HEAD)`.
 
+This release moves the pinned mergeCraft revision to one with hosted mode, so after updating run `bash scripts/build_review.sh` and then `docker compose --profile mergecraft up -d editor`. Until then the mergeCraft tab says the review image is older than the editor, and reviews keep running on the old image.
+
 - `LOCALCI_UPDATE_REPO` and `LOCALCI_UPDATE_BRANCH` (optional): the repository whose latest commit is shown, default `alexhawat/my-ci`, and the branch to fetch from `origin`, default `main`.
 - `LOCALCI_SELF_UPDATE=0` turns the button off.
 
@@ -354,6 +356,8 @@ Each review has a fixed USD 5 provider budget and a per-repository timeout of at
 `scripts/build_review.sh` builds the review image for `linux/amd64` or `linux/arm64` from mergeCraft source `f6599f88c683b52a972cac5097d599e9c467c5a2` and applies and tests the local compatibility patches. For `linux/amd64` it starts from the published mergeCraft image, pinned by digest. Before building, the script runs a digest-pinned Cosign verifier and requires a signature from the upstream main-branch release workflow at the pinned commit. That image is published for `linux/amd64` only, so for `linux/arm64` the script first builds the same revision from the public mergeCraft repository and uses the result as the base. No private registry authentication or provider credential is required.
 
 The script uses the Docker server's platform by default, honors `DOCKER_DEFAULT_PLATFORM`, and lets `REVIEW_PLATFORM` take precedence for an explicit cross-build. A build for the Docker server's own architecture is tagged `localci-review:1`, the tag `compose.yaml` runs. A cross-build is tagged `localci-review:1-<arch>` instead, so it cannot replace the image the worker uses. Set `REVIEW_IMAGE` to choose the tag yourself.
+
+The build reads the editor contract number from the verified base image (`mergecraft friend --hosted --print-contract`, offline as the review user), writes it to the image as `org.my-ci.editor-contract`, and checks after the build that the new image answers the same number. The `editor` Compose service runs from this image, so the tab can tell a review image without hosted mode from one that is merely not started.
 
 TruffleHog and OSV-Scanner are checksum-verified for the target architecture when they are downloaded. Semgrep is pinned by package version only, without a hash. Each image bakes its own analyzer cache; do not share that cache between architectures. The build verifies the warmed analyzers offline as the review user. The jobs image and the deployment prerequisites above still require x86-64.
 
