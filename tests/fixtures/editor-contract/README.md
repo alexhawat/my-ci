@@ -16,3 +16,11 @@ answers").
 `7e5f0646d253d5dd057d48b4d6fdbc6f2fbb7a2b`): `contract.json` and the
 `compute/<case>.request.json` / `.answer.json` pairs. The in-process editor stub in
 `tests/editor_stub.py` answers from them.
+
+`agent/` holds plan 0008's recorded answers of the agent editor routes, one file per
+route. Each file maps a scenario (`success`, `forbidden`, `not-loaded`, `stale`,
+`read-only`, `unknown`, `addon-off`) to `{"request", "status", "body"}`; a route carries
+only the scenarios that apply to it. Every success body equals its `my-ci/<route>.json`
+recording. `tests/test_editor_contract.py` rebuilds the directory through the live agent
+API (`WRITE_EDITOR_CONTRACT=1`) and fails on any difference. mergeCraft's plan 0005 copies
+it, so the values are synthetic only.

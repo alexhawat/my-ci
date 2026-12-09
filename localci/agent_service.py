@@ -25,9 +25,11 @@ FORBIDDEN_KEYS = frozenset(
 
 
 class AgentService:
-    def __init__(self, controller, scopes: frozenset[str]):
+    def __init__(self, controller, scopes: frozenset[str], *, actor: str | None = None):
         self.controller = controller
         self.scopes = scopes
+        # ``agent:<token id>`` on every editor_audit row this service writes (D6).
+        self.actor = actor
 
     def _need(self, scope: str) -> None:
         if scope not in self.scopes:
@@ -186,6 +188,56 @@ class AgentService:
         parsed = RepoConfig(**config)
         persist_repo_config(self.controller, name, parsed)
         return self.public_view({"name": name, "enabled": parsed.enabled, "review": parsed.review})
+
+    def _editor(self):
+        """The editor module's shared handlers (D1); imported here to avoid a cycle."""
+        from localci import editor_api
+
+        return editor_api
+
+    def _editor_repo(self, name: str) -> str:
+        return self._editor().resolve_repository(self.controller, name)
+
+    async def editor_status(self) -> dict:
+        self._need("read")
+        return await self._editor().index_answer()
+
+    def editor_repos(self) -> list[dict]:
+        self._need("read")
+        return self._editor().repos_answer(self.controller)
+
+    async def get_review_pipeline(self, name: str) -> dict:
+        """The load route's answer: state, stored review settings and pipeline (D2, D9)."""
+        self._need("read")
+        return await self._editor().load_answer(self.controller, self._editor_repo(name))
+
+    async def effective_review(self, name: str, payload: object) -> dict:
+        """The effective route's answer for a draft, in the dashboard's order (D2).
+
+        ``payload`` is the raw ``EffectiveBody`` JSON; the shared editor parser
+        validates it after the repository is resolved, as the dashboard does.
+        """
+        self._need("read")
+        editor = self._editor()
+        repo = self._editor_repo(name)
+        return await editor.effective_answer(
+            self.controller, repo, editor.parse_body(editor.EffectiveBody, payload)
+        )
+
+    def set_review_pipeline(self, name: str, payload: object) -> dict:
+        """The save route, recorded as the agent that made it (D2, D6).
+
+        ``payload`` is the raw ``ReviewSaveBody`` JSON, validated by the shared parser.
+        """
+        self._need("write-config")
+        editor = self._editor()
+        repo = self._editor_repo(name)
+        return editor.save_answer(
+            self.controller,
+            repo,
+            self.actor or "agent",
+            editor.parse_body(editor.ReviewSaveBody, payload),
+        )
 
     def list_lanes(self) -> dict:
         """The dashboard's ``GET /api/lanes``: lanes, pass results and routed pull requests."""

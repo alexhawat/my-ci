@@ -7,9 +7,11 @@ field that changes without the fixture changing is a failure.
 """
 
 import json
+import os
 import re
 from pathlib import Path
 
+from agent_editor_support import AGENT, agent_editor_harness, agent_url, auth
 from editor_base_pull_support import base_pull_harness
 from editor_base_pull_support import body as base_pull_body
 from editor_support import (
@@ -33,6 +35,25 @@ ROUTES = (
     "repos",
     "review",
 )
+AGENT_DIR = CONTRACT / "agent"
+AGENT_ROUTES = ("editor", "effective", "repo", "repos", "review")
+# The dashboard recording each agent success body must equal (D11).
+AGENT_SUCCESS = {
+    "editor": "index",
+    "effective": "effective",
+    "repo": "repo",
+    "repos": "repos",
+    "review": "review",
+}
+AGENT_SCENARIOS = {
+    "editor": ("success", "forbidden", "addon-off"),
+    "repos": ("success", "forbidden", "addon-off"),
+    "repo": ("success", "forbidden", "unknown", "addon-off"),
+    "effective": ("success", "forbidden", "not-loaded", "unknown", "addon-off"),
+    "review": ("success", "forbidden", "stale", "read-only", "unknown", "addon-off"),
+}
+EFFECTIVE_BODY = {"baseText": BASE_TEXT, "settings": SETTINGS, "pipeline": PIPELINE}
+SAVE_BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
 CREDENTIAL_SHAPES = (
     r"gh[pousr]_[A-Za-z0-9_]{20,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
@@ -124,3 +145,130 @@ def test_the_recorded_save_answers_a_new_revision(tmp_path, monkeypatch):
         ).json()
     assert saved["revision"] != recorded("repo")["revision"]
     assert saved == recorded("review")
+
+
+# --------------------------------------------------------------------- agent recordings
+
+
+def _request(method: str, path: str, body=None) -> dict:
+    request = {"method": method, "path": path}
+    if body is not None:
+        request["body"] = body
+    return request
+
+
+def _case(response, request: dict) -> dict:
+    return {"request": request, "status": response.status_code, "body": response.json()}
+
+
+def _call(http, request: dict, token: str):
+    kwargs = {"headers": auth(token)}
+    if "body" in request:
+        kwargs["json"] = request["body"]
+    return http.request(request["method"], request["path"], **kwargs)
+
+
+def _all_scope_token(env):
+    raw, _meta = env.token(["read", "write-config", "write-runs"], "recording")
+    return raw
+
+
+def agent_recordings(route: str, root, monkeypatch) -> dict:
+    """One route's recorded agent answers, from the synthetic installation (D11)."""
+    cases: dict = {}
+    with agent_editor_harness(root / "main", monkeypatch) as env:
+        read, _ = env.token(["read"], "reader")
+        write, _ = env.token(["write-config"], "writer")
+        runner, _ = env.token(["write-runs"], "runner")
+        if route == "editor":
+            request = _request("GET", f"{AGENT}/editor")
+            cases["success"] = _case(_call(env.http, request, read), request)
+            cases["forbidden"] = _case(_call(env.http, request, runner), request)
+        elif route == "repos":
+            request = _request("GET", agent_url() + "/repos")
+            cases["success"] = _case(_call(env.http, request, read), request)
+            cases["forbidden"] = _case(_call(env.http, request, runner), request)
+        elif route == "repo":
+            request = _request("GET", agent_url("o/r"))
+            cases["success"] = _case(_call(env.http, request, read), request)
+            cases["forbidden"] = _case(_call(env.http, request, runner), request)
+            unknown = _request("GET", agent_url("o/missing"))
+            cases["unknown"] = _case(_call(env.http, unknown, read), unknown)
+        elif route == "effective":
+            loaded = env.http.get(agent_url("o/r"), headers=auth(read))
+            assert loaded.status_code == 200
+            request = _request("POST", agent_url("o/r", "/effective"), EFFECTIVE_BODY)
+            cases["success"] = _case(_call(env.http, request, read), request)
+            cases["forbidden"] = _case(_call(env.http, request, runner), request)
+            unknown = _request("POST", agent_url("o/missing", "/effective"), EFFECTIVE_BODY)
+            cases["unknown"] = _case(_call(env.http, unknown, read), unknown)
+        elif route == "review":
+            loaded = env.http.get(agent_url("o/r"), headers=auth(read))
+            assert loaded.status_code == 200
+            body = {"revision": loaded.json()["revision"], **SAVE_BODY}
+            request = _request("PUT", agent_url("o/r", "/review"), body)
+            cases["success"] = _case(_call(env.http, request, write), request)
+            cases["stale"] = _case(_call(env.http, request, write), request)
+            cases["forbidden"] = _case(_call(env.http, request, read), request)
+            watched = _request("PUT", agent_url("o/watch", "/review"), {"revision": "0" * 16, **SAVE_BODY})
+            cases["read-only"] = _case(_call(env.http, watched, write), watched)
+            unknown = _request("PUT", agent_url("o/missing", "/review"), {"revision": "0" * 16, **SAVE_BODY})
+            cases["unknown"] = _case(_call(env.http, unknown, write), unknown)
+        else:  # pragma: no cover - guarded by the route table
+            raise AssertionError(route)
+
+    if route == "effective":
+        with agent_editor_harness(root / "not-loaded", monkeypatch) as env:
+            read, _ = env.token(["read"], "reader")
+            request = _request("POST", agent_url("o/r", "/effective"), {"baseText": None, **SAVE_BODY})
+            cases["not-loaded"] = _case(_call(env.http, request, read), request)
+
+    with agent_editor_harness(root / "off", monkeypatch, mergecraft=False) as env:
+        raw = _all_scope_token(env)
+        request = {
+            "editor": _request("GET", f"{AGENT}/editor"),
+            "repos": _request("GET", agent_url() + "/repos"),
+            "repo": _request("GET", agent_url("o/r")),
+            "effective": _request("POST", agent_url("o/r", "/effective"), EFFECTIVE_BODY),
+            "review": _request("PUT", agent_url("o/r", "/review"), {"revision": "0" * 16, **SAVE_BODY}),
+        }[route]
+        cases["addon-off"] = _case(_call(env.http, request, raw), request)
+    return {name: cases[name] for name in AGENT_SCENARIOS[route]}
+
+
+def write_agent_recordings(root, monkeypatch) -> None:
+    """Regenerate ``agent/`` from the live agent API (run by W3.2)."""
+    AGENT_DIR.mkdir(parents=True, exist_ok=True)
+    for route in AGENT_ROUTES:
+        data = agent_recordings(route, root / f"write-{route}", monkeypatch)
+        (AGENT_DIR / f"{route}.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
+def test_the_agent_recordings_equal_the_live_answers(tmp_path, monkeypatch):
+    if os.environ.get("WRITE_EDITOR_CONTRACT") == "1":
+        write_agent_recordings(tmp_path, monkeypatch)
+        return
+    assert sorted(path.stem for path in AGENT_DIR.glob("*.json")) == list(AGENT_ROUTES)
+    for route in AGENT_ROUTES:
+        live = agent_recordings(route, tmp_path / f"live-{route}", monkeypatch)
+        recorded_agent = json.loads((AGENT_DIR / f"{route}.json").read_text())
+        assert recorded_agent == live, f"agent/{route}.json no longer matches the agent API"
+
+
+def test_every_agent_success_answer_is_the_dashboards():
+    """D11: an agent success body is exactly the matching ``my-ci/`` recording."""
+    for name in AGENT_SUCCESS.values():
+        assert name in ROUTES
+    for route in AGENT_ROUTES:
+        data = json.loads((AGENT_DIR / f"{route}.json").read_text())
+        assert data["success"]["body"] == recorded(AGENT_SUCCESS[route]), route
+
+
+def test_every_agent_recording_has_the_required_cases():
+    for route in AGENT_ROUTES:
+        data = json.loads((AGENT_DIR / f"{route}.json").read_text())
+        assert set(data) == set(AGENT_SCENARIOS[route]), route
+        for name, case in data.items():
+            assert set(case) == {"request", "status", "body"}, (route, name)
+            assert case["status"] in {200, 403, 404, 409}, (route, name)
+            assert {"method", "path"} <= set(case["request"]), (route, name)
