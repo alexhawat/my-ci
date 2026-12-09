@@ -91,9 +91,10 @@ h1{font-size:clamp(29px,3.5vw,49px);line-height:1.06;letter-spacing:-.045em;marg
   .bar-inner{gap:12px}#primary-nav{gap:2px}#primary-nav a,#admin-menu>summary{padding:8px 7px}.appearance{gap:5px}
 }
 @media(min-width:761px) and (max-width:960px){
-  /* Five links share the bar here. The theme select keeps its label for assistive
+  /* Six links share the bar here. The theme select keeps its label for assistive
      technology; only the word is hidden until the links move into the menu. */
   .appearance>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  #primary-nav a,#admin-menu>summary{padding:8px 5px;font-size:13px}
 }
 @media(max-width:870px){
   .bar-inner{padding-inline:18px}
