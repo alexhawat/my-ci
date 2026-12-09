@@ -14,7 +14,6 @@ import pytest
 from localci.github import GitHubError
 from tests.lane_fakes import (
     MY_CI,
-    PROMOTED,
     REPO,
     SNAPSHOT,
     STAGING,
@@ -30,6 +29,7 @@ from tests.lane_sync_fakes import (
     HOUR,
     RESUME,
     SYNC_BRANCH,
+    SYNC_HEAD,
     SYNC_PR,
     SyncGitHub,
     WallClock,
@@ -161,7 +161,7 @@ def test_a_sync_whose_head_moved_is_never_merged(tmp_path):
     assert github.merges() == []
     assert saved_lane(store)["paused"] is True
     assert lane_result(store)["error"] == red_reason(
-        f"its head moved off {PROMOTED[:12]}, the commit my-ci opened it at"
+        f"its head moved off {SYNC_HEAD[:12]}, the commit my-ci opened it at"
     )
 
 

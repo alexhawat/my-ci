@@ -505,3 +505,23 @@ test('a paused lane with a promotion or sync pull request says they are left unt
   const active = payload({prs});
   assert.deepEqual(only(laneView(active, {now: NOW})).notices, []);
 });
+
+test('sync branches my-ci left alone are listed in a notice until they are gone', () => {
+  const view = payload();
+  view.repos[0].left_branches = {deps: [
+    {branch: 'lane-sync/dep_test-20261207-1202', at: seconds(NOW) - 3600, why: 'left sync branch lane-sync/dep_test-20261207-1202 alone: the branch moved after my-ci created it'},
+    {branch: 'lane-sync/dep_test-20261207-1202-2', at: seconds(NOW) - 60, why: 'left sync branch lane-sync/dep_test-20261207-1202-2 alone: the branch moved after my-ci created it'},
+  ], other: [{branch: 'lane-sync/other-1', at: 1, why: ''}]};
+  const deps = only(laneView(view, {now: NOW}));
+  assert.deepEqual(deps.notices, [
+    lanes.leftBranchesText(['lane-sync/dep_test-20261207-1202', 'lane-sync/dep_test-20261207-1202-2']),
+  ]);
+  assert.equal(lanes.leftBranchesText(['lane-sync/a', 'lane-sync/b']),
+    'my-ci left these sync branches alone because it could not prove it made their last commit; delete them when convenient: lane-sync/a, lane-sync/b');
+  // Nothing listed, or nothing for this lane: no notice.
+  for (const left of [undefined, {}, {deps: []}, {other: [{branch: 'lane-sync/x', at: 1, why: ''}]}]) {
+    const plain = payload();
+    plain.repos[0].left_branches = left;
+    assert.deepEqual(only(laneView(plain, {now: NOW})).notices, []);
+  }
+});

@@ -254,6 +254,14 @@ def _actions_failure(operation: str, exc: Exception) -> str:
 
 # How GitHub words a merge refusal (HTTP 405) that a later try can pass.
 RETRY_MERGE = "Base branch was modified"
+# How GitHub words a merge refused because the pull request's head lacks the base branch's
+# latest commits (a rule that requires branches to be up to date before merging). Matched
+# case-insensitively as part of the refusal's message, on HTTP 405 or 422 only. GitHub's
+# REST reference does not give the text; public reports quote "Head branch is not up to
+# date with the base branch" and "the head branch is not up to date with the base branch".
+# When GitHub words it otherwise the refusal is not recognised, and the lanes pause naming
+# the sync pull request instead of rebuilding it: the safe direction.
+NOT_UP_TO_DATE = "not up to date with the base branch"
 
 
 class GitHubError(RuntimeError):
@@ -265,12 +273,15 @@ class GitHubError(RuntimeError):
         retry_after: float | None = None,
         *,
         retryable: bool = False,
+        behind: bool = False,
     ):
         self.status, self.method, self.path = status, method, path.split("?")[0]
         # Seconds GitHub asked the client to wait (rate limits), when it said so.
         self.retry_after = retry_after
         # GitHub's answer says the same request may succeed later (only a 405 merge so far).
         self.retryable = retryable
+        # GitHub's answer says the merge was refused because the head is behind its base.
+        self.behind = behind
         super().__init__(f"GitHub returned HTTP {status} for {method} {self.path}")
 
 
@@ -338,13 +349,16 @@ class GitHub:
             response = await client.request(method, path, **kwargs)
             if response.status_code >= 400:
                 # Do not include request headers, repository payloads, or arbitrary server text;
-                # the text only decides whether a refused merge may be tried again.
+                # the text only decides whether a refused merge may be tried again, or was
+                # refused for being behind its base.
+                message = error_message(response)
                 raise GitHubError(
                     response.status_code,
                     method,
                     path,
                     retry_after(response.headers),
-                    retryable=response.status_code == 405 and RETRY_MERGE in error_message(response),
+                    retryable=response.status_code == 405 and RETRY_MERGE in message,
+                    behind=response.status_code in (405, 422) and NOT_UP_TO_DATE in message.casefold(),
                 )
             return response.json() if response.content else None
 
@@ -987,9 +1001,25 @@ class GitHub:
         )
         return result if isinstance(result, dict) else {}
 
+    async def matching_branches(self, repo: str, prefix: str) -> list[str]:
+        """The names of every branch starting with ``prefix``: every page, never a partial
+        list (:meth:`pages` fails rather than stop short)."""
+        refs = await self.pages(f"repos/{repo}/git/matching-refs/heads/{quote(prefix, safe='/')}")
+        names = []
+        for ref in refs:
+            name = ref.get("ref") if isinstance(ref, dict) else None
+            if isinstance(name, str) and name.startswith("refs/heads/"):
+                names.append(name.removeprefix("refs/heads/"))
+        return names
+
+    async def close_pull(self, repo: str, number: int):
+        """Close a pull request without merging it; its head branch stays."""
+        await self.request("PATCH", f"repos/{repo}/pulls/{number}", json={"state": "closed"})
+
     async def merge_branches(self, repo: str, base: str, head: str) -> dict | None:
-        """Merge ``head`` into ``base`` on GitHub. None (HTTP 204) when there was nothing to
-        merge; HTTP 409 is a conflict."""
+        """Merge ``head`` (a branch name or a commit) into the branch ``base`` on GitHub: the
+        new merge commit, with its ``sha`` and ``parents``, which GitHub creates on ``base``.
+        None (HTTP 204) when there was nothing to merge; HTTP 409 is a conflict."""
         return await self.request("POST", f"repos/{repo}/merges", json={"base": base, "head": head})
 
     async def force_update_ref(self, repo: str, branch: str, sha: str):
