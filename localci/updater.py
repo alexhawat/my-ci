@@ -32,6 +32,11 @@ SERVICES = ("app", "worker")
 EDITOR_BLOCK = r"""
 if eval "$LOCALCI_COMPOSE exec -T app python -m localci.editor_proxy --state --require-addon"; then
   eval "$LOCALCI_COMPOSE --profile mergecraft up -d --no-build editor" || echo "The editor did not start; start it with docker compose --profile mergecraft up -d editor." >&2
+else
+  code=$?
+  # Exit 3 is the add-on off (stay silent). Any other failure is not the add-on
+  # flag: the app may not be ready yet, so say what to run and never fail the update.
+  [ "$code" -eq 3 ] || echo "The editor state could not be read; start it with docker compose --profile mergecraft up -d editor." >&2
 fi
 """
 
