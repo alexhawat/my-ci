@@ -9,14 +9,19 @@ is still recorded; anything the fakes do not know still fails the test.
 """
 
 import copy
+import hashlib
 import json
+from collections.abc import Callable
 
 from localci.github import GitHubError
 from tests.lane_fakes import (
+    BASE_MAIN,
     FIRST_PROMOTION,
     PROMOTED,
+    REFACTOR_TIP,
     REPO,
     STAGING,
+    STAGING_TIP,
     PromoteGitHub,
     WallClock,
     make_store,
@@ -24,6 +29,7 @@ from tests.lane_fakes import (
     promote_lane,
     promote_pass,
     promotions,
+    rest,
 )
 from tests.lane_fakes import (
     HOUR as HOUR,
@@ -124,11 +130,12 @@ def sync_lane(*, green=None, merge=None, **promote) -> dict:
     return lane
 
 
-def promoted(tmp_path, *, prs=(), lane=None, **promote):
-    """Promotion #100 is open (opened at T0 by an earlier pass); the clock is at T0 + 60."""
+def promoted(tmp_path, *, prs=(), lane=None, fake=None, **promote):
+    """Promotion #100 is open (opened at T0 by an earlier pass); the clock is at T0 + 60.
+    ``fake`` is the fake's class (:class:`SyncGitHub` by default)."""
     store = make_store(tmp_path, lanes=[lane or sync_lane(**promote)])
     merged_row(store, 1, updated=T0 - HOUR)
-    github = SyncGitHub(copy.deepcopy(list(prs)))
+    github = (fake or SyncGitHub)(copy.deepcopy(list(prs)))
     clock = WallClock()
     promote_pass(store, github, clock)
     assert [p["number"] for p in promotions(store, "open")] == [N]
@@ -176,3 +183,217 @@ def fork_pr(number, branch, base, *, sha, owner="evil"):
     pr["headRepository"] = {"nameWithOwner": f"{owner}/r"}
     pr["baseRefOid"] = "0" * 40
     return pr
+
+
+# ---------------------------------------------------------------- a commit graph
+
+
+def commit_sha(seed: str) -> str:
+    return hashlib.sha1(seed.encode()).hexdigest()
+
+
+class GraphGitHub(SyncGitHub):
+    """:class:`SyncGitHub` over a commit graph, for what depends on ancestry: every commit
+    has parents and the set of changes its tree carries, and these requests are answered
+    from the graph as GitHub answers them:
+
+    - ``GET compare/{base}...{head}`` (names or commits): ``ahead_by`` and ``behind_by``
+      count commits reachable from one side only; ``files`` lists what the head's tree has
+      that the merge base's lacks, so merges of the target back in change no file.
+    - ``POST merges`` (``head`` a branch or a commit): HTTP 204 and no change when the
+      base branch already contains the head; HTTP 409 when the two sides carry changes
+      listed together in ``conflicts``; else a new merge commit whose parents are the base
+      tip and the head, the base branch moved to it, and the commit returned with its
+      ``parents``.
+    - ``GET git/commits/{sha}``: the commit's parents and tree.
+    - ``POST pulls``: HTTP 422 when the head has nothing the base lacks (GitHub opens no
+      empty pull request).
+    - ``PUT pulls/{n}/merge`` with ``strict`` (the staging branch's rule that branches
+      be up to date): HTTP 405 when the head does not contain the base's tip, which is
+      how GitHub computes "behind". A merge makes a merge commit on the base.
+
+    The promotion merged on GitHub (:meth:`merge_promotion`) is a merge commit on the
+    target. ``after`` runs a callback once after the next matching request acted, to move
+    a branch between two of my-ci's requests. :class:`SyncGitHub` is unchanged."""
+
+    def __init__(self, prs=(), *, strict=True, **kwargs):
+        super().__init__(prs, **kwargs)
+        self.strict = strict
+        self.parents: dict[str, list[str]] = {}
+        self.trees: dict[str, frozenset[str]] = {}
+        self.made = 0
+        # Changes that conflict when one side of a merge carries one and the other the other.
+        self.conflicts: list[frozenset[str]] = []
+        self.hooks: list[tuple[str, str, Callable[[], None]]] = []
+        self.add(BASE_MAIN, [], {"README"})
+        self.add(STAGING_TIP, [BASE_MAIN], {"README", "pr-1"})
+        self.add(REFACTOR_TIP, [BASE_MAIN], {"README", "refactor"})
+
+    def add(self, sha: str, parents: list[str], tree: set[str] | frozenset[str]):
+        self.parents[sha], self.trees[sha] = list(parents), frozenset(tree)
+
+    def known(self, sha: str) -> str:
+        if sha not in self.parents:
+            self.add(sha, [], {f"blob-{sha[:8]}"})  # a head the test made up: a root commit
+        return sha
+
+    def commit(self, parents: list[str], tree: set[str] | frozenset[str]) -> str:
+        self.made += 1
+        sha = commit_sha(f"commit-{self.made}")
+        self.add(sha, parents, tree)
+        return sha
+
+    def land(self, branch: str, change: str) -> str:
+        """A commit carrying ``change`` lands on ``branch`` (a routed or ordinary pull request)."""
+        tip = self.known(self.branches[REPO][branch])
+        sha = self.commit([tip], self.trees[tip] | {change})
+        self.branches[REPO][branch] = sha
+        return sha
+
+    def merge_into(self, branch: str, head_sha: str) -> str:
+        """Someone merges ``head_sha`` into ``branch`` by hand (no conflict check)."""
+        tip = self.known(self.branches[REPO][branch])
+        sha = self.commit([tip, head_sha], self.trees[tip] | self.trees[self.known(head_sha)])
+        self.branches[REPO][branch] = sha
+        return sha
+
+    def reach(self, sha: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [sha]
+        while stack:
+            item = stack.pop()
+            if item not in seen:
+                seen.add(item)
+                stack.extend(self.parents.get(item, []))
+        return seen
+
+    def contains(self, tip: str, sha: str) -> bool:
+        return sha in self.reach(tip)
+
+    def base_tree(self, one: str, other: str) -> frozenset[str]:
+        common = self.reach(one) & self.reach(other)
+        return frozenset().union(*(self.trees[sha] for sha in common)) if common else frozenset()
+
+    def conflicting(self, one: str, other: str) -> bool:
+        base = self.base_tree(one, other)
+        ours, theirs = self.trees[one] - base, self.trees[other] - base
+        return any(
+            (a in ours and b in theirs) or (b in ours and a in theirs)
+            for pair in self.conflicts
+            for a, b in [sorted(pair)]
+        )
+
+    def behind_base(self, number: int) -> bool:
+        """GitHub's "behind": the pull request's head does not contain its base's tip."""
+        pr = self.pr(REPO, number)
+        return not self.contains(pr["headRefOid"], self.branches[REPO][pr["baseRefName"]])
+
+    def resolve(self, ref: str) -> str:
+        branches = self.branches[REPO]
+        if ref in branches:
+            return self.known(branches[ref])
+        return ref if ref in self.parents else ""
+
+    def after(self, method: str, prefix: str, callback: Callable[[], None]):
+        self.hooks.append((method, prefix, callback))
+
+    def merge_promotion(self, number: int):
+        pr = self.pr(REPO, number)
+        self.close(number, merged=True)
+        self.merge_into("main", self.known(pr["headRefOid"]))
+
+    def close_sync(self, number=SYNC_PR, *, merged=False):
+        pr = self.pr(REPO, number)
+        self.close(number, merged=merged)
+        if merged:
+            self.merge_into(pr["baseRefName"], pr["headRefOid"])
+
+    async def request(self, method, path, *, credential=None, **kwargs):
+        result = await super().request(method, path, credential=credential, **kwargs)
+        rest_path = "/".join(path.split("?")[0].split("/")[3:])
+        hook = next((h for h in self.hooks if h[0] == method and rest_path.startswith(h[1])), None)
+        if hook is not None:
+            self.hooks.remove(hook)
+            hook[2]()
+        return result
+
+    async def promote_request(self, method, path, *, credential=None, **kwargs):
+        rest_path = "/".join(path.split("?")[0].split("/")[3:])
+        body = kwargs.get("json")
+        branches = self.branches[REPO]
+        if method == "GET" and rest_path.startswith("compare/"):
+            self.requests.append((method, path, body))
+            base_ref, _, head_ref = rest_path.removeprefix("compare/").partition("...")
+            base, head_ = self.resolve(base_ref), self.resolve(head_ref)
+            if not base or not head_:
+                raise GitHubError(404, method, path)
+            ahead = len(self.reach(head_) - self.reach(base))
+            behind = len(self.reach(base) - self.reach(head_))
+            files = sorted(self.trees[head_] - self.base_tree(base, head_))
+            return {
+                "status": "diverged"
+                if ahead and behind
+                else "ahead"
+                if ahead
+                else "behind"
+                if behind
+                else "identical",
+                "ahead_by": ahead,
+                "behind_by": behind,
+                "total_commits": ahead,
+                "commits": [],
+                "files": [{"filename": name, "status": "modified"} for name in files],
+            }
+        if method == "POST" and rest_path == "merges":
+            self.requests.append((method, path, body))
+            if body["base"] not in branches:
+                raise GitHubError(404, method, path)
+            tip, head_ = self.known(branches[body["base"]]), self.resolve(body["head"])
+            if not head_:
+                raise GitHubError(404, method, path)
+            if self.contains(tip, head_):
+                return None  # HTTP 204: nothing to merge
+            if self.conflicting(tip, head_):
+                raise GitHubError(409, method, path)
+            sha = self.commit([tip, head_], self.trees[tip] | self.trees[head_])
+            branches[body["base"]] = sha
+            return {
+                "sha": sha,
+                "commit": {"message": f"Merge {body['head']} into {body['base']}"},
+                "parents": [{"sha": tip}, {"sha": head_}],
+            }
+        if method == "GET" and rest_path.startswith("git/commits/"):
+            self.requests.append((method, path, body))
+            sha = rest_path.removeprefix("git/commits/")
+            if sha not in self.parents:
+                raise GitHubError(404, method, path)
+            return {
+                "sha": sha,
+                "tree": {"sha": commit_sha(f"tree-{sorted(self.trees[sha])}")},
+                "parents": [{"sha": parent} for parent in self.parents[sha]],
+            }
+        if method == "POST" and rest_path == "pulls":
+            head_branch, base = body["head"], body["base"]
+            if head_branch in branches and base in branches:
+                if self.contains(self.known(branches[base]), self.known(branches[head_branch])):
+                    self.requests.append((method, path, body))
+                    raise GitHubError(422, method, path)  # "No commits between ..."
+        if method == "PUT" and rest_path.startswith("pulls/") and rest_path.endswith("/merge"):
+            self.requests.append((method, path, body))
+            number = int(rest_path.split("/")[1])
+            pr = self.pr(REPO, number)
+            if body.get("sha") != pr["headRefOid"]:
+                raise GitHubError(409, method, path)
+            tip, head_ = self.known(branches[pr["baseRefName"]]), self.known(pr["headRefOid"])
+            if self.strict and not self.contains(head_, tip):
+                # "Head branch is not up to date with the base branch": not a 405 to retry.
+                raise GitHubError(405, method, path)
+            if self.conflicting(tip, head_):
+                raise GitHubError(405, method, path)
+            sha = self.commit([tip, head_], self.trees[tip] | self.trees[head_])
+            branches[pr["baseRefName"]] = sha
+            self.prs[REPO].remove(pr)
+            self.merge_requested.add(number)
+            self.gone[number] = {**rest(pr, merged=True), "merge_commit_sha": sha}
+            return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
+        return await super().promote_request(method, path, credential=credential, **kwargs)
