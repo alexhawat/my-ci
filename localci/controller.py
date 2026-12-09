@@ -113,7 +113,7 @@ class Controller:
         """Inspect ``LOCALCI_REVIEW_IMAGE`` for its id and editor contract label.
 
         The dashboard has no Docker socket; this record is how ``editor_state()``
-        learns that the image predates hosted mode (spec §5.3, plan 0005 D7).
+        learns that the image predates hosted mode (spec §5.3).
         """
         ref = os.environ.get("LOCALCI_REVIEW_IMAGE", "localci-review:1")
         try:
