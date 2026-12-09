@@ -37,6 +37,13 @@ def apply(root: Path):
         + anchor,
         1,
     )
+    # Upstream reads the per-dispatch stream charges here. A minimal context without
+    # the field (older callers, the image's own failure test) still reaches this path;
+    # ``AgentRunContext`` always defines it, so the default changes nothing for a run.
+    charges = "            stream_charges=ctx.stream_charges,\n"
+    if source.count(charges) != 2:
+        raise RuntimeError("Pinned OpenCode stream-charge reads changed")
+    source = source.replace(charges, "            stream_charges=getattr(ctx, 'stream_charges', None),\n")
     path.write_text(source)
     path = root / "agents/opencode_config.py"
     source = path.read_text()

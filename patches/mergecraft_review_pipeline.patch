@@ -96,3 +96,74 @@ index d9744aa8..24ccffcb 100644
          )
          return {
              "recorded": True,
+diff --git a/src/mergecraft/review/offline_agent.py b/src/mergecraft/review/offline_agent.py
+index d8367a89..469820ca 100644
+--- a/src/mergecraft/review/offline_agent.py
++++ b/src/mergecraft/review/offline_agent.py
+@@ -513,13 +513,16 @@ async def _dispatch_offline_agent(
+             run_pending_roster_reviewers,
+         )
+ 
+-        roster_summary = await run_pending_roster_reviewers(
+-            tool_context=tool_context,
+-            base_run_ctx=run_ctx,
+-            settings=settings,
+-            payload=_offline_instruction_payload(shell, prompt),
+-            repo_root=cwd,
+-        )
++        from mergecraft.localci_review_pipeline import secondary_usage
++
++        with secondary_usage(_localci_usages if Path("/control/local-review-pipeline").is_file() else None):
++            roster_summary = await run_pending_roster_reviewers(
++                tool_context=tool_context,
++                base_run_ctx=run_ctx,
++                settings=settings,
++                payload=_offline_instruction_payload(shell, prompt),
++                repo_root=cwd,
++            )
+         result = apply_roster_failure(result, roster_summary)
+         from mergecraft.mcp.verdict import fold_reviewer_dispatch_findings_into_submission
+ 
+diff --git a/src/mergecraft/review/roster_execution.py b/src/mergecraft/review/roster_execution.py
+index 8f60113e..2244a51e 100644
+--- a/src/mergecraft/review/roster_execution.py
++++ b/src/mergecraft/review/roster_execution.py
+@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
+ 
+ from loguru import logger
+ 
++from mergecraft.localci_review_pipeline import check_backup, dispatch_secondary, run_attempt
+ from mergecraft.agents.gates import subagent_denied_tool_names
+ from mergecraft.agents.registry import AgentBinding, AgentRole, Registry, load_registry
+ from mergecraft.agents.resolution.credentials import (
+@@ -734,6 +735,8 @@ async def _dispatch_attempt(
+             role="reviewer",
+             executed_model=attempt_model,
+         ):
++            if label == "secondary reviewer":
++                return await run_attempt(attempt_agent, run_ctx, binding, slug)
+             return await attempt_agent.run(run_ctx)
+ 
+     try:
+@@ -822,6 +825,11 @@ async def _dispatch_attempt(
+     if not result.success:
+         from mergecraft.agents.shared import INFRA_REASON_KEY
+ 
++        if label == "secondary reviewer":
++            check_backup(result, slug, binding, clean=(
++                not _binding_already_recorded(tool_state, record_as)
++                and not _findings_since(before_findings, tool_state)
++            ))
+         reason = result.error or f"{label} agent failed"
+         infra_reason = (result.metadata or {}).get(INFRA_REASON_KEY)
+         if record_failure:
+@@ -900,7 +908,8 @@ async def _run_one_secondary_reviewer(
+     instructions_for: Callable[[str], ResolvedInstructions | None] | None = None,
+ ) -> _SecondaryOutcome:
+     """Dispatch one secondary reviewer; return its hard error, if any."""
+-    return await _dispatch_reviewer(
++    return await dispatch_secondary(
++        _dispatch_reviewer,
+         binding=binding,
+         record_as=binding.agent_id,
+         label="secondary reviewer",

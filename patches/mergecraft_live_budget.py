@@ -66,6 +66,43 @@ def apply(root):
         "    if live_budget is not None and live_budget.loops.reason:\n"
         "        accumulator.halt_reason = live_budget.loops.reason\n",
     )
+    # The new revision passes per-dispatch charges explicitly. A caller that reports
+    # usage without them (the image's own accounting test) still pays only the
+    # remainder, as the tracker did before the charges moved into StreamCharges.
+    replace(
+        "utils/run_bounds.py",
+        "    phase_totals: Counter[str] = field(default_factory=Counter)\n"
+        "    _over_target_warned: bool = field(default=False, repr=False)\n",
+        "    phase_totals: Counter[str] = field(default_factory=Counter)\n"
+        "    _over_target_warned: bool = field(default=False, repr=False)\n"
+        "    stream_tokens_charged: int = 0\n"
+        "    stream_cost_charged: float = 0.0\n",
+    )
+    replace(
+        "utils/run_bounds.py",
+        "    charges = streamed or StreamCharges()\n",
+        "    charges = streamed\n"
+        "    if charges is None:\n"
+        "        charges = StreamCharges(\n"
+        "            tokens=tracker.stream_tokens_charged, cost_usd=tracker.stream_cost_charged\n"
+        "        )\n",
+    )
+    replace(
+        "agents/stream_budget.py",
+        "        if stream_charges is not None:\n            stream_charges.tokens += count\n",
+        "        if budget_tracker is not None:\n"
+        "            budget_tracker.stream_tokens_charged += count\n"
+        "        if stream_charges is not None:\n"
+        "            stream_charges.tokens += count\n",
+    )
+    replace(
+        "agents/stream_budget.py",
+        "            if stream_charges is not None:\n                stream_charges.cost_usd += cost_usd\n",
+        "            if budget_tracker is not None:\n"
+        "                budget_tracker.stream_cost_charged += cost_usd\n"
+        "            if stream_charges is not None:\n"
+        "                stream_charges.cost_usd += cost_usd\n",
+    )
     replace(
         "review/offline_agent.py",
         """    except BudgetExhausted as exc:

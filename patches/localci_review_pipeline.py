@@ -9,7 +9,6 @@ from pathlib import Path
 
 from mergecraft.agents.resolution.chain import may_advance_chain
 from mergecraft.localci_live_budget import bind
-from mergecraft.utils.run_bounds import record_agent_usage
 
 _usages = ContextVar("localci_secondary_usages", default=None)
 
@@ -108,7 +107,8 @@ async def run_attempt(agent, ctx, binding, slug):
         bind(tracker) as budget,
     ):
         result = await agent.run(ctx)
-        record_agent_usage(tracker, result.usage, phase="reviewer_dispatch")
+        # The roster dispatch charges this usage once, after the attempt, with the
+        # attempt's own streamed total; charging it here as well would double it.
         usages.append(budget.reported_usage(result.usage))
         if tracker.last_exhausted is not None:
             raise tracker.last_exhausted
@@ -133,6 +133,10 @@ def check_backup(result, slug, binding, *, clean):
 async def dispatch_secondary(dispatch, *, binding, timeout_s, **kwargs):
     if _usages.get() is None:
         return await dispatch(binding=binding, timeout_s=timeout_s, **kwargs)
+    # The managed pipeline records each reviewer's outcome from the run itself; the
+    # model's dispatch-tool call is not required and would make every reviewer that
+    # does not call it a hard error.
+    kwargs["require_recorded_run"] = False
     clock = asyncio.get_running_loop().time
     deadline = clock() + timeout_s
     while True:
