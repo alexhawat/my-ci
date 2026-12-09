@@ -69,3 +69,9 @@ def test_only_the_app_mounts_the_editor_run_volume_read_only():
 def test_the_review_image_creates_the_directory_with_the_editor_owner():
     dockerfile = (ROOT / "Dockerfile.review").read_text()
     assert "RUN install -d -o mergecraft -g mergecraft -m 0750 /run/editor" in dockerfile
+
+
+def test_the_app_image_does_not_seed_the_editor_volume():
+    # The app mounts editor-run first. Its image must leave /run/editor absent so the
+    # volume stays empty and Docker copies the editor image's mergecraft owner into it.
+    assert "/run/editor" not in (ROOT / "Dockerfile").read_text()
