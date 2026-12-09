@@ -19,6 +19,7 @@ import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
 import {mergecraftPrSummary} from './mergecraft-ui.mjs';
 import {editorRows} from './editor-list.mjs';
+import {createShell, EDITOR_CONTRACT} from './editor-shell.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
 // Native dialogs restore their invoker while it remains connected. A polled list can
@@ -38,7 +39,8 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
-let mergecraftData = {editor: null, repos: [], rows: [], routeRepo: null, selected: null, error: '', request: 0};
+let mergecraftData = {editor: null, repos: [], rows: [], routeRepo: null, selected: null, error: '', request: 0,
+  shell: null, frame: null, ready: false, readyTimer: null, frameRepo: null, panelMode: null};
 let openPRs = [], prMode = 'open', prRequest = 0;
 const defaultRunSort = {key:'created', direction:'desc'};
 const historySort = {...defaultRunSort}, overviewSort = {...defaultRunSort};
@@ -103,6 +105,7 @@ function prepareView(name) {
   titlePage();
 }
 async function view(name, repo = null) {
+  if (currentView === 'mergecraft' && name !== 'mergecraft') mergecraftLeave();
   prepareView(name);
   renderCurrentList();
   if (name === 'preferences') renderPreferences();
@@ -875,18 +878,118 @@ function renderMergecraft() {
   $('mergecraft-banner').hidden = !mergecraftRow()?.readOnly;
   renderMergecraftPanel();
 }
+const MERGECRAFT_DOCS = 'https://github.com/alexhawat/my-ci/blob/main/docs/mergecraft-tab.md';
+function mergecraftPanelMarkup(state, editor) {
+  if (state === 'not-running') {
+    return '<p>The editor service is not running. Start it on the my-ci host: <code>docker compose --profile mergecraft up -d editor</code></p>';
+  }
+  if (state === 'image-too-old') {
+    return '<p>The review image is older than the editor. Rebuild it with <code>scripts/build_review.sh</code>, then start the editor service.</p>';
+  }
+  if (state === 'contract-mismatch') {
+    const theirs = editor?.contract ?? 'another';
+    return `<p>my-ci speaks editor contract ${EDITOR_CONTRACT} and the review image speaks ${esc(theirs)}. <code>Update my-ci, or rebuild the review image, so that they match.</code></p>`;
+  }
+  return '';
+}
+function mergecraftDropFrame() {
+  if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
+  mergecraftData.ready = false;
+  mergecraftData.shell = null;
+  mergecraftData.frameRepo = null;
+  mergecraftData.panelMode = null;
+  if (mergecraftData.frame) { mergecraftData.frame.remove(); mergecraftData.frame = null; }
+}
+function mergecraftDirty(flag) {
+  if (flag) window.addEventListener('beforeunload', mergecraftBeforeUnload);
+  else window.removeEventListener('beforeunload', mergecraftBeforeUnload);
+}
+function mergecraftBeforeUnload(event) { event.preventDefault(); event.returnValue = ''; }
+function mergecraftLeave() {
+  mergecraftDirty(false);
+  if (mergecraftData.shell) mergecraftData.shell.closing();
+  mergecraftDropFrame();
+}
+function mergecraftAskKey(name) {
+  const dialog = $('mergecraft-key-dialog');
+  $('mergecraft-key-name').textContent = `Credential: ${name}`;
+  $('mergecraft-key-value').value = '';
+  $('mergecraft-key-error').textContent = '';
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      $('mergecraft-key-save').removeEventListener('click', save);
+      $('mergecraft-key-cancel').removeEventListener('click', cancel);
+      dialog.removeEventListener('close', close);
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+    const save = () => {
+      const value = $('mergecraft-key-value').value;
+      if (!value) { $('mergecraft-key-error').textContent = 'Enter a private value.'; return; }
+      finish(value);
+    };
+    const cancel = () => finish(null);
+    const close = () => finish(null);
+    $('mergecraft-key-save').addEventListener('click', save);
+    $('mergecraft-key-cancel').addEventListener('click', cancel);
+    dialog.addEventListener('close', close);
+    dialog.showModal();
+    $('mergecraft-key-value').focus();
+  });
+}
+function mergecraftUi() {
+  return {
+    frameWindow: () => mergecraftData.frame?.contentWindow || null,
+    theme: () => document.documentElement.dataset.theme || 'light',
+    readOnly: () => Boolean(mergecraftRow()?.readOnly),
+    confirm: (action, explanation, options) => confirmAction(action, explanation, options),
+    askKey: name => mergecraftAskKey(name),
+    openRun: id => { navigate(currentView, id).catch(error => notice(error.message)); },
+    configure: name => { configure(name).catch(error => notice(error.message)); },
+    docs: () => window.open(MERGECRAFT_DOCS, '_blank', 'noopener,noreferrer'),
+    ready: () => {
+      if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
+      mergecraftData.ready = true;
+    },
+    saved: () => {
+      mergecraftData.shell?.reload();
+      loadMergecraft(mergecraftData.selected).catch(error => notice(error.message));
+    },
+    dirtyChanged: flag => mergecraftDirty(flag),
+  };
+}
 function renderMergecraftPanel() {
   const panel = $('mergecraft-panel');
   const row = mergecraftRow();
-  if (!row) {
-    replaceHTML(panel, '<p class="muted">Choose a repository to open its review pipeline.</p>');
+  const state = mergecraftData.editor?.editor?.state;
+  if (!row || state !== 'ready') {
+    mergecraftDropFrame();
+    if (!row) replaceHTML(panel, '<p class="muted">Choose a repository to open its review pipeline.</p>');
+    else if (mergecraftData.editor) replaceHTML(panel, mergecraftPanelMarkup(state, mergecraftData.editor.editor));
+    else replaceHTML(panel, '<p class="muted">Loading the editor state…</p>');
     return;
   }
-  if (!mergecraftData.editor || mergecraftData.editor.editor?.state !== 'ready') {
-    replaceHTML(panel, '<p class="muted">Loading the editor state…</p>');
-    return;
-  }
-  replaceHTML(panel, '<p class="muted">Opening the editor…</p>');
+  if (mergecraftData.frame && mergecraftData.frameRepo === row.repo && mergecraftData.panelMode === 'frame') return;
+  mergecraftDropFrame();
+  mergecraftData.frameRepo = row.repo;
+  mergecraftData.panelMode = 'frame';
+  panel.replaceChildren();
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.setAttribute('src', '/mergecraft/static/hosted.html');
+  frame.setAttribute('title', 'mergeCraft pipeline editor');
+  panel.append(frame);
+  mergecraftData.frame = frame;
+  mergecraftData.shell = createShell({repo: row.repo, origin: 'null', api, ui: mergecraftUi()});
+  mergecraftData.readyTimer = setTimeout(() => {
+    if (mergecraftData.ready || !mergecraftData.frame) return;
+    mergecraftDropFrame();
+    replaceHTML(panel, '<p>The editor did not answer. It can be framed only from the address in <code>LOCALCI_URL</code>; open the dashboard through that address.</p>');
+  }, 10000);
 }
 $('mergecraft-list').addEventListener('click', event => {
   const button = event.target.closest('[data-mergecraft-repo]');
@@ -894,6 +997,16 @@ $('mergecraft-list').addEventListener('click', event => {
   history.pushState({}, '', routeHref('mergecraft', null, button.dataset.mergecraftRepo));
   applyRoute().catch(error => notice(error.message));
 });
+window.addEventListener('message', event => {
+  if (mergecraftData.shell) mergecraftData.shell.handle(event).catch(error => notice(error.message));
+});
+let observedTheme = document.documentElement.dataset.theme;
+new MutationObserver(() => {
+  const theme = document.documentElement.dataset.theme;
+  if (theme === observedTheme) return;
+  observedTheme = theme;
+  mergecraftData.shell?.sendTheme(theme);
+}).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
 const dateHint = 'Choose one date for a single day, or both for a date range.';
 function periodFilter(prefix) {
   const period = $(prefix+'-period').value;
@@ -1676,6 +1789,7 @@ $('settings-form').addEventListener('submit',async event=>{
       run:'Settings saved. New attempts use this configuration.',
     };
     notice(result[mode]);await refresh();
+    if (mergecraftData.shell && mergecraftData.selected === repo.name) mergecraftData.shell.reload();
   } catch(error){if(!showLaneErrors(error.detail))notice(error.message);}
   finally {savingRepo=false;button.disabled=false;}
 });
@@ -2202,6 +2316,10 @@ async function applyRoute({initial = false, restore = false} = {}) {
 }
 async function navigate(name,run = null,invoker) {
   if (!Object.hasOwn(destinations,name)) return;
+  if (currentView === 'mergecraft' && name !== 'mergecraft' && mergecraftData.shell?.dirty) {
+    if (!await confirmAction('Leave the editor','Leave the mergeCraft editor? Changes in the editor that were not saved are lost.')) return;
+    mergecraftDirty(false);
+  }
   const current = routeFrom(location.search);
   if (current.view === name && current.run === run) { closeMenus(); if (!run) $('heading').focus(); return; }
   history.replaceState({...history.state,dashboardContext:snapshot(invoker)},'');
@@ -2214,7 +2332,17 @@ document.addEventListener('click', event => {
   event.preventDefault();
   navigate(link.dataset.view || currentView,link.dataset.run || null,link).catch(error => notice(error.message));
 });
-window.addEventListener('popstate', () => applyRoute({restore:true}).catch(error => notice(error.message)));
+window.addEventListener('popstate', async () => {
+  if (currentView === 'mergecraft' && mergecraftData.shell?.dirty) {
+    const leave = await confirmAction('Leave the editor','Leave the mergeCraft editor? Changes in the editor that were not saved are lost.');
+    if (!leave) {
+      history.pushState({}, '', routeHref('mergecraft', null, mergecraftData.selected));
+      return;
+    }
+    mergecraftDirty(false);
+  }
+  applyRoute({restore:true}).catch(error => notice(error.message));
+});
 $('run-detail').addEventListener('close', () => {
   if ($('run-detail').open || !routeFrom(location.search).run) return;
   if (history.state?.dashboardRunEntry) history.back();

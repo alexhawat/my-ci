@@ -132,10 +132,12 @@ export function createShell({repo, origin = 'null', api, ui}) {
         `Save the review settings for ${repo}?`, {details});
       if (!confirmed) return refuse(id, 'cancelled', 'The save was cancelled');
       try {
-        return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/review`, {
+        const answer = await api(`/editor/v1/repos/${repoPath(repo)}/review`, {
           method: 'PUT',
           body: JSON.stringify({revision: payload.revision, settings: payload.settings, pipeline: payload.pipeline}),
-        }));
+        });
+        ui.saved?.();
+        return succeed(id, answer);
       } catch (error) {
         const {code, message} = refusal(error);
         return refuse(id, code, message);
@@ -172,9 +174,11 @@ export function createShell({repo, origin = 'null', api, ui}) {
         `Open a pull request against ${repo}?`, {details});
       if (!confirmed) return refuse(id, 'cancelled', 'The pull request was cancelled');
       try {
-        return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {
+        const answer = await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {
           method: 'POST', body: JSON.stringify({...body, dryRun: false}),
-        }));
+        });
+        ui.saved?.();
+        return succeed(id, answer);
       } catch (error) {
         const {code, message} = refusal(error);
         return refuse(id, code, message);
@@ -197,6 +201,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         await api(`/editor/v1/repos/${repoPath(repo)}/key-audit`, {
           method: 'POST', body: JSON.stringify({name: payload.name}),
         });
+        ui.saved?.();
         return succeed(id, {stored: true});
       } catch (error) {
         const {code, message} = refusal(error);
