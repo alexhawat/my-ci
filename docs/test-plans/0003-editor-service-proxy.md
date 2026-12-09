@@ -93,7 +93,10 @@ Invocation: `fastapi.testclient.TestClient` over the real `create_app` with
 
 | Contract | Test | Observable |
 |----------|------|------------|
-| Status, body and the copied headers | `::test_static_files_carry_the_upstream_policy_and_cors` | 200, the file, `Content-Type`, the upstream CSP, `Access-Control-Allow-Origin: *`, `nosniff`, `no-store`; no cookie upstream |
+| Status, body and the copied headers | `::test_static_files_carry_the_upstream_policy_and_cors` | 200, the file, `Content-Type`, the upstream CSP plus `sandbox allow-scripts`, `Access-Control-Allow-Origin: *`, `nosniff`, `no-store`; no cookie upstream |
+| Exactly one `sandbox allow-scripts` directive | `::test_static_csp_has_exactly_one_sandbox_directive` | one sandbox directive, equal to `sandbox allow-scripts` |
+| An upstream sandbox is overridden | `::test_an_upstream_sandbox_directive_is_overridden` | `allow-same-origin` gone, other directives kept |
+| No upstream CSP still gets the sandbox | `::test_static_without_upstream_csp_still_gets_the_sandbox` | CSP exactly `sandbox allow-scripts`, ACAO `*` |
 | `HEAD` has no body | `::test_static_head_has_no_body` | 200, empty body |
 | Bad paths | `::test_static_paths_outside_the_rule_are_refused` (`..`, `%2e%2e`, 201 chars, backslash) | 404/405, nothing forwarded |
 | Read-only | `::test_static_is_read_only` | `POST` 405, nothing forwarded |
