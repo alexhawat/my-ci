@@ -144,3 +144,67 @@ def test_sign_out_uses_no_literal_colour():
     rules = re.findall(r"#logout-dashboard(?::hover)?\{([^}]*)\}", css)
     assert rules
     assert not any(re.search(r"#[0-9a-fA-F]{3,8}\b|rgb\(", rule) for rule in rules)
+
+
+# ------------------------------------------------------------------- the mergeCraft tab
+
+
+def test_the_mergecraft_link_sits_after_lanes_and_is_hidden_in_the_served_file():
+    page = (STATIC / "index.html").read_text()
+    nav = element(page, "primary-nav")
+    top_level = nav.split('<details id="admin-menu"')[0]
+    assert re.findall(r'data-view="([^"]+)"', top_level) == [
+        "overview",
+        "prs",
+        "lanes",
+        "mergecraft",
+        "runs",
+        "logs",
+    ]
+    link = re.search(r'<a[^>]*data-view="mergecraft"[^>]*>', page)
+    assert link and "hidden" in link.group(0)
+    assert "?view=mergecraft" in link.group(0)
+
+
+def test_the_mergecraft_view_section_is_present_hidden_until_routed():
+    page = (STATIC / "index.html").read_text()
+    section = element(page, "mergecraft")
+    assert re.match(r'<section id="mergecraft" class="view" hidden>', section)
+    for element_id in ("mergecraft-status", "mergecraft-panel", "mergecraft-list", "mergecraft-banner"):
+        assert f'id="{element_id}"' in section
+    assert "my-ci does not review this repository; nothing can be saved from here" in section
+
+
+def test_the_key_dialog_has_a_labelled_password_field():
+    page = (STATIC / "index.html").read_text()
+    dialog = element(page, "mergecraft-key-dialog")
+    assert re.search(r'<label for="mergecraft-key-value"', dialog)
+    field = re.search(r'<input[^>]*id="mergecraft-key-value"[^>]*>', dialog)
+    assert field
+    assert 'type="password"' in field.group(0)
+    assert 'autocomplete="off"' in field.group(0)
+    assert 'id="mergecraft-key-name"' in dialog
+    assert 'id="mergecraft-key-cancel"' in dialog
+    assert 'id="mergecraft-key-save"' in dialog
+
+
+def test_the_confirmation_has_a_hidden_details_pre():
+    page = (STATIC / "index.html").read_text()
+    dialog = element(page, "confirm-action")
+    assert re.search(r'<pre id="confirmation-details"[^>]*hidden[^>]*></pre>', dialog)
+
+
+def test_the_configure_dialog_shows_the_summary_and_the_edit_link():
+    page = (STATIC / "index.html").read_text()
+    section = element(page, "repo-mergecraft")
+    assert 'id="repo-mergecraft-summary"' in section
+    link = re.search(r'<a[^>]*id="repo-mergecraft-edit"[^>]*>', section)
+    assert link
+    assert 'data-view="mergecraft"' in link.group(0)
+    assert 'href="?view=mergecraft"' in link.group(0)
+    assert "Edit in mergeCraft" in section
+
+
+def test_the_static_markup_has_no_iframe():
+    page = (STATIC / "index.html").read_text()
+    assert "<iframe" not in page

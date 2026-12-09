@@ -1,0 +1,479 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+const load = () => import('../localci/static/editor-shell.mjs');
+let createShell;
+test.before(async () => {
+  ({createShell} = await load());
+});
+
+const REPO = 'example/atlas';
+const REVISION = 'a4ff1559f95837bf';
+const COMMIT = 'c'.repeat(40);
+const SETTINGS = {
+  review: true, failureThreshold: 'major', ciRequiresReview: false,
+  timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
+};
+const PIPELINE = [];
+
+function fakeFrame() {
+  const messages = [];
+  return {messages, postMessage(message, target) { messages.push({message, target}); }};
+}
+
+function makeShell({repo = REPO, readOnly = false, theme = 'dark', api, ui = {}} = {}) {
+  const frame = fakeFrame();
+  const calls = [];
+  const apiFn = api || (async (path, options = {}) => {
+    calls.push({path, options});
+    return {};
+  });
+  const uiObject = {
+    frameWindow: () => frame,
+    theme: () => theme,
+    readOnly: () => readOnly,
+    confirm: async () => true,
+    askKey: async () => null,
+    openRun: () => {},
+    configure: () => {},
+    docs: () => {},
+    ...ui,
+  };
+  const shell = createShell({repo, origin: 'null', api: apiFn, ui: uiObject});
+  return {shell, frame, calls, ui: uiObject};
+}
+
+const data = (type, payload, id = 1) => ({friend: 1, id, type, payload});
+const event = (source, origin, value) => ({source, origin, data: value});
+const send = (harness, value, {source, origin = 'null'} = {}) =>
+  harness.shell.handle(event(source ?? harness.frame, origin, value));
+
+function reply(harness, index = 0) {
+  assert.ok(harness.frame.messages[index], `no reply at ${index}`);
+  return harness.frame.messages[index];
+}
+
+function assertEnvelope(message, id) {
+  assert.deepEqual(Object.keys(message).sort(), ['friend', 'id', 'ok', 'payload'].sort());
+  assert.equal(message.friend, 1);
+  assert.equal(message.id, id);
+  assert.equal(message.ok, true);
+}
+
+function assertRefusal(message, id, code) {
+  assert.deepEqual(Object.keys(message).sort(), ['error', 'friend', 'id', 'ok'].sort());
+  assert.equal(message.friend, 1);
+  assert.equal(message.id, id);
+  assert.equal(message.ok, false);
+  assert.deepEqual(Object.keys(message.error).sort(), ['code', 'message'].sort());
+  assert.equal(message.error.code, code);
+  assert.equal(typeof message.error.message, 'string');
+}
+
+// --------------------------------------------------------------- acceptance (W1.3)
+
+test('another source, a foreign origin or a malformed envelope is dropped without a reply or a call', async () => {
+  const harness = makeShell();
+  const other = fakeFrame();
+  const cases = [
+    {source: other, origin: 'null', value: data('ready', {contract: 1})},
+    {source: harness.frame, origin: 'https://dashboard.example.com', value: data('ready', {contract: 1})},
+    {source: harness.frame, origin: '', value: data('ready', {contract: 1})},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 1, type: 'ready'}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 1, type: 'ready', payload: {}, extra: 1}},
+    {source: harness.frame, origin: 'null', value: {friend: 2, id: 1, type: 'ready', payload: {contract: 1}}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: '1', type: 'ready', payload: {contract: 1}}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 1.5, type: 'ready', payload: {contract: 1}}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 0, type: 'ready', payload: {contract: 1}}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 1, type: 'ready', payload: []}},
+    {source: harness.frame, origin: 'null', value: {friend: 1, id: 1, type: 7, payload: {contract: 1}}},
+    {source: harness.frame, origin: 'null', value: null},
+  ];
+  for (const item of cases) {
+    await send(harness, item.value, {source: item.source, origin: item.origin});
+  }
+  assert.deepEqual(harness.frame.messages, []);
+  assert.deepEqual(harness.calls, []);
+});
+
+test('an unknown type is answered unknown-type', async () => {
+  const harness = makeShell();
+  await send(harness, data('nope', {}));
+  const message = reply(harness).message;
+  assertRefusal(message, 1, 'unknown-type');
+});
+
+test('ready answers the contract, theme, repository and read-only flag', async () => {
+  const run = makeShell({readOnly: false, theme: 'dark'});
+  await send(run, data('ready', {contract: 1}, 7));
+  const message = reply(run).message;
+  assertEnvelope(message, 7);
+  assert.deepEqual(message.payload, {contract: 1, theme: 'dark', repo: REPO, readOnly: false});
+  assert.equal(run.frame.messages[0].target, '*');
+
+  const watched = makeShell({readOnly: true, theme: 'light'});
+  await send(watched, data('ready', {contract: 1}, 8));
+  assert.deepEqual(reply(watched).message.payload,
+    {contract: 1, theme: 'light', repo: REPO, readOnly: true});
+});
+
+test('another contract number is answered contract-mismatch and names both numbers', async () => {
+  const harness = makeShell();
+  await send(harness, data('ready', {contract: 2}));
+  const message = reply(harness).message;
+  assertRefusal(message, 1, 'contract-mismatch');
+  assert.match(message.error.message, /\b1\b/);
+  assert.match(message.error.message, /\b2\b/);
+  assert.deepEqual(harness.calls, []);
+});
+
+test('ready refuses a payload that is not exactly {contract}', async () => {
+  const harness = makeShell();
+  for (const payload of [{}, {contract: 1, extra: true}, {contract: '1'}, {contract: 0}]) {
+    await send(harness, data('ready', payload));
+  }
+  assert.equal(harness.frame.messages.length, 4);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+});
+
+// ---------------------------------------------------- binding and compute (W1.4)
+
+test('load and effective name only the shell repository', async () => {
+  const harness = makeShell({api: async (path, options = {}) => {
+    harness.calls.push({path, options});
+    return path.endsWith('/effective') ? {blockers: []} : {repo: REPO};
+  }});
+  await send(harness, data('load', {}, 2));
+  assert.equal(harness.calls[0].path, `/editor/v1/repos/${REPO}`);
+  assert.equal(harness.calls[0].options.method || 'GET', 'GET');
+  assert.deepEqual(reply(harness, 0).message.payload, {repo: REPO});
+
+  await send(harness, data('effective', {baseText: null, settings: SETTINGS, pipeline: PIPELINE}, 3));
+  assert.equal(harness.calls[1].path, `/editor/v1/repos/${REPO}/effective`);
+  assert.equal(harness.calls[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(harness.calls[1].options.body),
+    {baseText: null, settings: SETTINGS, pipeline: PIPELINE});
+});
+
+test('a repository, owner or any unlisted key in load or effective is bad-payload with no call', async () => {
+  const harness = makeShell();
+  for (const [type, payload] of [
+    ['load', {repo: 'example/relay'}],
+    ['load', {owner: 'example'}],
+    ['load', {name: REPO}],
+    ['effective', {baseText: null, settings: SETTINGS, pipeline: PIPELINE, repo: 'example/relay'}],
+    ['effective', {baseText: null, settings: SETTINGS}],
+  ]) {
+    await send(harness, data(type, payload));
+  }
+  assert.equal(harness.frame.messages.length, 5);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+  assert.deepEqual(harness.calls, []);
+});
+
+test('the seven compute names are POSTs to their own route with the body', async () => {
+  const names = ['check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse'];
+  for (const [index, name] of names.entries()) {
+    const harness = makeShell({api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {name, echoed: true};
+    }});
+    const body = name === 'stage-schema' ? {id: 'my-ci'} : {probe: name};
+    await send(harness, data('compute', {name, body}, index + 1));
+    assert.equal(harness.calls.length, 1, name);
+    assert.equal(harness.calls[0].path, `/editor/v1/compute/${name}`);
+    assert.equal(harness.calls[0].options.method, 'POST');
+    assert.deepEqual(JSON.parse(harness.calls[0].options.body), body);
+    assert.deepEqual(reply(harness).message.payload, {name, echoed: true});
+  }
+});
+
+test('compute refuses names outside the seven and a body that is not an object', async () => {
+  const harness = makeShell();
+  for (const [name, body] of [
+    ['meta', {}], ['plan', {}], ['../x', {}], ['CHECK', {}], ['check', []], ['check', 'x'],
+    ['stage-schema', {}],
+  ]) {
+    await send(harness, data('compute', {name, body}));
+  }
+  assert.equal(harness.frame.messages.length, 7);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+  assert.deepEqual(harness.calls, []);
+});
+
+// --------------------------------------------------------------- writes (W1.5)
+
+test('save-my-ci confirms the repository and summary, then sends one review PUT', async () => {
+  const confirmations = [];
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {revision: 'next-revision'};
+    },
+    ui: {confirm: async (action, explanation, options) => {
+      confirmations.push({action, explanation, options});
+      return true;
+    }},
+  });
+  await send(harness, data('save-my-ci', {
+    revision: REVISION, settings: SETTINGS, pipeline: PIPELINE,
+    summary: ['Raise the review budget', 'Pin the model'],
+  }, 4));
+  assert.equal(confirmations.length, 1);
+  assert.equal(typeof confirmations[0].options.details, 'string');
+  assert.match(confirmations[0].options.details, new RegExp(REPO));
+  assert.match(confirmations[0].options.details, /Raise the review budget/);
+  assert.match(confirmations[0].options.details, /Pin the model/);
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.calls[0].path, `/editor/v1/repos/${REPO}/review`);
+  assert.equal(harness.calls[0].options.method, 'PUT');
+  assert.deepEqual(JSON.parse(harness.calls[0].options.body),
+    {revision: REVISION, settings: SETTINGS, pipeline: PIPELINE});
+  assert.deepEqual(reply(harness).message.payload, {revision: 'next-revision'});
+});
+
+test('save-base shows the API dry-run branch and diff, then sends the same body for real', async () => {
+  const confirmations = [];
+  const serverDiff = '--- a/.mergecraft/config.yaml\n+++ b/.mergecraft/config.yaml\n+reviewer-2: {}\n';
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      const body = JSON.parse(options.body);
+      if (body.dryRun) return {diff: serverDiff, branch: 'main'};
+      return {url: 'https://github.com/example/atlas/pull/7', number: 7};
+    },
+    ui: {confirm: async (action, explanation, options) => {
+      confirmations.push({action, explanation, options});
+      return true;
+    }},
+  });
+  await send(harness, data('save-base', {
+    baseCommit: COMMIT, configText: 'agents: {}\n', summary: ['Add a reviewer'],
+  }, 5));
+  assert.equal(harness.calls.length, 2);
+  const dry = JSON.parse(harness.calls[0].options.body);
+  assert.deepEqual(dry, {baseCommit: COMMIT, configText: 'agents: {}\n', summary: ['Add a reviewer'], dryRun: true});
+  assert.equal(confirmations.length, 1);
+  assert.equal(typeof confirmations[0].options.details, 'string');
+  assert.match(confirmations[0].options.details, new RegExp(REPO));
+  assert.match(confirmations[0].options.details, /main/);
+  assert.ok(confirmations[0].options.details.includes(serverDiff));
+  const real = JSON.parse(harness.calls[1].options.body);
+  assert.deepEqual(real, {...dry, dryRun: false});
+  assert.deepEqual(reply(harness).message.payload,
+    {url: 'https://github.com/example/atlas/pull/7', number: 7});
+});
+
+test('save-base refuses a diff key as bad-payload and never reads, shows or sends it', async () => {
+  const confirmations = [];
+  const harness = makeShell({
+    ui: {confirm: async (...args) => { confirmations.push(args); return true; }},
+  });
+  await send(harness, data('save-base', {
+    baseCommit: COMMIT, configText: 'agents: {}\n', summary: ['x'], diff: 'FRAME DIFF',
+  }));
+  assertRefusal(reply(harness).message, 1, 'bad-payload');
+  assert.deepEqual(harness.calls, []);
+  assert.deepEqual(confirmations, []);
+});
+
+test('cancelling the save-base confirmation sends nothing after the dry run and replies cancelled', async () => {
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {diff: 'SERVER DIFF', branch: 'main'};
+    },
+    ui: {confirm: async () => false},
+  });
+  await send(harness, data('save-base', {baseCommit: COMMIT, configText: 'agents: {}\n', summary: []}, 6));
+  assert.equal(harness.calls.length, 1);
+  assertRefusal(reply(harness).message, 6, 'cancelled');
+});
+
+test('a refused dry run is replied with its code and opens no dialog', async () => {
+  for (const [code, status] of [['stale', 409], ['no-change', 422], ['invalid', 422]]) {
+    const confirmations = [];
+    const harness = makeShell({
+      api: async () => {
+        throw Object.assign(new Error(`refused: ${code}`), {status, code, detail: `detail: ${code}`});
+      },
+      ui: {confirm: async (...args) => { confirmations.push(args); return true; }},
+    });
+    await send(harness, data('save-base', {baseCommit: COMMIT, configText: 'agents: {}\n', summary: []}, 9));
+    const message = reply(harness).message;
+    assertRefusal(message, 9, code);
+    assert.equal(message.error.message, `detail: ${code}`);
+    assert.deepEqual(confirmations, []);
+  }
+});
+
+test('a stale refusal of the real write is replied stale', async () => {
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      const body = JSON.parse(options.body);
+      if (body.dryRun) return {diff: 'SERVER DIFF', branch: 'main'};
+      throw Object.assign(new Error('The review settings changed'), {status: 409, code: 'stale', detail: 'The review settings changed'});
+    },
+    ui: {confirm: async () => true},
+  });
+  await send(harness, data('save-base', {baseCommit: COMMIT, configText: 'agents: {}\n', summary: []}, 10));
+  assertRefusal(reply(harness).message, 10, 'stale');
+  assert.equal(harness.calls.length, 2);
+});
+
+test('a second write while one is pending is busy, including during the dry run', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const confirmations = [];
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {diff: 'SERVER DIFF', branch: 'main'};
+    },
+    ui: {confirm: async (...args) => { confirmations.push(args); await gate; return false; }},
+  });
+  const first = send(harness, data('save-base', {baseCommit: COMMIT, configText: 'a\n', summary: []}, 11));
+  await new Promise(resolve => setImmediate(resolve));
+  await send(harness, data('save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: PIPELINE, summary: []}, 12));
+  assertRefusal(reply(harness).message, 12, 'busy');
+  assert.equal(confirmations.length, 1);
+  release();
+  await first;
+  assertRefusal(reply(harness).message, 11, 'cancelled');
+
+  // The dry run alone is a write: a second write before the dialog opens is busy too.
+  let releaseDry;
+  const dryGate = new Promise(resolve => { releaseDry = resolve; });
+  const during = makeShell({
+    api: async (path, options = {}) => {
+      during.calls.push({path, options});
+      if (JSON.parse(options.body).dryRun) await dryGate;
+      return {diff: 'SERVER DIFF', branch: 'main'};
+    },
+    ui: {confirm: async () => false},
+  });
+  const dry = send(during, data('save-base', {baseCommit: COMMIT, configText: 'b\n', summary: []}, 13));
+  await new Promise(resolve => setImmediate(resolve));
+  await send(during, data('set-key', {name: 'OPENAI_API_KEY'}, 14));
+  assertRefusal(reply(during).message, 14, 'busy');
+  releaseDry();
+  await dry;
+});
+
+test('a read-only shell answers read-only and requests nothing', async () => {
+  const harness = makeShell({readOnly: true});
+  for (const [type, payload] of [
+    ['save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: PIPELINE, summary: []}],
+    ['save-base', {baseCommit: COMMIT, configText: 'a\n', summary: []}],
+    ['set-key', {name: 'OPENAI_API_KEY'}],
+  ]) {
+    await send(harness, data(type, payload));
+  }
+  assert.equal(harness.frame.messages.length, 3);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'read-only');
+  assert.deepEqual(harness.calls, []);
+});
+
+test('summary lines and the returned diff reach the UI as plain strings', async () => {
+  let details;
+  const harness = makeShell({
+    api: async (path, options = {}) => JSON.parse(options.body).dryRun
+      ? {diff: 'line <b>one</b>\nline two', branch: 'main'}
+      : {url: 'u', number: 1},
+    ui: {confirm: async (action, explanation, options) => { details = options.details; return false; }},
+  });
+  await send(harness, data('save-base', {
+    baseCommit: COMMIT, configText: 'a\n', summary: ['<img src=x onerror=alert(1)>'],
+  }));
+  assert.equal(typeof details, 'string');
+  assert.ok(details.includes('line <b>one</b>\nline two'));
+  assert.ok(details.includes('<img src=x onerror=alert(1)>'));
+});
+
+// ---------------------------------------------------- keys, open, dirty (W1.6)
+
+test('set-key refuses a lower-case name, GITHUB_TOKEN and a name without API_KEY before a dialog', async () => {
+  const asked = [];
+  const harness = makeShell({ui: {askKey: async name => { asked.push(name); return 'value'; }}});
+  for (const name of ['openai_api_key', 'GITHUB_TOKEN', 'GH_TOKEN', 'OPENAI', 'TEAM-API_KEY']) {
+    await send(harness, data('set-key', {name}));
+  }
+  assert.equal(harness.frame.messages.length, 5);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+  assert.deepEqual(asked, []);
+  assert.deepEqual(harness.calls, []);
+});
+
+test('set-key stores the typed value, audits the name and replies stored true', async () => {
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return path.endsWith('/key-audit') ? {ok: true} : {ok: true};
+    },
+    ui: {askKey: async name => { assert.equal(name, 'OPENAI_API_KEY'); return 'sk-live-secret'; }},
+  });
+  await send(harness, data('set-key', {name: 'OPENAI_API_KEY'}, 15));
+  assert.equal(harness.calls.length, 2);
+  assert.equal(harness.calls[0].path, `/repos/${REPO}/secrets`);
+  assert.equal(harness.calls[0].options.method, 'PUT');
+  assert.deepEqual(JSON.parse(harness.calls[0].options.body),
+    {name: 'OPENAI_API_KEY', value: 'sk-live-secret', scope: 'review'});
+  assert.equal(harness.calls[1].path, `/editor/v1/repos/${REPO}/key-audit`);
+  assert.equal(harness.calls[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(harness.calls[1].options.body), {name: 'OPENAI_API_KEY'});
+  assert.deepEqual(reply(harness).message.payload, {stored: true});
+  assert.ok(!JSON.stringify(harness.frame.messages).includes('sk-live-secret'));
+});
+
+test('cancelling the key dialog replies stored false and stores nothing', async () => {
+  const harness = makeShell({ui: {askKey: async () => null}});
+  await send(harness, data('set-key', {name: 'OPENAI_API_KEY'}, 16));
+  assert.deepEqual(reply(harness).message.payload, {stored: false});
+  assert.deepEqual(harness.calls, []);
+});
+
+test('open validates the run id and ignores an id for configure and docs', async () => {
+  const opened = [];
+  const harness = makeShell({ui: {
+    openRun: id => opened.push(['run', id]),
+    configure: repo => opened.push(['configure', repo]),
+    docs: () => opened.push(['docs']),
+  }});
+  const runId = 'a'.repeat(32);
+  await send(harness, data('open', {target: 'run', id: runId}, 17));
+  await send(harness, data('open', {target: 'run', id: 'not-a-run'}, 18));
+  await send(harness, data('open', {target: 'configure', id: 'ignored'}, 19));
+  await send(harness, data('open', {target: 'docs', id: 'ignored'}, 20));
+  await send(harness, data('open', {target: 'elsewhere'}, 21));
+  assert.deepEqual(opened, [['run', runId], ['configure', REPO], ['docs']]);
+  assertRefusal(reply(harness, 1).message, 18, 'bad-payload');
+  assertRefusal(reply(harness, 4).message, 21, 'bad-payload');
+});
+
+test('dirty sets and clears the guard', async () => {
+  const harness = makeShell();
+  assert.equal(harness.shell.dirty, false);
+  await send(harness, data('dirty', {dirty: true}, 22));
+  assert.equal(harness.shell.dirty, true);
+  assert.deepEqual(reply(harness).message.payload, {dirty: true});
+  await send(harness, data('dirty', {dirty: false}, 23));
+  assert.equal(harness.shell.dirty, false);
+  assert.deepEqual(reply(harness, 1).message.payload, {dirty: false});
+});
+
+test('every reply goes to the frame window with "*" and only the D6 keys', async () => {
+  const harness = makeShell();
+  await send(harness, data('ready', {contract: 1}, 24));
+  await send(harness, data('load', {}, 25));
+  await send(harness, data('nope', {}, 26));
+  for (const {message, target} of harness.frame.messages) {
+    assert.equal(target, '*');
+    assert.equal(message.friend, 1);
+    if (message.ok) {
+      assert.deepEqual(Object.keys(message).sort(), ['friend', 'id', 'ok', 'payload'].sort());
+    } else {
+      assert.deepEqual(Object.keys(message).sort(), ['error', 'friend', 'id', 'ok'].sort());
+    }
+  }
+});

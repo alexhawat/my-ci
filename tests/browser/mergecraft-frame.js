@@ -1,0 +1,62 @@
+// The scripted stand-in for mergeCraft's hosted page. The browser spec sets
+// window.__mergecraftScenario with addInitScript; every reply the shell posts is logged
+// so the test can read it from the page's console.
+const scenario = window.__mergecraftScenario || 'ready-only';
+const settings = {
+  review: true, failureThreshold: 'minor', ciRequiresReview: false,
+  timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
+};
+let nextId = 1;
+const send = (type, payload) => parent.postMessage({friend: 1, id: nextId++, type, payload}, '*');
+const log = (label, value) => console.log('MERGE_' + label + ' ' + JSON.stringify(value));
+
+addEventListener('message', event => {
+  const data = event.data;
+  if (!data || data.friend !== 1) return;
+  log('REPLY', {origin: event.origin, data});
+  if (data.id === 1 && data.ok) drive();
+});
+
+function drive() {
+  switch (scenario) {
+    case 'ready-only':
+      break;
+    case 'save-my-ci':
+      send('save-my-ci', {
+        revision: 'a4ff1559f95837bf', settings, pipeline: [],
+        summary: ['Raise the review budget', '<img src=x onerror="window.__frameXss=1">'],
+      });
+      break;
+    case 'save-base':
+      send('save-base', {
+        baseCommit: 'c'.repeat(40), configText: 'agents:\n  verifier: {role: verifier}\n',
+        summary: ['Add the verifier model'],
+      });
+      break;
+    case 'save-base-diff-key':
+      send('save-base', {
+        baseCommit: 'c'.repeat(40), configText: 'agents: {}\n', summary: [],
+        diff: '<img src=x onerror="window.__frameXss=1">',
+      });
+      break;
+    case 'set-key':
+      send('set-key', {name: 'OPENAI_API_KEY'});
+      break;
+    case 'set-key-forbidden':
+      send('set-key', {name: 'GITHUB_TOKEN'});
+      break;
+    case 'foreign-repo':
+      send('load', {repo: 'example/relay'});
+      break;
+    case 'unknown':
+      send('nope', {});
+      break;
+    case 'dirty':
+      send('dirty', {dirty: true});
+      break;
+    default:
+      break;
+  }
+}
+
+if (scenario !== 'never-ready') send('ready', {contract: 1});
