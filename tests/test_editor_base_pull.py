@@ -158,7 +158,7 @@ def test_no_write_uses_patch_delete_merge_force_or_the_default_branch(tmp_path, 
         assert not [
             (method, path)
             for method, path, _body in gh.requests
-            if method in {"PATCH", "PUT", "DELETE"} or "merge" in path
+            if method in {"PATCH", "PUT", "DELETE"} or path.endswith("/merges")
         ]
         refs = [value for method, path, value in gh.requests if path.endswith("/git/refs")]
         assert refs and all(value["ref"] != f"refs/heads/{DEFAULT_BRANCH}" for value in refs)
@@ -217,7 +217,14 @@ def test_exactly_512_kib_is_accepted(tmp_path, monkeypatch):
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_a_text_that_does_not_encode_is_not_utf8(tmp_path, monkeypatch, dry_run):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
-        response = post(harness, configText="k: \ud800", dryRun=dry_run)
+        # httpx encodes JSON with ensure_ascii=False; a raw lone surrogate has to be sent as
+        # an escaped JSON string so the request itself is valid UTF-8.
+        payload = json.dumps(body(configText="k: \ud800", dryRun=dry_run)).encode()
+        response = harness.http.post(
+            url(REPO, "/base-pull"),
+            content=payload,
+            headers={"Content-Type": "application/json"},
+        )
         assert response.status_code == 422
         assert response.json()["code"] == "not-utf8"
         assert harness.github.requests == []

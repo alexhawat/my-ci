@@ -58,3 +58,10 @@ Passing on the baseline (characterisations, not green claims):
 W2.R runs W1.1–W1.4 and W1.6; W3.R runs W1.5 and the full command list. No
 `green after Wn` marker is used: W1 is one RED suite for the whole plan, and every
 test is already an ordinary test.
+
+Amendments during reconciliation:
+
+- W3.R: the `not-utf8` case sends an escaped JSON body because httpx encodes JSON with
+  `ensure_ascii=False` and cannot carry a raw lone surrogate; the contract is unchanged.
+- W3.R: the no-forbidden-write guard checks `path.endswith("/merges")` instead of the
+  substring `merge`, because the write path `.mergecraft/config.yaml` contains it.
