@@ -18,6 +18,7 @@ from editor_support import (
     BASE_TEXT,
     PIPELINE,
     SETTINGS,
+    editor_harness,
     url,
 )
 
@@ -59,11 +60,16 @@ def test_every_route_of_this_plan_has_a_recorded_answer():
     assert sorted(path.stem for path in (CONTRACT / "my-ci").glob("*.json")) == list(ROUTES)
 
 
-def test_the_mergecraft_directory_waits_for_plan_0003():
+def test_the_mergecraft_answers_name_contract_one():
     directory = CONTRACT / "mergecraft"
-    assert directory.is_dir()
-    assert sorted(path.name for path in directory.iterdir()) == [".gitkeep"]
-    assert "plan 0003" in (CONTRACT / "README.md").read_text()
+    assert json.loads((directory / "contract.json").read_text()) == {"contract": 1}
+    meta = json.loads((directory / "compute" / "meta.answer.json").read_text())
+    assert meta["status"] == 200
+    assert meta["body"]["contract"] == 1
+    # mergeCraft records canonical JSON: indent=2, sorted keys, one trailing newline.
+    for path in sorted((directory / "compute").glob("*.json")):
+        assert path.read_text().endswith("\n"), path.name
+        assert json.loads(path.read_text()) is not None
 
 
 def test_no_fixture_holds_a_value_that_looks_like_a_credential():
@@ -77,10 +83,16 @@ def test_no_fixture_holds_a_value_that_looks_like_a_credential():
     assert not failures, "Credential-shaped fixture values:\n" + "\n".join(failures)
 
 
+def test_the_recorded_index_answer_equals_the_live_answer(tmp_path, monkeypatch):
+    with editor_harness(tmp_path, monkeypatch) as harness:
+        answer = harness.http.get(f"{API}/").json()
+    assert answer == recorded("index")
+
+
 def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         http = harness.http
-        answers = {"index": http.get(f"{API}/").json()}
+        answers = {}
         answers["repos"] = http.get(f"{API}/repos").json()
         loaded = http.get(url("o/r")).json()
         answers["repo"] = loaded
@@ -98,6 +110,8 @@ def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
         answers["base-pull"] = http.post(url("o/r", "/base-pull"), json=base_pull_body()).json()
 
     for name in ROUTES:
+        if name == "index":
+            continue
         assert answers[name] == recorded(name), f"my-ci/{name}.json no longer matches the API"
 
 

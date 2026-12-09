@@ -165,17 +165,11 @@ def _secret_name_pattern() -> str:
 _SECRET_NAME = re.compile(_secret_name_pattern())
 
 
-def editor_state() -> dict:
-    """The editor container's state (spec §5.3).
+async def editor_state() -> dict:
+    """The editor container's state (spec §5.3), answered by the socket proxy."""
+    from localci import editor_proxy
 
-    Plan 0003 replaces this one function with the proxy's answer; until then the
-    editor service does not exist, so every installation reports ``not-running``.
-    """
-    return {
-        "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
-        "contract": None,
-    }
+    return await editor_proxy.configured().state()
 
 
 def _body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
@@ -397,7 +391,7 @@ def register_editor_api(app, controller, repo_name) -> None:
     @router.get("")
     @router.get("/")
     async def index() -> dict:
-        return {"contract": EDITOR_CONTRACT, "editor": editor_state()}
+        return {"contract": EDITOR_CONTRACT, "editor": await editor_state()}
 
     @router.get("/repos")
     async def repos() -> list[dict]:
