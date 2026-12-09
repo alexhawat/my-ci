@@ -620,3 +620,19 @@ def test_agent_access_off_wins_when_both_addons_are_off(tmp_path, monkeypatch):
         response = env.http.get(f"{AGENT}/editor", headers=auth(raw))
         assert response.status_code == 404
         assert response.json() == {"detail": "Agent access is disabled"}
+
+
+def test_the_dashboard_gate_keeps_the_access_answers_when_signed_out(tmp_path, monkeypatch):
+    """Off is answered by the access guard, so headers and refusals match an unknown path."""
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False, identity_header=False) as env:
+        editor = env.http.get(f"{EDITOR}/repos/o/r")
+        unknown = env.http.get(f"{EDITOR}/does-not-exist")
+        assert editor.status_code == unknown.status_code == 403
+        assert editor.json() == unknown.json()
+        for header in (
+            "cache-control",
+            "content-security-policy",
+            "x-content-type-options",
+            "referrer-policy",
+        ):
+            assert editor.headers.get(header) == unknown.headers.get(header)
