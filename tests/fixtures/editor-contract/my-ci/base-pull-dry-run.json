@@ -1,0 +1,4 @@
+{
+  "diff": "--- a/.mergecraft/config.yaml\n+++ b/.mergecraft/config.yaml\n@@ -2,4 +2,4 @@\n   verifier: {role: verifier}\n providers:\n   - {label: acme, envIndex: 3}\n-runBounds: {tokenBudget: 2000000, tokenBudgetTolerance: 0.1}\n+runBounds: {tokenBudget: 3000000, tokenBudgetTolerance: 0.1}\n",
+  "branch": "main"
+}
