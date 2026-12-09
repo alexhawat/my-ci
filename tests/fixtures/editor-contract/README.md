@@ -13,3 +13,11 @@ answers").
 
 `mergecraft/` receives mergeCraft's recorded compute answers, copied here by plan 0003.
 It stays empty until then.
+
+`agent/` holds plan 0008's recorded answers of the agent editor routes, one file per
+route. Each file maps a scenario (`success`, `forbidden`, `not-loaded`, `stale`,
+`read-only`, `unknown`, `addon-off`) to `{"request", "status", "body"}`; a route carries
+only the scenarios that apply to it. Every success body equals its `my-ci/<route>.json`
+recording. `tests/test_editor_contract.py` rebuilds the directory through the live agent
+API (`WRITE_EDITOR_CONTRACT=1`) and fails on any difference. mergeCraft's plan 0005 copies
+it, so the values are synthetic only.
