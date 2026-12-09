@@ -228,13 +228,37 @@ def test_a_conflict_pauses_the_lane_naming_both_branches_and_leaves_no_sync_bran
     reason = SYNC_CONFLICT + RESUME
     assert lane_result(store)["error"] == reason
     assert store.lane_pause_reasons(REPO)["deps"]["reason"] == reason
-    assert "deps" not in work(store)["sync"]
+    # The need stays, without a branch: a Resume tries again.
+    assert work(store)["sync"]["deps"].get("branch") is None
+    assert work(store)["sync"]["deps"]["target"] == "main"
     # Paused: nothing is sent, the branch is not made again.
     github.requests.clear()
     for _ in range(3):
         clock.advance(HOUR)
         promote_pass(store, github, clock)
     assert github.writes() == []
+
+
+def test_resuming_with_the_conflict_unresolved_pauses_again_and_opens_no_promotion(tmp_path):
+    store, github, clock = conflicting(tmp_path)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    for _ in range(2):
+        store.resume_lane(REPO, "deps")
+        clock.advance(7 * HOUR)
+        promote_pass(store, github, clock)
+        assert saved_lane(store)["paused"] is True
+        assert lane_result(store)["error"] == SYNC_CONFLICT + RESUME
+        assert promotions(store, "open") == []
+        assert github.sync_branches() == [] and github.pulls_posts() == []
+    # Resolved by hand: the staging branch has the target, and the lane goes on.
+    github.merge_into(STAGING, github.branches[REPO]["main"])
+    store.resume_lane(REPO, "deps")
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert saved_lane(store).get("paused", False) is False
+    assert "deps" not in work(store)["sync"]
+    assert github.sync_branches() == [] and github.pulls_posts() == []
 
 
 def test_the_conflict_reason_reaches_the_lanes_screen(tmp_path):
@@ -302,23 +326,13 @@ def test_a_merge_that_failed_before_github_acted_is_sent_again_on_the_next_pass(
     assert rows(store)[SYNC_PR]["head"] == pr["headRefOid"]
 
 
-@pytest.mark.parametrize(
-    ("method", "prefix", "error", "after"),
-    [
-        ("POST", "merges", httpx.ReadTimeout("no answer"), True),
-        ("POST", "merges", GitHubError(502, "POST", "repos/o/r/merges"), True),
-        ("GET", f"git/ref/heads/{SYNC_BRANCH}", GitHubError(502, "GET", "repos/o/r/git/ref"), False),
-    ],
-    ids=["merge-answer-lost", "502-after-merging", "read-back-502"],
-)
-def test_a_merge_whose_answer_was_lost_is_taken_up_never_sent_twice(tmp_path, method, prefix, error, after):
+def test_a_merge_whose_answer_arrived_but_whose_read_back_failed_is_taken_up(tmp_path):
+    """GitHub's answer names the merge commit, which my-ci stores: the next pass finds the
+    branch at that commit and goes on."""
     store, github, clock = refused(tmp_path)
     target = github.branches[REPO]["main"]
-    if method == "POST":
-        github.fail(method, prefix, error, after=after)  # the sync branch's merge
-    else:
-        # The read of the sync branch after the merge into it.
-        github.after("POST", "merges", lambda: github.fail(method, prefix, error, after=after))
+    error = GitHubError(502, "GET", "repos/o/r/git/ref")
+    github.after("POST", "merges", lambda: github.fail("GET", f"git/ref/heads/{SYNC_BRANCH}", error))
     promote_pass(store, github, clock)
     assert github.pulls_posts() == []
     merged = github.branches[REPO][SYNC_BRANCH]
@@ -331,6 +345,94 @@ def test_a_merge_whose_answer_was_lost_is_taken_up_never_sent_twice(tmp_path, me
     assert len(github.pulls_posts()) == 1
     assert rows(store)[SYNC_PR]["head"] == merged
     assert github.made == 2  # the promotion's merge commit and the sync's: no other merge
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ReadTimeout("no answer"), GitHubError(502, "POST", "repos/o/r/merges")],
+    ids=["answer-lost", "502-after-merging"],
+)
+def test_a_merge_whose_answer_was_lost_is_never_adopted(tmp_path, error):
+    """my-ci cannot tell GitHub's merge from a commit someone pushed with the same parents,
+    so a branch whose answer was lost is left alone and a fresh one is built."""
+    store, github, clock = refused(tmp_path)
+    target = github.branches[REPO]["main"]
+    github.fail("POST", "merges", error, after=True)  # GitHub merged; the answer is lost
+    promote_pass(store, github, clock)
+    unproven = github.branches[REPO][SYNC_BRANCH]
+    assert github.parents[unproven] == [STAGING_TIP, target]
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    pr = only_sync(github)
+    assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
+    assert github.parents[pr["headRefOid"]] == [STAGING_TIP, target]
+    assert github.branches[REPO][SYNC_BRANCH] == unproven  # left alone, never deleted
+    assert ref_delete(SYNC_BRANCH) not in github.writes()
+    assert SYNC_BRANCH in lane_result(store)["error"] or SYNC_BRANCH in rows(store)[pr["number"]]["reason"]
+    assert [p["head"] for p in pulls_posts(github)] == [f"{SYNC_BRANCH}-2"]
+
+
+def lost_merge(tmp_path):
+    """The sync branch exists at the staging tip; the merge of the target into it failed
+    before GitHub acted, so it is still pending."""
+    store, github, clock = refused(tmp_path)
+    github.fail("POST", "merges", GitHubError(502, "POST", "repos/o/r/merges"))
+    promote_pass(store, github, clock)
+    entry = work(store)["sync"]["deps"]
+    assert entry["merging"] == github.branches[REPO]["main"] and entry["sha"] == STAGING_TIP
+    return store, github, clock
+
+
+def test_a_pushed_commit_with_the_merges_parents_and_another_tree_is_never_adopted(tmp_path):
+    store, github, clock = lost_merge(tmp_path)
+    target = github.branches[REPO]["main"]
+    honest = github.trees[STAGING_TIP] | github.trees[target]
+    forged = github.push(SYNC_BRANCH, [STAGING_TIP, target], honest | {"backdoor"})
+    for _ in range(3):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+    assert all(p["head"] != SYNC_BRANCH for p in pulls_posts(github))
+    pr = only_sync(github)
+    assert pr["headRefOid"] != forged and "backdoor" not in github.trees[pr["headRefOid"]]
+    assert github.branches[REPO][SYNC_BRANCH] == forged
+    merge_green(store, github, clock, number=pr["number"])
+    assert rows(store)[pr["number"]]["state"] == "merged"
+    assert "backdoor" not in github.trees[github.branches[REPO][STAGING]]
+
+
+def test_the_target_commit_pushed_onto_the_sync_branch_is_never_adopted(tmp_path):
+    store, github, clock = lost_merge(tmp_path)
+    target = github.branches[REPO]["main"]
+    github.branches[REPO][SYNC_BRANCH] = target  # someone else moved it there
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    pr = only_sync(github)
+    assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
+    assert github.branches[REPO][SYNC_BRANCH] == target
+    assert not github.behind_base(pr["number"])
+
+
+def test_a_sync_branch_reset_to_the_staging_tip_after_a_lost_answer_never_drops_the_target(tmp_path):
+    """The second merge (of a staging tip that moved) got no answer, then someone reset the
+    branch to that staging tip: taking it up would lose the target's merge."""
+    store, github, clock = refused(tmp_path)
+    moved: list[str] = []
+
+    def land_and_lose():
+        moved.append(github.land(STAGING, "pr-2"))
+        github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+
+    github.after("POST", "merges", land_and_lose)
+    promote_pass(store, github, clock)
+    assert github.sync_prs() == []
+    github.branches[REPO][SYNC_BRANCH] = moved[0]
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    pr = only_sync(github)
+    assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
+    assert github.contains(pr["headRefOid"], github.branches[REPO]["main"])
+    assert not github.behind_base(pr["number"])
+    assert "refused" not in work(store)["sync"]["deps"]
 
 
 @pytest.mark.parametrize(
@@ -412,20 +514,95 @@ def test_a_staging_tip_that_moved_across_passes_before_the_merge_is_merged_in_to
     assert not github.behind_base(SYNC_PR)
 
 
-def test_a_staging_tip_moving_after_the_sync_opened_is_detected_and_pauses_the_lane(tmp_path):
-    """Once open, a sync pull request is never updated: a merge into the staging branch
-    meanwhile leaves it behind, GitHub refuses to merge it under a rule that requires
-    branches to be up to date, and the lane pauses naming it."""
+def close_pull(number) -> tuple:
+    return ("PATCH", f"repos/o/r/pulls/{number}", {"state": "closed"})
+
+
+def test_a_sync_left_behind_by_a_merge_into_staging_is_closed_and_built_again(tmp_path):
+    """Once open, a sync pull request is never updated. A merge into the staging branch while
+    its checks run leaves it behind, and GitHub refuses to merge it under a rule that
+    requires branches to be up to date: my-ci closes it, deletes its branch and opens a new
+    one on the new staging tip, instead of pausing the lane."""
+    store, github, clock = refused(tmp_path)
+    promote_pass(store, github, clock)
+    routed = github.land(STAGING, "pr-2")
+    assert github.behind_base(SYNC_PR)
+    github.requests.clear()
+    merge_green(store, github, clock)
+    assert close_pull(SYNC_PR) in github.writes()
+    assert ref_delete(SYNC_BRANCH) in github.writes()
+    assert [r for r in github.writes() if "update-branch" in r[1]] == []
+    assert rows(store)[SYNC_PR]["state"] == "released"
+    assert saved_lane(store).get("paused", False) is False
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    second = only_sync(github)
+    assert second["number"] != SYNC_PR
+    assert github.contains(second["headRefOid"], routed)
+    assert not github.behind_base(second["number"])
+    merge_green(store, github, clock, number=second["number"])
+    assert rows(store)[second["number"]]["state"] == "merged"
+    assert saved_lane(store).get("paused", False) is False
+    assert github.contains(github.branches[REPO][STAGING], github.branches[REPO]["main"])
+    assert github.sync_branches() == []
+
+
+def test_a_sync_that_keeps_falling_behind_pauses_the_lane_after_two_rebuilds(tmp_path):
+    store, github, clock = refused(tmp_path)
+    promote_pass(store, github, clock)
+    closed: list[int] = []
+    for round_ in range(3):
+        (pr,) = github.sync_prs()
+        github.land(STAGING, f"pr-{round_ + 2}")
+        merge_green(store, github, clock, number=pr["number"])
+        if round_ < 2:
+            assert close_pull(pr["number"]) in github.writes()
+            closed.append(pr["number"])
+            clock.advance(60)
+            promote_pass(store, github, clock)
+    (last,) = github.sync_prs()
+    assert last["number"] not in closed and len(closed) == 2
+    assert close_pull(last["number"]) not in github.writes()
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"] == (
+        f"sync pull request #{last['number']} into {STAGING} fell behind {STAGING} 3 times while its "
+        f"checks ran, because pull requests keep merging into {STAGING}; merge main into {STAGING} "
+        f"by hand and close #{last['number']}" + RESUME
+    )
+    # The operator does that; Resume settles it and the lane goes on.
+    github.merge_into(STAGING, github.branches[REPO]["main"])
+    github.close_sync(last["number"])
+    store.resume_lane(REPO, "deps")
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert saved_lane(store).get("paused", False) is False
+    assert "deps" not in work(store)["sync"]
+
+
+def test_a_red_sync_whose_checks_failed_still_pauses_and_is_not_rebuilt(tmp_path):
     store, github, clock = refused(tmp_path)
     promote_pass(store, github, clock)
     github.land(STAGING, "pr-2")
-    assert github.behind_base(SYNC_PR)
-    merge_green(store, github, clock, passes=2)
+    github.set_checks(SYNC_PR, [check(conclusion="FAILURE")])
+    clock.advance(60)
+    promote_pass(store, github, clock)
     assert saved_lane(store)["paused"] is True
-    assert lane_result(store)["error"].startswith(
-        f"sync pull request #{SYNC_PR} into {STAGING} cannot be merged"
-    )
-    assert [r for r in github.writes() if "update-branch" in r[1]] == []
+    assert close_pull(SYNC_PR) not in github.writes()
+
+
+def test_a_second_merge_github_refuses_stays_shown_and_opens_no_promotion_that_pass(tmp_path):
+    store, github, clock = lost_merge(tmp_path)  # the sync is finished on a later pass
+    clock.advance(7 * HOUR)  # a promotion would be due once the staging branch has news
+
+    def land_and_refuse():
+        github.land(STAGING, "pr-2")
+        github.fail("POST", "merges", GitHubError(422, "POST", "repos/o/r/merges"))
+
+    github.after("POST", "merges", land_and_refuse)
+    promote_pass(store, github, clock)
+    assert lane_result(store)["error"].startswith("GitHub refused to merge ")
+    assert promotions(store, "open") == []
+    assert github.sync_branches() == []
 
 
 def test_without_the_up_to_date_rule_a_sync_behind_its_base_still_merges_correctly(tmp_path):
@@ -491,6 +668,33 @@ def test_a_sync_opened_by_an_earlier_version_from_the_target_tip_is_replaced(tmp
     assert not github.behind_base(pr["number"])
 
 
+def test_a_sync_pull_request_an_earlier_version_opened_from_the_target_is_rebuilt_when_behind(tmp_path):
+    """Taken up as before; once GitHub refuses it as behind the staging branch, it is closed
+    and replaced by one built on the staging tip, without pausing the lane."""
+    from tests.lane_fakes import MY_CI
+
+    store, github, clock = graph_promoted(tmp_path)
+    github.merge_promotion(N)
+    store.execute("UPDATE lane_promotions SET state='merged', finished=? WHERE repo=?", (clock(), REPO))
+    routed = github.land(STAGING, "pr-2")
+    target = github.branches[REPO]["main"]
+    github.branches[REPO][SYNC_BRANCH] = target
+    old = staged(7, login=MY_CI, typename="User", baseRefName=STAGING, headRefName=SYNC_BRANCH, sha=target)
+    github.prs[REPO].append(old)
+    entry = {"target": "main", "created": clock(), "branch": SYNC_BRANCH, "sha": target}
+    store.save_lane_promotion_work(REPO, {"pending": {}, "cleanup": {}, "reset": {}, "sync": {"deps": entry}})
+    promote_pass(store, github, clock)
+    assert rows(store)[7]["kind"] == "sync"
+    assert github.behind_base(7)
+    merge_green(store, github, clock, number=7)
+    assert rows(store)[7]["state"] == "released"
+    assert saved_lane(store).get("paused", False) is False
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    new = only_sync(github)
+    assert github.contains(new["headRefOid"], routed) and not github.behind_base(new["number"])
+
+
 # ---------------------------------------------------------------- no promotion and sync loop
 
 
@@ -537,3 +741,17 @@ def test_a_merged_sync_built_on_the_staging_tip_never_starts_a_promotion_or_anot
         promote_pass(store, github, clock)
     assert github.writes() == []
     assert github.sync_prs() == [] and promotions(store, "open") == []
+
+
+# ---------------------------------------------------------------- GitHub helper
+
+
+async def test_close_pull_closes_a_pull_request_without_merging_it(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from localci.github import GitHub
+
+    github = GitHub(tmp_path / "token")
+    github.request = AsyncMock(return_value={"number": 7, "state": "closed"})
+    await github.close_pull(REPO, 7)
+    github.request.assert_awaited_once_with("PATCH", "repos/o/r/pulls/7", json={"state": "closed"})

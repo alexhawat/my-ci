@@ -96,6 +96,15 @@ class SyncGitHub(PromoteGitHub):
                 return await super().promote_request(method, path, credential=credential, **kwargs)
             finally:
                 self.prs[REPO].extend(forks)
+        if method == "PATCH" and rest_path.startswith("pulls/") and (kwargs.get("json") or {}).get("state"):
+            # ``PATCH pulls/{n} {state: closed}``: GitHub closes it, unmerged.
+            self.requests.append((method, path, kwargs.get("json")))
+            number = int(rest_path.split("/")[1])
+            if kwargs["json"]["state"] != "closed" or not any(p["number"] == number for p in self.prs[REPO]):
+                raise GitHubError(422, method, path)
+            pr = self.pr(REPO, number)
+            self.close(number)
+            return {**rest(pr, merged=False), "state": "closed"}
         result = await super().promote_request(method, path, credential=credential, **kwargs)
         if method == "GET" and rest_path.startswith("compare/") and isinstance(result, dict):
             head_ref = rest_path.removeprefix("compare/").partition("...")[2]
@@ -219,7 +228,8 @@ class GraphGitHub(SyncGitHub):
 
     The promotion merged on GitHub (:meth:`merge_promotion`) is a merge commit on the
     target. ``after`` runs a callback once after the next matching request acted, to move
-    a branch between two of my-ci's requests. :class:`SyncGitHub` is unchanged."""
+    a branch between two of my-ci's requests; ``push`` puts a commit someone made, with any
+    parents and any tree, on a branch. :class:`SyncGitHub` is unchanged."""
 
     def __init__(self, prs=(), *, strict=True, **kwargs):
         super().__init__(prs, **kwargs)
@@ -252,6 +262,13 @@ class GraphGitHub(SyncGitHub):
         """A commit carrying ``change`` lands on ``branch`` (a routed or ordinary pull request)."""
         tip = self.known(self.branches[REPO][branch])
         sha = self.commit([tip], self.trees[tip] | {change})
+        self.branches[REPO][branch] = sha
+        return sha
+
+    def push(self, branch: str, parents: list[str], tree: set[str] | frozenset[str]) -> str:
+        """Someone pushes a commit they made with any ``parents`` and any ``tree`` (which
+        need not be the merge of its parents) to ``branch``."""
+        sha = self.commit([self.known(parent) for parent in parents], tree)
         self.branches[REPO][branch] = sha
         return sha
 
