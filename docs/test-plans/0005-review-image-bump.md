@@ -93,7 +93,7 @@ the now-unused `import pytest` in `test_review_image_pin.py`.
 | W2.R | the whole of W1.3 (`tests/test_review_startup.py`, `tests/test_review_evidence.py`) | `uv run pytest -q tests/test_review_startup.py tests/test_review_evidence.py` | 83 passed |
 | W3.R | the whole of W1.1 (`tests/test_review_image_pin.py`), W1.2's state tables and the heartbeat | `uv run pytest -q tests/test_review_image_pin.py tests/test_editor_state.py tests/test_worker.py` | 55 passed |
 | W3.R | `test_review_image_pin.py::test_both_dockerfile_builds_carry_the_editor_contract_label`, `::test_the_script_verifies_the_contract_after_the_build`, `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label` (all 8 params: `no-status-record,no-review-image,no-label,null-label,label-present,not-an-integer,float-string,float`), `::test_the_state_command_reports_the_same_label_driven_state` (same 8), `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` | `uv run pytest -q tests/test_review_image_pin.py tests/test_editor_state.py tests/test_worker.py` | 55 passed |
-| W4.R | full list from `AGENTS.md` § Commands | see below | **not met** — one product-code defect |
+| W4.R | full list from `AGENTS.md` § Commands | see below | **met** — all pass at `9b607fc` |
 
 W2.R also verified from `.ignorelocal/evidence/0005-review-image-bump/w2-build2.log` that the
 build ended `EXIT=0`, built `localci-review:1` from mergeCraft `f6599f88…`, and that all
@@ -101,17 +101,17 @@ fourteen `patches/test_*.py` files ran (`--network=none`) and printed 23 `PASS` 
 `git diff e9bdbce -- patches/test_*.py` is only the D5 `1.21.0` → `1.23.0` literal in
 `patches/test_review_config.py`.
 
-W4.R command outcomes: `uv run ruff check .` 0, `uv run ruff format --check .` 0,
-`uv run pyright -p pyproject.toml` 0 (0 errors), `node --check localci/static/app.js` 0,
-`node --test tests/*.mjs` 144 pass, `uv run pytest -q tests/test_public_release.py` 13 pass,
-and `uv run pytest -q` 2663 passed, 1 skipped, **1 failed**:
-`tests/test_lane_sync.py::test_product_code_names_no_plan_ids` reports
-`controller.py:116` because the W3 docstring in `localci/controller.py::read_review_image`
-says `plan 0005 D7`, which the repo-wide hygiene guard forbids. That is product code (added
-by commit `22ff076`), not a test defect, so W4.R is left open for `wave-plan-executor`; no
-test was weakened. Failure output:
-`.ignorelocal/evidence/0005-review-image-bump/w4r-lane-sync-failure.log`, full run:
-`.ignorelocal/evidence/0005-review-image-bump/w4r-full-pytest.log`.
+W4.R command outcomes at `9b607fc` (re-run from the top after the
+`fix(0005): keep the plan id out of product code` handoff): `uv run ruff check .` 0,
+`uv run ruff format --check .` 0, `uv run pyright -p pyproject.toml` 0 (0 errors),
+`node --check localci/static/app.js` 0, `node --test tests/*.mjs` 144 pass,
+`uv run pytest -q tests/test_public_release.py` 13 pass, and `uv run pytest -q`
+**2664 passed, 1 skipped, 0 failed**. The earlier W4.R run at `5578c5f` failed only
+`tests/test_lane_sync.py::test_product_code_names_no_plan_ids` because the W3 docstring in
+`localci/controller.py::read_review_image` named the plan; `9b607fc` removed that reference
+without changing behaviour, and no test was weakened. Full run:
+`.ignorelocal/evidence/0005-review-image-bump/w4r-full-pytest-final.log` (the superseded red
+run is kept as `w4r-full-pytest.log`).
 
 How to run a contract by hand: the URL-read contracts use
 `uv run pytest -q tests/test_review_image_pin.py` (files only), the state contracts
