@@ -73,7 +73,10 @@ export function createShell({repo, origin = 'null', api, ui}) {
       return refuse(id, 'contract-mismatch',
         `my-ci speaks editor contract ${EDITOR_CONTRACT} and the editor speaks ${payload.contract}`);
     }
-    return succeed(id, {contract: EDITOR_CONTRACT, theme: ui.theme?.() || 'light', repo, readOnly: readOnly()});
+    // A contract-1 frame is working: the page may cancel its no-answer timer.
+    const reply = succeed(id, {contract: EDITOR_CONTRACT, theme: ui.theme?.() || 'light', repo, readOnly: readOnly()});
+    ui.ready?.();
+    return reply;
   }
 
   async function load(id, payload) {

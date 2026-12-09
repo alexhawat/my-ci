@@ -893,6 +893,7 @@ function mergecraftPanelMarkup(state, editor) {
   return '';
 }
 function mergecraftDropFrame() {
+  mergecraftDirty(false);
   if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
   mergecraftData.ready = false;
   mergecraftData.shell = null;
@@ -909,6 +910,16 @@ function mergecraftLeave() {
   mergecraftDirty(false);
   if (mergecraftData.shell) mergecraftData.shell.closing();
   mergecraftDropFrame();
+}
+async function mergecraftCanLeave(nextRepo = null, leavingView = false) {
+  if (currentView !== 'mergecraft' || !mergecraftData.shell?.dirty) return true;
+  const switching = leavingView || (nextRepo !== null && nextRepo !== mergecraftData.selected);
+  if (!switching) return true;
+  const leave = await confirmAction('Leave the editor',
+    'Leave the mergeCraft editor? Changes in the editor that were not saved are lost.');
+  if (!leave) return false;
+  mergecraftDirty(false);
+  return true;
 }
 function mergecraftAskKey(name) {
   const dialog = $('mergecraft-key-dialog');
@@ -947,7 +958,10 @@ function mergecraftUi() {
     readOnly: () => Boolean(mergecraftRow()?.readOnly),
     confirm: (action, explanation, options) => confirmAction(action, explanation, options),
     askKey: name => mergecraftAskKey(name),
-    openRun: id => { navigate(currentView, id).catch(error => notice(error.message)); },
+    openRun: id => {
+      history.pushState({dashboardRunEntry: true}, '', routeHref('mergecraft', id, mergecraftData.selected));
+      applyRoute().catch(error => notice(error.message));
+    },
     configure: name => { configure(name).catch(error => notice(error.message)); },
     docs: () => window.open(MERGECRAFT_DOCS, '_blank', 'noopener,noreferrer'),
     ready: () => {
@@ -991,13 +1005,16 @@ function renderMergecraftPanel() {
     replaceHTML(panel, '<p>The editor did not answer. It can be framed only from the address in <code>LOCALCI_URL</code>; open the dashboard through that address.</p>');
   }, 10000);
 }
-$('mergecraft-list').addEventListener('click', event => {
+$('mergecraft-list').addEventListener('click', async event => {
   const button = event.target.closest('[data-mergecraft-repo]');
   if (!button) return;
-  history.pushState({}, '', routeHref('mergecraft', null, button.dataset.mergecraftRepo));
+  const repo = button.dataset.mergecraftRepo;
+  if (!await mergecraftCanLeave(repo)) return;
+  history.pushState({}, '', routeHref('mergecraft', null, repo));
   applyRoute().catch(error => notice(error.message));
 });
-function goMergecraft(repo) {
+async function goMergecraft(repo) {
+  if (!await mergecraftCanLeave(repo)) return;
   history.pushState({}, '', routeHref('mergecraft', null, repo));
   applyRoute().catch(error => notice(error.message));
 }
@@ -2329,10 +2346,7 @@ async function applyRoute({initial = false, restore = false} = {}) {
 }
 async function navigate(name,run = null,invoker) {
   if (!Object.hasOwn(destinations,name)) return;
-  if (currentView === 'mergecraft' && name !== 'mergecraft' && mergecraftData.shell?.dirty) {
-    if (!await confirmAction('Leave the editor','Leave the mergeCraft editor? Changes in the editor that were not saved are lost.')) return;
-    mergecraftDirty(false);
-  }
+  if (!await mergecraftCanLeave(null, name !== 'mergecraft')) return;
   const current = routeFrom(location.search);
   if (current.view === name && current.run === run) { closeMenus(); if (!run) $('heading').focus(); return; }
   history.replaceState({...history.state,dashboardContext:snapshot(invoker)},'');
@@ -2346,19 +2360,15 @@ document.addEventListener('click', async event => {
   if (link.dataset.mergecraftRepo) {
     if ($('settings').open && !await mayDiscardRepo()) return;
     if ($('settings').open) $('settings').close();
-    goMergecraft(link.dataset.mergecraftRepo);
+    await goMergecraft(link.dataset.mergecraftRepo);
     return;
   }
   navigate(link.dataset.view || currentView,link.dataset.run || null,link).catch(error => notice(error.message));
 });
 window.addEventListener('popstate', async () => {
-  if (currentView === 'mergecraft' && mergecraftData.shell?.dirty) {
-    const leave = await confirmAction('Leave the editor','Leave the mergeCraft editor? Changes in the editor that were not saved are lost.');
-    if (!leave) {
-      history.pushState({}, '', routeHref('mergecraft', null, mergecraftData.selected));
-      return;
-    }
-    mergecraftDirty(false);
+  if (currentView === 'mergecraft' && !await mergecraftCanLeave(null, true)) {
+    history.pushState({}, '', routeHref('mergecraft', null, mergecraftData.selected));
+    return;
   }
   applyRoute({restore:true}).catch(error => notice(error.message));
 });
