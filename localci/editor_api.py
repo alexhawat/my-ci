@@ -27,13 +27,16 @@ from typing import Any
 import yaml
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
 
 from localci.agent_operations import persist_repo_config
 from localci.app import RepoConfig, SecretInput
 from localci.editor_base_pull import (
     BASE_PATH,
+    MAX_SUMMARY_LINE,
+    MAX_SUMMARY_LINES,
     READ_ONLY,
+    TOO_LARGE,
     BasePullRefused,
     open_base_pull,
     validate_text,
@@ -62,9 +65,9 @@ logger = logging.getLogger(__name__)
 EDITOR_CONTRACT = 1
 
 PREFIX = "/api/editor/v1"
-# The one sentence an oversized base configuration is refused with, formatted from the cap
-# so the load path and the preview path cannot drift apart (spec §3).
-BASE_TOO_LARGE = f"The base configuration is larger than {MAX_BASE_BYTES // 1024} KiB"
+# The one sentence an oversized base configuration is refused with, from the one place the
+# cap is measured, so the load path and the preview path cannot drift apart (spec §3).
+BASE_TOO_LARGE = TOO_LARGE
 
 # One real base-config pull request per repository per window (D10). The dashboard is one
 # process, so the times live here, keyed by the repository of the request.
@@ -106,14 +109,19 @@ class BasePullBody(BaseModel):
 
     base_commit: str = Field(alias="baseCommit", pattern=r"^[0-9a-f]{40}$")
     config_text: str = Field(alias="configText")
-    summary: list[str] = Field(max_length=50)
-    dry_run: bool = Field(alias="dryRun")
+    summary: list[str] = Field(max_length=MAX_SUMMARY_LINES)
+    dry_run: StrictBool = Field(alias="dryRun")
 
     @field_validator("summary")
     @classmethod
     def _summary_lines(cls, value: list[str]) -> list[str]:
-        if any(len(line) > 200 for line in value):
-            raise ValueError("Each summary line must be at most 200 characters")
+        for line in value:
+            if len(line) > MAX_SUMMARY_LINE:
+                raise ValueError(f"Each summary line must be at most {MAX_SUMMARY_LINE} characters")
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("Each summary line must be valid UTF-8") from None
         return value
 
 
@@ -375,8 +383,16 @@ def register_editor_api(app, controller, repo_name) -> None:
         wait = BASE_PULL_WINDOW - (monotonic() - last)
         return wait if wait > 0 else None
 
-    def base_pull_started(name: str) -> None:
-        base_pull_times[name] = monotonic()
+    def base_pull_started(name: str) -> float:
+        """Reserve the window now and return the token a rollback must match."""
+        now = monotonic()
+        base_pull_times[name] = now
+        return now
+
+    def base_pull_clear(name: str, token: float) -> None:
+        """Roll back a reservation only if it is still the one this request took."""
+        if base_pull_times.get(name) == token:
+            base_pull_times.pop(name, None)
 
     @router.get("")
     @router.get("/")
@@ -519,55 +535,46 @@ def register_editor_api(app, controller, repo_name) -> None:
         body = _body(BasePullBody, payload)
 
         result = "ok"
+        token: float | None = None
         try:
             # The three network-free refusals happen before the rate limit and before any
-            # GitHub call (D2, D4); ``open_base_pull`` checks them again for its own callers.
-            validate_text(body.config_text)
-            if body.dry_run:
-                return await open_base_pull(
-                    controller.github,
-                    name,
-                    branch,
-                    body.base_commit,
-                    body.config_text,
-                    body.summary,
-                    dry_run=True,
-                )
-
-            wait = base_pull_wait(name)
-            if wait is not None:
-                result = "refused:rate-limited"
-                raise EditorError(
-                    429,
-                    "rate-limited",
-                    RATE_LIMITED,
-                    headers={"Retry-After": str(math.ceil(wait))},
-                )
-            try:
-                answer = await open_base_pull(
-                    controller.github,
-                    name,
-                    branch,
-                    body.base_commit,
-                    body.config_text,
-                    body.summary,
-                    dry_run=False,
-                )
-            except BasePullRefused as exc:
-                result = f"refused:{exc.code}"
-                # A request that reached GitHub counts even when GitHub refused it.
-                if exc.code in {"github-refused", "github-unavailable"}:
-                    base_pull_started(name)
-                raise EditorError(exc.status, exc.code, exc.detail, extra=exc.extra) from None
-            base_pull_started(name)
+            # GitHub call (D2, D4).
+            data = validate_text(body.config_text)
+            if not body.dry_run:
+                wait = base_pull_wait(name)
+                if wait is not None:
+                    result = "refused:rate-limited"
+                    raise EditorError(
+                        429,
+                        "rate-limited",
+                        RATE_LIMITED,
+                        headers={"Retry-After": str(math.ceil(wait))},
+                    )
+                # Reserve before the first await: two concurrent requests cannot both pass
+                # the check and then both write.
+                token = base_pull_started(name)
+            answer = await open_base_pull(
+                controller.github,
+                name,
+                branch,
+                body.base_commit,
+                body.config_text,
+                body.summary,
+                dry_run=body.dry_run,
+                data=data,
+            )
             return answer
         except BasePullRefused as exc:
             result = f"refused:{exc.code}"
+            # ``no-change`` is a D4 refusal: it must not consume the operator's window.
+            if exc.code == "no-change" and token is not None:
+                base_pull_clear(name, token)
             raise EditorError(exc.status, exc.code, exc.detail, extra=exc.extra) from None
         except EditorError:
             raise
         except Exception:
-            result = "refused:github-unavailable"
+            # An unexpected failure is not a GitHub refusal; keep the audit row honest.
+            result = "refused:error"
             raise
         finally:
             if not body.dry_run:
@@ -594,5 +601,6 @@ async def _render_editor_error(_request: Request, exc: EditorError) -> JSONRespo
     body: dict = {"detail": exc.detail, "code": exc.code}
     if exc.revision is not None:
         body["revision"] = exc.revision
-    body.update(exc.extra)
+    for key, value in exc.extra.items():
+        body.setdefault(key, value)
     return JSONResponse(body, status_code=exc.status, headers=exc.headers)
