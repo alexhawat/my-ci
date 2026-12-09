@@ -32,6 +32,12 @@ async function openTab(page, {fixture = makeFixture(), repo = REPO, query} = {})
 
 const editorRequests = fixture => fixture.requests.filter(row => row.path.startsWith('/api/editor/'));
 
+async function navClick(page, view) {
+  const toggle = page.locator('#menu-toggle');
+  if (await toggle.isVisible() && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await page.locator(`#primary-nav a[data-view="${view}"]`).click();
+}
+
 test('the done-when list and sandboxed frame hold at both colour schemes', async ({page}) => {
   for (const scheme of ['light', 'dark']) {
     await script(page, 'ready-only');
@@ -277,18 +283,18 @@ test('the dirty guard asks before a nav click and before Back', async ({page}) =
   await openTab(page, {fixture});
   await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
 
-  await page.locator('#primary-nav a[data-view="prs"]').click();
+  await navClick(page, 'prs');
   await expect(page.locator('#confirm-action')).toBeVisible();
   await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
   await page.locator('#confirmation-cancel').click();
   await expect(page.locator('#mergecraft')).toBeVisible();
 
-  await page.locator('#primary-nav a[data-view="prs"]').click();
+  await navClick(page, 'prs');
   await page.locator('#confirmation-accept').click();
   await expect(page.locator('#prs')).toBeVisible();
 
   // Back: return to mergeCraft on the repository, mark it dirty, then go Back and cancel.
-  await page.locator('#primary-nav a[data-view="mergecraft"]').click();
+  await navClick(page, 'mergecraft');
   await expect(page.locator('#mergecraft')).toBeVisible();
   await page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]').click();
   await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThanOrEqual(2);
