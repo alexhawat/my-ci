@@ -71,7 +71,14 @@ def test_lanes_is_a_destination_between_pull_requests_and_run_history():
     page = (STATIC / "index.html").read_text()
     nav = element(page, "primary-nav")
     top_level = nav.split('<details id="admin-menu"')[0]
-    assert re.findall(r'data-view="([a-z]+)"', top_level) == ["overview", "prs", "lanes", "mergecraft", "runs", "logs"]
+    assert re.findall(r'data-view="([a-z]+)"', top_level) == [
+        "overview",
+        "prs",
+        "lanes",
+        "mergecraft",
+        "runs",
+        "logs",
+    ]
     assert '<a href="?view=lanes" data-view="lanes">Lanes</a>' in top_level
     # A place to watch work, not a settings page: not in the Manage menu.
     assert 'data-view="lanes"' not in element(page, "admin-menu")
