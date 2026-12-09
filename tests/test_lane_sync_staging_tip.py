@@ -258,7 +258,8 @@ def test_resuming_with_the_conflict_unresolved_pauses_again_and_opens_no_promoti
     promote_pass(store, github, clock)
     assert saved_lane(store).get("paused", False) is False
     assert "deps" not in work(store)["sync"]
-    assert github.sync_branches() == [] and github.pulls_posts() == []
+    assert github.sync_branches() == [] and github.sync_prs() == []
+    assert len(promotions(store, "open")) == 1  # the promote-now it was waiting for
 
 
 def test_the_conflict_reason_reaches_the_lanes_screen(tmp_path):

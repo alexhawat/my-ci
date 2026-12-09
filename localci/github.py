@@ -987,6 +987,10 @@ class GitHub:
         )
         return result if isinstance(result, dict) else {}
 
+    async def close_pull(self, repo: str, number: int):
+        """Close a pull request without merging it; its head branch stays."""
+        await self.request("PATCH", f"repos/{repo}/pulls/{number}", json={"state": "closed"})
+
     async def merge_branches(self, repo: str, base: str, head: str) -> dict | None:
         """Merge ``head`` (a branch name or a commit) into the branch ``base`` on GitHub: the
         new merge commit, with its ``sha`` and ``parents``, which GitHub creates on ``base``.
