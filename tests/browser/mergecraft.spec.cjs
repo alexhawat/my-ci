@@ -64,6 +64,20 @@ test('the done-when list and sandboxed frame hold at both colour schemes', async
   }
 });
 
+test('the list names every repository and where its reviewers come from', async ({page}) => {
+  await script(page, 'ready-only');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const list = page.locator('#mergecraft-list');
+  await expect(list).toContainText('example/atlas');
+  await expect(list).toContainText('my-ci pipeline · 2 reviewers');
+  await expect(list).toContainText('Minor and above');
+  await expect(list).toContainText('missing-credential: OPENAI_API_KEY');
+  await expect(list).toContainText('example/relay');
+  await expect(list).toContainText('review off');
+  await expect(list.locator('[data-mergecraft-repo="example/atlas"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('save-my-ci confirms the repository and sends exactly one review PUT', async ({page}) => {
   const seen = replies(page);
   await script(page, 'save-my-ci');
