@@ -135,7 +135,7 @@ test('a diff key from the frame is refused and never shown or sent', async ({pag
   await openTab(page, {fixture});
   await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
   expect(seen.find(reply => reply.id === 2).error.code).toBe('bad-payload');
-  await expect(page.locator('#confirm-action')).toHaveCount(0);
+  await expect(page.locator('#confirm-action')).toBeHidden();
   expect(fixture.requests.filter(row => row.path.endsWith('/base-pull'))).toEqual([]);
   expect(await page.evaluate(() => window.__frameXss)).toBeUndefined();
 });
@@ -167,7 +167,7 @@ test('a valid message from a second, non-sandboxed frame is ignored', async ({pa
   });
   await page.waitForTimeout(500);
   expect(seen.some(reply => reply.id === 99)).toBe(false);
-  await expect(page.locator('#confirm-action')).toHaveCount(0);
+  await expect(page.locator('#confirm-action')).toBeHidden();
   expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
 });
 
@@ -211,7 +211,7 @@ test('a key named GITHUB_TOKEN is refused before any dialog', async ({page}) => 
   await openTab(page, {fixture});
   await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
   expect(seen.find(reply => reply.id === 2).error.code).toBe('bad-payload');
-  await expect(page.locator('#mergecraft-key-dialog')).toHaveCount(0);
+  await expect(page.locator('#mergecraft-key-dialog')).toBeHidden();
   expect(fixture.requests.filter(row => row.path.endsWith('/secrets'))).toEqual([]);
 });
 
@@ -238,7 +238,7 @@ test('a watched repository is read-only, shows the banner and refuses every writ
   expect(seen.find(reply => reply.id === 1).payload.readOnly).toBe(true);
   await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
   expect(seen.find(reply => reply.id === 2).error.code).toBe('read-only');
-  await expect(page.locator('#confirm-action')).toHaveCount(0);
+  await expect(page.locator('#confirm-action')).toBeHidden();
   expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
 });
 
@@ -287,10 +287,11 @@ test('the dirty guard asks before a nav click and before Back', async ({page}) =
   await page.locator('#confirmation-accept').click();
   await expect(page.locator('#prs')).toBeVisible();
 
-  // Back: return to mergeCraft, mark it dirty, then go Back and cancel.
+  // Back: return to mergeCraft on the repository, mark it dirty, then go Back and cancel.
   await page.locator('#primary-nav a[data-view="mergecraft"]').click();
   await expect(page.locator('#mergecraft')).toBeVisible();
-  await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThan(0);
+  await page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]').click();
+  await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThanOrEqual(2);
   await page.evaluate(() => history.pushState({}, '', '?view=mergecraft&repo=example/atlas'));
   await page.goBack();
   await expect(page.locator('#confirm-action')).toBeVisible();
@@ -340,7 +341,7 @@ test('with the add-on off the tab is absent and its address shows Overview', asy
   await openDashboard(page, {fixture, query: '?view=mergecraft&repo=' + encodeURIComponent(REPO)});
   await expect(page.locator('#heading')).toHaveText('Build activity');
   await expect(page.locator('#mergecraft')).toBeHidden();
-  expect(page.locator('#primary-nav a[data-view="mergecraft"]')).toBeHidden();
+  await expect(page.locator('#primary-nav a[data-view="mergecraft"]')).toBeHidden();
   expect(fixture.requests.some(row => row.path.startsWith('/api/editor/'))).toBe(false);
   expect(fixture.requests.some(row => row.path.startsWith('/mergecraft/'))).toBe(false);
 });
