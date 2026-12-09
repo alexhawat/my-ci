@@ -271,6 +271,8 @@ Optional **Manage → Settings → Agent access** exposes a versioned HTTP API a
 
 The **Settings** page holds the GitHub App described above and the optional integrations. mergeCraft review is an add-on: until it is added under **Settings → Integrations**, **Configure** shows no review options and the API refuses to turn review on. Installations that already review a repository with it keep it added. Removing it turns review off in every repository (queued runs keep their snapshot) and is refused while an enabled repository has nothing but review to run.
 
+From the mergeCraft tab, a dashboard user can publish an edited `.mergecraft/config.yaml` as a pull request. The tab first asks my-ci for its own diff of the file at the default branch tip and the edited text; on confirmation my-ci writes that one file on a new `my-ci/reviewers-<8>` branch, opens a pull request titled **Update the mergeCraft review pipeline**, and returns it. It never commits to the default branch, force-updates a branch, merges or deletes one, opens at most one pull request per repository per 30 seconds, and records the action (the path, the actor and `ok` or the refusal) without the text, the diff or the summary. The login needs **Contents: Read and write** and **Pull requests: Read and write**, or the `repo` scope for a classic token.
+
 The worker asks GitHub for open PRs every 60 seconds and for new repositories every 10 minutes. **Check GitHub now**, in the header, asks right away, for example after creating a repository. Runs never depend on it.
 
 ### Workflow sources

@@ -1,4 +1,4 @@
-"""The base-config pull request's steps (spec §3.2, plan 0002).
+"""The base-config pull request's steps (spec §3.2).
 
 The dashboard route in :mod:`localci.editor_api` owns the add-on gate, the session, the
 body shape, the rate limit and the audit row. This module owns everything after that:

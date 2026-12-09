@@ -19,16 +19,28 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+from time import monotonic
 from typing import Any
 
 import yaml
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from localci.agent_operations import persist_repo_config
 from localci.app import RepoConfig, SecretInput
+from localci.editor_base_pull import (
+    BASE_PATH,
+    READ_ONLY,
+    BasePullRefused,
+    open_base_pull,
+    validate_text,
+)
+from localci.editor_base_pull import (
+    MAX_BYTES as MAX_BASE_BYTES,
+)
 from localci.editor_model import (
     REVIEW_KEYS,
     MyCiPipeline,
@@ -50,11 +62,14 @@ logger = logging.getLogger(__name__)
 EDITOR_CONTRACT = 1
 
 PREFIX = "/api/editor/v1"
-BASE_PATH = ".mergecraft/config.yaml"
-MAX_BASE_BYTES = 512 * 1024
 # The one sentence an oversized base configuration is refused with, formatted from the cap
 # so the load path and the preview path cannot drift apart (spec §3).
 BASE_TOO_LARGE = f"The base configuration is larger than {MAX_BASE_BYTES // 1024} KiB"
+
+# One real base-config pull request per repository per window (D10). The dashboard is one
+# process, so the times live here, keyed by the repository of the request.
+BASE_PULL_WINDOW = 30.0
+RATE_LIMITED = "Only one pull request can be opened per repository every 30 seconds"
 
 
 class EditorError(Exception):
@@ -63,12 +78,43 @@ class EditorError(Exception):
     ``revision`` is carried by ``stale`` alone, so a caller can reload and retry.
     """
 
-    def __init__(self, status: int, code: str, detail: str, *, revision: str | None = None):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        detail: str,
+        *,
+        revision: str | None = None,
+        extra: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         super().__init__(detail)
         self.status = status
         self.code = code
         self.detail = detail
         self.revision = revision
+        # ``stale`` of the base-pull route names the branch and commit that moved (D5).
+        self.extra = extra or {}
+        # The rate limit's ``Retry-After`` (D10).
+        self.headers = headers
+
+
+class BasePullBody(BaseModel):
+    """``POST …/base-pull``: the tip the page read and the text to publish (D3)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    base_commit: str = Field(alias="baseCommit", pattern=r"^[0-9a-f]{40}$")
+    config_text: str = Field(alias="configText")
+    summary: list[str] = Field(max_length=50)
+    dry_run: bool = Field(alias="dryRun")
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_lines(cls, value: list[str]) -> list[str]:
+        if any(len(line) > 200 for line in value):
+            raise ValueError("Each summary line must be at most 200 characters")
+        return value
 
 
 class EffectiveBody(BaseModel):
@@ -234,6 +280,17 @@ def _audit(controller, actor: str, repo: str, action: str, changed: list[str], r
     controller.store.record_editor_audit(actor, repo, action, changed, result)
 
 
+def _audit_safely(controller, actor: str, repo: str, result: str) -> None:
+    """Record one base-pull row; a storage failure is logged, never allowed to mask the answer."""
+    try:
+        _audit(controller, actor, repo, "open-base-pull", [BASE_PATH], result)
+    except Exception:
+        logger.exception(
+            "Could not record the base-pull audit row",
+            extra=log_context("editor-api", repo=repo),
+        )
+
+
 def _detail(exc: HTTPException) -> str:
     return exc.detail if isinstance(exc.detail, str) else str(exc.detail)
 
@@ -306,6 +363,20 @@ def register_editor_api(app, controller, repo_name) -> None:
             raise HTTPException(404)
 
     router = APIRouter(prefix=PREFIX, dependencies=[Depends(require_mergecraft)])
+
+    # D10: a dictionary of monotonic times in the one dashboard process, keyed by repository.
+    base_pull_times: dict[str, float] = {}
+
+    def base_pull_wait(name: str) -> float | None:
+        """Seconds still to wait before another real request, or ``None`` when allowed."""
+        last = base_pull_times.get(name)
+        if last is None:
+            return None
+        wait = BASE_PULL_WINDOW - (monotonic() - last)
+        return wait if wait > 0 else None
+
+    def base_pull_started(name: str) -> None:
+        base_pull_times[name] = monotonic()
 
     @router.get("")
     @router.get("/")
@@ -430,6 +501,78 @@ def register_editor_api(app, controller, repo_name) -> None:
         _audit(controller, actor, name, "save-review", changed_review_keys(stored, saved), "ok")
         return {"revision": review_revision(saved)}
 
+    @router.post("/repos/{owner}/{repo}/base-pull")
+    async def base_pull(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
+        name = _repository(repo_name, owner, repo)
+        record = controller.store.repo(name)
+        stored = json.loads(record["config"])
+        data = json.loads(record["data"]) or {}
+        branch = data.get("default_branch") or ""
+        # Read before the body is validated only to know whether this is a dry run: a dry
+        # run writes no audit row even when it is refused for read-only (D3).
+        dry_run = isinstance(payload, dict) and payload.get("dryRun") is True
+        actor = _actor(request)
+        if _mode(stored) != "run":
+            if not dry_run:
+                _audit_safely(controller, actor, name, "refused:read-only")
+            raise EditorError(409, "read-only", READ_ONLY)
+        body = _body(BasePullBody, payload)
+
+        result = "ok"
+        try:
+            # The three network-free refusals happen before the rate limit and before any
+            # GitHub call (D2, D4); ``open_base_pull`` checks them again for its own callers.
+            validate_text(body.config_text)
+            if body.dry_run:
+                return await open_base_pull(
+                    controller.github,
+                    name,
+                    branch,
+                    body.base_commit,
+                    body.config_text,
+                    body.summary,
+                    dry_run=True,
+                )
+
+            wait = base_pull_wait(name)
+            if wait is not None:
+                result = "refused:rate-limited"
+                raise EditorError(
+                    429,
+                    "rate-limited",
+                    RATE_LIMITED,
+                    headers={"Retry-After": str(math.ceil(wait))},
+                )
+            try:
+                answer = await open_base_pull(
+                    controller.github,
+                    name,
+                    branch,
+                    body.base_commit,
+                    body.config_text,
+                    body.summary,
+                    dry_run=False,
+                )
+            except BasePullRefused as exc:
+                result = f"refused:{exc.code}"
+                # A request that reached GitHub counts even when GitHub refused it.
+                if exc.code in {"github-refused", "github-unavailable"}:
+                    base_pull_started(name)
+                raise EditorError(exc.status, exc.code, exc.detail, extra=exc.extra) from None
+            base_pull_started(name)
+            return answer
+        except BasePullRefused as exc:
+            result = f"refused:{exc.code}"
+            raise EditorError(exc.status, exc.code, exc.detail, extra=exc.extra) from None
+        except EditorError:
+            raise
+        except Exception:
+            result = "refused:github-unavailable"
+            raise
+        finally:
+            if not body.dry_run:
+                _audit_safely(controller, actor, name, result)
+
     @router.post("/repos/{owner}/{repo}/key-audit")
     async def key_audit(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
         name = _repository(repo_name, owner, repo)
@@ -447,8 +590,9 @@ def register_editor_api(app, controller, repo_name) -> None:
 
 
 async def _render_editor_error(_request: Request, exc: EditorError) -> JSONResponse:
-    """``{"detail", "code"}``, plus ``revision`` for ``stale`` (D8)."""
+    """``{"detail", "code"}``, plus ``revision`` for ``stale`` and the route's extra fields."""
     body: dict = {"detail": exc.detail, "code": exc.code}
     if exc.revision is not None:
         body["revision"] = exc.revision
-    return JSONResponse(body, status_code=exc.status)
+    body.update(exc.extra)
+    return JSONResponse(body, status_code=exc.status, headers=exc.headers)
