@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -162,12 +163,14 @@ def test_the_editor_api_reports_the_state(tmp_path, monkeypatch):
     assert body["editor"]["contract"] == 1
 
 
-def _state_command(tmp_path, monkeypatch, *args, mergecraft=True, editor_directory=None):
+def _state_command(tmp_path, monkeypatch, *args, mergecraft=True, editor_directory=None, seed=True):
     from localci.store import Store
 
     data = tmp_path / "data"
-    store = Store(data / "localci.db")
-    store.save_integrations({"mergecraft": mergecraft, "agent_access": False})
+    if seed:
+        store = Store(data / "localci.db")
+        store.save_integrations({"mergecraft": mergecraft, "agent_access": False})
+        store.close()
     env = {
         **os.environ,
         "LOCALCI_DATA": str(data),
@@ -203,3 +206,28 @@ def test_require_addon_exits_zero_when_the_add_on_is_on(tmp_path, monkeypatch):
     with EditorStub(tmp_path / "editor") as stub:
         result = _state_command(tmp_path, monkeypatch, "--require-addon", editor_directory=stub.directory)
     assert result.returncode == 0, result.stderr
+
+
+def test_the_state_command_reads_the_database_without_migrating(tmp_path, monkeypatch):
+    from localci.store import Store
+
+    data = tmp_path / "data"
+    database = data / "localci.db"
+    store = Store(database)
+    store.save_integrations({"mergecraft": True, "agent_access": False})
+    store.close()
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA user_version=12")
+        connection.commit()
+    os.chmod(database, 0o444)
+    try:
+        with EditorStub(tmp_path / "editor") as stub:
+            result = _state_command(tmp_path, monkeypatch, editor_directory=stub.directory, seed=False)
+    finally:
+        os.chmod(database, 0o644)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["addon"] is True and payload["state"] == "ready"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
