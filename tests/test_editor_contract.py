@@ -10,18 +10,28 @@ import json
 import re
 from pathlib import Path
 
+from editor_base_pull_support import base_pull_harness
+from editor_base_pull_support import body as base_pull_body
 from editor_support import (
     API,
     API_KEY,
     BASE_TEXT,
     PIPELINE,
     SETTINGS,
-    editor_harness,
     url,
 )
 
 CONTRACT = Path(__file__).parent / "fixtures" / "editor-contract"
-ROUTES = ("effective", "index", "key-audit", "repo", "repos", "review")
+ROUTES = (
+    "base-pull",
+    "base-pull-dry-run",
+    "effective",
+    "index",
+    "key-audit",
+    "repo",
+    "repos",
+    "review",
+)
 CREDENTIAL_SHAPES = (
     r"gh[pousr]_[A-Za-z0-9_]{20,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
@@ -68,7 +78,7 @@ def test_no_fixture_holds_a_value_that_looks_like_a_credential():
 
 
 def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
-    with editor_harness(tmp_path, monkeypatch) as harness:
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
         http = harness.http
         answers = {"index": http.get(f"{API}/").json()}
         answers["repos"] = http.get(f"{API}/repos").json()
@@ -82,13 +92,17 @@ def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
             json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": PIPELINE},
         ).json()
         answers["key-audit"] = http.post(url("o/r", "/key-audit"), json={"name": API_KEY}).json()
+        answers["base-pull-dry-run"] = http.post(
+            url("o/r", "/base-pull"), json=base_pull_body(dryRun=True)
+        ).json()
+        answers["base-pull"] = http.post(url("o/r", "/base-pull"), json=base_pull_body()).json()
 
     for name in ROUTES:
         assert answers[name] == recorded(name), f"my-ci/{name}.json no longer matches the API"
 
 
 def test_the_recorded_save_answers_a_new_revision(tmp_path, monkeypatch):
-    with editor_harness(tmp_path, monkeypatch) as harness:
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
         loaded = harness.http.get(url("o/r")).json()
         saved = harness.http.put(
             url("o/r", "/review"),
