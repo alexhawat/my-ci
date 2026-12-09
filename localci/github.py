@@ -1002,10 +1002,11 @@ class GitHub:
         return result if isinstance(result, dict) else {}
 
     async def matching_branches(self, repo: str, prefix: str) -> list[str]:
-        """The names of every branch starting with ``prefix``, in one read."""
-        refs = await self.request("GET", f"repos/{repo}/git/matching-refs/heads/{quote(prefix, safe='/')}")
+        """The names of every branch starting with ``prefix``: every page, never a partial
+        list (:meth:`pages` fails rather than stop short)."""
+        refs = await self.pages(f"repos/{repo}/git/matching-refs/heads/{quote(prefix, safe='/')}")
         names = []
-        for ref in refs if isinstance(refs, list) else []:
+        for ref in refs:
             name = ref.get("ref") if isinstance(ref, dict) else None
             if isinstance(name, str) and name.startswith("refs/heads/"):
                 names.append(name.removeprefix("refs/heads/"))

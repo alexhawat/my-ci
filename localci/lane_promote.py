@@ -1215,7 +1215,7 @@ class LanePromoter:
 
     async def forget_gone(self):
         """Drop the sync branches my-ci left alone that no longer exist on GitHub. At most
-        once per :data:`LEFT_CHECK_SECONDS`, with one read of every ``lane-sync/`` branch; a
+        once per :data:`LEFT_CHECK_SECONDS`, with one listing of every ``lane-sync/`` branch; a
         failed read is tried at the next pass."""
         left = self.work["left"]
         if (
