@@ -1,6 +1,8 @@
 // The scripted stand-in for mergeCraft's hosted page. The browser spec sets
 // window.__mergecraftScenario with addInitScript; every reply the shell posts is logged
 // so the test can read it from the page's console.
+import {PROBE} from '/mergecraft/static/host-origin.js';
+
 const scenario = window.__mergecraftScenario || 'ready-only';
 const settings = {
   review: true, failureThreshold: 'minor', ciRequiresReview: false,
@@ -60,3 +62,10 @@ function drive() {
 }
 
 if (scenario !== 'never-ready') send('ready', {contract: 1});
+
+(async () => {
+  let cookie, fetchError;
+  try { cookie = document.cookie; } catch (error) { cookie = 'threw:' + error.name; }
+  try { await fetch('/api/state'); fetchError = 'resolved'; } catch (error) { fetchError = 'rejected:' + error.name; }
+  console.log('MERGE_PROBE ' + JSON.stringify({probe: PROBE, cookie, fetchError, origin: self.origin}));
+})();

@@ -243,6 +243,12 @@ function editorWrite(fixture, url, request) {
   if (action === 'key-audit') return { ok: true };
   if (action === 'effective') return fixture.editor.effective;
   if (action === 'base-pull') {
+    if (fixture.editor.basePullRefusal) {
+      return {status: fixture.editor.basePullRefusal.status, json: {
+        detail: fixture.editor.basePullRefusal.detail,
+        code: fixture.editor.basePullRefusal.code,
+      }};
+    }
     return body?.dryRun ? { diff: fixture.editor.diff, branch: 'main' }
       : { url: 'https://github.com/example/atlas/pull/100', number: 100 };
   }
@@ -259,8 +265,9 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    if (url.pathname === '/mergecraft/static/hosted.html' || url.pathname === '/mergecraft/static/hosted.js') {
-      const file = url.pathname.endsWith('.js') ? 'mergecraft-frame.js' : 'mergecraft-frame.html';
+    if (url.pathname.startsWith('/mergecraft/static/') && ['/mergecraft/static/hosted.html', '/mergecraft/static/hosted.js', '/mergecraft/static/host-origin.js'].includes(url.pathname)) {
+      const file = url.pathname.endsWith('.html') ? 'mergecraft-frame.html'
+        : url.pathname.endsWith('host-origin.js') ? 'host-origin.js' : 'mergecraft-frame.js';
       const body = await readFile(path.join(__dirname, file));
       return route.fulfill({ contentType: types[path.extname(file)], headers: {
         'Content-Security-Policy': `default-src 'none'; script-src 'self'; connect-src 'none'; frame-ancestors ${origin}; base-uri 'none'`,
@@ -276,7 +283,10 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
     const method = req.method();
     if (method !== 'GET') {
       const value = editorWrite(fixture, url, req);
-      if (value !== undefined) return route.fulfill({ json: value });
+      if (value !== undefined) {
+        if (value.status) return route.fulfill({status: value.status, json: value.json});
+        return route.fulfill({json: value});
+      }
       unexpectedWrites.get(page)?.push(method + ' ' + url.pathname);
       return route.fulfill({ status: 405, json: { detail: 'Unexpected fixture mutation' } });
     }

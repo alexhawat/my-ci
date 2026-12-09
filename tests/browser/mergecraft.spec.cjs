@@ -134,6 +134,21 @@ test('save-base shows my-ci\'s dry-run diff, then sends the same body with dryRu
   expect(real.summary).toEqual(dry.summary);
 });
 
+test('a refused dry run reports the server code and opens no dialog', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'save-base');
+  const fixture = makeFixture();
+  fixture.editor.basePullRefusal = {status: 409, code: 'stale', detail: 'The default branch moved'};
+  await openTab(page, {fixture});
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  const refusal = seen.find(reply => reply.id === 2);
+  expect(refusal.ok).toBe(false);
+  expect(refusal.error.code).toBe('stale');
+  expect(refusal.error.message).toBe('The default branch moved');
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  expect(fixture.requests.filter(row => row.path.endsWith('/base-pull'))).toHaveLength(1);
+});
+
 test('a diff key from the frame is refused and never shown or sent', async ({page}) => {
   const seen = replies(page);
   await script(page, 'save-base-diff-key');
