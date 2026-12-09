@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -47,13 +48,18 @@ class LocalTarget(DeployTarget):
             cwd=str(checkout_root),
             check=False,
         )
-        if state.returncode != 0:
-            return
-        plan.run(
-            compose + ["--profile", "mergecraft", "up", "-d", "editor"],
-            cwd=str(checkout_root),
-            check=False,
-        )
+        if state.returncode == 0:
+            plan.run(
+                compose + ["--profile", "mergecraft", "up", "-d", "editor"],
+                cwd=str(checkout_root),
+                check=False,
+            )
+        elif state.returncode != 3:
+            print(
+                "The editor state could not be read; start it with "
+                "docker compose --profile mergecraft up -d editor.",
+                file=sys.stderr,
+            )
 
     def _wait_health(self, plan: CommandPlan, checkout_root: Path, attempts: int = 30) -> None:
         for _ in range(attempts):
