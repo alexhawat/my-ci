@@ -28,8 +28,8 @@ answer `404`.
 - **The base config** (`.mergecraft/config.yaml`: roster, lenses, verifier, gates, analyzers,
   policy) is never committed by the tab. my-ci computes its own unified diff from the file at the
   default-branch tip to the edited text, shows that diff, and on confirmation opens one pull
-  request on a new `my-ci/reviewers-<8>` branch. The diff the frame shows is ignored: my-ci
-  computes the diff it displays and publishes.
+  request on a new `my-ci/reviewers-<8>` branch. my-ci never reads a diff from the frame: a
+  request that carries one is refused, and my-ci computes the diff it displays and publishes.
 - **A key** typed in the tab goes from the browser to my-ci's existing secret store over the
   dashboard session. It never reaches the editor process and never appears in a message. A
   stored key can only be replaced or deleted; it cannot be read back, and deleting one that a
