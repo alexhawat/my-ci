@@ -69,7 +69,7 @@ async function api(path, options={}) {
   const method=(options.method||'GET').toUpperCase();
   if(method!=='GET'&&method!=='HEAD'){const token=csrfToken();if(token)headers['X-CSRF-Token']=token;}
   const response=await fetch('/api'+path,{credentials:'same-origin',...options,headers});
-  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`)); error.status=response.status; error.detail=body.detail; throw error;}
+  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`)); error.status=response.status; error.detail=body.detail; error.code=body.code; error.body=body; throw error;}
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }
 function renderCurrentList() {
