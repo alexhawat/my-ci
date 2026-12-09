@@ -265,7 +265,7 @@ Git runs as the checkout's owner. The update fast-forwards only; a checkout with
 
 ### Agent access (API + MCP)
 
-Optional **Manage → Settings → Agent access** exposes a versioned HTTP API at `/api/agent/v1` and an MCP server at `/agent/mcp` on the same tailnet origin as the dashboard. Access is **tailnet-only** (use `tailscale serve`, not Funnel) plus a **Bearer token** you create in the dashboard. Scopes are least-privilege (`read`, `write-config`, `write-runs`); a `read` token can also list merge lanes and their attempts, and a `write-runs` token can ask for a lane promotion or the retry of a parked pull request. Tokens are hashed, audited, and revocable. Setup, threat model, and client JSON examples are in [docs/agent-access.md](docs/agent-access.md).
+Optional **Manage → Settings → Agent access** exposes a versioned HTTP API at `/api/agent/v1` and an MCP server at `/agent/mcp` on the same tailnet origin as the dashboard. Access is **tailnet-only** (use `tailscale serve`, not Funnel) plus a **Bearer token** you create in the dashboard. Scopes are least-privilege (`read`, `write-config`, `write-runs`); a `read` token can also list merge lanes and their attempts and load a repository's review pipeline, a `write-config` token can save that pipeline through the tab's validation and revision check, and a `write-runs` token can ask for a lane promotion or the retry of a parked pull request. Tokens are hashed, audited, and revocable. Setup, threat model, and client JSON examples are in [docs/agent-access.md](docs/agent-access.md).
 
 ### Settings and the mergeCraft add-on
 

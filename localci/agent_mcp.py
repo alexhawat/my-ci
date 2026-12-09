@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
 from urllib.parse import urlparse
 
+from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from localci.agent_service import AgentService
@@ -76,14 +79,33 @@ def _transport_security(base_url: str) -> TransportSecuritySettings:
     )
 
 
+_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _repo(value: str) -> str:
+    """``owner/name``, validated before it reaches a store query (D10)."""
+    if not _REPO.fullmatch(value):
+        raise ValueError("repo must name one repository as owner/name")
+    return value
+
+
+def _refusal(exc: Exception) -> ToolError:
+    """A refusal's own sentence as the tool's error, never a generic wrapper (D10)."""
+    detail = getattr(exc, "detail", None)
+    return ToolError(str(detail) if detail is not None else str(exc))
+
+
 def _service(controller) -> AgentService:
     verified = _agent_token.get()
     if not verified:
         raise RuntimeError("Agent token missing")
-    return AgentService(controller, verified.scopes)
+    return AgentService(controller, verified.scopes, actor=f"agent:{verified.id}")
 
 
 def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
+    # Deferred: localci.app imports this module before its own RepoConfig exists.
+    from localci.editor_api import EditorError, ReviewSaveBody, _body
+
     server = MCPServer(
         "my-ci",
         instructions="Programmatic access to my-ci runs and repositories. Requires a my-ci agent token.",
@@ -151,6 +173,35 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     )
     async def retry_lane_pr(repo: str, lane: str, number: int) -> str:
         return json.dumps(_service(controller).retry_lane_pr(repo, lane, number))
+
+    @server.tool(
+        name="get_review_pipeline",
+        description="Editor state, stored review settings, reviewer pipeline and the names of stored review credentials for one repo (read scope).",
+    )
+    async def get_review_pipeline(repo: str) -> str:
+        try:
+            return json.dumps(await _service(controller).get_review_pipeline(_repo(repo)))
+        except (HTTPException, EditorError, ValueError) as exc:
+            raise _refusal(exc) from None
+
+    @server.tool(
+        name="set_review_pipeline",
+        description="Save review settings and the reviewer pipeline through my-ci's validation and revision check; repo is owner/name (write-config scope).",
+    )
+    async def set_review_pipeline(
+        repo: str,
+        revision: str,
+        settings: dict,
+        pipeline: list,
+    ) -> str:
+        try:
+            body = _body(
+                ReviewSaveBody,
+                {"revision": revision, "settings": settings, "pipeline": pipeline},
+            )
+            return json.dumps(_service(controller).set_review_pipeline(_repo(repo), body))
+        except (HTTPException, EditorError, ValueError) as exc:
+            raise _refusal(exc) from None
 
     core = server.streamable_http_app(
         streamable_http_path="/",
