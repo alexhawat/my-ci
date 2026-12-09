@@ -7,10 +7,10 @@ the Configure dialog (spec §1.1 principle 2).
 
 Three rules shape this module:
 
-- With the mergeCraft add-on off the router's dependency answers exactly what an
+- With the mergeCraft add-on off the dashboard access guard answers exactly what an
   unknown path answers, so the tab and its API are absent together (principle 1).
-- The repository of a request is always the one in its address, resolved through the
-  dashboard's own ``repo_name``; no body names a repository (principle 4).
+- The repository of a request is always the one in its address, resolved through
+  :func:`resolve_repository`; no body names a repository (principle 4).
 - A save goes through ``RepoConfig`` and ``persist_repo_config`` like the Configure
   dialog (principle 5), and its audit row names keys, never values (spec §2).
 """
@@ -425,7 +425,7 @@ def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict
 
 
 def register_editor_api(app, controller) -> None:
-    """Register the editor routes with their add-on gate and their refusal handler."""
+    """Register the editor routes and their refusal handler; the access guard gates them."""
 
     router = APIRouter(prefix=PREFIX)
 

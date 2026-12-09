@@ -54,6 +54,7 @@ def _editor_absent(controller, path: str, prefixes: tuple[str, ...]) -> JSONResp
     """
     if not _editor_path(path, prefixes):
         return None
+    # Deferred: editor_api reads RepoConfig from localci.app, which imports this module.
     from localci.editor_api import mergecraft_enabled
 
     if mergecraft_enabled(controller):
