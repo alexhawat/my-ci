@@ -334,7 +334,7 @@ test('the run detail links to the same repository in the tab', async ({page}) =>
   const run = fixture.runs[0];
   await openDashboard(page, {fixture, query: '?view=prs&run=' + run.id});
   await expect(page.locator('#run-detail')).toBeVisible();
-  const link = page.locator('#run-mergecraft-link');
+  const link = page.locator('#run-mergecraft-link a');
   await expect(link).toBeVisible();
   await link.click();
   await expect(page.locator('#mergecraft')).toBeVisible();
