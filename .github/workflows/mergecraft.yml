@@ -238,9 +238,9 @@ jobs:
       # Post the inline PR review + comments.
       pull-requests: write
       issues: write
-      # Post the mergecraft / mergecraft-approval check-runs.
+      # Post the mergecraft / mergecraft-approval check-runs. No `statuses`:
+      # the action posts check runs only, never commit statuses.
       checks: write
-      statuses: write
     env:
       # Same-repo guard: fork PRs must never receive repository secrets under
       # pull_request_target.
@@ -442,7 +442,9 @@ jobs:
       #
       # A `neutral` verdict whose packet records that every changed file is
       # ignored by the review ignore paths passes with a notice: there was
-      # nothing to review, and approval is left to a human.
+      # nothing to review, and approval is left to a human. So does a neutral
+      # skip decided by the repository's review policy (base configuration),
+      # but only when the packet's reviewed head is this event's head.
       #
       # Fail closed on an empty verdict, an unattributable check, a
       # disagreement, or a check-runs query that keeps failing. That includes
@@ -468,9 +470,14 @@ jobs:
           REVIEW_VERDICT: ${{ steps.mergecraft.outputs.evidence_packet != '' && fromJSON(steps.mergecraft.outputs.evidence_packet).decision.verdict || '' }}
           # `ignorePaths` only when the same packet records a `skip` triage
           # tier because every changed file matched the review ignore paths
-          # (read from base configuration) and no review ran. The gate passes
-          # that neutral as "not reviewed"; every other neutral still fails.
+          # (read from base configuration) and no review ran, or `reviewPolicy`
+          # when the repository's review policy skipped automatic review. The
+          # gate passes those neutrals as "not reviewed"; every other neutral
+          # still fails.
           REVIEW_SKIP_RECOGNIZER: ${{ steps.mergecraft.outputs.evidence_packet != '' && fromJSON(steps.mergecraft.outputs.evidence_packet).triage.tier == 'skip' && fromJSON(steps.mergecraft.outputs.evidence_packet).triage.recognizer || '' }}
+          # The commit the action checked out, written by its orchestrator from
+          # the run's own checkout, never by the agent.
+          REVIEWED_HEAD_SHA: ${{ steps.mergecraft.outputs.evidence_packet != '' && fromJSON(steps.mergecraft.outputs.evidence_packet).reviewed_head_sha || '' }}
           REVIEW_SKIP_REASON: ${{ steps.mergecraft.outputs.evidence_packet != '' && fromJSON(steps.mergecraft.outputs.evidence_packet).triage.reason || '' }}
           # Set your mergeCraft App id here when the action authenticates as a
           # GitHub App, so the gate accepts that App's approval check. Left
@@ -546,6 +553,28 @@ jobs:
             echo "::error title=mergeCraft requested changes::mergecraft-approval (${check}) disagrees with the review verdict (${verdict}). Failing closed."
             exit 1
           fi
+          # The repository's review policy skipped automatic review. Reached only
+          # after the neutral check was attributed to this run and head; the
+          # packet must also name this event's head as the one it decided on,
+          # since the action checks out the pull request's live head.
+          if [ "${verdict}" = "neutral" ] && [ "${REVIEW_SKIP_RECOGNIZER:-}" = "reviewPolicy" ]; then
+            if [ "${ACTION_OUTCOME}" != "success" ]; then
+              echo "::error title=mergeCraft review incomplete::The review step failed, so its review-policy skip is not trusted. Failing closed."
+              exit 1
+            fi
+            if [ -z "${HEAD_SHA}" ] || [ "${REVIEWED_HEAD_SHA:-}" != "${HEAD_SHA}" ]; then
+              echo "::error title=mergeCraft review incomplete::The review-policy skip names ${REVIEWED_HEAD_SHA:-no commit}, not ${HEAD_SHA}. Failing closed."
+              exit 1
+            fi
+            echo "::notice title=mergeCraft not reviewed::Review skipped by repository policy."
+            {
+              echo "### mergeCraft review: not reviewed (repository policy)"
+              echo ""
+              echo "The repository's review policy (read from base configuration) skipped automatic review of ${HEAD_SHA}. This check passes without a review, and approval is left to a human."
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "reviewer=policy" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           # Every changed file is ignored by the review ignore paths, so no
           # review ran. Reached only after the neutral check was attributed to
           # this run and head.
@@ -591,7 +620,7 @@ jobs:
           set -euo pipefail
           test "${PRIMARY_RESULT}" = success
           case "${REVIEWER}" in
-            claude|sdk|ignored|skipped|manual) echo "Review path: ${REVIEWER}" ;;
+            claude|sdk|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}" ;;
             *) echo "::error::Missing primary review decision"; exit 1 ;;
           esac
 
