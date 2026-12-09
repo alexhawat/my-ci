@@ -855,3 +855,23 @@ def test_editor_routes_add_no_new_scope():
     from localci.agent_tokens import VALID_SCOPES
 
     assert VALID_SCOPES == frozenset({"read", "write-config", "write-runs"})
+
+
+def test_mcp_review_pipeline_tools_are_absent_with_mergecraft_off(tmp_path, monkeypatch):
+    """The mergeCraft add-on gates the MCP tools too: off is the unknown-path refusal (D3)."""
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        raw, _ = env.token(["read", "write-config"], "all")
+        before = json.loads(env.controller.store.repo("o/r")["config"])
+        revision = review_revision(before)
+        for name, arguments in (
+            ("get_review_pipeline", {"repo": "o/r"}),
+            (
+                "set_review_pipeline",
+                {"repo": "o/r", "revision": revision, "settings": SETTINGS, "pipeline": PIPELINE},
+            ),
+        ):
+            result = mcp_call(env.http, env.controller, raw, name, arguments)
+            assert result.get("isError") is True
+            assert "Not Found" in result["content"][0]["text"]
+        assert env.controller.store.editor_audit("o/r") == []
+        assert json.loads(env.controller.store.repo("o/r")["config"]) == before

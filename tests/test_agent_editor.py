@@ -546,3 +546,40 @@ def test_a_scope_denial_writes_only_the_agent_audit(harness, scope):
     assert response.json() == {"detail": "Scope 'write-config' required"}
     assert editor_audit_rows(controller) == []
     assert audit_rows(controller, meta["id"]) == [("write", agent_url("o/r", "/review"), "review pipeline")]
+
+
+def test_a_malformed_body_does_not_reveal_an_absent_editor_route(tmp_path, monkeypatch):
+    """Off means absent before FastAPI parses a body (WV finding, D3)."""
+    with agent_editor_harness(tmp_path, monkeypatch, mergecraft=False) as env:
+        raw, _ = env.token(["read", "write-config"], "all")
+        headers = {**auth(raw), "Content-Type": "application/json"}
+        for method, path, content in (
+            ("PUT", agent_url("o/r", "/review"), b'{"revision":'),
+            ("POST", agent_url("o/r", "/effective"), b"not json"),
+        ):
+            response = env.http.request(method, path, content=content, headers=headers)
+            assert response.status_code == 404, path
+            assert response.json() == {"detail": "Not Found"}, path
+        wrong_method = env.http.post(f"{AGENT}/editor", headers=auth(raw))
+        assert wrong_method.status_code == 404
+        assert wrong_method.json() == {"detail": "Not Found"}
+
+
+def test_an_unknown_repository_is_404_before_the_body_is_parsed(harness):
+    """The dashboard resolves the address first; the agent routes match that order."""
+    read, _ = read_token(harness)
+    response = harness.http.post(
+        agent_url("o/missing", "/effective"),
+        json={"settings": "not-a-settings-object"},
+        headers=auth(read),
+    )
+    assert response.status_code == 404
+    assert response.json()["code"] == "unknown-repo"
+    write, _ = config_token(harness)
+    response = harness.http.put(
+        agent_url("o/missing", "/review"),
+        json={"revision": "0" * 16, "settings": SETTINGS, "pipeline": "not-a-pipeline"},
+        headers=auth(write),
+    )
+    assert response.status_code == 404
+    assert response.json()["code"] == "unknown-repo"

@@ -12,7 +12,8 @@ The synthetic installation is `tests/editor_support.py` (`o/r`, `o/watch`, `o/of
 | D2 four read routes equal the dashboard's answers | `tests/test_agent_editor.py::test_the_agent_index_is_the_dashboards`, `..._repository_list_...`, `..._load_...`, `..._effective_...` | HTTP through the real app, agent routes with a bearer token | same JSON as the `/api/editor/v1` route; contract number; load record fields |
 | D2/D4 read scope | `...::test_every_read_route_needs_read` | HTTP, write-config / write-runs tokens | `403 {"detail": "Scope 'read' required"}` and one audit row per call |
 | D3 mergeCraft gate | `...::test_the_mergecraft_add_on_gates_every_editor_route` | HTTP, all scopes, add-on off | `404 {"detail": "Not Found"}` on all five |
-| D3 Agent access gate | `...::test_the_agent_access_add_on_gates_every_editor_route` | HTTP, all scopes, add-on off | `404 {"detail": "Agent access is disabled"}` |
+| D3 Agent access gate | `...::test_the_agent_access_add_on_gates_every_editor_route`, `...::test_a_malformed_body_does_not_reveal_an_absent_editor_route` | HTTP, all scopes, add-on off; malformed body and wrong method | `404` with the unknown-path body, even before body parsing |
+| D2 order matches the dashboard | `...::test_an_unknown_repository_is_404_before_the_body_is_parsed` | HTTP unknown repo + an invalid body | `404 unknown-repo`, not 422 |
 | D2 unknown repository | `...::test_an_unknown_repository_is_404_unknown_repo` | HTTP load / effective / save | `404 {"detail": "Unknown repository", "code": "unknown-repo"}` |
 | D9 not-loaded before effective | `...::test_effective_before_a_load_is_409_not_loaded` | HTTP effective without a load | `409 not-loaded` |
 | D8/D9 effective writes nothing and reports a missing credential | `...::test_effective_after_a_load_writes_nothing_and_names_a_missing_credential` | HTTP load then effective | `missing-credential` blocker; secrets/runs/audits/config/load record unchanged; no GitHub call |
@@ -33,6 +34,7 @@ The synthetic installation is `tests/editor_support.py` (`o/r`, `o/watch`, `o/of
 | D10 MCP tool list | `tests/test_agent_access.py::test_mcp_lists_the_two_review_pipeline_tools_and_no_forbidden_name` | MCP over `/agent/mcp` | both tools, exact input properties, no forbidden word in a tool name |
 | D10 MCP get | `...::test_mcp_get_review_pipeline_is_the_http_answer` | MCP call | JSON equal to the HTTP load answer |
 | D10 MCP set | `...::test_mcp_set_review_pipeline_needs_write_config_and_saves` | MCP call with read then write-config | error for read; save + `editor_audit` actor `agent:<id>` |
+| D3 MCP gate | `...::test_mcp_review_pipeline_tools_are_absent_with_mergecraft_off` | MCP get and set with mergeCraft off | `Not Found` tool error, no `editor_audit`, store unchanged |
 | D4 no new scope | `...::test_editor_routes_add_no_new_scope` | direct import | `VALID_SCOPES` unchanged |
 | D11 recorded answers | `tests/test_editor_contract.py::test_the_agent_recordings_equal_the_live_answers`, `..._success_answer_is_the_dashboards`, `..._has_the_required_cases` | live agent app vs `tests/fixtures/editor-contract/agent/` | exact equality; success body equals `my-ci/<route>.json`; required scenario set |
 
