@@ -1,0 +1,268 @@
+// The dashboard's half of the hosted editor contract. A pure core: it imports no DOM and
+// talks to the page through the injected `api` and `ui` so node:test can drive it with a
+// fake window. Every request it makes names the repository it opened, never one from a
+// message; every write is confirmed in my-ci's own interface (spec §7.3, D3–D12).
+
+export const EDITOR_CONTRACT = 1;
+
+const COMPUTE_NAMES = new Set([
+  'check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse',
+]);
+const TOP_LEVEL = ['friend', 'id', 'payload', 'type'];
+const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,100}$/;
+const SLOT_CREDENTIAL = /^(?:[A-Z][A-Z0-9_]*_)?API_KEY$/;
+const RUN_ID = /^[0-9a-f]{32}$/;
+
+const repoPath = repo => repo.split('/').map(encodeURIComponent).join('/');
+const object = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function exact(payload, keys) {
+  const own = Object.keys(payload);
+  return own.length === keys.length && keys.every(key => Object.hasOwn(payload, key));
+}
+
+function allowed(payload, keys, required) {
+  return required.every(key => Object.hasOwn(payload, key))
+    && Object.keys(payload).every(key => keys.includes(key));
+}
+
+function refusal(error) {
+  const body = error?.body;
+  const code = error?.code || body?.code || 'request-failed';
+  const detail = error?.detail ?? body?.detail ?? error?.message ?? 'The request failed';
+  return {code, message: typeof detail === 'string' ? detail : 'The request failed'};
+}
+
+function validKeyName(name) {
+  return typeof name === 'string' && SECRET_NAME.test(name) && SLOT_CREDENTIAL.test(name)
+    && name !== 'GITHUB_TOKEN' && name !== 'GH_TOKEN';
+}
+
+export function createShell({repo, origin = 'null', api, ui}) {
+  const window = () => ui.frameWindow();
+  let dirty = false;
+  let pending = false;
+
+  const post = message => {
+    const frame = window();
+    if (frame) frame.postMessage(message, '*');
+  };
+  const succeed = (id, payload) => post({friend: 1, id, ok: true, payload});
+  const refuse = (id, code, message) => post({friend: 1, id, ok: false, error: {code, message}});
+
+  const readOnly = () => Boolean(ui.readOnly?.());
+
+  // A write holds the gate from its message until its reply, so a second write — including
+  // during a save-base dry run — is answered busy and opens nothing (D7).
+  async function write(id, run) {
+    if (pending) return refuse(id, 'busy', 'Another save is waiting to finish');
+    pending = true;
+    try {
+      return await run();
+    } finally {
+      pending = false;
+    }
+  }
+
+  function ready(id, payload) {
+    if (!exact(payload, ['contract'])) return refuse(id, 'bad-payload', 'ready takes exactly {contract}');
+    if (!Number.isInteger(payload.contract) || payload.contract <= 0) {
+      return refuse(id, 'bad-payload', 'contract must be a positive integer');
+    }
+    if (payload.contract !== EDITOR_CONTRACT) {
+      return refuse(id, 'contract-mismatch',
+        `my-ci speaks editor contract ${EDITOR_CONTRACT} and the editor speaks ${payload.contract}`);
+    }
+    return succeed(id, {contract: EDITOR_CONTRACT, theme: ui.theme?.() || 'light', repo, readOnly: readOnly()});
+  }
+
+  async function load(id, payload) {
+    if (!exact(payload, [])) return refuse(id, 'bad-payload', 'load takes an empty payload');
+    try {
+      return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}`));
+    } catch (error) {
+      const {code, message} = refusal(error);
+      return refuse(id, code, message);
+    }
+  }
+
+  async function effective(id, payload) {
+    if (!exact(payload, ['baseText', 'settings', 'pipeline'])) {
+      return refuse(id, 'bad-payload', 'effective takes baseText, settings and pipeline');
+    }
+    try {
+      return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/effective`, {
+        method: 'POST',
+        body: JSON.stringify({baseText: payload.baseText, settings: payload.settings, pipeline: payload.pipeline}),
+      }));
+    } catch (error) {
+      const {code, message} = refusal(error);
+      return refuse(id, code, message);
+    }
+  }
+
+  async function compute(id, payload) {
+    if (!exact(payload, ['name', 'body'])) return refuse(id, 'bad-payload', 'compute takes name and body');
+    if (!COMPUTE_NAMES.has(payload.name)) return refuse(id, 'bad-payload', 'Unknown compute name');
+    if (!object(payload.body)) return refuse(id, 'bad-payload', 'body must be a JSON object');
+    if (payload.name === 'stage-schema' && !exact(payload.body, ['id'])) {
+      return refuse(id, 'bad-payload', 'stage-schema takes exactly {id}');
+    }
+    try {
+      return succeed(id, await api(`/editor/v1/compute/${payload.name}`, {
+        method: 'POST', body: JSON.stringify(payload.body),
+      }));
+    } catch (error) {
+      const {code, message} = refusal(error);
+      return refuse(id, code, message);
+    }
+  }
+
+  function saveMyCi(id, payload) {
+    if (!exact(payload, ['revision', 'settings', 'pipeline', 'summary'])) {
+      return refuse(id, 'bad-payload', 'save-my-ci takes revision, settings, pipeline and summary');
+    }
+    if (!Array.isArray(payload.summary) || payload.summary.some(line => typeof line !== 'string')) {
+      return refuse(id, 'bad-payload', 'summary must be a list of strings');
+    }
+    if (readOnly()) return refuse(id, 'read-only', 'This repository is read-only in the editor');
+    return write(id, async () => {
+      const details = [`Repository: ${repo}`, ...payload.summary.map(line => `• ${line}`)].join('\n');
+      const confirmed = await ui.confirm('Save review settings',
+        `Save the review settings for ${repo}?`, {details});
+      if (!confirmed) return refuse(id, 'cancelled', 'The save was cancelled');
+      try {
+        return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/review`, {
+          method: 'PUT',
+          body: JSON.stringify({revision: payload.revision, settings: payload.settings, pipeline: payload.pipeline}),
+        }));
+      } catch (error) {
+        const {code, message} = refusal(error);
+        return refuse(id, code, message);
+      }
+    });
+  }
+
+  function saveBase(id, payload) {
+    if (!exact(payload, ['baseCommit', 'configText', 'summary'])) {
+      return refuse(id, 'bad-payload', 'save-base takes baseCommit, configText and summary');
+    }
+    if (!Array.isArray(payload.summary) || payload.summary.some(line => typeof line !== 'string')) {
+      return refuse(id, 'bad-payload', 'summary must be a list of strings');
+    }
+    if (readOnly()) return refuse(id, 'read-only', 'This repository is read-only in the editor');
+    const body = {
+      baseCommit: payload.baseCommit, configText: payload.configText,
+      summary: payload.summary, dryRun: true,
+    };
+    return write(id, async () => {
+      let dry;
+      try {
+        dry = await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {method: 'POST', body: JSON.stringify(body)});
+      } catch (error) {
+        const {code, message} = refusal(error);
+        return refuse(id, code, message);
+      }
+      const details = [
+        `Repository: ${repo}`,
+        `Base branch: ${dry?.branch ?? 'unknown'}`,
+        typeof dry?.diff === 'string' ? dry.diff : '',
+      ].join('\n');
+      const confirmed = await ui.confirm('Open the base-config pull request',
+        `Open a pull request against ${repo}?`, {details});
+      if (!confirmed) return refuse(id, 'cancelled', 'The pull request was cancelled');
+      try {
+        return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {
+          method: 'POST', body: JSON.stringify({...body, dryRun: false}),
+        }));
+      } catch (error) {
+        const {code, message} = refusal(error);
+        return refuse(id, code, message);
+      }
+    });
+  }
+
+  function setKey(id, payload) {
+    if (!exact(payload, ['name'])) return refuse(id, 'bad-payload', 'set-key takes exactly {name}');
+    if (!validKeyName(payload.name)) return refuse(id, 'bad-payload', 'Enter a credential name ending in API_KEY');
+    if (readOnly()) return refuse(id, 'read-only', 'This repository is read-only in the editor');
+    return write(id, async () => {
+      const value = await ui.askKey(payload.name);
+      if (value === null || value === undefined) return succeed(id, {stored: false});
+      if (typeof value !== 'string' || !value.length) return refuse(id, 'bad-payload', 'Enter a private value');
+      try {
+        await api(`/repos/${repoPath(repo)}/secrets`, {
+          method: 'PUT', body: JSON.stringify({name: payload.name, value, scope: 'review'}),
+        });
+        await api(`/editor/v1/repos/${repoPath(repo)}/key-audit`, {
+          method: 'POST', body: JSON.stringify({name: payload.name}),
+        });
+        return succeed(id, {stored: true});
+      } catch (error) {
+        const {code, message} = refusal(error);
+        return refuse(id, code, message);
+      }
+    });
+  }
+
+  function open(id, payload) {
+    if (!allowed(payload, ['target', 'id'], ['target'])) return refuse(id, 'bad-payload', 'open takes target and an optional id');
+    if (payload.target === 'run') {
+      if (!RUN_ID.test(payload.id || '')) return refuse(id, 'bad-payload', 'A run target needs a 32-character run id');
+      ui.openRun(payload.id);
+      return succeed(id, {opened: 'run'});
+    }
+    if (payload.target === 'configure') {
+      ui.configure(repo);
+      return succeed(id, {opened: 'configure'});
+    }
+    if (payload.target === 'docs') {
+      ui.docs();
+      return succeed(id, {opened: 'docs'});
+    }
+    return refuse(id, 'bad-payload', 'Unknown open target');
+  }
+
+  function markDirty(id, payload) {
+    if (!exact(payload, ['dirty']) || typeof payload.dirty !== 'boolean') {
+      return refuse(id, 'bad-payload', 'dirty takes exactly {dirty}');
+    }
+    dirty = payload.dirty;
+    ui.dirtyChanged?.(dirty);
+    return succeed(id, {dirty});
+  }
+
+  async function handle(event) {
+    if (!event || event.source !== window() || event.origin !== origin) return null;
+    const message = event.data;
+    if (!object(message) || Object.keys(message).length !== TOP_LEVEL.length) return null;
+    if (!TOP_LEVEL.every(key => Object.hasOwn(message, key))) return null;
+    if (message.friend !== 1 || !Number.isInteger(message.id) || message.id <= 0) return null;
+    if (typeof message.type !== 'string' || !object(message.payload)) return null;
+    const {id, type, payload} = message;
+    try {
+      switch (type) {
+        case 'ready': return ready(id, payload);
+        case 'load': return await load(id, payload);
+        case 'effective': return await effective(id, payload);
+        case 'compute': return await compute(id, payload);
+        case 'save-my-ci': return await saveMyCi(id, payload);
+        case 'save-base': return await saveBase(id, payload);
+        case 'set-key': return await setKey(id, payload);
+        case 'open': return open(id, payload);
+        case 'dirty': return markDirty(id, payload);
+        default: return refuse(id, 'unknown-type', 'Unknown message type');
+      }
+    } catch (error) {
+      return refuse(id, 'request-failed', error instanceof Error ? error.message : 'The request failed');
+    }
+  }
+
+  return {
+    handle,
+    get dirty() { return dirty; },
+    sendTheme: theme => post({friend: 1, type: 'theme', payload: {theme}}),
+    reload: () => post({friend: 1, type: 'reload', payload: {}}),
+    closing: () => post({friend: 1, type: 'closing', payload: {}}),
+  };
+}
