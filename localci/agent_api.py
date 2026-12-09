@@ -55,13 +55,13 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
             raise EditorError(413, "too-large", BODY_TOO_LARGE)
 
     @router.get("/editor")
-    def editor_status(
+    async def editor_status(
         request: Request,
         svc: AgentService = Depends(service),
         token: VerifiedToken = Depends(require_token),
     ):
         audit(token, request, "read")
-        return svc.editor_status()
+        return await svc.editor_status()
 
     @router.get("/editor/repos")
     def editor_repos(

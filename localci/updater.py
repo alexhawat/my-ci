@@ -26,9 +26,24 @@ LOG_LIMIT = 8000
 SOCKET = "/var/run/docker.sock"
 SERVICES = ("app", "worker")
 
+# The editor is an optional profile; the helper is not part of the Compose project and
+# cannot read the database, so it asks the app for the add-on flag. A failure of either
+# command prints a line and never fails the update.
+EDITOR_BLOCK = r"""
+if eval "$LOCALCI_COMPOSE exec -T app python -m localci.editor_proxy --state --require-addon"; then
+  eval "$LOCALCI_COMPOSE --profile mergecraft up -d --no-build editor" || echo "The editor did not start; start it with docker compose --profile mergecraft up -d editor." >&2
+else
+  code=$?
+  # Exit 3 is the add-on off (stay silent). Any other failure is not the add-on
+  # flag: the app may not be ready yet, so say what to run and never fail the update.
+  [ "$code" -eq 3 ] || echo "The editor state could not be read; start it with docker compose --profile mergecraft up -d editor." >&2
+fi
+"""
+
 # Runs in the helper container as root, for the Docker socket. Git runs as the checkout's
 # owner so that no file in the checkout becomes root-owned.
-SCRIPT = r"""set -eu
+SCRIPT = (
+    r"""set -eu
 owner=$(stat -c %u:%g "$LOCALCI_CHECKOUT")
 checkout() {
   setpriv --reuid="${owner%:*}" --regid="${owner#*:}" --clear-groups env HOME=/tmp \
@@ -51,6 +66,8 @@ eval "$LOCALCI_COMPOSE build --build-arg LOCALCI_VERSION=$after $LOCALCI_SERVICE
 eval "$LOCALCI_COMPOSE up -d --no-build $LOCALCI_SERVICES"
 echo "Updated to $after."
 """
+    + EDITOR_BLOCK
+)
 
 
 def version() -> str:

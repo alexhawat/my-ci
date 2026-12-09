@@ -788,7 +788,9 @@ class PromoteGitHub(LaneGitHub):
             result = await super().request(method, path, credential=credential, **kwargs)
             branch = rest_path.removeprefix("git/refs/heads/")
             for pr in list(self.prs[repo]):
-                if branch in (pr["headRefName"], pr["baseRefName"]):
+                # A fork's branch of the same name is another repository's: not closed.
+                own_head = pr["headRefName"] == branch and not pr.get("isCrossRepository")
+                if own_head or pr["baseRefName"] == branch:
                     self.close(pr["number"])  # GitHub closes it, unmerged.
             return result
         return await super().request(method, path, credential=credential, **kwargs)

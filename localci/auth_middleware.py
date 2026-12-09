@@ -73,7 +73,9 @@ async def enforce_dashboard_access(
     path = request.url.path
     if path == "/healthz":
         return None
-    if auth is not None and (path.startswith("/static/") or path.startswith("/auth/")):
+    if auth is not None and (
+        path.startswith("/static/") or path.startswith("/mergecraft/static/") or path.startswith("/auth/")
+    ):
         denied = tailscale_denied(request)
         if denied is not None:
             return denied

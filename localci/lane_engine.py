@@ -127,6 +127,12 @@ def failure(exc: Exception) -> str:
     return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
 
 
+def behind_refusal(status: int) -> str:
+    """The reason a sync pull request is red when GitHub refused its merge because its head
+    is behind the staging branch (``GitHubError.behind``); ``promote`` rebuilds such a sync."""
+    return f"GitHub refused the merge (HTTP {status}): the head branch is not up to date with the base branch"
+
+
 def refused(exc: GitHubError) -> bool:
     """Whether GitHub refused the change itself (422, or 403/404 that is not a rate limit),
     so sending it again for the same pull request will not help. Server errors, rate
@@ -1653,7 +1659,7 @@ class LaneEngine:
             # remembered, so the next pass decides again.
             current.merge_requests.pop(str(number), None)
             await self.save_merge_requests(current)
-            decision["reason"] = merge_error(exc, name)
+            decision["reason"] = behind_refusal(exc.status) if sync and exc.behind else merge_error(exc, name)
             # A sync GitHub refuses for good (required approvals, say) is red, so ``promote``
             # pauses the lane naming it instead of the merge being sent every pass.
             permanent = sync and ((exc.status == 405 and not exc.retryable) or refused(exc))

@@ -9,7 +9,7 @@
       "contract": 1,
       "editor": {
         "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
+        "detail": "The editor socket is not there",
         "contract": null
       }
     }

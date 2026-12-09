@@ -40,6 +40,10 @@ services:
     volumes:
       - localci-data:/data
       - ./runtime/github-token:/run/secrets/github-token:ro
+      # The app mounts the editor volume first. Its image has no /run/editor, so the
+      # volume stays empty; the editor image's /run/editor owner (mergecraft, 0750) is
+      # copied into it when the editor mounts, whichever container mounts it first.
+      - editor-run:/run/editor:ro
     mem_limit: 2g
     cpus: 2
     logging:
@@ -89,6 +93,26 @@ services:
       context: .
       dockerfile: Dockerfile.worker
     profiles: [build]
+  # The hosted mergeCraft editor: it holds nothing but its own socket directory.
+  # Started only with `docker compose --profile mergecraft up -d editor`.
+  editor:
+    image: localci-review:1
+    profiles: [mergecraft]
+    entrypoint: ["mergecraft", "friend", "--hosted",
+                 "--socket", "/run/editor/friend.sock",
+                 "--token-file", "/run/editor/token",
+                 "--frame-ancestor", "${LOCALCI_URL:-http://localhost:8787}"]
+    user: "mergecraft"
+    network_mode: "none"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    volumes: ["editor-run:/run/editor"]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 128
+    restart: unless-stopped
   # Built from pinned public source by scripts/build_review.sh.
   review-image:
     image: localci-review:1
@@ -107,3 +131,4 @@ services:
     profiles: [build]
 volumes:
   localci-data:
+  editor-run:

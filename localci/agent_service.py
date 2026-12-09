@@ -198,9 +198,9 @@ class AgentService:
     def _editor_repo(self, name: str) -> str:
         return self._editor().resolve_repository(self.controller, name)
 
-    def editor_status(self) -> dict:
+    async def editor_status(self) -> dict:
         self._need("read")
-        return self._editor().index_answer()
+        return await self._editor().index_answer()
 
     def editor_repos(self) -> list[dict]:
         self._need("read")
