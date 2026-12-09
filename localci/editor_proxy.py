@@ -53,6 +53,7 @@ COMPUTE_ROUTES = {
 
 STAGE_ID = re.compile(r"^[a-z][a-z-]{0,30}$")
 STATIC_PATH = re.compile(r"^[A-Za-z0-9_./-]{1,200}$")
+SANDBOX = re.compile(r"(?i)(^|;)\s*sandbox\b[^;]*")
 
 DETAIL_MISSING = "The editor socket is not there"
 DETAIL_REFUSED = "The editor socket refused the connection"
@@ -290,6 +291,15 @@ def _valid_static_path(path: str) -> bool:
     )
 
 
+def _with_sandbox(csp: str | None) -> str:
+    """Force ``sandbox allow-scripts`` while keeping the other directives (D7, amended)."""
+    if not csp:
+        return "sandbox allow-scripts"
+    if SANDBOX.search(csp):
+        return SANDBOX.sub(lambda match: f"{match.group(1)} sandbox allow-scripts", csp, count=1).strip()
+    return csp.rstrip().rstrip(";") + "; sandbox allow-scripts"
+
+
 async def _read_limited(request: Request, limit: int) -> bytes | None:
     chunks: list[bytes] = []
     total = 0
@@ -415,14 +425,15 @@ def register_editor_proxy(app, controller, proxy: EditorProxy) -> None:
             proxy.invalidate()
             state = await proxy.state()
             return _refusal(503, "editor-unavailable", DETAIL_REFUSED, state=state["state"])
-        csp = answer.header("content-security-policy")
-        if csp:
-            request.state.editor_upstream_csp = csp
-        headers = {}
-        for name in ("content-type", "content-security-policy", "access-control-allow-origin"):
-            value = answer.header(name)
-            if value:
-                headers[name.title()] = value
+        csp = _with_sandbox(answer.header("content-security-policy"))
+        request.state.editor_upstream_csp = csp
+        headers = {"Content-Security-Policy": csp}
+        content_type = answer.header("content-type")
+        if content_type:
+            headers["Content-Type"] = content_type
+        allow_origin = answer.header("access-control-allow-origin")
+        if allow_origin:
+            headers["Access-Control-Allow-Origin"] = allow_origin
         content = b"" if request.method == "HEAD" else answer.body
         return Response(content=content, status_code=answer.status, headers=headers)
 
