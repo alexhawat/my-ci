@@ -515,7 +515,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
     # Imported here because localci.editor_api reads RepoConfig from this module.
     from localci.editor_api import register_editor_api
 
-    register_editor_api(app, controller, repo_name)
+    register_editor_api(app, controller)
 
     register_agent_dashboard(app, controller)
     register_agent_api(app, controller, token_store, addon_enabled=addon_enabled)

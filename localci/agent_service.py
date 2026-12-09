@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fastapi import HTTPException
 
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.dashboard import enrich_run
 from localci.lane_operations import lane_attempt, lanes_payload, request_lane_pr, request_promotion
-
-if TYPE_CHECKING:
-    from localci.editor_api import EffectiveBody, ReviewSaveBody
 
 FORBIDDEN_KEYS = frozenset(
     {
@@ -214,16 +211,25 @@ class AgentService:
         self._need("read")
         return await self._editor().load_answer(self.controller, self._editor_repo(name))
 
-    async def effective_review(self, name: str, body: EffectiveBody) -> dict:
-        """The effective route's answer for a draft (D2)."""
+    async def effective_review(self, name: str, payload: object) -> dict:
+        """The effective route's answer for a draft, in the dashboard's order (D2)."""
         self._need("read")
-        return await self._editor().effective_answer(self.controller, self._editor_repo(name), body)
+        editor = self._editor()
+        repo = self._editor_repo(name)
+        return await editor.effective_answer(
+            self.controller, repo, editor.parse_body(editor.EffectiveBody, payload)
+        )
 
-    def set_review_pipeline(self, name: str, body: ReviewSaveBody) -> dict:
+    def set_review_pipeline(self, name: str, payload: object) -> dict:
         """The save route, recorded as the agent that made it (D2, D6)."""
         self._need("write-config")
-        return self._editor().save_answer(
-            self.controller, self._editor_repo(name), self.actor or "agent", body
+        editor = self._editor()
+        repo = self._editor_repo(name)
+        return editor.save_answer(
+            self.controller,
+            repo,
+            self.actor or "agent",
+            editor.parse_body(editor.ReviewSaveBody, payload),
         )
 
     def list_lanes(self) -> dict:

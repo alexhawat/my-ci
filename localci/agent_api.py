@@ -6,6 +6,7 @@ import re
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from localci.agent_service import AgentService
@@ -55,23 +56,19 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
     # own ``RepoConfig`` exists, and the editor API reads that class at import time.
     from localci.editor_api import (
         EditorError,
-        EffectiveBody,
-        ReviewSaveBody,
-        _body,
+        mergecraft_enabled,
+        mergecraft_gate,
         render_editor_error,
     )
 
-    def require_mergecraft() -> None:
-        """The mergeCraft add-on, before any scope check; off is the unknown-path 404 (D3)."""
-        if not controller.store.integrations().get("mergecraft"):
-            raise HTTPException(404)
+    gate_mergecraft = mergecraft_gate(controller)
 
     async def refuse_large_body(request: Request) -> None:
         """Refuse a request body over 1 MiB on the two body-carrying routes (D9)."""
         if len(await request.body()) > MAX_AGENT_BODY_BYTES:
             raise EditorError(413, "too-large", BODY_TOO_LARGE)
 
-    @router.get("/editor", dependencies=[Depends(require_mergecraft)])
+    @router.get("/editor", dependencies=[Depends(gate_mergecraft)])
     def editor_status(
         request: Request,
         svc: AgentService = Depends(service),
@@ -80,7 +77,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         audit(token, request, "read")
         return svc.editor_status()
 
-    @router.get("/editor/repos", dependencies=[Depends(require_mergecraft)])
+    @router.get("/editor/repos", dependencies=[Depends(gate_mergecraft)])
     def editor_repos(
         request: Request,
         svc: AgentService = Depends(service),
@@ -89,7 +86,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         audit(token, request, "read")
         return svc.editor_repos()
 
-    @router.get("/editor/repos/{owner}/{repo}", dependencies=[Depends(require_mergecraft)])
+    @router.get("/editor/repos/{owner}/{repo}", dependencies=[Depends(gate_mergecraft)])
     async def editor_load(
         owner: str,
         repo: str,
@@ -100,7 +97,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         audit(token, request, "read")
         return await svc.get_review_pipeline(f"{owner}/{repo}")
 
-    @router.post("/editor/repos/{owner}/{repo}/effective", dependencies=[Depends(require_mergecraft)])
+    @router.post("/editor/repos/{owner}/{repo}/effective", dependencies=[Depends(gate_mergecraft)])
     async def editor_effective(
         owner: str,
         repo: str,
@@ -111,9 +108,9 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
     ):
         audit(token, request, "read")
         await refuse_large_body(request)
-        return await svc.effective_review(f"{owner}/{repo}", _body(EffectiveBody, payload))
+        return await svc.effective_review(f"{owner}/{repo}", payload)
 
-    @router.put("/editor/repos/{owner}/{repo}/review", dependencies=[Depends(require_mergecraft)])
+    @router.put("/editor/repos/{owner}/{repo}/review", dependencies=[Depends(gate_mergecraft)])
     async def editor_save(
         owner: str,
         repo: str,
@@ -124,7 +121,7 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
     ):
         audit(token, request, "write", "review pipeline")
         await refuse_large_body(request)
-        return svc.set_review_pipeline(f"{owner}/{repo}", _body(ReviewSaveBody, payload))
+        return svc.set_review_pipeline(f"{owner}/{repo}", payload)
 
     @router.get("/repos")
     def list_repos(
@@ -256,6 +253,24 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore, *, ad
         redoc_url=None,
         openapi_url=None,
     )
+
+    @agent_app.middleware("http")
+    async def gate_addons(request: Request, call_next):
+        """Off means absent before FastAPI parses a body (D3).
+
+        A router dependency runs after the request body is read, so a malformed body
+        would answer 422 from an absent surface; this middleware keeps both add-ons'
+        404 the same shape as an unknown path.
+        """
+        if not addon_enabled():
+            return JSONResponse({"detail": "Agent access is disabled"}, status_code=404)
+        path = request.scope.get("path", "")
+        if (path.startswith("/editor") or path.startswith("/api/agent/v1/editor")) and not mergecraft_enabled(
+            controller
+        ):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return await call_next(request)
+
     agent_app.include_router(router)
     # FastAPI's handler union is invariant on the exception parameter; the function is
     # exactly this exception's handler, as the dashboard app registers it.

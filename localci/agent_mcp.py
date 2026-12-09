@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import json
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
@@ -14,6 +15,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, VerifiedToken
+
+if TYPE_CHECKING:
+    from localci.editor_api import EditorError
 
 _agent_token: contextvars.ContextVar[VerifiedToken | None] = contextvars.ContextVar(
     "agent_token", default=None
@@ -85,14 +89,17 @@ _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 def _repo(value: str) -> str:
     """``owner/name``, validated before it reaches a store query (D10)."""
     if not _REPO.fullmatch(value):
-        raise ValueError("repo must name one repository as owner/name")
+        from localci.editor_api import EditorError
+
+        raise EditorError(422, "invalid", "repo must name one repository as owner/name")
     return value
 
 
-def _refusal(exc: Exception) -> ToolError:
+def _refusal(exc: HTTPException | EditorError) -> ToolError:
     """A refusal's own sentence as the tool's error, never a generic wrapper (D10)."""
-    detail = getattr(exc, "detail", None)
-    return ToolError(str(detail) if detail is not None else str(exc))
+    from localci.editor_api import detail_text
+
+    return ToolError(detail_text(exc))
 
 
 def _service(controller) -> AgentService:
@@ -104,7 +111,7 @@ def _service(controller) -> AgentService:
 
 def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     # Deferred: localci.app imports this module before its own RepoConfig exists.
-    from localci.editor_api import EditorError, ReviewSaveBody, _body
+    from localci.editor_api import EditorError, mergecraft_enabled
 
     server = MCPServer(
         "my-ci",
@@ -180,8 +187,10 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     )
     async def get_review_pipeline(repo: str) -> str:
         try:
+            if not mergecraft_enabled(controller):
+                raise ToolError("Not Found")
             return json.dumps(await _service(controller).get_review_pipeline(_repo(repo)))
-        except (HTTPException, EditorError, ValueError) as exc:
+        except (HTTPException, EditorError) as exc:
             raise _refusal(exc) from None
 
     @server.tool(
@@ -195,12 +204,11 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         pipeline: list,
     ) -> str:
         try:
-            body = _body(
-                ReviewSaveBody,
-                {"revision": revision, "settings": settings, "pipeline": pipeline},
-            )
-            return json.dumps(_service(controller).set_review_pipeline(_repo(repo), body))
-        except (HTTPException, EditorError, ValueError) as exc:
+            if not mergecraft_enabled(controller):
+                raise ToolError("Not Found")
+            payload = {"revision": revision, "settings": settings, "pipeline": pipeline}
+            return json.dumps(_service(controller).set_review_pipeline(_repo(repo), payload))
+        except (HTTPException, EditorError) as exc:
             raise _refusal(exc) from None
 
     core = server.streamable_http_app(

@@ -124,7 +124,7 @@ def editor_state() -> dict:
     }
 
 
-def _body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
+def parse_body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
     """Validate a request body with its model, refusing anything else as ``422 invalid``.
 
     The body is read raw and validated here so that every refusal carries a ``code``
@@ -144,6 +144,21 @@ def _body[ModelT: BaseModel](model: type[ModelT], payload: object) -> ModelT:
         raise EditorError(422, "invalid", f"{where}: {message}" if where else message) from None
 
 
+def mergecraft_enabled(controller) -> bool:
+    """Whether the mergeCraft add-on is on; one read for every gate and answer (D3)."""
+    return bool(controller.store.integrations().get("mergecraft"))
+
+
+def mergecraft_gate(controller):
+    """The router dependency of the editor surface: off answers like an unknown path."""
+
+    def _check() -> None:
+        if not mergecraft_enabled(controller):
+            raise HTTPException(404)
+
+    return _check
+
+
 def resolve_repository(controller, name: str) -> str:
     """The repository of a request, or ``404 unknown-repo`` (never from a body)."""
     try:
@@ -151,14 +166,6 @@ def resolve_repository(controller, name: str) -> str:
     except KeyError:
         raise EditorError(404, "unknown-repo", "Unknown repository") from None
     return name
-
-
-def _repository(repo_name, owner: str, repo: str) -> str:
-    """The repository named in the address, or ``404 unknown-repo`` (never from a body)."""
-    try:
-        return repo_name(owner, repo)
-    except HTTPException:
-        raise EditorError(404, "unknown-repo", "Unknown repository") from None
 
 
 def _mode(config: dict) -> str:
@@ -243,7 +250,8 @@ def _audit(controller, actor: str, repo: str, action: str, changed: list[str], r
     controller.store.record_editor_audit(actor, repo, action, changed, result)
 
 
-def _detail(exc: HTTPException) -> str:
+def detail_text(exc: HTTPException | EditorError) -> str:
+    """A refusal's sentence, from either the dashboard's or the agent's exception."""
     return exc.detail if isinstance(exc.detail, str) else str(exc.detail)
 
 
@@ -420,20 +428,16 @@ def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict
     except HTTPException as exc:
         # The Configure path's own refusal: its status and its sentence, unchanged (D8).
         _audit(controller, actor, name, "save-review", changed, "refused:refused")
-        raise EditorError(exc.status_code, "refused", _detail(exc)) from None
+        raise EditorError(exc.status_code, "refused", detail_text(exc)) from None
     saved = json.loads(controller.store.repo(name)["config"])
     _audit(controller, actor, name, "save-review", changed_review_keys(stored, saved), "ok")
     return {"revision": review_revision(saved)}
 
 
-def register_editor_api(app, controller, repo_name) -> None:
+def register_editor_api(app, controller) -> None:
     """Register the editor routes with their add-on gate and their refusal handler."""
 
-    def require_mergecraft() -> None:
-        if not controller.store.integrations().get("mergecraft"):
-            raise HTTPException(404)
-
-    router = APIRouter(prefix=PREFIX, dependencies=[Depends(require_mergecraft)])
+    router = APIRouter(prefix=PREFIX, dependencies=[Depends(mergecraft_gate(controller))])
 
     @router.get("")
     @router.get("/")
@@ -446,22 +450,22 @@ def register_editor_api(app, controller, repo_name) -> None:
 
     @router.get("/repos/{owner}/{repo}")
     async def load(owner: str, repo: str) -> dict:
-        return await load_answer(controller, _repository(repo_name, owner, repo))
+        return await load_answer(controller, resolve_repository(controller, f"{owner}/{repo}"))
 
     @router.post("/repos/{owner}/{repo}/effective")
     async def effective(owner: str, repo: str, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        return await effective_answer(controller, name, _body(EffectiveBody, payload))
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        return await effective_answer(controller, name, parse_body(EffectiveBody, payload))
 
     @router.put("/repos/{owner}/{repo}/review")
     async def save(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        return save_answer(controller, name, _actor(request), _body(ReviewSaveBody, payload))
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        return save_answer(controller, name, _actor(request), parse_body(ReviewSaveBody, payload))
 
     @router.post("/repos/{owner}/{repo}/key-audit")
     async def key_audit(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
-        name = _repository(repo_name, owner, repo)
-        body = _body(KeyAuditBody, payload)
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        body = parse_body(KeyAuditBody, payload)
         actor = _actor(request)
         if not _SECRET_NAME.fullmatch(body.name) or not _stored_key(controller, name, body.name):
             # The action vocabulary of spec §2 has no separate code for this refusal (D13).
