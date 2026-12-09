@@ -40,6 +40,9 @@ services:
     volumes:
       - localci-data:/data
       - ./runtime/github-token:/run/secrets/github-token:ro
+      # The app mounts the editor volume first. Its image has no /run/editor, so the
+      # volume stays empty; the editor image's /run/editor owner (mergecraft, 0750) is
+      # copied into it when the editor mounts, whichever container mounts it first.
       - editor-run:/run/editor:ro
     mem_limit: 2g
     cpus: 2
