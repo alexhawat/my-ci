@@ -12,10 +12,11 @@ stored before the write and finished by a later pass (:class:`LanePromoter`).
 
 When the staging branch refuses the direct merge that brings it level with the target
 after a promotion (a rule that requires pull requests on it), a snapshot branch
-``lane-sync/<staging>-<YYYYMMDD-HHMM>`` is created at the target's tip and one pull request
-opened from it into the staging branch (spec §10.5). It is tracked as ``kind = sync``, gated
-by the lane's own rules and merged with a merge commit; the target branch itself is never a
-pull request head and never deleted.
+``lane-sync/<staging>-<YYYYMMDD-HHMM>`` is created at the staging branch's tip, the target
+merged into it on GitHub, and one pull request opened from it into the staging branch
+(spec §10.5): its head contains the staging tip, so it opens up to date with its base. It
+is tracked as ``kind = sync``, gated by the lane's own rules and merged with a merge commit;
+the target branch itself is never a pull request head and never deleted.
 """
 
 import asyncio
@@ -57,9 +58,33 @@ SYNC_PR_REFUSED = (
 SYNC_BRANCH_REFUSED = (
     "GitHub refused to create the sync branch {branch} (HTTP {status}); merge {target} into {staging} by hand"
 )
+SYNC_MERGE_REFUSED = (
+    "GitHub refused to merge {what} into the sync branch {branch} (HTTP {status}); "
+    "merge {target} into {staging} by hand"
+)
+# The staging branch's own commits conflict with the target: pauses the lane.
+SYNC_CONFLICT = (
+    "staging branch {staging} conflicts with {target}, so no sync pull request can bring it level; "
+    "merge {target} into {staging} by hand"
+)
+# A sync pull request GitHub refuses as behind the staging branch is closed and built again
+# on the new staging tip at most this many times per need; then the lane pauses.
+MAX_SYNC_REBUILDS = 2
+SYNC_BEHIND = (
+    "sync pull request #{number} into {staging} fell behind {staging} {times} times while its checks "
+    "ran, because pull requests keep merging into {staging}; merge {target} into {staging} by hand "
+    "and close #{number}"
+)
+SYNC_REBUILT = "closed by my-ci: behind {staging} after a merge into it; a new sync pull request replaces it"
 SYNC_NAMES_TAKEN = (
     "sync branch {branch} and its numbered variants all exist; merge {target} into {staging} by hand"
 )
+SYNC_NAMES_LEFT = (
+    "sync branch {branch} and its numbered variants all exist; my-ci left {count} of them alone "
+    "(listed on the Lanes screen; delete them when convenient); merge {target} into {staging} by hand"
+)
+# How often the sync branches my-ci left alone are checked for, with one read for all.
+LEFT_CHECK_SECONDS = 3600
 # A stored need to bring the staging branch level, held while the lane does not promote.
 SYNC_WAITS = (
     "{staging} is behind {target} after a promotion; the sync pull request that brings it level opens "
@@ -218,12 +243,20 @@ def sync_title(lane_id: str, staging: str, target: str) -> str:
     return f"chore({lane_id}): bring {staging} level with {target}"
 
 
-def sync_body(staging: str, target: str, branch: str, sha: str) -> str:
+def sync_body(staging: str, target: str, branch: str, sha: str, base: str, head: str) -> str:
     return (
         f"Brings `{staging}` level with `{target}` from the snapshot branch `{branch}` at {sha}, "
-        f"after `{staging}` refused a direct merge. my-ci merges it with a merge commit once its "
-        "checks pass, and deletes the snapshot branch afterwards."
+        f"after `{staging}` refused a direct merge. The snapshot starts at `{staging}` ({base}) "
+        f"with `{target}` ({head}) merged into it, so it is up to date with `{staging}`. my-ci "
+        "merges it with a merge commit once its checks pass, and deletes the snapshot branch "
+        "afterwards."
     )
+
+
+def drop_branch(entry: dict):
+    """Forget a stored sync's branch and how far it got; the need itself stays."""
+    for key in ("branch", "base", "head", "sha", "merging", "level"):
+        entry.pop(key, None)
 
 
 def own_pull(prs: list[dict], repo: str, *, branch: str, base: str, sha: str) -> dict | None:
@@ -343,6 +376,7 @@ class LanePromoter:
                 message = f"promotion: {failure(exc)}; the next pass tries again"
                 self.current.errors.setdefault(lane["id"], message)
                 self.engine.log_once(self.repo, 0, f"lane {lane['id']} {message}", warning=True)
+        await self.forget_gone()
         promotions = await asyncio.to_thread(self.store.lane_promotions, self.repo)
         for lane in self.current.lanes:
             # A refused sync-back, which does not pause the lane, stays shown until the next
@@ -744,27 +778,29 @@ class LanePromoter:
         return await self.open_sync(lane, target, entry)
 
     async def open_sync(self, lane: dict, target: str, entry: dict) -> bool:
-        """Create the ``lane-sync/`` snapshot at the target's tip under the first free name
-        and open its pull request into the staging branch. Every step is stored before its
-        write, so a restart finishes the same pull request, never a second one."""
+        """Create the ``lane-sync/`` snapshot at the staging branch's tip under the first free
+        name, merge the target into it on GitHub, and open its pull request into the staging
+        branch: its head then contains the staging tip, so it opens up to date with its base.
+        Every step is stored before its write, so a restart finishes the same pull request,
+        never a second one, and never opens one from a branch the target is not merged into.
+        my-ci only ever goes on from the exact commit it created the branch at or GitHub
+        named in an answer to it; a branch at any other commit is left alone and a new one
+        built. Returns whether the lane's next promotion must wait.
+
+        The stored entry holds ``branch``; ``base``, the staging commit it was created at;
+        ``head``, the target commit merged into it; ``sha``, its tip as GitHub last named it
+        to my-ci; ``merging``, a commit whose merge into ``sha`` was asked for and not
+        answered (a record for whoever reads the stored work; never a reason to take up
+        another commit); ``level`` once ``head`` is merged; and ``rebuilt``, how many sync pull
+        requests of this need were closed for falling behind the staging branch."""
         lane_id, staging = lane["id"], lane["staging_branch"]
-        branch = str(entry.get("branch") or "")
-        if branch:
-            opened = own_pull(
-                self.current.prs, self.repo, branch=branch, base=staging, sha=str(entry.get("sha") or "")
-            )
-            if opened is not None:
-                await self.record_sync(lane, entry, opened["number"])
+        if entry.get("branch") and "base" not in entry:
+            if await self.legacy_sync(lane, entry):
                 return True
-            tip = await self.tip(branch)
-            if tip and tip == entry.get("sha"):
-                await self.open_sync_pull(lane, target, entry)
-                return True
-            if tip:
-                self.left_alone(lane, entry, branch)
-            entry.pop("branch", None)
-            entry.pop("sha", None)
-            await self.save()
+        if entry.get("branch"):
+            going = await self.resume_sync(lane, target, entry)
+            if going is not None:
+                return going
         if not self.current.repository.get("mergeCommitAllowed"):
             reason = SYNC_NO_MERGE_COMMITS.format(staging=staging, target=target)
             self.current.errors[lane_id] = reason
@@ -782,15 +818,17 @@ class LanePromoter:
                 self.repo, 0, f"lane {lane_id}: {staging} already has everything in {target}"
             )
             return False
-        sha = await self.github.branch_tip(self.repo, target)
+        head = await self.github.branch_tip(self.repo, target)
+        base = await self.github.branch_tip(self.repo, staging)
         created = entry.get("created")
         created = float(created) if isinstance(created, int | float) else self.now
         for attempt in range(1, MAX_NAMES + 1):
             branch = snapshot_name(staging, created, attempt, SYNC_PREFIX)
-            entry.update(branch=branch, sha=sha)
+            drop_branch(entry)
+            entry.update(branch=branch, base=base, head=head, sha=base)
             await self.save()
             try:
-                await self.github.create_branch(self.repo, branch, sha)
+                await self.github.create_branch(self.repo, branch, base)
             except GitHubError as exc:
                 if exc.status not in (409, 422):
                     raise
@@ -803,18 +841,180 @@ class LanePromoter:
                     ),
                 )
                 return False
-            tip = await self.tip(branch)
-            if tip != sha:
-                self.left_alone(lane, entry, branch)
-                entry.pop("branch", None)
-                entry.pop("sha", None)
-                await self.save()
+            if not await self.still_at(lane, entry):
                 return True
-            await self.open_sync_pull(lane, target, entry)
-            return True
+            return await self.build_sync(lane, target, entry)
         first = snapshot_name(staging, created, 1, SYNC_PREFIX)
-        await self.sync_refused(lane, SYNC_NAMES_TAKEN.format(branch=first, target=target, staging=staging))
+        names = {snapshot_name(staging, created, attempt, SYNC_PREFIX) for attempt in range(1, MAX_NAMES + 1)}
+        count = sum(
+            1 for name, item in self.work["left"].items() if name in names and item.get("lane") == lane_id
+        )
+        message = SYNC_NAMES_LEFT if count else SYNC_NAMES_TAKEN
+        await self.sync_refused(
+            lane, message.format(branch=first, target=target, staging=staging, count=count)
+        )
         return False
+
+    async def legacy_sync(self, lane: dict, entry: dict) -> bool:
+        """A sync an earlier version of my-ci began from the target's tip (no ``base``): its
+        pull request, when GitHub opened one, is taken up as before; otherwise its branch is
+        deleted (when still at the commit my-ci created it at) and the sync starts afresh on
+        the staging tip. Returns whether a pull request was taken up."""
+        branch, sha = str(entry["branch"]), str(entry.get("sha") or "")
+        opened = own_pull(self.current.prs, self.repo, branch=branch, base=lane["staging_branch"], sha=sha)
+        if opened is not None:
+            await self.record_sync(lane, entry, opened["number"])
+            return True
+        tip = await self.tip(branch)
+        if tip and tip == sha:
+            self.work["cleanup"][branch] = {"lane": lane["id"], "head": sha}
+        elif tip:
+            self.left_alone(lane, entry, branch)
+        drop_branch(entry)
+        await self.save()
+        await self.clean_up(lane["id"])
+        return False
+
+    async def resume_sync(self, lane: dict, target: str, entry: dict) -> bool | None:
+        """Finish the sync branch an earlier pass started: take up the pull request GitHub
+        opened from it at the stored commit, or go on from where it stopped while the branch
+        is still at that commit. None when the branch is gone or at any other commit (moved
+        by someone, or by a merge whose answer was lost, which cannot be told apart): the
+        stored branch is dropped and the caller starts afresh under the next free name."""
+        branch, sha = str(entry["branch"]), str(entry.get("sha") or "")
+        if entry.get("level"):
+            opened = own_pull(
+                self.current.prs, self.repo, branch=branch, base=lane["staging_branch"], sha=sha
+            )
+            if opened is not None:
+                await self.record_sync(lane, entry, opened["number"])
+                return True
+        tip = await self.tip(branch)
+        if tip and tip == sha:
+            # A merge asked for and not answered did not happen: it is sent again.
+            entry.pop("merging", None)
+            return await self.build_sync(lane, target, entry)
+        if tip:
+            # Anything else on the branch, even a commit with the parents a lost merge would
+            # have had, may be someone else's: my-ci takes up only a commit GitHub named to it.
+            self.left_alone(lane, entry, branch)
+        drop_branch(entry)
+        await self.save()
+        return None
+
+    async def still_at(self, lane: dict, entry: dict) -> bool:
+        """Read the sync branch back: still at the stored ``sha``, or left alone (someone
+        else moved it) with the stored branch dropped, so the next pass starts afresh."""
+        branch = str(entry["branch"])
+        if await self.tip(branch) == entry.get("sha"):
+            return True
+        self.left_alone(lane, entry, branch)
+        drop_branch(entry)
+        await self.save()
+        return False
+
+    async def build_sync(self, lane: dict, target: str, entry: dict) -> bool:
+        """Merge the target's stored commit into the sync branch, then the staging branch's
+        tip when it moved since the branch was made, then open the pull request. Returns
+        whether the lane's next promotion must wait."""
+        staging, branch = lane["staging_branch"], str(entry["branch"])
+        if not entry.get("level"):
+            outcome = await self.merge_into_sync(lane, target, entry, str(entry["head"]))
+            if outcome == "contained":
+                # The staging branch had the target already: no pull request is needed.
+                await self.sync_not_needed(lane, entry)
+                return False
+            if outcome != "merged":
+                return True  # Paused, or refused: shown until the next promotion opens.
+            if not await self.still_at(lane, entry):
+                return True
+        # Something merged into the staging branch since: take it too, so the pull request
+        # opens up to date with its base.
+        compared = await self.github.compare(self.repo, staging, branch)
+        behind = compared.get("behind_by")
+        if not isinstance(behind, int):
+            raise RuntimeError(f"GitHub reported no comparison of {staging} and {branch}")
+        if behind > 0:
+            moved = await self.github.branch_tip(self.repo, staging)
+            outcome = await self.merge_into_sync(lane, target, entry, moved)
+            if outcome not in ("merged", "contained"):
+                return True
+            if outcome == "merged" and not await self.still_at(lane, entry):
+                return True
+        await self.open_sync_pull(lane, target, entry)
+        return True
+
+    async def merge_into_sync(self, lane: dict, target: str, entry: dict, head: str) -> str:
+        """``POST merges {base: <sync branch>, head: <commit>}``: ``merged``, ``contained``
+        (HTTP 204 with the branch still at the stored commit, which then has it already),
+        ``moved`` (HTTP 204 but the branch is at another commit: left alone), ``conflict``
+        (HTTP 409: the lane pauses) or ``refused`` (recorded once). The commit is stored before the request. A transient
+        failure, or a 405 GitHub asks to retry, raises: a later pass that finds the branch
+        still at the stored commit sends the same merge again, and one that finds it at any
+        other commit leaves it alone (a merge whose answer was lost cannot be told from a
+        push by someone else)."""
+        lane_id, staging, branch = lane["id"], lane["staging_branch"], str(entry["branch"])
+        entry["merging"] = head
+        await self.save()
+        try:
+            result = await self.github.merge_branches(self.repo, branch, head)
+        except GitHubError as exc:
+            if exc.status == 409:
+                # The need stays, without the branch: a Resume before the conflict is
+                # resolved by hand finds it again and pauses again.
+                self.work["cleanup"][branch] = {"lane": lane_id, "head": entry["sha"]}
+                drop_branch(entry)
+                await self.save()
+                await self.pause(lane, SYNC_CONFLICT.format(staging=staging, target=target))
+                await self.clean_up(lane_id)
+                return "conflict"
+            if exc.retryable or not permanent(exc):
+                raise
+            self.work["cleanup"][branch] = {"lane": lane_id, "head": entry["sha"]}
+            await self.sync_refused(
+                lane,
+                SYNC_MERGE_REFUSED.format(
+                    what=target if head == entry.get("head") else f"the new tip of {staging}",
+                    target=target,
+                    branch=branch,
+                    status=exc.status,
+                    staging=staging,
+                ),
+            )
+            await self.clean_up(lane_id)
+            return "refused"
+        if result is None:
+            # "Nothing to merge" says something about the branch as GitHub saw it: only while
+            # it is still my-ci's own commit does it say the staging branch has ``head``.
+            if await self.tip(branch) != entry["sha"]:
+                self.left_alone(lane, entry, branch)
+                drop_branch(entry)
+                await self.save()
+                return "moved"
+            entry.pop("merging", None)
+            await self.save()
+            return "contained"
+        sha = result.get("sha") if isinstance(result, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise RuntimeError(f"GitHub answered the merge into {branch} without its commit")
+        entry["sha"] = sha
+        entry.pop("merging", None)
+        if head == entry.get("head"):
+            entry["level"] = True
+        await self.save()
+        self.engine.log_once(self.repo, 0, f"lane {lane_id} merged {head[:12]} into sync branch {branch}")
+        return "merged"
+
+    async def sync_not_needed(self, lane: dict, entry: dict):
+        """The staging branch has the target already: delete the sync branch, drop the need."""
+        lane_id, branch = lane["id"], str(entry["branch"])
+        self.work["cleanup"][branch] = {"lane": lane_id, "head": entry["sha"]}
+        self.work["sync"].pop(lane_id, None)
+        await self.save()
+        self.engine.log_once(
+            self.repo, 0, f"lane {lane_id}: {lane['staging_branch']} already has everything to sync"
+        )
+        await self.clean_up(lane_id)
 
     def left_alone(self, lane: dict, entry: dict, branch: str):
         """my-ci's snapshot ``branch`` moved after it created it: the branch, and any pull
@@ -822,6 +1022,8 @@ class LanePromoter:
         reason of the sync my-ci opens instead, so a stray pull request is explained."""
         note = self.left_note("sync", branch)
         entry["left"] = note
+        # Listed until the branch is gone (:meth:`forget_gone`); my-ci never deletes it.
+        self.work["left"][branch] = {"lane": lane["id"], "at": self.now, "why": note, "checked": self.now}
         self.current.errors.setdefault(lane["id"], note)
         self.engine.log_once(self.repo, 0, f"lane {lane['id']} {note}", warning=True)
 
@@ -852,7 +1054,9 @@ class LanePromoter:
                 head=branch,
                 base=staging,
                 title=sync_title(lane_id, staging, target),
-                body=sync_body(staging, target, branch, str(entry["sha"])),
+                body=sync_body(
+                    staging, target, branch, str(entry["sha"]), str(entry["base"]), str(entry["head"])
+                ),
             )
         except GitHubError as exc:
             if not refused(exc):
@@ -923,8 +1127,11 @@ class LanePromoter:
         if row is not None and row["state"] in ("merged", "released"):
             await self.finish_sync(lane, entry)  # Merged by this pass's ``merge``.
             return False
-        if any(pr["number"] == number for pr in self.current.prs):
+        pr = next((pr for pr in self.current.prs if pr["number"] == number), None)
+        if pr is not None:
             if row is not None and row["state"] == "red":
+                if await self.fell_behind(lane, entry, row):
+                    return await self.rebuild_sync(lane, target, entry, row)
                 reason = SYNC_RED.format(number=number, staging=staging, target=target, reason=row["reason"])
                 await self.pause(lane, reason)
             return True
@@ -935,6 +1142,9 @@ class LanePromoter:
                 state, reason = "merged", f"merged into {staging}"
             else:
                 state, reason = "released", f"merged into {base or 'an unknown branch'} outside the lane"
+        elif now.get("state") == "closed" and entry.get("closing") == number:
+            await self.retired(lane, entry, number)  # my-ci's own close; its answer was lost
+            return True
         elif now.get("state") == "closed":
             state, reason = "released", "closed"
         else:
@@ -943,6 +1153,89 @@ class LanePromoter:
         self.engine.log_once(self.repo, number, f"sync {state}: {reason}")
         await self.finish_sync(lane, entry)
         return False
+
+    async def fell_behind(self, lane: dict, entry: dict, row: dict) -> bool:
+        """Whether GitHub refused to merge the open sync pull request saying it is not up to
+        date with the staging branch (``localci.github.NOT_UP_TO_DATE``), and a comparison
+        confirms the staging branch has commits the sync's head lacks. Any other red sync
+        (failing checks, a missing approval, a head someone moved, which ``track`` marks red
+        with its own reason first) is not this, and pauses the lane as before."""
+        from localci.lane_engine import behind_refusal
+
+        sha = str(entry.get("sha") or "")
+        if row["reason"] not in {behind_refusal(405), behind_refusal(422)} or not sha:
+            return False
+        compared = await self.github.compare(self.repo, lane["staging_branch"], sha)
+        behind = compared.get("behind_by")
+        return isinstance(behind, int) and behind > 0
+
+    async def rebuild_sync(self, lane: dict, target: str, entry: dict, row: dict) -> bool:
+        """Retire a sync pull request left behind the staging branch: close it (never update
+        it), queue its ``lane-sync/`` branch for deletion and keep the need, so the next pass
+        builds a new one on the staging tip. After :data:`MAX_SYNC_REBUILDS` rebuilds for one
+        need, or when GitHub refuses to close it, the lane pauses instead."""
+        staging, number = lane["staging_branch"], int(entry["number"])
+        # A close sent before (its answer lost, or failed) is not counted again.
+        times = int(entry.get("rebuilt") or 0) + (0 if entry.get("closing") == number else 1)
+        if times > MAX_SYNC_REBUILDS:
+            reason = SYNC_BEHIND.format(number=number, staging=staging, times=times, target=target)
+            await self.pause(lane, reason)
+            return True
+        # Stored first: a later pass that finds it closed knows the close was my-ci's.
+        entry.update(closing=number, rebuilt=times)
+        await self.save()
+        try:
+            await self.github.close_pull(self.repo, number)
+        except GitHubError as exc:
+            if not permanent(exc):
+                raise
+            await self.pause(
+                lane, SYNC_RED.format(number=number, staging=staging, target=target, reason=row["reason"])
+            )
+            return True
+        await self.retired(lane, entry, number)
+        return True
+
+    async def retired(self, lane: dict, entry: dict, number: int):
+        """my-ci closed sync pull request ``number`` to rebuild it: record it, queue its
+        ``lane-sync/`` branch for deletion and keep the need for a new one, with a new stamp."""
+        lane_id = lane["id"]
+        reason = SYNC_REBUILT.format(staging=lane["staging_branch"])
+        await asyncio.to_thread(self.store.set_lane_pr_state, self.repo, number, "released", reason)
+        branch = str(entry.get("branch") or "")
+        if branch.startswith(SYNC_PREFIX):
+            self.work["cleanup"][branch] = {"lane": lane_id, "head": entry.get("sha") or ""}
+        drop_branch(entry)
+        for key in ("number", "closing", "left"):
+            entry.pop(key, None)
+        entry["created"] = self.now
+        await self.save()
+        self.engine.log_once(self.repo, number, f"sync {reason}", warning=True)
+        await self.clean_up(lane_id)
+
+    async def forget_gone(self):
+        """Drop the sync branches my-ci left alone that no longer exist on GitHub. At most
+        once per :data:`LEFT_CHECK_SECONDS`, with one listing of every ``lane-sync/`` branch; a
+        failed read is tried at the next pass."""
+        left = self.work["left"]
+        if (
+            not left
+            or min(float(item.get("checked") or 0) for item in left.values()) > self.now - LEFT_CHECK_SECONDS
+        ):
+            return
+        try:
+            names = set(await self.github.matching_branches(self.repo, SYNC_PREFIX))
+        except (RuntimeError, httpx.HTTPError) as exc:
+            self.engine.log_once(
+                self.repo, 0, f"branches left alone not checked: {failure(exc)}", warning=True
+            )
+            return
+        for branch in list(left):
+            if branch in names:
+                left[branch]["checked"] = self.now
+            else:
+                del left[branch]
+        await self.save()
 
     async def finish_sync(self, lane: dict, entry: dict):
         """Queue the sync's snapshot branch for deletion (only a ``lane-sync/`` branch this

@@ -866,3 +866,14 @@ test('hostile values in the live payload are shown as text', async ({page}) => {
   await expect(page.locator('#lanes [data-xss], #lanes script, #lanes [onerror], #confirm-action [data-xss]')).toHaveCount(0);
   expect(await page.evaluate(() => window.__x)).toBeUndefined();
 });
+
+test('sync branches my-ci left alone are named in a notice on the lane panel', async ({page}) => {
+  const fixture = makeLanesFixture();
+  fixture.lanes.repos[0].left_branches = {deps: [
+    {branch: 'lane-sync/dep_test-20261207-1202', at: Date.now() / 1000 - 60, why: 'left sync branch lane-sync/dep_test-20261207-1202 alone: the branch moved after my-ci created it'},
+  ]};
+  await openLanes(page, {fixture});
+  const notice = panel(page).locator('.lane-notice');
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toHaveText('my-ci left these sync branches alone because it could not prove it made their last commit; delete them when convenient: lane-sync/dep_test-20261207-1202');
+});

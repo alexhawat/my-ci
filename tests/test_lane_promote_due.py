@@ -11,10 +11,12 @@ import pytest
 
 from localci.github import GitHubError
 from tests.lane_fakes import (
+    BASE_MAIN,
     HOUR,
     MY_CI,
     REPO,
     STAGING,
+    STAGING_TIP,
     T0,
     PromoteGitHub,
     WallClock,
@@ -334,9 +336,14 @@ def test_promote_now_with_the_staging_branch_behind_opens_a_sync_first(tmp_path)
     promote_pass(store, github, clock)
     writes = github.writes()
     assert writes[0] == DIRECT
-    assert [r[:2] for r in writes[1:]] == [("POST", "repos/o/r/git/refs"), ("POST", "repos/o/r/pulls")]
-    assert writes[1][2]["ref"] == "refs/heads/lane-sync/dep_test-20261207-1201"
-    assert writes[2][2]["base"] == STAGING
+    assert [r[:2] for r in writes[1:]] == [
+        ("POST", "repos/o/r/git/refs"),
+        ("POST", "repos/o/r/merges"),
+        ("POST", "repos/o/r/pulls"),
+    ]
+    assert writes[1][2] == {"ref": "refs/heads/lane-sync/dep_test-20261207-1201", "sha": STAGING_TIP}
+    assert writes[2][2] == {"base": "lane-sync/dep_test-20261207-1201", "head": BASE_MAIN}
+    assert writes[3][2]["base"] == STAGING
     assert promotions(store) == []
     assert store.lane_promotion_requests(REPO) == {"deps"}
     (sync,) = github.sync_prs()

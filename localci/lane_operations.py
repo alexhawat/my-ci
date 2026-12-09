@@ -32,7 +32,8 @@ def lanes_payload(store) -> dict:
     """``GET /api/lanes``, for the dashboard and the agent API alike: per repository with
     lanes, its lanes, the last pass result, the routed pull requests (and promotion pull
     requests, and my-ci's fixes of the staging branch) each with its attempts, the attempts
-    tied to no pull request, the promotions, why each paused lane was paused, which lanes have
+    tied to no pull request, the promotions, why each paused lane was paused, the sync branches
+    my-ci left alone per lane, which lanes have
     a promote-now request waiting and what each lane's attempts were charged today (UTC)."""
     results = store.lane_results()
     midnight = utc_midnight()
@@ -59,6 +60,15 @@ def lanes_payload(store) -> dict:
         ]
         paused = {lane["id"] for lane in rules if lane["paused"]}
         requested = store.lane_promotion_requests(name)
+        # Sync branches my-ci left alone (it cannot prove it made their last commit), by
+        # lane, oldest first, until they are gone from GitHub; my-ci never deletes them.
+        left_branches: dict[str, list[dict]] = {}
+        for branch, entry in sorted(
+            store.lane_promotion_work(name)["left"].items(), key=lambda item: float(item[1].get("at") or 0)
+        ):
+            left_branches.setdefault(str(entry.get("lane") or ""), []).append(
+                {"branch": branch, "at": entry.get("at"), "why": str(entry.get("why") or "")}
+            )
         repos.append(
             {
                 "name": name,
@@ -70,6 +80,7 @@ def lanes_payload(store) -> dict:
                 "paused_reasons": {
                     lane: entry for lane, entry in store.lane_pause_reasons(name).items() if lane in paused
                 },
+                "left_branches": left_branches,
                 # Per lane: a promote-now request waits for the worker's promote step.
                 "promote_requested": {lane["id"]: lane["id"] in requested for lane in rules},
                 # Attempts tied to no tracked pull request: a fix of the staging branch
