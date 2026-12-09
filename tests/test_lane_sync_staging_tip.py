@@ -982,3 +982,108 @@ def test_stored_work_from_an_earlier_version_reads_with_no_branches_left_alone(t
     )
     assert work(store)["left"] == {}
     assert work(store)["sync"]["deps"]["target"] == "main"
+
+
+def stray(tmp_path, record=None):
+    """A merge answer was lost: ``SYNC_BRANCH`` is left alone and listed; ``-2`` is open.
+    ``record`` is called with the store before the first pass."""
+    store, github, clock = refused(tmp_path)
+    if record is not None:
+        record(store)
+    github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+    promote_pass(store, github, clock)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert SYNC_BRANCH in work(store)["left"]
+    return store, github, clock
+
+
+@pytest.mark.parametrize(
+    "failing",
+    ["transport", "502", "partial"],
+)
+def test_a_failed_listing_of_sync_branches_keeps_every_branch_left_alone_listed(tmp_path, failing):
+    store, github, clock = stray(tmp_path)
+    del github.branches[REPO][SYNC_BRANCH]  # gone, but no listing has said so yet
+    for n in range(150):  # a second page of lane-sync/ branches
+        github.branches[REPO][f"lane-sync/a-{n:03d}"] = "c" * 40
+    for _ in range(3):
+        if failing == "transport":
+            github.fail("GET", "git/matching-refs", httpx.ConnectError("no route"))
+        elif failing == "502":
+            github.fail("GET", "git/matching-refs", GitHubError(502, "GET", "repos/o/r/git/matching-refs"))
+        else:  # the first page arrives, the second fails: never a partial list
+            github.after(
+                "GET",
+                "git/matching-refs",
+                lambda: github.fail("GET", "git/matching-refs", GitHubError(502, "GET", "x")),
+            )
+        clock.advance(2 * HOUR)
+        promote_pass(store, github, clock)
+        assert SYNC_BRANCH in work(store)["left"]
+    github.hooks.clear()
+    clock.advance(2 * HOUR)
+    promote_pass(store, github, clock)  # a listing that succeeds sees it gone
+    assert SYNC_BRANCH not in work(store)["left"]
+
+
+def queued_for_deletion(store) -> set[str]:
+    """Every branch ever saved in the deletion queue from now on, however briefly."""
+    seen: set[str] = set()
+    watch(store, seen)
+    return seen
+
+
+def watch(store, seen: set[str]):
+    save = store.save_lane_promotion_work
+
+    def recording(repo, value):
+        seen.update(value.get("cleanup") or {})
+        save(repo, value)
+
+    store.save_lane_promotion_work = recording
+
+
+def assert_stray_untouched(store, github, branches, queued):
+    for branch in branches:
+        assert all(r != ref_delete(branch) for r in github.requests), branch
+        assert branch not in queued, branch
+
+
+def test_a_branch_left_alone_is_never_deleted_or_queued_for_deletion_by_my_ci(tmp_path):
+    queued: set[str] = set()
+    store, github, clock = stray(tmp_path, lambda store: watch(store, queued))
+    second = only_sync(github)
+    # A rebuild: the open sync falls behind and is closed and built again.
+    github.land(STAGING, "pr-2")
+    merge_green(store, github, clock, number=second["number"])
+    assert close_pull(second["number"]) in github.writes()
+    assert_stray_untouched(store, github, [SYNC_BRANCH], queued)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    third = only_sync(github)
+    assert_stray_untouched(store, github, [SYNC_BRANCH], queued)
+    # The need ends: the sync merges and its own branch is deleted, the stray is not.
+    merge_green(store, github, clock, number=third["number"])
+    assert "deps" not in work(store)["sync"]
+    for _ in range(3):
+        clock.advance(2 * HOUR)
+        promote_pass(store, github, clock)
+        assert_stray_untouched(store, github, [SYNC_BRANCH], queued)
+    assert SYNC_BRANCH in github.branches[REPO] and SYNC_BRANCH in work(store)["left"]
+
+
+def test_branches_left_alone_are_never_deleted_when_every_name_is_taken(tmp_path):
+    store, github, clock = refused(tmp_path)
+    queued = queued_for_deletion(store)
+    for _ in range(9):
+        github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+        promote_pass(store, github, clock)
+        clock.advance(60)
+    for _ in range(3):
+        promote_pass(store, github, clock)
+        clock.advance(2 * HOUR)
+    left = sorted(work(store)["left"])
+    assert len(left) == 9
+    assert_stray_untouched(store, github, left, queued)
+    assert all(name in github.branches[REPO] for name in left)
