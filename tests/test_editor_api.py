@@ -796,3 +796,57 @@ def test_the_base_pull_route_is_not_on_the_agent_api(tmp_path, monkeypatch):
         )
         assert response.status_code == 404
         assert harness.github.requests == []
+
+
+def test_a_stale_real_request_starts_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, baseCommit="d" * 40).status_code == 409
+        assert base_pull(harness.http).status_code == 429
+
+
+def test_a_no_change_real_request_does_not_start_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, configText=BASE_TEXT).status_code == 422
+        assert base_pull(harness.http).status_code == 200
+
+
+async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    import localci.editor_api as editor_api
+
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = editor_api.open_base_pull
+
+    async def slow(*args, **kwargs):
+        if not kwargs.get("dry_run"):
+            entered.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr("localci.editor_api.open_base_pull", slow)
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        transport = httpx.ASGITransport(app=harness.http.app)
+        headers = {"Origin": harness.base_url, "Tailscale-User-Login": LOGIN}
+        async with httpx.AsyncClient(
+            transport=transport, base_url=harness.base_url, headers=headers
+        ) as client:
+            first = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
+            await asyncio.wait_for(entered.wait(), 5)
+            second = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
+            await asyncio.sleep(0.1)
+            release.set()
+            first_response = await first
+            second_response = await second
+    assert sorted([first_response.status_code, second_response.status_code]) == [200, 429]
+    rows = harness.controller.store.editor_audit("o/r")
+    assert sorted(row["result"] for row in rows) == ["ok", "refused:rate-limited"]

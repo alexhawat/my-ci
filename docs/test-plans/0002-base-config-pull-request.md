@@ -65,3 +65,15 @@ Amendments during reconciliation:
   `ensure_ascii=False` and cannot carry a raw lone surrogate; the contract is unchanged.
 - W3.R: the no-forbidden-write guard checks `path.endswith("/merges")` instead of the
   substring `merge`, because the write path `.mergecraft/config.yaml` contains it.
+
+## WV review-fix coverage (2026-12-09)
+
+- F1 (window reservation): `test_two_concurrent_real_requests_are_limited_to_one`,
+  `test_a_stale_real_request_starts_the_window`,
+  `test_a_no_change_real_request_does_not_start_the_window`.
+- F2 (deep YAML): the `"[" * 500 + "]" * 500` case in
+  `test_a_text_that_is_not_a_yaml_mapping_is_refused`.
+- F3 (summary encoding): `test_a_summary_line_that_is_not_utf8_is_422_invalid`.
+- F4 (fence and body budget): `test_a_very_long_backtick_run_keeps_the_body_under_the_limit`,
+  `test_the_body_budget_cut_does_not_claim_a_60_000_character_diff`.
+- F5 (strict `dryRun`): `test_dry_run_must_be_a_boolean`.

@@ -230,7 +230,7 @@ def test_a_text_that_does_not_encode_is_not_utf8(tmp_path, monkeypatch, dry_run)
         assert harness.github.requests == []
 
 
-@pytest.mark.parametrize("text", ["a: [\n", "- a\n- b\n", "hello\n", ""])
+@pytest.mark.parametrize("text", ["a: [\n", "- a\n- b\n", "hello\n", "", "[" * 500 + "]" * 500])
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_a_text_that_is_not_a_yaml_mapping_is_refused(tmp_path, monkeypatch, text, dry_run):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
@@ -404,6 +404,47 @@ def test_a_long_diff_is_cut_with_a_note_and_the_body_stays_under_the_limit():
     assert "cut" in text.lower()
     assert "d" * 60_001 not in text
     assert "d" * 1000 in text
+
+
+def test_a_very_long_backtick_run_keeps_the_body_under_the_limit():
+    from localci.editor_base_pull import pull_body
+
+    text = pull_body([], "`" * 63_000 + "\nend\n")
+    assert len(text) < 65_536
+    assert text.endswith("```") or text.rstrip("\n").endswith("```")
+
+
+def test_the_body_budget_cut_does_not_claim_a_60_000_character_diff():
+    from localci.editor_base_pull import pull_body
+
+    summary = [f"{index:02d}" + "x" * 198 for index in range(50)]
+    text = pull_body(summary, "d" * 57_000)
+    assert len(text) < 65_536
+    assert "longer than 60,000" not in text
+    assert "cut" in text.lower()
+
+
+def test_a_summary_line_that_is_not_utf8_is_422_invalid(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        payload = json.dumps(body(summary=["ok", "\ud800"])).encode()
+        response = harness.http.post(
+            url(REPO, "/base-pull"),
+            content=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422
+        assert response.json()["code"] == "invalid"
+        assert harness.github.requests == []
+        assert harness.controller.store.editor_audit(REPO) == []
+
+
+def test_dry_run_must_be_a_boolean(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        response = harness.http.post(url(REPO, "/base-pull"), json=body(dryRun="true"))
+        assert response.status_code == 422
+        assert response.json()["code"] == "invalid"
+        assert harness.github.requests == []
+        assert harness.controller.store.editor_audit(REPO) == []
 
 
 @pytest.mark.parametrize(
