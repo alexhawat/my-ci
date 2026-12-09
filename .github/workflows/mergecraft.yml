@@ -1,6 +1,6 @@
 # mergeCraft PR review — hardened reference workflow.
 #
-# Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6.
+# Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6 (action pinned to v0.1.0a8).
 # Local changes: the Action pin, the primary Claude reviewer and OpenAI
 # Agents SDK fallback, CI_JOB_PREFIX, job-level skips for Dependabot,
 # and a gate that fails closed when a review produced no result.
@@ -380,7 +380,7 @@ jobs:
         # Pin to a full-length commit SHA. Many orgs enforce Actions SHA pinning,
         # which rejects a branch ref at action-resolution time — before the step
         # runs. Keep this SHA equal to any other place you pin mergeCraft.
-        uses: alexhawat/mergeCraft@44bd67c55666303d5bd35efed5ef53868b27bb46 # v0.1.0a6
+        uses: alexhawat/mergeCraft@866beb5aca29b7b556eb48b8728ea7e04081aa8b # v0.1.0a8
         with:
           prompt: ${{ steps.prompt.outputs.text }}
           # Must stay BELOW the job's timeout-minutes: when GitHub kills the job
@@ -416,7 +416,7 @@ jobs:
           # `uses:` line above, so it learns the pin only from here — omit it and
           # the run records an empty Action pin and cannot report a pin/image
           # mismatch. Keep it equal to the `uses:` ref.
-          MERGECRAFT_ACTION_SHA: 44bd67c55666303d5bd35efed5ef53868b27bb46
+          MERGECRAFT_ACTION_SHA: 866beb5aca29b7b556eb48b8728ea7e04081aa8b
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
       - name: mergeCraft review incomplete (non-fatal)
