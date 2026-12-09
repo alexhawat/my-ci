@@ -48,6 +48,11 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(os.environ.get("LOCALCI_DATA", "/data"))
 
+DASHBOARD_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; "
+    "frame-ancestors 'none'; base-uri 'none'"
+)
+
 
 class RepoConfig(BaseModel):
     backup_workflow: str = Field(
@@ -181,7 +186,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+            getattr(request.state, "editor_upstream_csp", None) or DASHBOARD_CSP
         )
         return response
 
@@ -513,9 +518,13 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
 
     register_dashboard(app, controller, repo_name, get_run)
     # Imported here because localci.editor_api reads RepoConfig from this module.
+    from localci import editor_proxy
     from localci.editor_api import register_editor_api
 
+    editor = editor_proxy.configure(editor_proxy.editor_directory())
+    app.state.editor_proxy = editor
     register_editor_api(app, controller, repo_name)
+    editor_proxy.register_editor_proxy(app, controller, editor)
 
     register_agent_dashboard(app, controller)
     register_agent_api(app, controller, token_store, addon_enabled=addon_enabled)
