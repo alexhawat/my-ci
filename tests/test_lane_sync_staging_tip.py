@@ -756,3 +756,211 @@ async def test_close_pull_closes_a_pull_request_without_merging_it(tmp_path):
     github.request = AsyncMock(return_value={"number": 7, "state": "closed"})
     await github.close_pull(REPO, 7)
     github.request.assert_awaited_once_with("PATCH", "repos/o/r/pulls/7", json={"state": "closed"})
+
+
+# ---------------------------------------------------------------- nothing to merge, proven
+
+
+def test_a_push_containing_the_target_just_before_the_merge_is_not_taken_for_nothing_to_sync(tmp_path):
+    """Someone pushes a commit containing the target onto the fresh sync branch between
+    my-ci's read of it and its merge request: GitHub answers "nothing to merge", but the
+    staging branch is still behind. The branch is left alone and a new one built."""
+    store, github, clock = refused(tmp_path)
+    target = github.branches[REPO]["main"]
+    github.after("GET", f"git/ref/heads/{SYNC_BRANCH}", lambda: github.merge_into(SYNC_BRANCH, target))
+    promote_pass(store, github, clock)
+    assert sync_merge(target) in github.writes()
+    assert "deps" in work(store)["sync"]
+    assert SYNC_BRANCH in work(store)["left"]
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    pr = only_sync(github)
+    assert pr["headRefName"] == f"{SYNC_BRANCH}-2"
+    assert not github.behind_base(pr["number"])
+    assert ref_delete(SYNC_BRANCH) not in github.writes()
+    merge_green(store, github, clock, number=pr["number"])
+    assert github.contains(github.branches[REPO][STAGING], target)
+
+
+# ---------------------------------------------------------------- closing a sync that fell behind
+
+
+def behind_and_refused(tmp_path):
+    """Sync #101 is open and green; a routed merge leaves it behind its base."""
+    store, github, clock = refused(tmp_path)
+    promote_pass(store, github, clock)
+    github.land(STAGING, "pr-2")
+    github.set_checks(SYNC_PR, [check()])
+    github.requests.clear()
+    clock.advance(60)
+    return store, github, clock
+
+
+def test_a_close_whose_answer_was_lost_still_counts_as_my_cis_rebuild(tmp_path):
+    store, github, clock = behind_and_refused(tmp_path)
+    github.fail("PATCH", f"pulls/{SYNC_PR}", httpx.ReadTimeout("no answer"), after=True)
+    promote_pass(store, github, clock)
+    assert close_pull(SYNC_PR) in github.writes()
+    assert work(store)["sync"]["deps"]["closing"] == SYNC_PR
+    assert work(store)["sync"]["deps"]["rebuilt"] == 1
+    clock.advance(60)
+    promote_pass(store, github, clock)  # finds #101 closed: my-ci's own close
+    assert rows(store)[SYNC_PR]["state"] == "released"
+    assert rows(store)[SYNC_PR]["reason"].startswith("closed by my-ci")
+    assert SYNC_BRANCH not in github.branches[REPO]
+    entry = work(store)["sync"]["deps"]
+    assert entry["rebuilt"] == 1 and "closing" not in entry and "number" not in entry
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    new = only_sync(github)
+    assert new["number"] != SYNC_PR and not github.behind_base(new["number"])
+
+
+def test_a_close_that_failed_before_github_acted_is_sent_again_and_counted_once(tmp_path):
+    store, github, clock = behind_and_refused(tmp_path)
+    github.fail("PATCH", f"pulls/{SYNC_PR}", GitHubError(502, "PATCH", f"repos/o/r/pulls/{SYNC_PR}"))
+    promote_pass(store, github, clock)
+    assert any(p["number"] == SYNC_PR for p in github.prs[REPO])
+    for _ in range(2):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+    assert github.writes().count(close_pull(SYNC_PR)) == 2
+    assert rows(store)[SYNC_PR]["state"] == "released"
+    assert work(store)["sync"]["deps"]["rebuilt"] == 1
+
+
+def test_a_sync_closed_by_someone_else_still_drops_the_need(tmp_path):
+    store, github, clock = refused(tmp_path)
+    promote_pass(store, github, clock)
+    github.close_sync(SYNC_PR)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    assert rows(store)[SYNC_PR]["state"] == "released"
+    assert "deps" not in work(store)["sync"]
+
+
+def test_a_behind_sync_github_refuses_for_another_reason_pauses_without_a_rebuild(tmp_path):
+    """Only GitHub's "not up to date" refusal leads to a rebuild; a missing approval on a
+    sync that is also behind pauses the lane naming it, as before."""
+    store, github, clock = behind_and_refused(tmp_path)
+    github.approval_required.add(SYNC_PR)
+    promote_pass(store, github, clock)
+    assert close_pull(SYNC_PR) not in github.writes()
+    assert saved_lane(store)["paused"] is True
+    assert lane_result(store)["error"].startswith(
+        f"sync pull request #{SYNC_PR} into {STAGING} cannot be merged"
+    )
+
+
+def test_a_rebuild_closes_only_the_lanes_own_recorded_sync_pull_request(tmp_path):
+    from tests.lane_fakes import MY_CI
+
+    store, github, clock = behind_and_refused(tmp_path)
+    others = [
+        staged(
+            8, login="octo-cat", typename="User", baseRefName=STAGING, headRefName="feature/x", sha="8" * 40
+        ),
+        fork_pr(9, SYNC_BRANCH, STAGING, sha=github.branches[REPO][SYNC_BRANCH]),
+        staged(
+            10,
+            login=MY_CI,
+            typename="User",
+            baseRefName="main",
+            headRefName="promote/dep_test-x",
+            sha="a" * 40,
+        ),
+        staged(
+            11, login=MY_CI, typename="User", baseRefName=STAGING, headRefName="lane-sync/other", sha="c" * 40
+        ),
+    ]
+    github.prs[REPO].extend(others)
+    promote_pass(store, github, clock)
+    closes = [r for r in github.writes() if r[0] == "PATCH"]
+    assert closes == [close_pull(SYNC_PR)]
+    assert {8, 9, 10, 11} <= {p["number"] for p in github.prs[REPO]}
+    assert "lane-sync/other" in github.branches[REPO]
+
+
+def test_a_rebuild_never_deletes_a_stored_branch_outside_lane_sync(tmp_path):
+    """A stored sync branch is only ever a ``lane-sync/`` branch; should one not be, the
+    pull request is still closed, but the branch is never deleted."""
+    from tests.lane_fakes import MY_CI
+
+    store, github, clock = graph_promoted(tmp_path)
+    github.merge_promotion(N)
+    store.execute("UPDATE lane_promotions SET state='merged', finished=? WHERE repo=?", (clock(), REPO))
+    github.land(STAGING, "pr-2")
+    target = github.branches[REPO]["main"]
+    github.branches[REPO]["sync-by-hand"] = target
+    old = staged(7, login=MY_CI, typename="User", baseRefName=STAGING, headRefName="sync-by-hand", sha=target)
+    github.prs[REPO].append(old)
+    entry = {"target": "main", "created": clock(), "branch": "sync-by-hand", "sha": target, "number": 7}
+    store.save_lane_promotion_work(REPO, {"pending": {}, "cleanup": {}, "reset": {}, "sync": {"deps": entry}})
+    store.upsert_lane_pr(
+        REPO, 7, lane="deps", kind="sync", state="waiting", head=target, base=STAGING, reason=""
+    )
+    merge_green(store, github, clock, number=7)
+    assert close_pull(7) in github.writes()
+    assert github.branches[REPO]["sync-by-hand"] == target
+    assert ref_delete("sync-by-hand") not in github.writes()
+
+
+# ---------------------------------------------------------------- branches left alone
+
+
+def test_a_branch_left_alone_stays_listed_until_it_is_gone(tmp_path):
+    from localci.lane_operations import lanes_payload
+
+    store, github, clock = refused(tmp_path)
+    github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+    promote_pass(store, github, clock)
+    clock.advance(60)
+    promote_pass(store, github, clock)
+    for _ in range(3):
+        clock.advance(60)
+        promote_pass(store, github, clock)
+        (repo,) = [item for item in lanes_payload(store)["repos"] if item["name"] == REPO]
+        (left,) = repo["left_branches"]["deps"]
+        assert left["branch"] == SYNC_BRANCH and "moved" in left["why"] and left["at"] > 0
+    # Checked at most hourly, with one read for all of them.
+    reads = [r for r in github.requests if "matching-refs" in r[1]]
+    assert len(reads) <= 1
+    del github.branches[REPO][SYNC_BRANCH]  # the operator deletes it
+    github.requests.clear()
+    clock.advance(2 * HOUR)
+    promote_pass(store, github, clock)
+    assert [r[1] for r in github.requests if "matching-refs" in r[1]] == [
+        "repos/o/r/git/matching-refs/heads/lane-sync/"
+    ]
+    assert work(store)["left"] == {}
+    (repo,) = [item for item in lanes_payload(store)["repos"] if item["name"] == REPO]
+    assert repo["left_branches"] == {}
+    assert all(r[0] != "DELETE" or "lane-sync" not in r[1] for r in github.writes())
+
+
+def test_when_every_name_is_taken_the_refusal_counts_the_branches_left_alone(tmp_path):
+    store, github, clock = refused(tmp_path)
+    for _ in range(9):
+        github.fail("POST", "merges", httpx.ReadTimeout("no answer"), after=True)
+        promote_pass(store, github, clock)
+        clock.advance(60)
+    promote_pass(store, github, clock)
+    assert len(work(store)["left"]) == 9
+    assert lane_result(store)["error"] == (
+        f"sync branch {SYNC_BRANCH} and its numbered variants all exist; my-ci left 9 of them alone "
+        "(listed on the Lanes screen; delete them when convenient); merge main into "
+        f"{STAGING} by hand"
+    )
+
+
+def test_stored_work_from_an_earlier_version_reads_with_no_branches_left_alone(tmp_path):
+    import json
+
+    store, _, _ = refused(tmp_path)
+    old = {"pending": {}, "cleanup": {}, "reset": {}, "sync": {"deps": {"target": "main", "created": 1.0}}}
+    store.execute(
+        "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (f"lane_promotion_work:{REPO}", json.dumps(old)),
+    )
+    assert work(store)["left"] == {}
+    assert work(store)["sync"]["deps"]["target"] == "main"

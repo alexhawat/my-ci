@@ -96,6 +96,15 @@ class SyncGitHub(PromoteGitHub):
                 return await super().promote_request(method, path, credential=credential, **kwargs)
             finally:
                 self.prs[REPO].extend(forks)
+        if method == "GET" and rest_path.startswith("git/matching-refs/heads/"):
+            # Every branch whose name starts with the prefix, in one answer.
+            self.requests.append((method, path, kwargs.get("json")))
+            prefix = rest_path.removeprefix("git/matching-refs/heads/")
+            return [
+                {"ref": f"refs/heads/{name}", "object": {"sha": sha, "type": "commit"}}
+                for name, sha in sorted(self.branches[REPO].items())
+                if name.startswith(prefix)
+            ]
         if method == "PATCH" and rest_path.startswith("pulls/") and (kwargs.get("json") or {}).get("state"):
             # ``PATCH pulls/{n} {state: closed}``: GitHub closes it, unmerged.
             self.requests.append((method, path, kwargs.get("json")))
@@ -234,6 +243,9 @@ class GraphGitHub(SyncGitHub):
     def __init__(self, prs=(), *, strict=True, **kwargs):
         super().__init__(prs, **kwargs)
         self.strict = strict
+        # Pull requests GitHub refuses to merge for a reason other than being behind (a
+        # missing approval, say): a plain HTTP 405.
+        self.approval_required: set[int] = set()
         self.parents: dict[str, list[str]] = {}
         self.trees: dict[str, frozenset[str]] = {}
         self.made = 0
@@ -407,9 +419,11 @@ class GraphGitHub(SyncGitHub):
             if body.get("sha") != pr["headRefOid"]:
                 raise GitHubError(409, method, path)
             tip, head_ = self.known(branches[pr["baseRefName"]]), self.known(pr["headRefOid"])
+            if number in self.approval_required:
+                raise GitHubError(405, method, path)
             if self.strict and not self.contains(head_, tip):
                 # "Head branch is not up to date with the base branch": not a 405 to retry.
-                raise GitHubError(405, method, path)
+                raise GitHubError(405, method, path, behind=True)
             if self.conflicting(tip, head_):
                 raise GitHubError(405, method, path)
             sha = self.commit([tip, head_], self.trees[tip] | self.trees[head_])
