@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
@@ -428,6 +429,25 @@ def register_editor_proxy(app, controller, proxy: EditorProxy) -> None:
     app.include_router(router)
 
 
+def _integrations(path: Path) -> dict:
+    """Read the add-on flags without opening the schema or running a migration.
+
+    The updater asks this immediately after the app starts, while the app may still be
+    migrating; a read-only connection cannot collide with that writer.
+    """
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    try:
+        row = connection.execute("SELECT value FROM settings WHERE key='integrations'").fetchone()
+        value = json.loads(row[0]) if row else {}
+        if "mergecraft" not in value:
+            value["mergecraft"] = any(
+                json.loads(item[0]).get("review") for item in connection.execute("SELECT config FROM repos")
+            )
+        return value
+    finally:
+        connection.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Report the hosted editor's state")
     parser.add_argument("--state", action="store_true", help="print one JSON line")
@@ -440,11 +460,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.state:
         parser.error("--state is required")
 
-    from localci.store import Store
-
     root = Path(os.environ.get("LOCALCI_DATA", "/data"))
-    store = Store(root / "localci.db")
-    addon = bool(store.integrations().get("mergecraft"))
+    try:
+        integrations = _integrations(root / "localci.db")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"The editor state could not be read: {exc}", file=sys.stderr)
+        return 1
+    addon = bool(integrations.get("mergecraft"))
     if not addon:
         print(
             json.dumps(
