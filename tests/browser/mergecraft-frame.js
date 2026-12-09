@@ -1,0 +1,80 @@
+// The scripted stand-in for mergeCraft's hosted page. The browser spec sets
+// window.__mergecraftScenario with addInitScript; every reply the shell posts is logged
+// so the test can read it from the page's console.
+import {PROBE} from '/mergecraft/static/host-origin.js';
+
+const scenario = window.__mergecraftScenario || 'ready-only';
+// The fixture and the WV runtime serve the dashboard at this one origin; a message from
+// anywhere else is ignored, as the real hosted page ignores a foreign parent.
+const PARENT_ORIGIN = 'https://dashboard.example.com';
+const settings = {
+  review: true, failureThreshold: 'minor', ciRequiresReview: false,
+  timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
+};
+let nextId = 1;
+const send = (type, payload) => parent.postMessage({friend: 1, id: nextId++, type, payload}, '*');
+const log = (label, value) => console.log('MERGE_' + label + ' ' + JSON.stringify(value));
+
+addEventListener('message', event => {
+  if (event.origin !== PARENT_ORIGIN || event.source !== parent) return;
+  const data = event.data;
+  if (!data || data.friend !== 1) return;
+  log('REPLY', {origin: event.origin, data});
+  if (data.id === 1 && data.ok) drive(data.payload);
+});
+
+function drive(ready) {
+  switch (scenario) {
+    case 'ready-only':
+      break;
+    case 'save-my-ci':
+      send('save-my-ci', {
+        revision: 'a4ff1559f95837bf', settings, pipeline: [],
+        summary: ['Raise the review budget', '<img src=x onerror="window.__frameXss=1">'],
+      });
+      break;
+    case 'save-base':
+      send('save-base', {
+        baseCommit: 'c'.repeat(40), configText: 'agents:\n  verifier: {role: verifier}\n',
+        summary: ['Add the verifier model'],
+      });
+      break;
+    case 'save-base-diff-key':
+      send('save-base', {
+        baseCommit: 'c'.repeat(40), configText: 'agents: {}\n', summary: [],
+        diff: '<img src=x onerror="window.__frameXss=1">',
+      });
+      break;
+    case 'set-key':
+      send('set-key', {name: 'OPENAI_API_KEY'});
+      break;
+    case 'set-key-forbidden':
+      send('set-key', {name: 'GITHUB_TOKEN'});
+      break;
+    case 'foreign-repo':
+      send('load', {repo: 'example/relay'});
+      break;
+    case 'unknown':
+      send('nope', {});
+      break;
+    case 'dirty':
+      if (!ready?.readOnly) send('dirty', {dirty: true});
+      break;
+    case 'dirty-open-relay-run':
+      if (ready?.readOnly) break;
+      send('dirty', {dirty: true});
+      send('open', {target: 'run', id: '9'.repeat(32)});
+      break;
+    default:
+      break;
+  }
+}
+
+if (scenario !== 'never-ready') send('ready', {contract: 1});
+
+(async () => {
+  let cookie, fetchError;
+  try { cookie = document.cookie; } catch (error) { cookie = 'threw:' + error.name; }
+  try { await fetch('/api/state'); fetchError = 'resolved'; } catch (error) { fetchError = 'rejected:' + error.name; }
+  console.log('MERGE_PROBE ' + JSON.stringify({probe: PROBE, cookie, fetchError, origin: self.origin}));
+})();

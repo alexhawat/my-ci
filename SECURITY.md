@@ -22,6 +22,16 @@ The hosted mergeCraft editor (the mergeCraft tab) is a separate container from t
 
 The editor page is meant to run only inside the tab's sandboxed iframe. To keep that true even if the page is opened top-level, the proxy enforces `sandbox allow-scripts` on the `Content-Security-Policy` of every forwarded `/mergecraft/static/` response: it appends the directive when the editor sent none, replaces any upstream sandbox tokens, and keeps every other directive and the `Access-Control-Allow-Origin` header unchanged. The editor's static files are served on the dashboard origin, but the enforced opaque origin means they receive no dashboard session cookie or CSRF token and no same-origin access, whether framed or opened directly.
 
+The frame is not trusted. It can send only the fixed message set of the hosted editor contract, and the dashboard's shell answers only those messages. The shell binds every request to the repository it opened, so a repository named in a payload is refused; it confirms every write in my-ci's own dialog; and it never sends a token, cookie, login or header into a message. A key typed in the tab goes from the browser straight to my-ci's secret store and never reaches the editor process or a message. A repository my-ci only watches, or that is off, opens read-only and answers `read-only` to every write. The editor cannot reach the dashboard session even if its own page has a scripting flaw.
+
+| Asset | Who can reach it after this change |
+|-------|------------------------------------|
+| GitHub token, CI and review secret values | Unchanged: the dashboard and worker processes. Not the editor container, not the frame. |
+| Stored review settings | Dashboard users (as today) through one more route. |
+| Repository content on GitHub | A dashboard user can open one pull request changing `.mergecraft/config.yaml`. |
+| The dashboard session | Not the frame: opaque origin, no cookie, messages only. |
+| The editor socket | The dashboard container and the editor container. |
+
 The dashboard's **Update to latest** builds and starts whatever the deployment's `origin` serves on the update branch, with the execution worker's Docker socket, so it trusts that remote as much as a manual `git pull` and rebuild would. Like other dashboard writes, it requires the permitted Tailscale login and a matching `Origin`. It only fast-forwards, refuses a checkout with uncommitted tracked changes, and never starts while a run is active. Set `LOCALCI_SELF_UPDATE=0` to remove it.
 
 ## Supported versions

@@ -67,7 +67,26 @@ function makeFixture() {
   const events = [{ timestamp: now - 30, source: 'run', level: 'error', phase: 'ci', job: 'unit',
     tag: 'workflow', repo, pr: 148, run: runs[0].id, attempt: 2, message: 'Expected invoice total 4.25, received 4.24.' }];
   const lanes = { settings: { interval_seconds: 60 }, repos: [] };
-  return { state, runs, prs, events, lanes, requests: [] };
+  const editor = {
+    state: { state: 'ready', detail: '', contract: 1 },
+    repos: [
+      { repo, mode: 'run', review: true, reviewers: 'my-ci', threshold: 'minor',
+        blockers: ['missing-credential: OPENAI_API_KEY'] },
+      { repo: 'example/relay', mode: 'watch', review: false, reviewers: 'none', threshold: 'major', blockers: [] },
+      { repo: 'example/off', mode: 'off', review: false, reviewers: 'none', threshold: 'major', blockers: [] },
+    ],
+    repo: {
+      repo, revision: 'a4ff1559f95837bf',
+      settings: { review: true, failureThreshold: 'minor', ciRequiresReview: false, timeoutSeconds: 3000,
+        tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false },
+      pipeline: [], secretNames: ['OPENAI_API_KEY'],
+      baseText: 'agents:\n  verifier: {role: verifier}\n',
+      base: { branch: 'main', commit: 'c'.repeat(40), present: true, error: null },
+    },
+    effective: { config: {}, blockers: [], origins: { agents: {}, keys: {} }, fixed: [] },
+    diff: '--- a/.mergecraft/config.yaml\n+++ b/.mergecraft/config.yaml\n@@ -1,2 +1,2 @@\n agents:\n-  verifier: {role: verifier}\n+  verifier: {role: verifier, model: openai/gpt-5}\n',
+  };
+  return { state, runs, prs, events, lanes, editor, requests: [] };
 }
 
 // A lane as GET /api/lanes returns it: the example lane of the lanes spec, every field.
@@ -172,6 +191,8 @@ function getResponse(fixture, url) {
     case '/api/auto-merge': return { settings: { interval_seconds: 60 }, results: {} };
     case '/api/lanes': return fixture.lanes;
     case '/api/lanes/settings': return fixture.lanes.settings;
+    case '/api/editor/v1': return { contract: 1, editor: fixture.editor.state };
+    case '/api/editor/v1/repos': return fixture.editor.repos;
     case '/api/update': return { current: 'b'.repeat(40), update: {}, latest: { sha: 'b'.repeat(40), branch: 'main' } };
     case '/api/analytics': {
       const totals = { runs: 5, success: 1, failure: 2, minutes: 11, cpu_minutes: 7, peak_memory_bytes: 2 ** 29, measured_runs: 3 };
@@ -186,6 +207,10 @@ function getResponse(fixture, url) {
   }
   if (pathname.endsWith('/workflows')) return [{ name: 'CI', path: '.github/workflows/ci.yml', pr: true, source: 'workflows', jobs: ['unit'], secrets: [], variables: [] }];
   if (pathname.endsWith('/workflow')) return { path: '.github/workflows/ci.yml', version: 0, versions: [], content: 'name: CI\non: pull_request\n', source_ref: 'a'.repeat(40) };
+  const editorRepo = pathname.match(/^\/api\/editor\/v1\/repos\/([^/]+)\/([^/]+)$/);
+  if (editorRepo) {
+    return `${editorRepo[1]}/${editorRepo[2]}` === fixture.editor.repo.repo ? fixture.editor.repo : undefined;
+  }
   const [, , kind, id, resource] = pathname.split('/');
   if (kind !== 'runs') return undefined;
   const run = runs.find(r => r.id === id);
@@ -204,6 +229,32 @@ function getResponse(fixture, url) {
   }
 }
 
+function editorWrite(fixture, url, request) {
+  const method = request.method();
+  const json = () => { try { return request.postDataJSON(); } catch { return null; } };
+  if (method === 'PUT' && /^\/api\/repos\/[^/]+\/[^/]+\/secrets$/.test(url.pathname)) return { ok: true };
+  const repoRoute = url.pathname.match(/^\/api\/editor\/v1\/repos\/([^/]+)\/([^/]+)\/(review|base-pull|key-audit|effective)$/);
+  if (!repoRoute) {
+    if (method === 'POST' && /^\/api\/editor\/v1\/compute\/[a-z-]+$/.test(url.pathname)) return {};
+    return undefined;
+  }
+  const action = repoRoute[3], body = json();
+  if (action === 'review') return { revision: 'next-revision' };
+  if (action === 'key-audit') return { ok: true };
+  if (action === 'effective') return fixture.editor.effective;
+  if (action === 'base-pull') {
+    if (fixture.editor.basePullRefusal) {
+      return {status: fixture.editor.basePullRefusal.status, json: {
+        detail: fixture.editor.basePullRefusal.detail,
+        code: fixture.editor.basePullRefusal.code,
+      }};
+    }
+    return body?.dryRun ? { diff: fixture.editor.diff, branch: 'main' }
+      : { url: 'https://github.com/example/atlas/pull/100', number: 100 };
+  }
+  return undefined;
+}
+
 async function openDashboard(page, { fixture = makeFixture(), query = '', setup } = {}) {
   page.on('request', request => {
     const url = new URL(request.url());
@@ -214,6 +265,15 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
+    if (url.pathname.startsWith('/mergecraft/static/') && ['/mergecraft/static/hosted.html', '/mergecraft/static/hosted.js', '/mergecraft/static/host-origin.js'].includes(url.pathname)) {
+      const file = url.pathname.endsWith('.html') ? 'mergecraft-frame.html'
+        : url.pathname.endsWith('host-origin.js') ? 'host-origin.js' : 'mergecraft-frame.js';
+      const body = await readFile(path.join(__dirname, file));
+      return route.fulfill({ contentType: types[path.extname(file)], headers: {
+        'Content-Security-Policy': `default-src 'none'; script-src 'self'; connect-src 'none'; frame-ancestors ${origin}; base-uri 'none'`,
+        'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
+      }, body });
+    }
     if (url.pathname === '/' || url.pathname.startsWith('/static/')) {
       const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(8);
       if (file !== path.basename(file)) return route.fulfill({ status: 404 });
@@ -222,6 +282,11 @@ async function openDashboard(page, { fixture = makeFixture(), query = '', setup 
     }
     const method = req.method();
     if (method !== 'GET') {
+      const value = editorWrite(fixture, url, req);
+      if (value !== undefined) {
+        if (value.status) return route.fulfill({status: value.status, json: value.json});
+        return route.fulfill({json: value});
+      }
       unexpectedWrites.get(page)?.push(method + ' ' + url.pathname);
       return route.fulfill({ status: 405, json: { detail: 'Unexpected fixture mutation' } });
     }
