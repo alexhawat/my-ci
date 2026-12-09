@@ -417,3 +417,18 @@ def test_a_dry_run_records_neither_editor_command(tmp_path):
     config = SetupConfig(build_review_image=False)
     LocalTarget().deploy(plan, tmp_path, config)
     assert _editor_commands(plan) == []
+
+
+def test_local_target_reports_a_failed_editor_state_question(tmp_path, capsys):
+    config = SetupConfig(build_review_image=False)
+    plan = EditorPlan(addon_exit=1)
+    lines = LocalTarget().deploy(plan, tmp_path, config)
+    assert lines
+    assert not [command for command in plan.commands if command[-1] == "editor"]
+    assert "docker compose --profile mergecraft up -d editor" in capsys.readouterr().err
+
+
+def test_local_target_is_silent_when_the_add_on_is_off(tmp_path, capsys):
+    config = SetupConfig(build_review_image=False)
+    LocalTarget().deploy(EditorPlan(addon_exit=3), tmp_path, config)
+    assert capsys.readouterr().err == ""
