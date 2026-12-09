@@ -5,6 +5,7 @@ ARG BASE_IMAGE=ghcr.io/alexhawat/mergecraft@sha256:8403a146bd7b6debc778652731a31
 FROM ${BASE_IMAGE}
 ARG TARGETARCH
 USER root
+RUN install -d -o mergecraft -g mergecraft -m 0750 /run/editor
 RUN python - <<'CHECK'
 from mergecraft import _build_metadata
 assert _build_metadata.__commit__ == '6dc67ab3ce873a4b313553d5e1ac9e469295eb03'

@@ -11,5 +11,8 @@ the source of record: mergeCraft copies this directory, byte for byte, to
 `tests/friend/hosted/contract/my-ci/` in its own checkout (friend spec §3.2, "Recorded
 answers").
 
-`mergecraft/` receives mergeCraft's recorded compute answers, copied here by plan 0003.
-It stays empty until then.
+`mergecraft/` holds mergeCraft's recorded compute answers, copied byte for byte by plan
+0003 from `tests/friend/hosted/contract/` in `alexhawat/mergeCraft` (`main`
+`7e5f0646d253d5dd057d48b4d6fdbc6f2fbb7a2b`): `contract.json` and the
+`compute/<case>.request.json` / `.answer.json` pairs. The in-process editor stub in
+`tests/editor_stub.py` answers from them.

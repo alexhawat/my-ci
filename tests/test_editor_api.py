@@ -6,10 +6,15 @@ middleware, so the 404-when-off gate, the Tailscale/origin checks, the
 them.
 """
 
+import asyncio
 import json
+import secrets
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from editor_base_pull_support import BasePullGitHub, base_pull_harness
+from editor_base_pull_support import body as base_pull_body
 from editor_support import (
     API,
     API_KEY,
@@ -21,9 +26,12 @@ from editor_support import (
     SETTINGS,
     TIP,
     editor_harness,
+    repository,
     reviewed,
     url,
 )
+
+import localci.editor_api as editor_api
 
 BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
 WRITE_BODY = {"revision": "0" * 16, **BODY}
@@ -35,22 +43,22 @@ def editor(tmp_path, monkeypatch):
         yield harness
 
 
-def test_index_reports_the_contract_and_a_stub_editor_state(editor):
+def test_index_reports_the_contract_and_the_editor_state(editor):
     body = editor.http.get(f"{API}/").json()
     assert body["contract"] == 1
     assert body["editor"] == {
         "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
+        "detail": "The editor socket is not there",
         "contract": None,
     }
 
 
-def test_the_editor_state_stub_is_the_installed_function():
+async def test_the_editor_state_comes_from_the_proxy():
     from localci.editor_api import editor_state
 
-    assert editor_state() == {
+    assert await editor_state() == {
         "state": "not-running",
-        "detail": "The editor service arrives with the proxy",
+        "detail": "The editor socket is not there",
         "contract": None,
     }
 
@@ -650,3 +658,192 @@ def test_a_write_without_an_origin_is_refused_like_every_dashboard_route(editor)
     assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == PIPELINE
     rows = editor.controller.store.editor_audit("o/r")
     assert [(row["action"], row["result"]) for row in rows] == [("save-review", "ok")]
+
+
+# ---------------------------------------------------------------- base-pull (plan 0002)
+
+
+def base_pull(http, repo: str = "o/r", **overrides):
+    return http.post(url(repo, "/base-pull"), json=base_pull_body(**overrides))
+
+
+def sized(byte_count: int) -> str:
+    return "k: " + "a" * (byte_count - 3)
+
+
+def test_a_second_real_base_pull_within_30_seconds_is_429(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http).status_code == 200
+        blocked = base_pull(harness.http)
+        assert blocked.status_code == 429
+        assert blocked.json()["code"] == "rate-limited"
+        assert int(blocked.headers["Retry-After"]) == 30
+        now[0] += 30.0
+        assert base_pull(harness.http).status_code == 200
+
+
+def test_a_dry_run_neither_starts_nor_is_refused_by_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, dryRun=True).status_code == 200
+        assert base_pull(harness.http).status_code == 200
+        assert base_pull(harness.http, dryRun=True).status_code == 200
+
+
+def test_a_shape_or_content_refusal_does_not_start_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        payload = base_pull_body()
+        del payload["dryRun"]
+        assert harness.http.post(url("o/r", "/base-pull"), json=payload).status_code == 422
+        assert base_pull(harness.http, configText=sized(512 * 1024 + 1)).status_code == 422
+        assert base_pull(harness.http).status_code == 200
+
+
+def test_a_real_base_pull_writes_one_audit_row_and_never_the_text(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http).status_code == 200
+        now[0] += 31.0
+        assert base_pull(harness.http, baseCommit="d" * 40).status_code == 409
+        now[0] += 31.0
+        assert base_pull(harness.http, configText=BASE_TEXT).status_code == 422
+        now[0] += 31.0
+        assert base_pull(harness.http, configText=sized(512 * 1024 + 1)).status_code == 422
+
+        rows = harness.controller.store.editor_audit("o/r")
+        assert [row["result"] for row in rows] == [
+            "ok",
+            "refused:stale",
+            "refused:no-change",
+            "refused:too-large",
+        ]
+        for row in rows:
+            stored = json.dumps(row)
+            assert row["action"] == "open-base-pull"
+            assert "tokenBudget: 3000000" not in stored
+            assert "Raise the review token budget" not in stored
+            assert "--- a/.mergecraft/config.yaml" not in stored
+
+
+def test_a_real_read_only_base_pull_is_audited_and_a_dry_run_is_not(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, repo="o/watch", dryRun=True).status_code == 409
+        assert harness.controller.store.editor_audit("o/watch") == []
+        assert base_pull(harness.http, repo="o/watch").status_code == 409
+        rows = harness.controller.store.editor_audit("o/watch")
+        assert [(row["action"], row["result"]) for row in rows] == [("open-base-pull", "refused:read-only")]
+
+
+def test_a_base_pull_with_the_wrong_origin_never_reaches_github(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        response = harness.http.post(
+            url("o/r", "/base-pull"),
+            json=base_pull_body(),
+            headers={"Origin": "https://elsewhere.example"},
+        )
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Invalid request origin"}
+        assert harness.github.requests == []
+        assert harness.controller.store.editor_audit("o/r") == []
+
+
+def test_a_bearer_agent_token_cannot_call_base_pull(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from localci.agent_tokens import token_store_from_controller
+    from localci.app import create_app
+
+    monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
+    monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "fixture-user")
+    monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
+    app = create_app(tmp_path, background=False)
+    controller = app.state.controller
+    controller.store.save_integrations({"mergecraft": True, "agent_access": True})
+    controller.store.discover([repository("o/r")])
+    controller.store.execute(
+        "UPDATE repos SET enabled=1,config=? WHERE name=?",
+        (json.dumps({"enabled": True}), "o/r"),
+    )
+    github = BasePullGitHub()
+    controller.github = github
+    raw, _meta = token_store_from_controller(controller).create("test", ["read"])
+    with TestClient(app, base_url=controller.base_url) as http:
+        response = http.post(
+            url("o/r", "/base-pull"),
+            json=base_pull_body(),
+            headers={"Authorization": f"Bearer {raw}", "Origin": controller.base_url},
+        )
+        assert response.status_code == 401
+        assert github.requests == []
+
+
+def test_the_base_pull_route_is_not_on_the_agent_api(tmp_path, monkeypatch):
+    from localci.agent_tokens import token_store_from_controller
+
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        harness.controller.store.save_integrations({"mergecraft": True, "agent_access": True})
+        raw, _meta = token_store_from_controller(harness.controller).create("test", ["read", "write-config"])
+        response = harness.http.post(
+            "/api/agent/v1/repos/o/r/base-pull",
+            json=base_pull_body(),
+            headers={"Authorization": f"Bearer {raw}"},
+        )
+        assert response.status_code == 404
+        assert harness.github.requests == []
+
+
+def test_a_stale_real_request_starts_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, baseCommit="d" * 40).status_code == 409
+        assert base_pull(harness.http).status_code == 429
+
+
+def test_a_no_change_real_request_does_not_start_the_window(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        assert base_pull(harness.http, configText=BASE_TEXT).status_code == 422
+        assert base_pull(harness.http).status_code == 200
+
+
+async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = editor_api.open_base_pull
+
+    async def slow(*args, **kwargs):
+        if not kwargs.get("dry_run"):
+            entered.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr("localci.editor_api.open_base_pull", slow)
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        transport = httpx.ASGITransport(app=harness.http.app)
+        headers = {"Origin": harness.base_url, "Tailscale-User-Login": LOGIN}
+        async with httpx.AsyncClient(
+            transport=transport, base_url=harness.base_url, headers=headers
+        ) as client:
+            first = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
+            await asyncio.wait_for(entered.wait(), 5)
+            second = asyncio.create_task(client.post(url("o/r", "/base-pull"), json=base_pull_body()))
+            release.set()
+            first_response = await first
+            second_response = await second
+    assert sorted([first_response.status_code, second_response.status_code]) == [200, 429]
+    rows = harness.controller.store.editor_audit("o/r")
+    assert sorted(row["result"] for row in rows) == ["ok", "refused:rate-limited"]

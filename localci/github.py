@@ -1012,6 +1012,22 @@ class GitHub:
         pulls = await self.pages(f"repos/{repo}/pulls?state=open&base={quote(base, safe='')}")
         return [pr["number"] for pr in pulls if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
 
+    async def open_pull_for_head(self, repo: str, branch: str) -> dict | None:
+        """The first open pull request whose head is ``branch`` in ``repo``, or ``None``.
+
+        GitHub filters by ``head=<owner>:<branch>``; a head is never compared by a
+        prefix, so ``my-ci/reviewers-abcdef12`` does not match another reviewer branch.
+        """
+        owner = repo.split("/", 1)[0]
+        pulls = await self.request(
+            "GET",
+            f"repos/{repo}/pulls",
+            params={"state": "open", "head": f"{owner}:{branch}"},
+        )
+        if not isinstance(pulls, list):
+            raise RuntimeError(f"GitHub returned no pull request list for {branch!r} of {repo}")
+        return pulls[0] if pulls and isinstance(pulls[0], dict) else None
+
 
 def _object_id(result: Any, kind: str, repo: str) -> str:
     sha = result.get("sha") if isinstance(result, dict) else None
