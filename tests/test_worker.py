@@ -218,6 +218,10 @@ class _FakeProcess:
     def kill(self):
         self.killed = True
         self.returncode = -9
+        if self._hang is not None:
+            # A real kill closes the pipes, so a timeout path that kills before it reaps
+            # sees ``communicate()`` return instead of blocking on the same pipe again.
+            self._hang.set()
 
     async def wait(self):
         if self._hang is not None and not self.killed:
@@ -243,6 +247,17 @@ def _inspect_output(args, image: dict) -> bytes:
     return image["id"].encode()
 
 
+def test_the_review_image_probe_has_a_deadline_and_a_refresh_interval():
+    """The probe's two bounds, which the rest of this section monkeypatches.
+
+    Without the deadline a wedged ``docker image inspect`` stalls the heartbeat (MC-327ce2);
+    the refresh period keeps the inspect off every two-second pass while the reference is
+    unchanged (the review of PR 112 asked for both).
+    """
+    assert controller_module.REVIEW_IMAGE_TIMEOUT == 5.0
+    assert controller_module.REVIEW_IMAGE_REFRESH_SECONDS == 30.0
+
+
 async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, monkeypatch):
     """D7: the worker reads the label and reports it; the image id change refreshes it."""
     image = {"id": "sha256:" + "1" * 64, "label": "1"}
@@ -256,6 +271,9 @@ async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, m
         return _FakeProcess(output)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    # The throttle would otherwise suppress every two-second re-read until 30 s had passed.
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_REFRESH_SECONDS", 0.05, raising=False)
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
@@ -300,8 +318,8 @@ async def test_a_hung_review_image_probe_does_not_stall_the_heartbeat(tmp_path, 
 
     The heartbeat runs every two seconds with no other deadline; without a timeout around the
     probe a single stuck pipe means the ``worker_status`` write never happens and the worker
-    looks dead. The fake process blocks ``communicate()`` forever, and only ``kill()`` releases
-    ``wait()``, so the pass can finish only by reaping the probe it gave up on.
+    looks dead. The fake process blocks ``communicate()`` forever, and only ``kill()`` releases it
+    and ``wait()``, so the pass can finish only by reaping the probe it gave up on.
     """
     image = {"id": "sha256:" + "3" * 64, "label": "1"}
     hang = asyncio.Event()
@@ -320,9 +338,10 @@ async def test_a_hung_review_image_probe_does_not_stall_the_heartbeat(tmp_path, 
         return _FakeProcess(b"")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    # The fix introduces the constant. On the current code it is unused, so the second pass
-    # hangs and the bounded waits below are what fail the test instead of the suite.
+    # The fix introduces both constants. On the current code they are unused, so the second
+    # pass hangs and the bounded waits below are what fail the test instead of the suite.
     monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_REFRESH_SECONDS", 0.05, raising=False)
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
@@ -373,6 +392,9 @@ async def test_a_failed_review_image_probe_keeps_the_last_label(tmp_path, monkey
         return _FakeProcess(returncode=125)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    # A 30 s refresh would hide the second probe inside the bounded wait below.
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_REFRESH_SECONDS", 0.05, raising=False)
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
@@ -418,6 +440,116 @@ async def test_a_first_failed_review_image_probe_reports_no_image(tmp_path, monk
         status = await asyncio.wait_for(_status_until(dashboard, lambda status: "review_image" in status), 5)
         assert status["review_image"] is None
         assert worker.review_image is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()
+
+
+async def test_a_long_refresh_interval_keeps_one_probe_across_heartbeat_passes(tmp_path, monkeypatch):
+    """The probe is throttled: an unchanged image reference is inspected once, not every pass.
+
+    The review of PR 112 asked for the inspect to stop running on every two-second heartbeat.
+    A long interval makes the second pass a plain status write: it must not start a second
+    ``docker image inspect``, and must keep reporting the image the first pass read.
+    """
+    image = {"id": "sha256:" + "5" * 64, "label": "1"}
+    inspected = 0
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal inspected
+        if args and args[0] == "docker" and "inspect" in args:
+            inspected += 1
+            return _FakeProcess(_inspect_output(args, image))
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_REFRESH_SECONDS", 600.0, raising=False)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+    try:
+        first = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
+            5,
+        )
+        assert first["review_image"] == {"id": image["id"], "editor_contract": "1"}
+        later = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status["heartbeat"] > first["heartbeat"]),
+            8,
+        )
+        assert inspected == 1, (
+            f"the second pass re-inspected inside the refresh interval ({inspected} probes)"
+        )
+        assert later["review_image"] == {"id": image["id"], "editor_contract": "1"}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        dashboard.store.close()
+        worker.store.close()
+
+
+async def test_a_changed_review_image_ref_is_inspected_at_once_and_a_failure_is_unknown(
+    tmp_path, monkeypatch
+):
+    """A new ``LOCALCI_REVIEW_IMAGE`` bypasses the interval; a failed read after it is ``null``.
+
+    D7 refreshes on the image the worker runs, not on a timer alone: pointing the worker at
+    another image must be inspected on the next pass. If that inspect fails there is no value
+    for the *new* image, so the record is explicitly unknown (``review_image: null``) rather
+    than the previous image's label, which would describe an image the worker no longer runs.
+    """
+    previous = {"id": "sha256:" + "6" * 64, "label": "1"}
+    inspected = 0
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal inspected
+        if args and args[0] == "docker" and "inspect" in args:
+            inspected += 1
+            if inspected == 1:
+                return _FakeProcess(_inspect_output(args, previous))
+            return _FakeProcess(returncode=125)
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(controller_module, "REVIEW_IMAGE_REFRESH_SECONDS", 600.0, raising=False)
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
+    worker = Controller(tmp_path)
+    dashboard = Controller(tmp_path)
+    task = asyncio.create_task(worker.heartbeat())
+    try:
+        first = await asyncio.wait_for(
+            _status_until(
+                dashboard, lambda status: status.get("review_image", {}).get("id") == previous["id"]
+            ),
+            5,
+        )
+        assert first["review_image"] == {"id": previous["id"], "editor_contract": "1"}
+
+        # An unchanged reference inside the interval is not probed again at all.
+        unchanged = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status["heartbeat"] > first["heartbeat"]),
+            8,
+        )
+        assert inspected == 1, f"an unchanged reference was re-inspected inside the interval ({inspected})"
+        assert unchanged["review_image"] == {"id": previous["id"], "editor_contract": "1"}
+
+        # A changed reference is inspected on the next pass despite the 600 s interval; that
+        # read fails, and there is no value for the new image to report.
+        monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:2")
+        changed = await asyncio.wait_for(
+            _status_until(dashboard, lambda status: status["heartbeat"] > unchanged["heartbeat"]),
+            8,
+        )
+        assert inspected >= 2, "the changed reference was not inspected inside the refresh interval"
+        assert "review_image" in changed
+        assert changed["review_image"] is None, (
+            "a failed read of the new reference kept the old image's label"
+        )
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -289,6 +289,9 @@ def test_the_state_command_reads_the_database_without_migrating(tmp_path, monkey
 ABSENT_SOCKET_CASES = [
     pytest.param(None, "not-running", id="no-status-record"),
     pytest.param({"heartbeat": 1.0}, "image-too-old", id="no-review-image"),
+    # An explicit null is the worker saying "I could not inspect the image", not an image
+    # without the label: `image-too-old` would claim evidence the worker does not have.
+    pytest.param({"review_image": None}, "not-running", id="null-review-image"),
     pytest.param({"review_image": {"id": REVIEW_IMAGE_ID}}, "image-too-old", id="no-label"),
     pytest.param({"review_image": _review_image(None)}, "image-too-old", id="null-label"),
     pytest.param({"review_image": _review_image("1")}, "not-running", id="label-present"),

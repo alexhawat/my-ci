@@ -23,7 +23,7 @@ editor contract `1`, packet schema `1.23.0`.
 |------|------|
 | `tests/test_review_image_pin.py` | new: the revision in its four places, the base digest, the unchanged Cosign block, the contract label on both review builds, the offline patch tests |
 | `tests/test_editor_state.py` | extended: the label-driven `image-too-old`/`not-running` split, read through the dashboard API and `--state` |
-| `tests/test_worker.py` | extended: the heartbeat reports `review_image`, refreshes it when the image id changes, and survives a hung or failed probe (PR 112 findings MC-327ce2, MC-7e973e) |
+| `tests/test_worker.py` | extended: the heartbeat reports `review_image`, refreshes it when the image id changes, throttles the probe, and survives a hung or failed probe (PR 112 findings MC-327ce2, MC-7e973e) |
 | `tests/test_doctor_editor.py` | extended: the `image-too-old` row names the rebuild command |
 | `tests/test_review_startup.py` | extended: `1.23.0` is an accepted evidence schema that preserves bound findings |
 | `tests/test_review_evidence.py` | extended: an unknown or missing version still raises `Unsupported or missing evidence schema` |
@@ -53,13 +53,16 @@ Invocation: the real `create_app` with a seeded `worker_status` settings row and
 cases run the real command in a subprocess over the same database.
 
 D7 shape under test: `worker_status["review_image"] = {"id": str, "editor_contract": str|null}`.
-A row without the label is `image-too-old` when the socket is absent; there being no row at all
-is `not-running`; a label that is not a non-negative integer counts as missing; with a live
+A row without the label is `image-too-old` when the socket is absent; an explicit
+`"review_image": null` (the worker says it could not inspect) is `not-running`; there being no
+`review_image` key at all (an older worker) is `image-too-old`, and no row at all is
+`not-running`; a label that is not a non-negative integer counts as missing; with a live
 socket the label is irrelevant and `meta` decides `ready`/`contract-mismatch`.
 
 | Contract | Test | Observable |
 |----------|------|------------|
 | Socket absent, no `review_image` / no label / null label | `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[no-review-image,no-label,null-label]` | `editor.state == "image-too-old"`, `contract is None` |
+| Socket absent, explicit `"review_image": null` (could not inspect) | `::test_a_missing_socket_uses_the_reported_review_image_label[null-review-image]` | `not-running`, not `image-too-old`: the worker has no evidence for an old image |
 | Socket absent, label not an integer | `::test_a_missing_socket_uses_the_reported_review_image_label[not-an-integer,float-string,float]` | `image-too-old` |
 | Socket absent, label present | `::test_a_missing_socket_uses_the_reported_review_image_label[label-present]` | `not-running` |
 | No status record | `::test_a_missing_socket_uses_the_reported_review_image_label[no-status-record]` | `not-running` (the raw row is absent, not merely empty) |
@@ -74,26 +77,56 @@ common `--format`/`-f` templates. No Docker daemon is reached. `_FakeProcess` al
 failed exit, a pipe that never closes and `kill()`/`wait()` reaping, for the two review
 findings below.
 
-### Heartbeat robustness against a stuck or failed image probe (review of PR 112)
+### Heartbeat robustness against a stuck, failed or repeated image probe (review of PR 112)
 
-Two findings from the PR 112 review are pinned here. Both tests are ordinary tests — no
-expected-failure marker, no skip — so they are **red on `09d38c3`** until the fix lands, and
-they cover the guard itself: deleting the timeout, or overwriting the record with a failed
-read, fails them.
+Two findings from the PR 112 review are pinned here, plus the throttled probe the operator
+asked for while fixing them. All of these are ordinary tests — no expected-failure marker, no
+skip — so they are **red on `4ac5ff8`** until the fix lands, and they cover the guards
+themselves: deleting the timeout, dropping the throttle, or overwriting the record with a failed
+read fails them.
+
+The fix they target: `localci.controller.REVIEW_IMAGE_TIMEOUT = 5.0` and
+`REVIEW_IMAGE_REFRESH_SECONDS = 30.0`; `read_review_image()` runs `docker image inspect` under
+`asyncio.wait_for` and kills and reaps the process on timeout; a new `refresh_review_image()`
+runs at most once per interval unless `LOCALCI_REVIEW_IMAGE` changed; a successful read replaces
+`self.review_image`, a failed read keeps the last successful value, and a failed read after a
+reference change (or before any success) records `None` — explicitly unknown.
 
 | Contract | Test | Observable |
 |----------|------|------------|
-| MC-327ce2: a hung `docker image inspect` is bounded by `localci.controller.REVIEW_IMAGE_TIMEOUT`, and the timed-out process is killed | `test_worker.py::test_a_hung_review_image_probe_does_not_stall_the_heartbeat` | with the constant monkeypatched to 0.05 s, a later heartbeat pass still advances `worker_status.heartbeat` within the `wait_for` bound, keeps the previous `review_image` id/label, and every fake that blocked `communicate()` was `kill()`ed |
-| MC-7e973e: a non-zero exit keeps the last inspected image | `test_worker.py::test_a_failed_review_image_probe_keeps_the_last_label[nonzero-exit]` | after the second pass, `worker_status.review_image` is still `{"id": …, "editor_contract": "1"}`, not `null`; at least two probes ran |
+| The probe has a deadline and a refresh interval | `test_worker.py::test_the_review_image_probe_has_a_deadline_and_a_refresh_interval` | `REVIEW_IMAGE_TIMEOUT == 5.0`, `REVIEW_IMAGE_REFRESH_SECONDS == 30.0` |
+| MC-327ce2: a hung `docker image inspect` is bounded by `REVIEW_IMAGE_TIMEOUT`, and the timed-out process is killed | `::test_a_hung_review_image_probe_does_not_stall_the_heartbeat` | with the constant monkeypatched to 0.05 s, a later heartbeat pass still advances `worker_status.heartbeat` within the `wait_for` bound, keeps the previous `review_image` id/label, and every fake that blocked `communicate()` was `kill()`ed |
+| MC-7e973e: a non-zero exit keeps the last inspected image | `::test_a_failed_review_image_probe_keeps_the_last_label[nonzero-exit]` | after the second pass, `worker_status.review_image` is still `{"id": …, "editor_contract": "1"}`, not `null`; at least two probes ran |
 | MC-7e973e: an `OSError` keeps the last inspected image | `::test_a_failed_review_image_probe_keeps_the_last_label[oserror]` | same observable, with `create_subprocess_exec` raising `FileNotFoundError` |
 | The distinction: nothing inspected yet is still `null` | `::test_a_first_failed_review_image_probe_reports_no_image` | `review_image is None` in the first written record, so `editor_state()` can still answer `image-too-old` |
+| An unchanged reference is inspected once, not on every two-second pass | `::test_a_long_refresh_interval_keeps_one_probe_across_heartbeat_passes` | with the interval at 600 s, a second pass advances `heartbeat` with `inspected == 1` and keeps the same record |
+| A changed reference is inspected at once; a failed read of it is unknown | `::test_a_changed_review_image_ref_is_inspected_at_once_and_a_failure_is_unknown` | inside the 600 s interval the second pass does not probe (`inspected == 1`); after `LOCALCI_REVIEW_IMAGE` changes the next pass probes (`inspected >= 2`) and, failing, writes `review_image: null` — not the previous image's label |
+| Explicit `review_image: null` is unknown, not an old image | `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[null-review-image]`, `::test_the_state_command_reports_the_same_label_driven_state[null-review-image]` | `not-running` with `contract is None`; `no-review-image` (key absent) and `no-label` (object without label) stay `image-too-old` |
 
-Current-code failure modes (recorded before the fix): the hung case raises `TimeoutError` from
-the 8 s `asyncio.wait_for` around the pump — the heartbeat never writes its second record
-because `await proc.communicate()` never returns; both failed-probe cases assert
-`None == {"id": …, "editor_contract": "1"}`, because `heartbeat` assigns the `None` of a
-failed read over `self.review_image`. The first-failed-probe test passes on both revisions
-(characterisation).
+The three earlier red tests (`test_a_hung_review_image_probe_does_not_stall_the_heartbeat` and
+both `test_a_failed_review_image_probe_keeps_the_last_label` params) monkeypatch
+`REVIEW_IMAGE_REFRESH_SECONDS` to 0.05 s next to `REVIEW_IMAGE_TIMEOUT`, so the second pass
+really probes inside the bounded wait; the label test does the same so an image-id change is
+still observed. `_FakeProcess.kill()` now also releases the `hang` event, so a timeout path that
+kills before it reaps sees `communicate()` return instead of blocking on the same pipe again.
+
+Current-code failure modes (observed at `4ac5ff8`, log
+`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-red.log`): the constants test raises
+`AttributeError` (neither constant exists); the hung case raises `TimeoutError` from the 8 s
+`asyncio.wait_for` around the pump — the heartbeat never writes its second record because
+`await proc.communicate()` never returns; both failed-probe cases assert `None == {"id": …,
+"editor_contract": "1"}`, because `heartbeat` assigns the `None` of a failed read over
+`self.review_image`; the long-interval case sees `inspected == 2`; the changed-reference case
+sees `inspected == 2` before the reference ever changed (there is no throttle); and
+`null-review-image` answers `image-too-old` in both tables. The first-failed-probe test passes on
+both revisions (characterisation).
+
+A throwaway worktree was used to check the suite can green: a scratch implementation of exactly
+the fix above turned these 57 tests green (log
+`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-green-simulation.log`; never
+committed). It also showed the hung test earns its keep — `TimeoutError` subclasses `OSError`, so
+`except OSError` listed before `except TimeoutError` returns `None` without killing the process
+and the test fails on the unreaped pipe.
 
 ### §10 evidence schema (D5)
 
@@ -102,6 +135,33 @@ failed read over `self.review_image`. The first-failed-probe test passes on both
 | `1.23.0` is accepted and preserves bound findings | `test_review_startup.py::test_new_image_evidence_schema_preserves_bound_findings[1.23.0]` | `recover_findings` returns the change-scoped findings for a bound packet |
 | Older versions keep working | `::test_new_image_evidence_schema_preserves_bound_findings[1.19.0,1.21.0]` | unchanged, pass before and after |
 | An unknown or missing version fails closed | `test_review_evidence.py::test_an_unknown_or_missing_evidence_schema_is_refused` (`1.24.0`, missing) | `ValueError("Unsupported or missing evidence schema")` |
+
+## PR 112 follow-up round (red suite at `4ac5ff8`)
+
+The two findings and the throttled probe they imply are pinned with **no expected-failure
+marker**: the tests are plain red until the fix commits, so the implementation wave runs them as
+ordinary tests.
+
+Red run, `uv run pytest -q tests/test_worker.py tests/test_editor_state.py` at `4ac5ff8`:
+**8 failed, 49 passed** in 33.5 s — every wait is bounded, nothing hangs. Log
+`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-red.log`. The eight:
+
+- `test_worker.py::test_the_review_image_probe_has_a_deadline_and_a_refresh_interval`
+- `test_worker.py::test_a_hung_review_image_probe_does_not_stall_the_heartbeat`
+- `test_worker.py::test_a_failed_review_image_probe_keeps_the_last_label[nonzero-exit]`
+- `test_worker.py::test_a_failed_review_image_probe_keeps_the_last_label[oserror]`
+- `test_worker.py::test_a_long_refresh_interval_keeps_one_probe_across_heartbeat_passes`
+- `test_worker.py::test_a_changed_review_image_ref_is_inspected_at_once_and_a_failure_is_unknown`
+- `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label[null-review-image]`
+- `test_editor_state.py::test_the_state_command_reports_the_same_label_driven_state[null-review-image]`
+
+Characterisations in the same run, passing before and after: the heartbeat label test and
+`test_a_first_failed_review_image_probe_reports_no_image`, plus the 22 `test_editor_state.py`
+label cases (including `no-review-image` and `no-label`, still `image-too-old`). Static tier at
+`4ac5ff8`: `ruff check .`, `ruff format --check .` and `pyright -p pyproject.toml` clean.
+
+Reconciliation for this round is due when the fix lands: the same command must report the 8
+passing unmarked and the two files green (57 tests). The outcome goes here.
 
 ## Reconciliation record (W2.R, W3.R, W4.R)
 
