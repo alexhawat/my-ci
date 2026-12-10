@@ -1823,3 +1823,97 @@ async def test_sysbox_artifact_copy_keeps_only_regular_files_inside_the_destinat
     await runner.copy_artifacts_from_worker("worker", dest, sysbox=True)
     assert not (tmp_path / "artifacts" / "escaped.txt").exists()
     assert "Could not copy CI artifacts" in runner.log_path.read_text()
+
+
+# Time limits ---------------------------------------------------------------------------------
+
+
+class Clock:
+    """The ``time`` module as the runner sees it, with a monotonic clock the test moves forward."""
+
+    def __init__(self):
+        self.elapsed = 0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return time.monotonic() + self.elapsed
+
+
+def run_for(runner, monkeypatch, seconds):
+    """Make the runner's next command appear to have been running for ``seconds``."""
+    clock, cancelled, calls = Clock(), runner.cancelled, 0
+
+    def advance():
+        nonlocal calls
+        calls += 1
+        # Called once before the command starts, then on every poll while it runs.
+        if calls == 2:
+            clock.elapsed += seconds
+        cancelled()
+
+    monkeypatch.setattr("localci.runner.time", clock)
+    monkeypatch.setattr(runner, "cancelled", advance)
+    return clock
+
+
+def workflow_flow(tmp_path, monkeypatch, seconds):
+    """A run whose workflow command is a real process that appears to take ``seconds``."""
+    flow = ReviewFlow(tmp_path, monkeypatch)
+    finished = tmp_path / "workflow-finished"
+    script = f"import pathlib,time; time.sleep(1); pathlib.Path({str(finished)!r}).touch()"
+
+    async def command(*args, **kwargs):
+        if "act" not in args:
+            return await ReviewFlow.command(flow, *args, **kwargs)
+        run_for(flow.runner, monkeypatch, seconds)
+        result = await Runner.command(flow.runner, sys.executable, "-c", script, **kwargs)
+        flow.runner.completed_jobs = 1
+        return result
+
+    flow.runner.command = command
+    return flow, finished
+
+
+@pytest.mark.parametrize(("settings", "seconds"), [({}, 3700), ({"timeout": 14400}, 14000)])
+async def test_a_workflow_may_run_for_the_whole_configured_timeout(tmp_path, monkeypatch, settings, seconds):
+    flow, finished = workflow_flow(tmp_path, monkeypatch, seconds)
+    row = await flow.execute({"review": False, "workflows": [".github/workflows/ci.yml"], **settings})
+    assert row["state"] == "success", row["message"]
+    assert finished.exists()
+
+
+async def test_a_workflow_past_the_configured_timeout_is_killed_and_named(tmp_path, monkeypatch):
+    flow, finished = workflow_flow(tmp_path, monkeypatch, 1801)
+    row = await flow.execute({"review": False, "workflows": [".github/workflows/ci.yml"], "timeout": 1800})
+    expected = "run reached its timeout of 30 minutes during ci.yml"
+    assert (row["state"], row["message"]) == ("error", f"ci.yml: error ({expected})")
+    step = next(s for s in json.loads(row["steps"]) if s["name"] == "ci.yml")
+    assert (step["state"], step["message"]) == ("error", expected)
+    assert not finished.exists()
+
+
+async def test_a_run_that_ends_after_its_deadline_does_not_blame_a_step(tmp_path, monkeypatch):
+    flow = ReviewFlow(tmp_path, monkeypatch)
+    clock = Clock()
+    monkeypatch.setattr("localci.runner.time", clock)
+
+    async def command(*args, **kwargs):
+        if "act" in args:
+            clock.elapsed = 91
+        return await ReviewFlow.command(flow, *args, **kwargs)
+
+    flow.runner.command = command
+    row = await flow.execute({"review": False, "workflows": [".github/workflows/ci.yml"], "timeout": 90})
+    assert row["state"] == "error"
+    assert row["message"] == "run reached its timeout of 90 seconds during the final checks"
+
+
+@pytest.mark.parametrize(("limit", "shown"), [({}, "60 minutes"), ({"max_seconds": 600}, "10 minutes")])
+async def test_other_commands_keep_their_own_limit_and_name_it(tmp_path, monkeypatch, limit, shown):
+    runner = log_runner(tmp_path)
+    runner.deadline = time.monotonic() + 7200
+    run_for(runner, monkeypatch, 3601)
+    with pytest.raises(TimeoutError, match=f"^sleep timed out after {shown} during Setup$"):
+        await runner.command("sleep", "30", **limit)
