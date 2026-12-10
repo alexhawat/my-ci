@@ -68,7 +68,7 @@ function makeFixture() {
     tag: 'workflow', repo, pr: 148, run: runs[0].id, attempt: 2, message: 'Expected invoice total 4.25, received 4.24.' }];
   const lanes = { settings: { interval_seconds: 60 }, repos: [] };
   const editor = {
-    state: { state: 'ready', detail: '', contract: 1 },
+    state: { state: 'ready', detail: '', contract: 2 },
     repos: [
       { repo, mode: 'run', review: true, reviewers: 'my-ci', threshold: 'minor',
         blockers: ['missing-credential: OPENAI_API_KEY'] },
@@ -191,7 +191,7 @@ function getResponse(fixture, url) {
     case '/api/auto-merge': return { settings: { interval_seconds: 60 }, results: {} };
     case '/api/lanes': return fixture.lanes;
     case '/api/lanes/settings': return fixture.lanes.settings;
-    case '/api/editor/v1': return { contract: 1, editor: fixture.editor.state };
+    case '/api/editor/v1': return { contract: 2, editor: fixture.editor.state };
     case '/api/editor/v1/repos': return fixture.editor.repos;
     case '/api/update': return { current: 'b'.repeat(40), update: {}, latest: { sha: 'b'.repeat(40), branch: 'main' } };
     case '/api/analytics': {

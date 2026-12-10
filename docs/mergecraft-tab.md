@@ -20,6 +20,28 @@ answer `404`.
 - **The state when the editor cannot run.** One panel in place of the frame, with the command
   that fixes it; the repository list stays visible.
 
+## Pipelines with parallel reviewers and per-reviewer options
+
+A stored pipeline can now hold what mergeCraft's roster can. Its reviewers run in
+sequence or in parallel (each names one earlier reviewer to run after, or none to run
+alongside the other first-level reviewers), and each may carry a lens, a timeout of
+60-900 seconds, and a **required** flag. A reviewer that is not required is read only
+when `review.rosterRequired` is `marked`; my-ci sets that value when any stored reviewer
+is optional.
+
+The **Configure** dialog's chain editor still edits only pipelines it can express in the
+old shape: reviewers in sequence, with no lens, required, and the default timeout and
+names. A stored pipeline with anything else is shown as a summary with **Edit in
+mergeCraft** instead of the graph, and a repository save from that dialog leaves the
+stored pipeline unchanged. Edit those pipelines in the tab.
+
+Each model slot keeps its own key. my-ci hands a slot its key as an environment variable
+named in the roster's `credentialEnv` (`LOCALCI_REVIEW_KEY_<reviewer>_<position>`); the
+review image reads it for that attempt only and removes it before a model CLI starts, so
+the same model can appear twice with different keys. The retired image patch and its
+control file are gone: a run writes `review-config.yaml`, the env file and the bootstrap,
+and no `local-review-pipeline` file.
+
 ## Where a save goes
 
 - **my-ci settings and my-ci reviewers** are stored at once through the same validation and the

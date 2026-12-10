@@ -127,6 +127,59 @@ def apply(root):
             diff_path=str(materialization.path), evidence_packet_path=packet_path,
         )""",
     )
+    # A bound secondary reviewer runs under the same live budget as the primary:
+    # plan 0003's slot-bound dispatch is the seam that replaces the deleted
+    # localci_review_pipeline.run_attempt wrapper.
+    replace(
+        "review/roster_execution.py",
+        "    async def _invoke() -> AgentResult:\n"
+        "        from mergecraft.tracing import get_tracer_from_settings\n"
+        "        from mergecraft.tracing.signals import agent_run_span\n"
+        "\n"
+        "        with agent_run_span(\n"
+        "            get_tracer_from_settings(settings),\n"
+        "            agent_id=record_as,\n"
+        '            role="reviewer",\n'
+        "            executed_model=attempt_model,\n"
+        "        ):\n"
+        "            return await attempt_agent.run(run_ctx)\n",
+        "    reported_usage = None\n"
+        "\n"
+        "    async def _invoke() -> AgentResult:\n"
+        "        nonlocal reported_usage\n"
+        "        from mergecraft.tracing import get_tracer_from_settings\n"
+        "        from mergecraft.tracing.signals import agent_run_span\n"
+        "\n"
+        "        with agent_run_span(\n"
+        "            get_tracer_from_settings(settings),\n"
+        "            agent_id=record_as,\n"
+        '            role="reviewer",\n'
+        "            executed_model=attempt_model,\n"
+        "        ):\n"
+        "            from mergecraft.localci_live_budget import bind\n"
+        "\n"
+        "            with bind(tool_context.budget_tracker) as live_budget:\n"
+        "                result = await attempt_agent.run(run_ctx)\n"
+        "            reported_usage = live_budget.reported_usage(result.usage)\n"
+        "            return result\n",
+    )
+    replace(
+        "review/roster_execution.py",
+        "        charge_reviewer_usage(\n"
+        "            tool_state=tool_state,\n"
+        "            budget_tracker=tool_context.budget_tracker,\n"
+        "            usage=result.usage,\n"
+        "            model=attempt_model,\n"
+        "            streamed=run_ctx.stream_charges,\n"
+        "        )\n",
+        "        charge_reviewer_usage(\n"
+        "            tool_state=tool_state,\n"
+        "            budget_tracker=tool_context.budget_tracker,\n"
+        "            usage=reported_usage if reported_usage is not None else result.usage,\n"
+        "            model=attempt_model,\n"
+        "            streamed=run_ctx.stream_charges,\n"
+        "        )\n",
+    )
 
 
 if __name__ == "__main__":

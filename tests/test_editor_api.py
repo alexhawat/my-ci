@@ -21,6 +21,7 @@ from editor_support import (
     BASE_TEXT,
     LOGIN,
     PIPELINE,
+    PIPELINE_V2,
     REPO_CONFIG,
     SECRET,
     SETTINGS,
@@ -45,7 +46,7 @@ def editor(tmp_path, monkeypatch):
 
 def test_index_reports_the_contract_and_the_editor_state(editor):
     body = editor.http.get(f"{API}/").json()
-    assert body["contract"] == 1
+    assert body["contract"] == 2
     assert body["editor"] == {
         "state": "not-running",
         "detail": "The editor socket is not there",
@@ -425,7 +426,7 @@ def test_an_operator_can_remove_the_last_reviewer(editor):
     assert json.loads(editor.controller.store.repo("o/r")["config"])["review_pipeline"] == PIPELINE
 
     loaded = editor.http.get(url("o/r")).json()
-    assert loaded["pipeline"] == PIPELINE
+    assert loaded["pipeline"] == PIPELINE_V2
     response = editor.http.put(
         url("o/r", "/review"),
         json={"revision": loaded["revision"], "settings": SETTINGS, "pipeline": []},
@@ -628,7 +629,7 @@ def test_a_bearer_agent_token_is_not_a_dashboard_session(tmp_path, monkeypatch):
         # The same request with the dashboard identity is answered by the editor route.
         allowed = harness.http.get(f"{API}/", headers={**headers, "Tailscale-User-Login": LOGIN})
         assert allowed.status_code == 200
-        assert allowed.json()["contract"] == 1
+        assert allowed.json()["contract"] == 2
 
 
 def test_a_write_with_the_wrong_origin_is_403(editor):

@@ -1,5 +1,7 @@
 agents:
   reviewer:
+    credentialEnv:
+    - LOCALCI_REVIEW_KEY_0_0
     modelChain:
     - openai/gpt-5
     required: true

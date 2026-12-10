@@ -1601,10 +1601,6 @@ class Runner:
                         effective.config["modeInstructions"] = instructions
                         review_control = work / "review-control"
                         review_control.mkdir()
-                        if effective.routes:
-                            (review_control / "local-review-pipeline").write_text(
-                                json.dumps(effective.routes)
-                            )
                         shutil.copyfile(
                             Path(__file__).with_name("review_bootstrap.py"),
                             review_control / "review-bootstrap.py",

@@ -111,7 +111,7 @@ def test_meta_is_a_get_with_no_body(tmp_path, monkeypatch):
     with editor_app(tmp_path, monkeypatch) as harness:
         response = harness.http.get("/api/editor/v1/compute/meta", headers={"Tailscale-User-Login": LOGIN})
         assert response.status_code == 200
-        assert response.json()["contract"] == 1
+        assert response.json()["contract"] == 2
         calls = harness.stub.calls("/api/hosted/meta")
         assert len(calls) == 2  # the state probe and the forwarded GET
         call = calls[-1]
