@@ -215,6 +215,9 @@ async def exercise(root: Path, retry: bool) -> None:
         else [("reviewer-2", A, "fixture-0"), ("reviewer-3", C, "fixture-2")]
     )
     assert attempts == expected, (attempts, summary)
+    # One usage row per attempt: a charged-but-unlisted attempt would pass the
+    # token and cost totals alone.
+    assert len(tool.tool_state.usage_entries) == len(attempts), tool.tool_state.usage_entries
     assert tracker.tokens_used == 15 * len(attempts)
     assert abs(tracker.cost_used - 0.01 * len(attempts)) < 1e-9
     # Row 9: a required reviewer's failure is the run's hard error; the optional

@@ -79,13 +79,6 @@ def positions_differ(chain: list[ReviewSlot]) -> list[ReviewSlot]:
     return chain
 
 
-def validate_pipeline(chains: list[ReviewChain]) -> list[ReviewChain]:
-    """Shape 1's rule: no two positions of a chain share a model and credential."""
-    for chain in chains:
-        positions_differ(chain)
-    return chains
-
-
 def positional_name(index: int) -> str:
     """How my-ci names the reviewer at *index* (friend spec §3.2)."""
     return "reviewer" if index == 0 else f"reviewer-{index + 1}"

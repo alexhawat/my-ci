@@ -123,17 +123,17 @@ def test_the_review_pipeline_patch_and_module_are_gone_from_the_image():
     assert "test_live_budget.py" in dockerfile
 
 
-def test_the_live_budget_patch_is_unchanged():
-    """D8a re-fits the patch script; the image test is a contract and stays byte-equal."""
-    import subprocess
+def test_the_live_budget_patch_test_is_unchanged():
+    """D9: the image test is a contract and stays byte-equal to the base version.
 
-    result = subprocess.run(
-        ["git", "diff", "--quiet", "--", "patches/test_live_budget.py"],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-    )
-    assert result.returncode == 0, result.stderr.decode()
+    A content hash, not a working-tree diff: a committed edit to the file must
+    fail this test too.
+    """
+    import hashlib
+
+    expected = "b807d61ca581971df6099db606856b065ccaef413d6cc00c0ab6f3e3101f151b"
+    actual = hashlib.sha256((ROOT / "patches" / "test_live_budget.py").read_bytes()).hexdigest()
+    assert actual == expected, "patches/test_live_budget.py changed; D9 keeps it unedited"
 
 
 def test_every_patch_test_is_copied_and_run_without_network():

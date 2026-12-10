@@ -11,7 +11,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from localci.review_pipeline import Reviewer, pipeline_v2, positional_name
+from localci.review_pipeline import pipeline_v2, positional_name
 
 
 def slot(model="openai/gpt-5", credential="OPENAI_API_KEY", label="Primary"):
@@ -146,5 +146,19 @@ def test_a_v2_pipeline_is_stored_unchanged_through_the_editor_api(tmp_path, monk
     assert saved == stored
 
 
-def test_the_reviewer_model_is_the_one_documented_reader():
-    assert Reviewer is not None
+def test_a_reviewer_chain_of_four_slots_is_refused():
+    with pytest.raises(ValidationError) as error:
+        pipeline_v2(
+            [
+                reviewer(
+                    "reviewer",
+                    chain=[
+                        slot(),
+                        slot("openai/gpt-5-mini", "A_API_KEY"),
+                        slot("anthropic/a", "B_API_KEY"),
+                        slot("google/gemini-2", "GEMINI_API_KEY"),
+                    ],
+                )
+            ]
+        )
+    assert "3" in str(error.value)

@@ -14,7 +14,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from localci.policy import take_review_skip_globs
-from localci.review_pipeline import BUILTIN_KEYS, pipeline_v2
+from localci.review_pipeline import BUILTIN_KEYS, pipeline_v2, positional_name
 
 # (key, value, reason shown to the operator): the settings a run may never take from
 # the trusted base configuration or from a pull request.
@@ -121,9 +121,9 @@ def effective_review_config(
     the older code raised them (chain by chain, the provider before the credential,
     then the sections a token ceiling reads).  ``base`` is not mutated.
 
-    ``provider_env`` and ``routes`` are built only when the secret values are given:
-    the runner passes them, the editor API asks about stored names instead.  A base
-    that is not a mapping cannot be used at all, so it reports one blocker and no
+    ``provider_env`` is built only when the secret values are given: the runner
+    passes them, the editor API asks about stored names instead.  A base that is
+    not a mapping cannot be used at all, so it reports one blocker and no
     resolved values.
     """
 
@@ -177,12 +177,12 @@ def effective_review_config(
 
 
 def reviewer_name(index: int) -> str:
-    """How a local pipeline names the reviewer of chain ``index`` (friend spec §3.2).
+    """How a local pipeline names the reviewer at *index* (friend spec §3.2).
 
-    The config builder and the audit trail both derive their names here, so the roster a
-    save writes and the ``changed`` names it records cannot drift apart.
+    The one rule lives in :func:`localci.review_pipeline.positional_name`; this name
+    stays importable for the audit trail and the editor model.
     """
-    return "reviewer" if index == 0 else f"reviewer-{index + 1}"
+    return positional_name(index)
 
 
 def apply_review_pipeline(
@@ -293,7 +293,11 @@ def apply_review_pipeline(
     }
     if not_required:
         review = config.get("review")
-        if isinstance(review, dict):
+        if review is None:
+            # mergeCraft's default is ``all``; an optional reviewer needs the
+            # ``marked`` switch even when the base has no ``review`` block.
+            pipeline_config["review"] = {"rosterRequired": "marked"}
+        elif isinstance(review, dict):
             pipeline_config["review"] = {**review, "rosterRequired": "marked"}
     return ReviewPipeline(
         config=pipeline_config,

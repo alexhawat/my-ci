@@ -11,7 +11,7 @@ contract pinned here is:
   and ``slot``;
 * ``origins.agents`` / ``origins.keys`` say who set each value;
 * ``fixed`` names every value my-ci imposes, with a reason;
-* ``provider_env`` and ``routes`` exist only when secret values are supplied.
+* ``provider_env`` exists only when secret values are supplied; ``routes`` is gone.
 
 Every test here is red until W2 creates the module.
 """
@@ -244,6 +244,24 @@ def test_lens_and_timeout_are_carried_to_the_binding():
 def test_one_not_required_reviewer_marks_the_roster_required():
     result = effective(
         base_config(),
+        pipeline=v2(
+            reviewer(
+                "reviewer",
+                required=False,
+                slots=(("Primary", "openai/gpt-5", "OPENAI_API_KEY"),),
+            )
+        ),
+        secret_names={"OPENAI_API_KEY"},
+        secrets={"OPENAI_API_KEY": SECRET},
+    )
+    assert result.config["review"]["rosterRequired"] == "marked"
+    assert result.origins.keys["review.rosterRequired"] == "my-ci"
+
+
+def test_an_optional_reviewer_marks_the_roster_even_without_a_review_section():
+    """The base may have no ``review`` block; mergeCraft's default is ``all``."""
+    result = effective(
+        {"agents": {"verifier": {"role": "verifier"}}},
         pipeline=v2(
             reviewer(
                 "reviewer",

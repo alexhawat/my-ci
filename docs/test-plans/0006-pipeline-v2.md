@@ -30,6 +30,9 @@ Characterisations that stayed unedited: `tests/test_review_policy.py`,
 `patches/test_live_budget.py`, `patches/test_compaction_usage.py`,
 `patches/test_review_loop.py`.
 
-The browser gate (`npm --prefix tests/browser test`) and the image build were not run in
-this execution because the operator restricted this run to code and tests without live
-network or Docker gates.
+The image gates ran: the baseline image was built (23 PASS), the pre-0005 image refused
+`credentialEnv` with exit 30, the pinned image proved the private-name rule, and the
+`c10cf8d9` image built with all 14 tests (23 PASS) and label 2. The browser gate
+(`npm --prefix tests/browser test`) was not run: its `node_modules` were absent and
+installing them was outside this run's approvals; D12 is covered at the Node level and
+by the committed browser spec.
