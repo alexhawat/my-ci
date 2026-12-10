@@ -10,6 +10,7 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/mergecraft.yml"
 HEAD = "a" * 40
+POLICY = {"ACTION_OUTCOME": "success", "REVIEWED_HEAD_SHA": HEAD}
 
 
 def job_step(job, label):
@@ -36,6 +37,30 @@ def job_step(job, label):
         ("neutral", "neutral", "infra_error", {"REVIEW_SKIP_RECOGNIZER": "ignorePaths"}, "ignored"),
         ("", "", "infra_error", {"HAS_SDK_AUTH": "false"}, None),
         ("", "", "", {"ACTION_OUTCOME": "success"}, None),
+        # A review-policy skip passes only on this event's head, after a clean step.
+        ("neutral", "neutral", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, "policy"),
+        (
+            "neutral",
+            "neutral",
+            "",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": "b" * 40},
+            None,
+        ),
+        (
+            "neutral",
+            "neutral",
+            "",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": ""},
+            None,
+        ),
+        (
+            "neutral",
+            "neutral",
+            "infra_error",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", "REVIEWED_HEAD_SHA": HEAD},
+            None,
+        ),
+        ("neutral", "success", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, None),
     ],
 )
 def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
@@ -79,6 +104,7 @@ def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
             "HEAD_SHA": HEAD,
             "REVIEW_VERDICT": packet,
             "REVIEW_SKIP_RECOGNIZER": "",
+            "REVIEWED_HEAD_SHA": "",
             "HAS_SDK_AUTH": "true",
             "ACTION_OUTCOME": "failure",
             "FAILOVER_ELIGIBLE": "false",
@@ -170,3 +196,21 @@ def test_ci_wait_cannot_add_outputs_through_a_job_name(tmp_path):
     names = outputs["failed_names"]
     assert names.startswith("CI (unit)stateinjected, CI (")
     assert len(names) <= 400 and "\n" not in names and "=" not in names
+
+
+@pytest.mark.parametrize(
+    "reviewer,passes",
+    [
+        ("claude", True),
+        ("sdk", True),
+        ("ignored", True),
+        ("policy", True),
+        ("manual", True),
+        ("", False),
+        ("other", False),
+    ],
+)
+def test_required_job_accepts_only_known_review_paths(reviewer, passes):
+    enforce = job_step("review", "Enforce the primary result")
+    env = os.environ | {"PRIMARY_RESULT": "success", "REVIEWER": reviewer}
+    assert (subprocess.run(["bash", "-c", enforce], env=env, capture_output=True).returncode == 0) == passes
