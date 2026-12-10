@@ -191,7 +191,7 @@ async def test_publish_comments_retry_without_losing_final_phase(tmp_path):
     await controller.publish()
     assert [call.args[1] for call in controller.github.comment.call_args_list] == ["ci"]
     controller.github.comment.reset_mock()
-    controller.store.finish(rid, "error", "Review exceeded timeout")
+    controller.store.finish(rid, "error", "docker timed out after 51 minutes during mergeCraft")
     controller.github.comment.side_effect = RuntimeError("GitHub unavailable")
     await controller.publish()
     assert controller.store.rows("SELECT published FROM runs")[0]["published"] == 0
@@ -201,7 +201,7 @@ async def test_publish_comments_retry_without_losing_final_phase(tmp_path):
     controller.publish_backoff.clear()
     await controller.publish()
     assert [call.args[1] for call in controller.github.comment.call_args_list] == ["ci", "review"]
-    assert "timeout" in controller.github.comment.call_args.args[2]
+    assert "timed out after 51 minutes" in controller.github.comment.call_args.args[2]
     assert controller.store.rows("SELECT published FROM runs")[0]["published"] == 1
 
 

@@ -636,12 +636,20 @@ def offline_review_prompt(head: str, base: str) -> str:
     )
 
 
+def duration(seconds: float) -> str:
+    seconds = round(seconds)
+    if seconds % 60:
+        return f"{seconds} seconds"
+    return "1 minute" if seconds == 60 else f"{seconds // 60} minutes"
+
+
 class Runner:
     def __init__(self, store: Store, github: GitHub, root: Path, secret_reader):
         self.store, self.github, self.root, self.secret_reader = store, github, root, secret_reader
         self.log_path = root / "unused"
         self.run: dict = {}
         self.sensitive: list[str] = []
+        self.time_limit = 7200
         self.deadline = 0.0
         self.completed_jobs = 0
         self._lane = ContextVar("runner_lane", default="setup")
@@ -720,7 +728,7 @@ class Runner:
                     self.event_count += 1
         self.store.append_events(events)
 
-    def cancelled(self):
+    def check_cancel(self):
         rows = self.store.rows("SELECT cancel,end_reason FROM runs WHERE id=?", (self.run["id"],))
         if rows and rows[0]["cancel"]:
             raise Cancelled(
@@ -728,8 +736,16 @@ class Runner:
                 if rows[0]["end_reason"] == PR_PAUSED
                 else "Cancelled by operator or superseded PR revision"
             )
+
+    def check_deadline(self, step: str | None = None):
         if time.monotonic() > self.deadline:
-            raise TimeoutError("Run exceeded its wall-clock limit")
+            raise TimeoutError(
+                f"run reached its timeout of {duration(self.time_limit)} during {step or self.phase}"
+            )
+
+    def cancelled(self):
+        self.check_cancel()
+        self.check_deadline()
 
     async def command(
         self,
@@ -738,7 +754,7 @@ class Runner:
         env: dict | None = None,
         capture: bool = False,
         check: bool = True,
-        max_seconds: int = 3600,
+        max_seconds: int | None = 3600,
         honor_cancel: bool = True,
         output: Path | None = None,
         quiet: bool = False,
@@ -746,6 +762,10 @@ class Runner:
         stdout_file: Path | None = None,
     ) -> tuple[int, str]:
         """Run a command; ``honor_cancel=False`` is for bounded cleanup that must run anyway.
+
+        The command is killed after ``max_seconds``, and also at the run's deadline when it
+        honors cancellation. ``max_seconds=None`` leaves only the deadline, for work that may
+        use the whole run.
 
         Uncaptured, stdout and stderr go to the run log together, in order. With
         ``capture`` stdout is returned as text instead (undecodable bytes replaced);
@@ -865,8 +885,12 @@ class Runner:
             while proc.returncode is None:
                 if honor_cancel:
                     await asyncio.to_thread(self.cancelled)
-                if time.monotonic() - start > max_seconds:
-                    raise TimeoutError(f"{args[0]} exceeded timeout")
+                if max_seconds is None:
+                    self.check_deadline()
+                elif time.monotonic() - start > max_seconds:
+                    raise TimeoutError(
+                        f"{args[0]} timed out after {duration(max_seconds)} during {self.phase}"
+                    )
                 for reader in readers:
                     if reader.done() and reader.exception():
                         raise reader.exception()  # type: ignore[misc]
@@ -1058,7 +1082,8 @@ class Runner:
         # Every other skip (Dependabot, disabled, credentials, errors) still blocks it.
         skipped_by_policy = False
         use_lightweight_jobs = False
-        self.deadline = time.monotonic() + config.get("timeout", 7200)
+        self.time_limit = config.get("timeout", 7200)
+        self.deadline = time.monotonic() + self.time_limit
         work = self.root / "work" / run["id"]
         checkout, control = work / "repo", work / "control"
         self.log_path = self.root / "logs" / f"{run['id']}.log"
@@ -1505,7 +1530,7 @@ class Runner:
                             await self.copy_to_worker(
                                 name, secret_file, f"/control/{filename}.secrets", sysbox
                             )
-                            code, _ = await self.command(*args, check=False)
+                            code, _ = await self.command(*args, check=False, max_seconds=None)
                         finally:
                             removed = await remove_worker_secrets(filename)
                         if not removed:
@@ -1846,7 +1871,8 @@ class Runner:
                     "blocked",
                     "No checks executed; check workflow conditions and variables",
                 )
-            await asyncio.to_thread(self.cancelled)
+            await asyncio.to_thread(self.check_cancel)
+            self.check_deadline("the final checks")
         except asyncio.CancelledError:
             # Graceful worker stop: the store may automatically re-queue this run.
             # Re-queued by the next poll without using the retry budget (see RECOVERABLE).
