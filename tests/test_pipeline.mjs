@@ -38,6 +38,12 @@ test('parallel, lensed, optional or timed reviewers are not expressible as shape
   assert.equal(isV1Expressible([reviewer('reviewer-2', 'reviewer')]), false);
 });
 
+test('a reviewer label that differs from its first slot label is not expressible', () => {
+  // The dialog sends shape 1 chains, where the reviewer label is chain[0].label;
+  // a separate reviewer label would be silently rewritten on save.
+  assert.equal(isV1Expressible([reviewer('reviewer', null, {label: 'Renamed reviewer'})]), false);
+});
+
 test('the chain editor omits the pipeline when it cannot express it', async () => {
   const {pipelineEditor} = await import('../localci/static/pipeline.mjs');
   const fields = new Map();

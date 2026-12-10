@@ -12,7 +12,11 @@ export function isV1Expressible(pipeline) {
       && (reviewer.after ?? null) === (index === 0 ? null : nameAt(index-1))
       && (reviewer.lens ?? null) === null
       && reviewer.required === true
-      && (reviewer.timeoutSeconds ?? null) === null;
+      && (reviewer.timeoutSeconds ?? null) === null
+      // The dialog sends shape 1 chains, so a reviewer-level label that differs
+      // from its first slot's label would be rewritten on save.
+      && Array.isArray(reviewer.chain) && reviewer.chain.length > 0
+      && reviewer.label === reviewer.chain[0]?.label;
   });
 }
 
