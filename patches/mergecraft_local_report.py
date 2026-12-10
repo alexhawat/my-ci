@@ -21,8 +21,21 @@ def apply(root):
     )
     replace(
         name,
-        '        record_agent_usage(budget_tracker, result.usage, phase="reviewer_dispatch")',
-        '        _localci_usages.append(result.usage)\n        record_agent_usage(budget_tracker, result.usage, phase="reviewer_dispatch")',
+        """        record_agent_usage(
+            budget_tracker,
+            usage,
+            phase="reviewer_dispatch",
+            streamed=attempt_ctx.stream_charges,
+        )
+""",
+        """        _localci_usages.append(usage)
+        record_agent_usage(
+            budget_tracker,
+            usage,
+            phase="reviewer_dispatch",
+            streamed=attempt_ctx.stream_charges,
+        )
+""",
     )
     replace(
         name,
@@ -39,8 +52,8 @@ def apply(root):
     )
     replace(
         "review/pipeline/dispatch.py",
-        "        pin=model_pin,\n        tool_state=tool_state,",
-        "        max_attempts=3,\n        pin=model_pin,\n        tool_state=tool_state,",
+        "            pin=model_pin,\n            tool_state=tool_state,",
+        "            max_attempts=3,\n            pin=model_pin,\n            tool_state=tool_state,",
     )
 
 

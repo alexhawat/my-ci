@@ -283,7 +283,14 @@ async def test_trusted_path_policy_controls_the_review_lane(
         assert "scratch/**" in created_reviews[0]
 
 
-@pytest.mark.parametrize("version", ["1.19.0", "1.21.0"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        "1.19.0",
+        "1.21.0",
+        "1.23.0",
+    ],
+)
 def test_new_image_evidence_schema_preserves_bound_findings(tmp_path, version):
     import hashlib
 

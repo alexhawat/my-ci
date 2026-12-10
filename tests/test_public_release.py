@@ -227,8 +227,11 @@ def test_public_deployment_defaults():
     build = (ROOT / "scripts/build_review.sh").read_text()
     review = (ROOT / "Dockerfile.review").read_text()
     assert "docker build" in build
-    assert "6dc67ab3ce873a4b313553d5e1ac9e469295eb03" in review
-    assert "sha256:8403a146bd7b6debc778652731a31df2af0280db0bdb8f68b41dd335ac9d8ddc" in review
+    # The revision is pinned in one place and repeated in the Dockerfile; the public
+    # release must never drift from build_review.sh (test_review_image_pin pins its value).
+    revision = re.search(r"^revision=([0-9a-f]{40})$", build, re.M).group(1)
+    assert review.count(revision) == 2
+    assert re.search(r"^ARG BASE_IMAGE=ghcr\.io/alexhawat/mergecraft@sha256:[0-9a-f]{64}$", review, re.M)
 
 
 def test_amd64_review_build_requires_verified_base(tmp_path):
@@ -237,7 +240,11 @@ def test_amd64_review_build_requires_verified_base(tmp_path):
 echo "$*" >> "$CALLS"
 case "$1" in
   version) echo linux/amd64 ;;
-  run) exit "$VERIFY_STATUS" ;;
+  run)
+    case "$*" in
+      *--print-contract*) echo 1 ;;
+      *) exit "$VERIFY_STATUS" ;;
+    esac ;;
   build) exit 0 ;;
   *) exit 1 ;;
 esac
@@ -250,19 +257,23 @@ esac
         "CALLS": str(calls),
         "REVIEW_PLATFORM": "linux/amd64",
     }
+    revision = re.search(r"^revision=([0-9a-f]{40})$", (ROOT / "scripts/build_review.sh").read_text(), re.M)
+    assert revision is not None
     for status in (1, 0):
         calls.write_text("")
         result = subprocess.run(
             ["bash", "scripts/build_review.sh"], cwd=ROOT, env={**env, "VERIFY_STATUS": str(status)}
         )
         assert result.returncode == status
-        _, verification, *build = calls.read_text().splitlines()
+        lines = calls.read_text().splitlines()
+        [verification] = [line for line in lines if " verify " in f" {line} "]
+        build = [line for line in lines if line.startswith("build ")]
         assert "--certificate-oidc-issuer https://token.actions.githubusercontent.com" in verification
         assert (
             "--certificate-identity https://github.com/alexhawat/mergeCraft/.github/workflows/ci-cd.yml@refs/heads/main"
             in verification
         )
-        assert "--certificate-github-workflow-sha 6dc67ab3ce873a4b313553d5e1ac9e469295eb03" in verification
+        assert f"--certificate-github-workflow-sha {revision.group(1)}" in verification
         digest = verification.split()[-1]
         assert digest.startswith("ghcr.io/alexhawat/mergecraft@sha256:")
         if status:

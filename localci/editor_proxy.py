@@ -58,6 +58,7 @@ SANDBOX = re.compile(r"(?i)(^|;)\s*sandbox\b[^;]*")
 DETAIL_MISSING = "The editor socket is not there"
 DETAIL_REFUSED = "The editor socket refused the connection"
 DETAIL_OLD_IMAGE = "The review image has no hosted editor"
+DETAIL_UNKNOWN_IMAGE = "The review image could not be inspected"
 DETAIL_TIMEOUT = "The editor did not answer"
 DETAIL_TOKEN = "The editor token is missing or invalid"
 
@@ -109,6 +110,49 @@ def _not_running(detail: str, *, contract: int | None = None) -> dict:
     return {"state": "not-running", "detail": detail, "contract": contract}
 
 
+CONTRACT_LABEL = re.compile(r"^[0-9]{1,4}$")
+
+
+def _worker_status(database: Path) -> dict | None:
+    """The worker's last status record, or ``None`` when it has not written one.
+
+    A read-only connection: the dashboard never migrates or writes this record.
+    """
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    try:
+        row = connection.execute("SELECT value FROM settings WHERE key='worker_status'").fetchone()
+        return json.loads(row[0]) if row and isinstance(json.loads(row[0]), dict) else None
+    finally:
+        connection.close()
+
+
+def _reported_contract(database: Path) -> tuple[bool, bool | None]:
+    """``(record, label)`` for the worker's last image report.
+
+    ``label`` is ``True`` for a valid integer contract, ``False`` for an image that
+    was inspected and has no usable label, and ``None`` when the worker could not
+    inspect the image (or has not yet). D7: a value that is not an integer is
+    treated as missing.
+    """
+    try:
+        status = _worker_status(database)
+    except (OSError, sqlite3.Error, ValueError):
+        return False, None
+    if status is None:
+        return False, None
+    review_image = status.get("review_image", "missing")
+    if review_image is None:
+        # The new worker reports an explicit null when a probe failed; that is an
+        # unknown image, not evidence that it is older than the editor.
+        return True, None
+    contract = review_image.get("editor_contract") if isinstance(review_image, dict) else None
+    if isinstance(contract, int) and not isinstance(contract, bool):
+        return True, contract >= 0
+    if isinstance(contract, str):
+        return True, CONTRACT_LABEL.fullmatch(contract) is not None
+    return True, False
+
+
 def _ready(contract: int) -> dict:
     return {"state": "ready", "detail": "", "contract": contract}
 
@@ -154,6 +198,16 @@ class EditorProxy:
 
     async def _probe(self) -> dict:
         if not self.socket_path.exists():
+            # Spec §5.3: with no socket the worker's reported image label decides
+            # whether the image is older than the editor. The dashboard has no
+            # Docker socket, so this field is the only evidence available.
+            record, label = await asyncio.to_thread(
+                _reported_contract, Path(os.environ.get("LOCALCI_DATA", "/data")) / "localci.db"
+            )
+            if record and label is None:
+                return _not_running(DETAIL_UNKNOWN_IMAGE)
+            if record and not label:
+                return {"state": "image-too-old", "detail": DETAIL_OLD_IMAGE, "contract": None}
             return _not_running(DETAIL_MISSING)
         token = self._read_token()
         if token is None:

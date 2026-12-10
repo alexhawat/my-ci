@@ -1,79 +1,107 @@
+diff --git a/src/mergecraft/agents/harness_render.py b/src/mergecraft/agents/harness_render.py
+index ebd8fc91..406d8aa4 100644
+--- a/src/mergecraft/agents/harness_render.py
++++ b/src/mergecraft/agents/harness_render.py
+@@ -565,7 +565,10 @@ def render_for_run(
+     registry = load_registry(
+         settings=settings, repo_root=root, model_head=_requested_model_head(ctx)
+     )
+-    batches = _reviewer_batches_without_bound(registry, reviewer_dispatch_batches(registry))
++    from mergecraft.localci_review_pipeline import harness_batches
++    batches = _reviewer_batches_without_bound(
++        registry, harness_batches(reviewer_dispatch_batches(registry))
++    )
+     dispatch_instructions = format_reviewer_dispatch_instructions(batches)
+     roster = (
+         tuple(selected)
+diff --git a/src/mergecraft/agents/resolution/chain.py b/src/mergecraft/agents/resolution/chain.py
+index ef2fe259..64a329be 100644
 --- a/src/mergecraft/agents/resolution/chain.py
 +++ b/src/mergecraft/agents/resolution/chain.py
-@@ -697,4 +697,9 @@
- 
-     chain = effective_model_chain(settings, head=head, pin=pin)
+@@ -744,6 +744,11 @@ async def run_with_model_chain(
+             )
+     else:
+         chain = effective_model_chain(settings, head=head, pin=pin)
 +    from mergecraft.localci_review_pipeline import activate_key, primary_routes
 +
-+    slots = primary_routes(chain, pin=pin)
-+    if slots:
-+        chain = [slot["model"] for slot in slots]
++    localci_slots = primary_routes(chain, pin=pin)
++    if localci_slots:
++        chain = [slot["model"] for slot in localci_slots]
      requested_model = chain[0] if chain else (head or "")
  
-@@ -712,4 +712,5 @@
-         last_skip_reason: FallbackReason | None = None
-         deadline = chain_deadline()
-+        opencode_limit = max(_OPENCODE_MAX_ATTEMPTS, len(slots))
-         opencode_attempts = 0
-         tail_retries = 0
-@@ -727,5 +728,5 @@
-             slug = chain[chain_index]
-             if runtime.agent_mode_for_slug(slug, settings=settings) == "opencode":
--                if opencode_attempts >= _OPENCODE_MAX_ATTEMPTS:
-+                if opencode_attempts >= opencode_limit:
-                     logger.warning(
-                         "» model chain skipping slug={} (fallback_index={}): opencode "
-@@ -733,5 +734,5 @@
-                         slug,
-                         chain_index,
--                        _OPENCODE_MAX_ATTEMPTS,
-+                        opencode_limit,
-                     )
-                     if chain_index < len(chain) - 1:
-@@ -798,5 +803,6 @@
-                     parent_span_id=attempt_parent_id,
-                 ) as call_span:
--                    result = await run_once(slug)
-+                    with activate_key(slots[chain_index] if slots else None):
-+                        result = await run_once(slug)
+     # Action and offline orchestration own the lifecycle root. Standalone
+@@ -764,6 +769,8 @@ async def run_with_model_chain(
+             if bound_slots is not None
+             else _OPENCODE_MAX_ATTEMPTS
+         )
++        if localci_slots:
++            opencode_limit = max(opencode_limit, len(localci_slots))
+         bound_locks: dict[str, Any] = {}
+         if bound_slots is not None:
+             from mergecraft.agents.registry import load_registry
+@@ -904,13 +911,22 @@ async def run_with_model_chain(
+                         lock = bound_locks.get(target)
+                         if lock is None:
+                             with credentials.slot_credential(slot, settings):
+-                                result = await run_once(slug)
++                                with activate_key(
++                                    localci_slots[chain_index] if localci_slots else None
++                                ):
++                                    result = await run_once(slug)
+                         else:
+                             async with lock:
+                                 with credentials.slot_credential(slot, settings):
+-                                    result = await run_once(slug)
++                                    with activate_key(
++                                        localci_slots[chain_index] if localci_slots else None
++                                    ):
++                                        result = await run_once(slug)
+                     else:
+-                        result = await run_once(slug)
++                        with activate_key(
++                            localci_slots[chain_index] if localci_slots else None
++                        ):
++                            result = await run_once(slug)
                      last_result = result
                      last_executed_slug = slug
---- a/src/mergecraft/review/roster_execution.py
-+++ b/src/mergecraft/review/roster_execution.py
-@@ -20,4 +20,5 @@
- from loguru import logger
+                     _stamp_chain_llm_call(
+diff --git a/src/mergecraft/mcp/reviewer_dispatch.py b/src/mergecraft/mcp/reviewer_dispatch.py
+index d9744aa8..24ccffcb 100644
+--- a/src/mergecraft/mcp/reviewer_dispatch.py
++++ b/src/mergecraft/mcp/reviewer_dispatch.py
+@@ -108,6 +108,8 @@ class RecordReviewerDispatchRunParams(BaseModel):
+ def record_reviewer_dispatch_error_tool(ctx: ToolContext) -> ToolSpec:
+     async def _run(params: dict[str, Any]) -> dict[str, Any]:
+         validated = RecordReviewerDispatchErrorParams.model_validate(params)
++        from mergecraft.localci_review_pipeline import recording_model
++        recording_model(validated.agent_id)
+         _refuse_during_file_group(ctx, "record_reviewer_dispatch_error")
+         _require_running_bound_reviewer(ctx, validated.agent_id)
+         record_reviewer_dispatch_error(
+@@ -155,6 +157,8 @@ def record_reviewer_dispatch_run_tool(ctx: ToolContext) -> ToolSpec:
+         _refuse_during_file_group(ctx, "record_reviewer_dispatch_run")
+         _validate_reviewer_agent_id(ctx, validated.agent_id)
+         active_model = _require_running_bound_reviewer(ctx, validated.agent_id)
++        from mergecraft.localci_review_pipeline import recording_model
++        localci_model = recording_model(validated.agent_id)
+         from mergecraft.agents.registry import AgentRole, load_registry, resolve_agent_model
  
-+from mergecraft.localci_review_pipeline import check_backup, dispatch_secondary, run_attempt
- from mergecraft.agents.gates import subagent_denied_tool_names
- from mergecraft.agents.registry import AgentBinding, AgentRole, Registry, load_registry
-@@ -414,4 +415,6 @@
-             executed_model=attempt_model,
-         ):
-+            if label == "secondary reviewer":
-+                return await run_attempt(attempt_agent, run_ctx, binding, slug)
-             return await attempt_agent.run(run_ctx)
- 
-@@ -433,4 +436,9 @@
-         from mergecraft.agents.shared import INFRA_REASON_KEY
- 
-+        if label == "secondary reviewer":
-+            check_backup(result, slug, binding, clean=(
-+                not _binding_already_recorded(tool_state, record_as)
-+                and not _findings_since(before_findings, tool_state)
-+            ))
-         reason = result.error or f"{label} agent failed"
-         infra_reason = (result.metadata or {}).get(INFRA_REASON_KEY)
-@@ -477,5 +485,6 @@
- ) -> _SecondaryOutcome:
-     """Dispatch one secondary reviewer; return its hard error, if any."""
--    return await _dispatch_reviewer(
-+    return await dispatch_secondary(
-+        _dispatch_reviewer,
-         binding=binding,
-         record_as=binding.agent_id,
+         repo_root = Path(primary_repo_state(ctx.tool_state).dir)
+@@ -175,7 +179,7 @@ def record_reviewer_dispatch_run_tool(ctx: ToolContext) -> ToolSpec:
+             ctx.tool_state,
+             agent_id=validated.agent_id,
+             findings=validated.findings,
+-            model_slug=model_slug,
++            model_slug=localci_model or model_slug,
+         )
+         return {
+             "recorded": True,
+diff --git a/src/mergecraft/review/offline_agent.py b/src/mergecraft/review/offline_agent.py
+index d8367a89..469820ca 100644
 --- a/src/mergecraft/review/offline_agent.py
 +++ b/src/mergecraft/review/offline_agent.py
-@@ -497,11 +497,14 @@
+@@ -513,13 +513,16 @@ async def _dispatch_offline_agent(
+             run_pending_roster_reviewers,
          )
  
 -        roster_summary = await run_pending_roster_reviewers(
@@ -95,36 +123,47 @@
 +            )
          result = apply_roster_failure(result, roster_summary)
          from mergecraft.mcp.verdict import fold_reviewer_dispatch_findings_into_submission
---- a/src/mergecraft/agents/harness_render.py
-+++ b/src/mergecraft/agents/harness_render.py
-@@ -531,5 +531,6 @@
-         settings=settings, repo_root=root, model_head=_requested_model_head(ctx)
-     )
--    batches = reviewer_dispatch_batches(registry)
-+    from mergecraft.localci_review_pipeline import harness_batches
-+    batches = harness_batches(reviewer_dispatch_batches(registry))
-     dispatch_instructions = format_reviewer_dispatch_instructions(batches)
-     roster = (
---- a/src/mergecraft/mcp/reviewer_dispatch.py
-+++ b/src/mergecraft/mcp/reviewer_dispatch.py
-@@ -79,4 +79,6 @@
-     async def _run(params: dict[str, Any]) -> dict[str, Any]:
-         validated = RecordReviewerDispatchErrorParams.model_validate(params)
-+        from mergecraft.localci_review_pipeline import recording_model
-+        recording_model(validated.agent_id)
-         _refuse_during_file_group(ctx, "record_reviewer_dispatch_error")
-         record_reviewer_dispatch_error(
-@@ -123,4 +125,6 @@
-         validated = RecordReviewerDispatchRunParams.model_validate(params)
-         _refuse_during_file_group(ctx, "record_reviewer_dispatch_run")
-+        from mergecraft.localci_review_pipeline import recording_model
-+        active_model = recording_model(validated.agent_id)
-         _validate_reviewer_agent_id(ctx, validated.agent_id)
-         from mergecraft.agents.registry import AgentRole, load_registry, resolve_agent_model
-@@ -141,5 +145,5 @@
-             agent_id=validated.agent_id,
-             findings=validated.findings,
--            model_slug=model_slug,
-+            model_slug=active_model or model_slug,
-         )
-         return {
+ 
+diff --git a/src/mergecraft/review/roster_execution.py b/src/mergecraft/review/roster_execution.py
+index 8f60113e..2244a51e 100644
+--- a/src/mergecraft/review/roster_execution.py
++++ b/src/mergecraft/review/roster_execution.py
+@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
+ 
+ from loguru import logger
+ 
++from mergecraft.localci_review_pipeline import check_backup, dispatch_secondary, run_attempt
+ from mergecraft.agents.gates import subagent_denied_tool_names
+ from mergecraft.agents.registry import AgentBinding, AgentRole, Registry, load_registry
+ from mergecraft.agents.resolution.credentials import (
+@@ -734,6 +735,8 @@ async def _dispatch_attempt(
+             role="reviewer",
+             executed_model=attempt_model,
+         ):
++            if label == "secondary reviewer":
++                return await run_attempt(attempt_agent, run_ctx, binding, slug)
+             return await attempt_agent.run(run_ctx)
+ 
+     try:
+@@ -822,6 +825,11 @@ async def _dispatch_attempt(
+     if not result.success:
+         from mergecraft.agents.shared import INFRA_REASON_KEY
+ 
++        if label == "secondary reviewer":
++            check_backup(result, slug, binding, clean=(
++                not _binding_already_recorded(tool_state, record_as)
++                and not _findings_since(before_findings, tool_state)
++            ))
+         reason = result.error or f"{label} agent failed"
+         infra_reason = (result.metadata or {}).get(INFRA_REASON_KEY)
+         if record_failure:
+@@ -900,7 +908,8 @@ async def _run_one_secondary_reviewer(
+     instructions_for: Callable[[str], ResolvedInstructions | None] | None = None,
+ ) -> _SecondaryOutcome:
+     """Dispatch one secondary reviewer; return its hard error, if any."""
+-    return await _dispatch_reviewer(
++    return await dispatch_secondary(
++        _dispatch_reviewer,
+         binding=binding,
+         record_as=binding.agent_id,
+         label="secondary reviewer",

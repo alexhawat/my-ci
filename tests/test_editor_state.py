@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,9 @@ DETAIL_REFUSED = "The editor socket refused the connection"
 DETAIL_OLD_IMAGE = "The review image has no hosted editor"
 DETAIL_TIMEOUT = "The editor did not answer"
 DETAIL_TOKEN = "The editor token is missing or invalid"
+
+LOGIN = "owner@example.com"
+REVIEW_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class Clock:
@@ -37,6 +41,45 @@ def proxy(directory: Path, clock: Clock, **kwargs):
     from localci.editor_proxy import EditorProxy
 
     return EditorProxy(directory, clock=clock, **kwargs)
+
+
+def _seed_worker_status(store, status) -> None:
+    """Write the worker's status record the way the execution worker does."""
+    store.execute(
+        "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (json.dumps(status),),
+    )
+
+
+@contextmanager
+def _dashboard(tmp_path, monkeypatch, *, worker_status=None, editor_directory=None):
+    """The real dashboard app, with the shared status record seeded (§5.3, D7)."""
+    from fastapi.testclient import TestClient
+
+    from localci.app import create_app
+
+    data = tmp_path / "data"
+    directory = editor_directory or (tmp_path / "editor-absent")
+    monkeypatch.setenv("LOCALCI_TAILSCALE_LOGIN", LOGIN)
+    monkeypatch.setenv("LOCALCI_EDITOR_DIR", str(directory))
+    monkeypatch.setenv("LOCALCI_DATA", str(data))
+    app = create_app(data)
+    controller = app.state.controller
+    controller.store.save_integrations({"mergecraft": True, "agent_access": False})
+    if worker_status is not None:
+        _seed_worker_status(controller.store, worker_status)
+    with TestClient(app) as http:
+        yield http
+
+
+def _state(http) -> dict:
+    response = http.get("/api/editor/v1", headers={"Tailscale-User-Login": LOGIN})
+    assert response.status_code == 200, response.text
+    return response.json()["editor"]
+
+
+def _review_image(review_label) -> dict:
+    return {"id": REVIEW_IMAGE_ID, "editor_contract": review_label}
 
 
 async def test_ready_reports_contract_one(tmp_path):
@@ -163,13 +206,17 @@ def test_the_editor_api_reports_the_state(tmp_path, monkeypatch):
     assert body["editor"]["contract"] == 1
 
 
-def _state_command(tmp_path, monkeypatch, *args, mergecraft=True, editor_directory=None, seed=True):
+def _state_command(
+    tmp_path, monkeypatch, *args, mergecraft=True, editor_directory=None, seed=True, worker_status=None
+):
     from localci.store import Store
 
     data = tmp_path / "data"
     if seed:
         store = Store(data / "localci.db")
         store.save_integrations({"mergecraft": mergecraft, "agent_access": False})
+        if worker_status is not None:
+            _seed_worker_status(store, worker_status)
         store.close()
     env = {
         **os.environ,
@@ -231,3 +278,61 @@ def test_the_state_command_reads_the_database_without_migrating(tmp_path, monkey
     assert payload["addon"] is True and payload["state"] == "ready"
     with sqlite3.connect(database) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+
+
+# ------------------------------------------------ the review image label (plan 0005, W1.2, D7)
+
+
+# D7's table.  The cases that already answer `not-running` are guards: the label may
+# make a dead socket `image-too-old`, but it may never change that answer to something
+# else, and no status record stays `not-running`.
+ABSENT_SOCKET_CASES = [
+    pytest.param(None, "not-running", id="no-status-record"),
+    pytest.param({"heartbeat": 1.0}, "image-too-old", id="no-review-image"),
+    # An explicit null is the worker saying "I could not inspect the image", not an image
+    # without the label: `image-too-old` would claim evidence the worker does not have.
+    pytest.param({"review_image": None}, "not-running", id="null-review-image"),
+    pytest.param({"review_image": {"id": REVIEW_IMAGE_ID}}, "image-too-old", id="no-label"),
+    pytest.param({"review_image": _review_image(None)}, "image-too-old", id="null-label"),
+    pytest.param({"review_image": _review_image("1")}, "not-running", id="label-present"),
+    pytest.param({"review_image": _review_image("one")}, "image-too-old", id="not-an-integer"),
+    pytest.param({"review_image": _review_image("1.0")}, "image-too-old", id="float-string"),
+    pytest.param({"review_image": _review_image(1.5)}, "image-too-old", id="float"),
+]
+
+
+@pytest.mark.parametrize(("worker_status", "expected"), ABSENT_SOCKET_CASES)
+def test_a_missing_socket_uses_the_reported_review_image_label(
+    tmp_path, monkeypatch, worker_status, expected
+):
+    """D7: absent socket + no label is image-too-old; a label (or no record) is not-running."""
+    with _dashboard(tmp_path, monkeypatch, worker_status=worker_status) as http:
+        editor = _state(http)
+    assert editor["state"] == expected
+    assert editor["contract"] is None
+
+
+@pytest.mark.parametrize("contract", [1, 7])
+@pytest.mark.parametrize("label", [None, "1", "not-a-number"])
+def test_the_review_image_label_never_overrides_the_meta_contract(tmp_path, monkeypatch, contract, label):
+    """`ready`/`contract-mismatch` come from meta; the label only distinguishes a dead socket."""
+    with EditorStub(tmp_path / "editor", contract=contract) as stub:
+        status = {"review_image": _review_image(label)}
+        with _dashboard(tmp_path, monkeypatch, worker_status=status, editor_directory=stub.directory) as http:
+            editor = _state(http)
+    if contract == 1:
+        assert editor["state"] == "ready"
+        assert editor["contract"] == 1
+    else:
+        assert editor["state"] == "contract-mismatch"
+        assert editor["contract"] == 7
+
+
+@pytest.mark.parametrize(("worker_status", "expected"), ABSENT_SOCKET_CASES)
+def test_the_state_command_reports_the_same_label_driven_state(
+    tmp_path, monkeypatch, worker_status, expected
+):
+    result = _state_command(tmp_path, monkeypatch, worker_status=worker_status)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["state"] == expected

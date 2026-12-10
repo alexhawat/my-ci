@@ -23,12 +23,18 @@ def apply(root):
         "                    result = await attempt_agent.run(attempt_ctx)",
     )
     # Enforce the existing cost ceiling on estimates before exporting billed usage.
-    charge = '        record_agent_usage(budget_tracker, result.usage, phase="reviewer_dispatch")'
+    charge = (
+        "        record_agent_usage(\n"
+        "            budget_tracker,\n"
+        "            usage,\n"
+        '            phase="reviewer_dispatch",\n'
+        "            streamed=attempt_ctx.stream_charges,\n"
+        "        )\n"
+    )
     replace(
         "review/offline_agent.py",
-        "        _localci_usages.append(result.usage)\n" + charge,
-        charge + "\n        result.usage = live_budget.reported_usage(result.usage)\n"
-        "        _localci_usages.append(result.usage)",
+        "        _localci_usages.append(usage)\n" + charge,
+        charge + "        usage = live_budget.reported_usage(usage)\n        _localci_usages.append(usage)\n",
     )
     replace(
         "agents/opencode.py",
@@ -48,21 +54,59 @@ def apply(root):
     )
     replace(
         "agents/opencode.py",
-        "    if stop:\n        accumulator.halt_reason = stop\n        return\n    accumulator.absorb_usage(payload)",
+        "    accumulator.absorb_usage(payload)\n    if stop:\n        accumulator.halt_reason = stop\n",
+        "    accumulator.absorb_usage(payload)\n"
         "    if live_budget is not None:\n"
         "        try:\n"
         "            live_budget.observe(event, stop)\n"
         "        except Exception:\n"
         '            accumulator.halt_reason = "Live usage evidence failed; review stopped"\n'
         "            return\n"
-        "    if stop:\n        accumulator.halt_reason = stop\n        return\n    accumulator.absorb_usage(payload)\n"
+        "    if stop:\n        accumulator.halt_reason = stop\n        return\n"
         "    if live_budget is not None and live_budget.loops.reason:\n"
-        "        accumulator.halt_reason = live_budget.loops.reason",
+        "        accumulator.halt_reason = live_budget.loops.reason\n",
+    )
+    # The new revision passes per-dispatch charges explicitly. A caller that reports
+    # usage without them (the image's own accounting test) still pays only the
+    # remainder, as the tracker did before the charges moved into StreamCharges.
+    replace(
+        "utils/run_bounds.py",
+        "    phase_totals: Counter[str] = field(default_factory=Counter)\n"
+        "    _over_target_warned: bool = field(default=False, repr=False)\n",
+        "    phase_totals: Counter[str] = field(default_factory=Counter)\n"
+        "    _over_target_warned: bool = field(default=False, repr=False)\n"
+        "    stream_tokens_charged: int = 0\n"
+        "    stream_cost_charged: float = 0.0\n",
+    )
+    replace(
+        "utils/run_bounds.py",
+        "    charges = streamed or StreamCharges()\n",
+        "    charges = streamed\n"
+        "    if charges is None:\n"
+        "        charges = StreamCharges(\n"
+        "            tokens=tracker.stream_tokens_charged, cost_usd=tracker.stream_cost_charged\n"
+        "        )\n",
+    )
+    replace(
+        "agents/stream_budget.py",
+        "        if stream_charges is not None:\n            stream_charges.tokens += count\n",
+        "        if budget_tracker is not None:\n"
+        "            budget_tracker.stream_tokens_charged += count\n"
+        "        if stream_charges is not None:\n"
+        "            stream_charges.tokens += count\n",
+    )
+    replace(
+        "agents/stream_budget.py",
+        "            if stream_charges is not None:\n                stream_charges.cost_usd += cost_usd\n",
+        "            if budget_tracker is not None:\n"
+        "                budget_tracker.stream_cost_charged += cost_usd\n"
+        "            if stream_charges is not None:\n"
+        "                stream_charges.cost_usd += cost_usd\n",
     )
     replace(
         "review/offline_agent.py",
         """    except BudgetExhausted as exc:
-        return _offline_failure(
+        result = _offline_failure(
             error=str(exc),
             outcome=budget_exhaustion_outcome(exc),
             diff_path=str(materialization.path),
