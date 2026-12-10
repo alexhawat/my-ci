@@ -73,7 +73,7 @@ def recorded(name: str) -> dict:
 def test_the_contract_number_is_the_recorded_one():
     from localci.editor_api import EDITOR_CONTRACT
 
-    assert EDITOR_CONTRACT == 1
+    assert EDITOR_CONTRACT == 2
     assert json.loads((CONTRACT / "contract.json").read_text()) == {"contract": EDITOR_CONTRACT}
 
 
@@ -81,12 +81,12 @@ def test_every_route_of_this_plan_has_a_recorded_answer():
     assert sorted(path.stem for path in (CONTRACT / "my-ci").glob("*.json")) == list(ROUTES)
 
 
-def test_the_mergecraft_answers_name_contract_one():
+def test_the_mergecraft_answers_name_contract_two():
     directory = CONTRACT / "mergecraft"
-    assert json.loads((directory / "contract.json").read_text()) == {"contract": 1}
+    assert json.loads((directory / "contract.json").read_text()) == {"contract": 2}
     meta = json.loads((directory / "compute" / "meta.answer.json").read_text())
     assert meta["status"] == 200
-    assert meta["body"]["contract"] == 1
+    assert meta["body"]["contract"] == 2
     # mergeCraft records canonical JSON: indent=2, sorted keys, one trailing newline.
     for path in sorted((directory / "compute").glob("*.json")):
         assert path.read_text().endswith("\n"), path.name

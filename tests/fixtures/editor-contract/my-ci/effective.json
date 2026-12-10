@@ -9,6 +9,9 @@
         "modelChain": [
           "openai/gpt-5"
         ],
+        "credentialEnv": [
+          "LOCALCI_REVIEW_KEY_0_0"
+        ],
         "required": true
       }
     },

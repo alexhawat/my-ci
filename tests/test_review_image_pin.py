@@ -111,6 +111,31 @@ def test_the_script_verifies_the_contract_after_the_build():
     assert re.search(r"(-ne|!=)", script), "the two contract numbers must be compared"
 
 
+def test_the_review_pipeline_patch_and_module_are_gone_from_the_image():
+    """Plan 0006 W4.1: the native credential binding replaces both files (D7)."""
+    dockerfile = read("Dockerfile.review")
+    assert "mergecraft_review_pipeline.patch" not in dockerfile
+    assert "localci_review_pipeline.py" not in dockerfile
+    assert not (ROOT / "patches" / "mergecraft_review_pipeline.patch").exists()
+    assert not (ROOT / "patches" / "localci_review_pipeline.py").exists()
+    # The rewritten test and the untouched live-budget test still run in the image.
+    assert "test_review_pipeline_image.py" in dockerfile
+    assert "test_live_budget.py" in dockerfile
+
+
+def test_the_live_budget_patch_is_unchanged():
+    """D8a re-fits the patch script; the image test is a contract and stays byte-equal."""
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "diff", "--quiet", "--", "patches/test_live_budget.py"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_every_patch_test_is_copied_and_run_without_network():
     dockerfile = read("Dockerfile.review")
     tests = sorted(path.name for path in (ROOT / "patches").glob("test_*.py"))

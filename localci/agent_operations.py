@@ -10,6 +10,7 @@ from functools import partial
 from fastapi import HTTPException
 
 from localci.policy import BOT_HOLD, bot_pr, eligible
+from localci.review_pipeline import pipeline_v2
 from localci.store import PullRequestPaused, RetryLimitReached, RevisionChanged, lane_pauses, save_lane_pauses
 
 
@@ -148,7 +149,9 @@ def persist_repo_config(
             config.review_key_updates or saved["review_pipeline"] != current.get("review_pipeline", [])
         ):
             raise HTTPException(400, "Enable the mergeCraft integration to edit its pipeline")
-        keys = {slot["credential"] for chain in saved["review_pipeline"] for slot in chain}
+        keys = {
+            slot.credential for reviewer in pipeline_v2(saved["review_pipeline"]) for slot in reviewer.chain
+        }
         for key, secret_value in config.review_key_updates.items():
             raw = secret_value.get_secret_value()
             if key not in keys or not raw.strip() or len(raw) > 20000 or any(c in raw for c in "\0\n\r"):

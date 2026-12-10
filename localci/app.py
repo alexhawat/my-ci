@@ -42,7 +42,7 @@ from localci.policy import (
     valid_workflow_path,
     workflow,
 )
-from localci.review_pipeline import ReviewChain, validate_pipeline
+from localci.review_pipeline import pipeline_v2, validate_stored_pipeline
 from localci.store import DASHBOARD_LATEST_RUNS
 
 logger = logging.getLogger(__name__)
@@ -75,9 +75,12 @@ class RepoConfig(BaseModel):
     timeout: int = Field(default=7200, ge=60, le=14400)
     review_timeout: int = Field(default=3000, ge=60, le=3000)
     review_token_ceiling: int | None = Field(default=None, strict=True, ge=1, le=100_000_000)
-    review_pipeline: list[ReviewChain] = Field(default_factory=list, max_length=16)
+    # One stored field, two shapes (D1): a list of chains (shape 1) or a list of
+    # reviewer mappings (shape 2).  The reader decides which by element type; the
+    # value is stored exactly as it was sent (D3).
+    review_pipeline: list = Field(default_factory=list, max_length=16)
     review_key_updates: dict[str, SecretStr] = Field(default_factory=dict, exclude=True)
-    _pipeline = field_validator("review_pipeline")(validate_pipeline)
+    _pipeline = field_validator("review_pipeline")(validate_stored_pipeline)
 
     # Bot-authored PRs carry third-party content; they wait for an operator unless enabled.
     run_bot_prs: bool = False
@@ -463,8 +466,10 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             db.execute("BEGIN IMMEDIATE")
             if scope == "review":
                 row = db.execute("SELECT config FROM repos WHERE name=?", (repository,)).fetchone()
-                chains = json.loads(row[0]).get("review_pipeline", [])
-                if any(slot["credential"] == name for chain in chains for slot in chain):
+                stored = json.loads(row[0]).get("review_pipeline", [])
+                if any(
+                    slot.credential == name for reviewer in pipeline_v2(stored) for slot in reviewer.chain
+                ):
                     raise HTTPException(
                         409, "Save the pipeline with a replacement credential before deleting this key"
                     )

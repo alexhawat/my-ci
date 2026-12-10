@@ -122,7 +122,7 @@ class EditorStub:
         *,
         token: str = "hosted-stub-token",
         frame_ancestor: str = FRAME_ANCESTOR,
-        contract: int = 1,
+        contract: int = 2,
         serve_meta: bool = True,
         meta_status: int = 200,
         wrong_token: bool = False,

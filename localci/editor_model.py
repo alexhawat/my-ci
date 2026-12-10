@@ -18,7 +18,7 @@ from pydantic_core import PydanticUndefined
 
 from localci.app import RepoConfig
 from localci.review_config import reviewer_name
-from localci.review_pipeline import ReviewChain, validate_pipeline
+from localci.review_pipeline import pipeline_v2
 
 # The eight stored keys a review run reads and a save may replace (spec §2).
 REVIEW_KEYS: tuple[str, ...] = (
@@ -66,19 +66,21 @@ class MyCiSettings(BaseModel):
     run_bot_prs: bool = Field(alias="runBotPrs")
 
 
-class MyCiPipeline(RootModel[list[ReviewChain]]):
-    """The operator's reviewer chains: at most 16 chains of 1–3 slots (friend spec §3.2).
+class MyCiPipeline(RootModel[list]):
+    """A pipeline in either shape: at most 16 reviewers (friend spec §3.2, §9).
 
-    An empty pipeline is how my-ci says "no local reviewers" and it is what the load
-    route answers for that state (``"pipeline": []``), so it is a valid pipeline here too.
+    The value is kept exactly as it was sent so a save stores the shape the client
+    used (D3): shape 1 chains stay chains and shape 2 reviewers stay reviewers.
+    :func:`localci.review_pipeline.pipeline_v2` validates both and is the one
+    reader; the load route converts a stored either-shape pipeline to shape 2.
     """
 
-    root: list[ReviewChain] = Field(default_factory=list, max_length=16)
+    root: list = Field(default_factory=list, max_length=16)
 
     @model_validator(mode="after")
-    def _positions_differ(self) -> MyCiPipeline:
+    def _valid(self) -> MyCiPipeline:
         try:
-            validate_pipeline(self.root)
+            pipeline_v2(self.root)
         except ValueError as exc:
             raise ValueError(str(exc)) from None
         return self
@@ -99,8 +101,6 @@ class ReviewRevisionChanged(Exception):
 def _config_value(config: RepoConfig | dict, key: str) -> Any:
     """One stored value: from a ``RepoConfig``, a stored dict, or the field's default."""
     if isinstance(config, RepoConfig):
-        if key == "review_pipeline":
-            return [[slot.model_dump() for slot in chain] for chain in config.review_pipeline]
         return getattr(config, key)
     if key in config:
         return config[key]
@@ -125,8 +125,11 @@ def settings_from_config(config: RepoConfig | dict) -> MyCiSettings:
 
 
 def pipeline_from_config(config: RepoConfig | dict) -> MyCiPipeline:
-    """The friend model of the stored reviewer chains; empty for no pipeline."""
-    return MyCiPipeline.model_validate(_config_value(config, "review_pipeline") or [])
+    """The editor's shape 2 answer for a stored pipeline in either shape (D3)."""
+    stored = _config_value(config, "review_pipeline") or []
+    return MyCiPipeline.model_validate(
+        [reviewer.model_dump(by_alias=True) for reviewer in pipeline_v2(stored)]
+    )
 
 
 def review_keys(settings: MyCiSettings, pipeline: MyCiPipeline) -> dict:

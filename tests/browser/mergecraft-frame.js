@@ -70,7 +70,7 @@ function drive(ready) {
   }
 }
 
-if (scenario !== 'never-ready') send('ready', {contract: 1});
+if (scenario !== 'never-ready') send('ready', {contract: 2});
 
 (async () => {
   let cookie, fetchError;

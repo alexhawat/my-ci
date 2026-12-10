@@ -82,11 +82,11 @@ def _review_image(review_label) -> dict:
     return {"id": REVIEW_IMAGE_ID, "editor_contract": review_label}
 
 
-async def test_ready_reports_contract_one(tmp_path):
+async def test_ready_reports_contract_two(tmp_path):
     clock = Clock()
     with EditorStub(tmp_path) as stub:
         state = await proxy(stub.directory, clock).state()
-    assert state == {"state": "ready", "detail": "", "contract": 1}
+    assert state == {"state": "ready", "detail": "", "contract": 2}
     assert stub.calls("/api/hosted/meta")[0].headers["authorization"] == "Bearer hosted-stub-token"
 
 
@@ -120,7 +120,7 @@ async def test_another_contract_is_contract_mismatch(tmp_path):
         state = await proxy(stub.directory, Clock()).state()
     assert state["state"] == "contract-mismatch"
     assert state["contract"] == 7
-    assert "1" in state["detail"] and "7" in state["detail"]
+    assert "2" in state["detail"] and "7" in state["detail"]
 
 
 async def test_wrong_token_is_not_running_after_one_reread(tmp_path):
@@ -201,9 +201,9 @@ def test_the_editor_api_reports_the_state(tmp_path, monkeypatch):
         )
     assert response.status_code == 200
     body = response.json()
-    assert body["contract"] == 1
+    assert body["contract"] == 2
     assert body["editor"]["state"] == "ready"
-    assert body["editor"]["contract"] == 1
+    assert body["editor"]["contract"] == 2
 
 
 def _state_command(
@@ -312,7 +312,7 @@ def test_a_missing_socket_uses_the_reported_review_image_label(
     assert editor["contract"] is None
 
 
-@pytest.mark.parametrize("contract", [1, 7])
+@pytest.mark.parametrize("contract", [2, 7])
 @pytest.mark.parametrize("label", [None, "1", "not-a-number"])
 def test_the_review_image_label_never_overrides_the_meta_contract(tmp_path, monkeypatch, contract, label):
     """`ready`/`contract-mismatch` come from meta; the label only distinguishes a dead socket."""
@@ -320,9 +320,9 @@ def test_the_review_image_label_never_overrides_the_meta_contract(tmp_path, monk
         status = {"review_image": _review_image(label)}
         with _dashboard(tmp_path, monkeypatch, worker_status=status, editor_directory=stub.directory) as http:
             editor = _state(http)
-    if contract == 1:
+    if contract == 2:
         assert editor["state"] == "ready"
-        assert editor["contract"] == 1
+        assert editor["contract"] == 2
     else:
         assert editor["state"] == "contract-mismatch"
         assert editor["contract"] == 7

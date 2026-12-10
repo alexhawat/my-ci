@@ -197,6 +197,38 @@ def test_accounting_export_is_allowlisted_and_does_not_copy_session_config(tmp_p
     assert (tmp_path / "mergecraft-review.md").read_text() == "The authoritative terminal review summary"
 
 
+async def test_the_run_writes_no_control_file_and_hands_private_key_names(tmp_path, monkeypatch):
+    """D7: the control directory holds no ``local-review-pipeline`` file.
+
+    The private ``LOCALCI_REVIEW_KEY_<i>_<j>`` names travel in the env file and in
+    the config's ``credentialEnv`` instead; the native roster reads them.
+    """
+    from test_review_golden import CASES, run_case
+
+    monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:fixture")
+    captured, _ = await run_case(tmp_path, CASES["one-chain"])
+    assert captured["local-review-pipeline"] == b""
+    env = captured["review-env"].decode()
+    names = [line.split("=", 1)[0] for line in env.splitlines()]
+    assert names.count("LOCALCI_REVIEW_KEY_0_0") == 1
+    import yaml
+
+    config = yaml.safe_load(captured["review-config.yaml"])
+    assert config["agents"]["reviewer"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_0_0"]
+
+
+def test_the_bootstrap_no_longer_checks_for_a_patched_module():
+    """D7: ``mergecraft`` starts directly; the deleted module is never imported."""
+    import inspect
+
+    import localci.review_bootstrap as bootstrap
+
+    source = inspect.getsource(bootstrap)
+    assert "localci_review_pipeline" not in source
+    assert "local-review-pipeline" not in source
+    assert 'subprocess.call(["mergecraft"' in source
+
+
 def test_accounting_export_survives_the_review_directory_cleanup(tmp_path):
     # mergeCraft's exit hook leaves only `evidence/` in its review directory, and
     # the bootstrap copies the export after that exit.

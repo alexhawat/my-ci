@@ -53,6 +53,23 @@ def chain(*slots):
     return list(slots)
 
 
+def reviewers(count, positions=1):
+    """``count`` shape 2 reviewers, sequential with the default names and options."""
+    chains_ = chains(count, positions=positions)
+    return [
+        {
+            "name": "reviewer" if index == 0 else f"reviewer-{index + 1}",
+            "label": chain_[0]["label"],
+            "after": None if index == 0 else ("reviewer" if index == 1 else f"reviewer-{index}"),
+            "lens": None,
+            "required": True,
+            "timeoutSeconds": None,
+            "chain": chain_,
+        }
+        for index, chain_ in enumerate(chains_)
+    ]
+
+
 def chains(count, positions=1):
     """``count`` chains of ``positions`` slots, all distinct within a chain."""
     models = [("openai/gpt-5", "OPENAI_API_KEY"), ("anthropic/claude-sonnet-4", "ANTHROPIC_API_KEY")]
@@ -85,8 +102,8 @@ def round_trip(config: RepoConfig) -> dict:
         pytest.param({"publish_workflow_review": True}, id="workflow-review-on"),
         pytest.param({"run_bot_prs": False}, id="bot-prs-off"),
         pytest.param({"run_bot_prs": True}, id="bot-prs-on"),
-        pytest.param({"review_pipeline": chains(1)}, id="pipeline-one-chain"),
-        pytest.param({"review_pipeline": chains(16, positions=3)}, id="pipeline-max-chains"),
+        pytest.param({"review_pipeline": reviewers(1)}, id="pipeline-one-chain"),
+        pytest.param({"review_pipeline": reviewers(16, positions=3)}, id="pipeline-max-chains"),
     ],
 )
 def test_round_trip_reproduces_every_review_key(changes):

@@ -1,4 +1,14 @@
-"""Exercise a three-reviewer roster in the pinned image without provider traffic."""
+"""Exercise a three-level bound roster in the pinned image without provider traffic.
+
+Plan 0006 W1.5 rewrites this file for mergeCraft's native ``credentialEnv`` binding
+(mergeCraft plan 0003).  The old file reached into ``mergecraft.localci_review_pipeline``;
+the native mechanism keys each reviewer's chain position from the private
+``LOCALCI_REVIEW_KEY_<i>_<j>`` variable for that attempt only, advances a chain on an
+eligible failure under one deadline, and charges every attempt once.
+
+The assertion map from the old file is in
+``.ignorelocal/evidence/0006-pipeline-v2/w1-d8-table.md``.
+"""
 
 import asyncio
 import os
@@ -7,42 +17,68 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import yaml
-from mergecraft import localci_review_pipeline
 from mergecraft.agents.registry import load_registry
+from mergecraft.agents.resolution import credentials
 from mergecraft.agents.resolution.chain import run_with_model_chain
 from mergecraft.agents.shared import AgentResult, AgentRunContext, AgentUsage
 from mergecraft.config.settings import load_repo_settings
-from mergecraft.localci_review_pipeline import secondary_usage
 from mergecraft.mcp.context import PayloadEvent, RepoIdentity, ResolvedPayload, ToolContext
 from mergecraft.mcp.tool_state import init_tool_state
 from mergecraft.review.roster_dispatch import reviewer_dispatch_batches
-from mergecraft.review.roster_execution import run_pending_roster_reviewers
+from mergecraft.review.roster_execution import _reviewer_batches_without_bound, run_pending_roster_reviewers
 from mergecraft.utils.github import GitHubClient
 from mergecraft.utils.instructions import ResolvedInstructions
 from mergecraft.utils.run_bounds import BudgetTracker, resolve_run_bounds
 
 A, B, C = "anthropic/claude-sonnet", "openai/gpt-5.3-codex", "opencode-go/deepseek-v4.1-flash"
+TARGET = {A: "ANTHROPIC_API_KEY", B: "OPENAI_API_KEY", C: "OPENCODE_GO_API_KEY"}
+
+# The three sequential levels of the old fixture, now bound natively (D8 row 1).
+BOUND = {
+    "reviewer": (["LOCALCI_REVIEW_KEY_0_0"], [A]),
+    "reviewer-2": (["LOCALCI_REVIEW_KEY_1_0", "LOCALCI_REVIEW_KEY_1_1"], [A, B]),
+    "reviewer-3": (["LOCALCI_REVIEW_KEY_2_0"], [C]),
+}
+KEYS = {
+    "LOCALCI_REVIEW_KEY_0_0": "fixture-0",
+    "LOCALCI_REVIEW_KEY_1_0": "fixture-0",
+    "LOCALCI_REVIEW_KEY_1_1": "fixture-1",
+    "LOCALCI_REVIEW_KEY_2_0": "fixture-2",
+}
 
 
-async def exercise(root, retry):
+def write_config(root: Path) -> None:
     config = root / ".mergecraft/config.yaml"
     config.parent.mkdir(exist_ok=True)
     config.write_text(
         yaml.safe_dump(
             {
-                "models": [A, A, B],
+                "models": [A],
                 "agents": {
-                    "reviewer": {"role": "reviewer", "modelChain": [A]},
-                    "reviewer-2": {"role": "reviewer", "modelChain": [A, B, C], "after": "reviewer"},
-                    "reviewer-3": {"role": "reviewer", "modelChain": [C], "after": "reviewer-2"},
+                    "reviewer": {
+                        "role": "reviewer",
+                        "modelChain": [A],
+                        "credentialEnv": ["LOCALCI_REVIEW_KEY_0_0"],
+                    },
+                    "reviewer-2": {
+                        "role": "reviewer",
+                        "modelChain": [A, B],
+                        "credentialEnv": ["LOCALCI_REVIEW_KEY_1_0", "LOCALCI_REVIEW_KEY_1_1"],
+                        "after": "reviewer",
+                    },
+                    "reviewer-3": {
+                        "role": "reviewer",
+                        "modelChain": [C],
+                        "credentialEnv": ["LOCALCI_REVIEW_KEY_2_0"],
+                        "after": "reviewer-2",
+                    },
                 },
             }
         )
     )
-    settings = load_repo_settings(root=root)
-    registry = load_registry(settings=settings)
-    registry.validate()
-    assert [len(level) for level in reviewer_dispatch_batches(registry)] == [1, 1, 1]
+
+
+def tool_context(root: Path, settings) -> tuple[ToolContext, AgentRunContext, BudgetTracker]:
     state = init_tool_state(owner="local", name="demo", dir=str(root))
     tracker = BudgetTracker(resolve_run_bounds(settings=settings))
     tool = ToolContext(
@@ -69,95 +105,120 @@ async def exercise(root, retry):
         tool_state=state,
         budget_tracker=tracker,
     )
+    return tool, ctx, tracker
+
+
+async def exercise(root: Path, retry: bool) -> None:
+    write_config(root)
+    settings = load_repo_settings(root=root)
+    registry = load_registry(settings=settings)
+    registry.validate()
+
+    # Row 1: three sequential levels, and row 2: the harness launches none of them.
+    assert [len(level) for level in reviewer_dispatch_batches(registry)] == [1, 1, 1]
+    assert _reviewer_batches_without_bound(registry, reviewer_dispatch_batches(registry)) == ()
+
+    # Rows 2-4: the primary chain's order of (model, key) attempts, a repeated model
+    # with a distinct key, and the provider variable restored afterwards.
+    primary_keys = ["LOCALCI_PRIMARY_0", "LOCALCI_PRIMARY_1", "LOCALCI_PRIMARY_2"]
+    original = dict(os.environ)
+    os.environ.update({name: f"primary-{index}" for index, name in enumerate(primary_keys)})
+    slots = [
+        credentials.SlotBinding(slug=A, source=primary_keys[0]),
+        credentials.SlotBinding(slug=A, source=primary_keys[1]),
+        credentials.SlotBinding(slug=B, source=primary_keys[2]),
+    ]
+    primary = []
+
+    async def primary_attempt(slug: str) -> AgentResult:
+        primary.append((slug, os.environ[TARGET[slug]]))
+        return AgentResult(
+            success=slug == B,
+            terminal_submission_received=slug == B,
+            metadata={"retryable": True},
+        )
+
+    try:
+        with patch("mergecraft.agents.resolution.runtime.agent_mode_for_slug", return_value="opencode"):
+            _, result = await run_with_model_chain(
+                settings=settings, run_once=primary_attempt, max_attempts=3, slots=slots
+            )
+    finally:
+        for name in primary_keys:
+            os.environ.pop(name, None)
+    assert result.success and primary == [(A, "primary-0"), (A, "primary-1"), (B, "primary-2")], primary
+    assert os.environ.get("ANTHROPIC_API_KEY") == original.get("ANTHROPIC_API_KEY")
+    assert os.environ.get("OPENAI_API_KEY") == original.get("OPENAI_API_KEY")
+
+    # Rows 5-8: the secondary roster, one usage row per attempt, charged once.
+    tool, ctx, tracker = tool_context(root, settings)
     attempts = []
 
     class Agent:
         name = "opencode"
 
-        async def run(self, ctx):
+        async def run(self, run_ctx: AgentRunContext) -> AgentResult:
             agent_id = next(
                 name
                 for name in ("reviewer-2", "reviewer-3")
-                if f"Your reviewer agent_id is `{name}`." in ctx.instructions.system
+                if f"Your reviewer agent_id is `{name}`." in run_ctx.instructions.system
             )
-            assert localci_review_pipeline.recording_model(agent_id) == ctx.resolved_model
-            attempts.append((ctx.resolved_model, os.environ["REVIEW_TEST_API_KEY"]))
+            slug = run_ctx.resolved_model
+            attempts.append((agent_id, slug, os.environ[TARGET[slug]]))
+            model = run_ctx.resolved_model
+            if agent_id == "reviewer-2":
+                success = model == B if retry else model == A
+            else:
+                success = model == C and retry
             return AgentResult(
-                success=ctx.resolved_model == C,
-                metadata={"retryable": retry},
+                success=success,
+                terminal_submission_received=success,
+                metadata={"retryable": True},
                 usage=AgentUsage(agent=self.name, input_tokens=10, output_tokens=5, cost_usd=0.01),
             )
 
-    with (
-        patch.dict(os.environ, {"REVIEW_TEST_API_KEY": "fixture-default"}),
-        patch.object(
-            localci_review_pipeline,
-            "_routes",
-            {
-                name: [
-                    {"model": slug, "target": "REVIEW_TEST_API_KEY", "key": f"fixture-{i}"}
-                    for i, slug in enumerate(slugs)
-                ]
-                for name, slugs in {"reviewer": [A, A, B], "reviewer-2": [A, B, C], "reviewer-3": [C]}.items()
-            },
-        ),
-        secondary_usage(usages := []),
-        patch(
-            "mergecraft.agents.registry.pick_runnable_slug_from_chain",
-            side_effect=lambda chain, **kw: chain[0],
-        ),
-        patch("mergecraft.review.roster_execution.resolve_runtime_agent", return_value=Agent()),
-        patch("mergecraft.review.roster_execution.resolve_model", side_effect=lambda slug, **kw: slug),
-        patch("mergecraft.review.roster_execution.credential_status_for_slug") as credentials,
-        patch(
-            "mergecraft.utils.instructions.resolve_instructions",
-            return_value=ResolvedInstructions(system="review", user=""),
-        ),
-        patch("mergecraft.review.roster_execution.subagent_denied_tool_names", return_value=[]),
-        patch("mergecraft.review.roster_execution.verifier_denied_tool_names", return_value=[]),
-    ):
-        assert len(localci_review_pipeline.harness_batches(reviewer_dispatch_batches(registry))) == 1
-        try:
-            localci_review_pipeline.recording_model("reviewer-2")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("A primary must not record a secondary outcome")
-        primary = []
-
-        async def primary_attempt(slug):
-            primary.append((slug, os.environ["REVIEW_TEST_API_KEY"]))
-            return AgentResult(
-                success=slug == B, terminal_submission_received=slug == B, metadata={"retryable": True}
+    os.environ.update(KEYS)
+    try:
+        with (
+            patch("mergecraft.review.roster_execution.agent_binary_available", return_value=True),
+            patch("mergecraft.review.roster_execution.resolve_runtime_agent", return_value=Agent()),
+            patch("mergecraft.review.roster_execution.resolve_model", side_effect=lambda slug, **kw: slug),
+            patch(
+                "mergecraft.utils.instructions.resolve_instructions",
+                return_value=ResolvedInstructions(system="review", user=""),
+            ),
+            patch("mergecraft.review.roster_execution.subagent_denied_tool_names", return_value=[]),
+            patch("mergecraft.review.roster_execution.verifier_denied_tool_names", return_value=[]),
+        ):
+            summary = await run_pending_roster_reviewers(
+                tool_context=tool,
+                base_run_ctx=ctx,
+                settings=settings,
+                payload={},
+                repo_root=root,
+                per_reviewer_timeout_s=10,
             )
+    finally:
+        for name in KEYS:
+            os.environ.pop(name, None)
 
-        with patch("mergecraft.agents.resolution.runtime.agent_mode_for_slug", return_value="opencode"):
-            _, result = await run_with_model_chain(
-                settings=settings, run_once=primary_attempt, max_attempts=3
-            )
-        assert result.success and primary == [(A, "fixture-0"), (A, "fixture-1"), (B, "fixture-2")], primary
-        assert os.environ["REVIEW_TEST_API_KEY"] == "fixture-default"
-        credentials.return_value.available = True
-        summary = await run_pending_roster_reviewers(
-            tool_context=tool,
-            base_run_ctx=ctx,
-            settings=settings,
-            payload={},
-            repo_root=root,
-            per_reviewer_timeout_s=10,
-        )
-    assert attempts == (
-        [(A, "fixture-0"), (B, "fixture-1"), (C, "fixture-2"), (C, "fixture-0")]
+    expected = (
+        [("reviewer-2", A, "fixture-0"), ("reviewer-2", B, "fixture-1"), ("reviewer-3", C, "fixture-2")]
         if retry
-        else [(A, "fixture-0"), (C, "fixture-0")]
-    ), (attempts, summary)
-    assert len(usages) == len(attempts)
+        else [("reviewer-2", A, "fixture-0"), ("reviewer-3", C, "fixture-2")]
+    )
+    assert attempts == expected, (attempts, summary)
     assert tracker.tokens_used == 15 * len(attempts)
     assert abs(tracker.cost_used - 0.01 * len(attempts)) < 1e-9
+    # Row 9: a required reviewer's failure is the run's hard error; the optional
+    # path returns no hard error.
     assert (summary.hard_error is None) == retry
+
+    # Row 10: only the running reviewer is recorded; the map is empty afterwards.
+    assert tool.tool_state.reviewer_running_models == {}
 
 
 with TemporaryDirectory() as directory:
     asyncio.run(exercise(Path(directory), True))
     asyncio.run(exercise(Path(directory), False))
-print("PASS: ordered reviewer roster, two backups, and required failure")
+print("PASS: native bound roster, per-position keys, retry and required failure")

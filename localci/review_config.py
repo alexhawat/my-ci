@@ -14,7 +14,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from localci.policy import take_review_skip_globs
-from localci.review_pipeline import BUILTIN_KEYS
+from localci.review_pipeline import BUILTIN_KEYS, pipeline_v2
 
 # (key, value, reason shown to the operator): the settings a run may never take from
 # the trusted base configuration or from a pull request.
@@ -90,18 +90,20 @@ class EffectiveReview:
     blockers: list[Blocker]
     # Only when the caller supplies the secret values; the editor API never does.
     provider_env: dict[str, str] | None = None
-    routes: dict[str, list[dict[str, str]]] | None = None
 
 
 @dataclass(frozen=True)
 class ReviewPipeline:
-    """What the operator's reviewer chains add to one review configuration."""
+    """What the operator's reviewers add to one review configuration."""
 
     config: dict  # the keys the pipeline owns, for the caller to apply
     provider_env: dict[str, str]
-    routes: dict[str, list[dict[str, str]]]
+    # Reviewer name -> the ``credentialEnv`` names its chain reads, in order (D5).
+    credentials: dict[str, list[str]]
     created: list[str]  # the reviewers my-ci created, in chain order
     blockers: list[Blocker]
+    # Whether a reviewer is not required, so ``review.rosterRequired`` was set (D5).
+    not_required: bool
 
 
 def effective_review_config(
@@ -141,22 +143,22 @@ def effective_review_config(
             fixed=fixed,
             blockers=[Blocker("invalid-base-config", _TOP_LEVEL_INVALID)],
             provider_env=unresolved,
-            routes=None if secrets is None else {},
         )
 
     blockers: list[Blocker] = []
     created: list[str] = []
     # An empty pipeline hands the run every stored review secret, as it always has.
     provider_env: dict[str, str] | None = None if secrets is None else dict(secrets)
-    routes: dict[str, list[dict[str, str]]] | None = None if secrets is None else {}
     if chains:
         applied = apply_review_pipeline(config, chains, set(secret_names), secrets)
         config.update(applied.config)
         blockers.extend(applied.blockers)
         created = applied.created
         origins_keys.update({key: "my-ci" for key in _MODEL_KEYS})
+        if applied.not_required:
+            origins_keys["review.rosterRequired"] = "my-ci"
         if secrets is not None:
-            provider_env, routes = applied.provider_env, applied.routes
+            provider_env = applied.provider_env
     if token_ceiling is not None:
         origins_keys.update({key: "my-ci" for key in _CEILING_KEYS})
     blockers.extend(apply_token_ceiling(config, token_ceiling))
@@ -171,7 +173,6 @@ def effective_review_config(
         fixed=fixed,
         blockers=blockers,
         provider_env=provider_env,
-        routes=routes,
     )
 
 
@@ -187,14 +188,21 @@ def reviewer_name(index: int) -> str:
 def apply_review_pipeline(
     config: dict, chains: list, secret_names: Collection[str], secrets: Mapping[str, str] | None
 ) -> ReviewPipeline:
-    """Apply the operator's reviewer chains to the trusted base configuration.
+    """Apply the operator's reviewers to the trusted base configuration (D5).
 
-    Collects every blocker instead of raising: chain by chain, and within a slot the
-    provider before the credential, so the first one is the sentence today's
-    ``configure_pipeline`` raises.  With ``secrets=None`` no value is needed: a
-    credential name that is not in ``secret_names`` is reported and skipped.
+    Collects every blocker instead of raising: reviewer by reviewer, and within a
+    slot the provider before the credential, so the first one is the sentence
+    today's ``configure_pipeline`` raises.  With ``secrets=None`` no value is
+    needed: the private ``LOCALCI_REVIEW_KEY_<i>_<j>`` names are still reported and
+    a credential that is not in ``secret_names`` is reported and skipped (D6).
+
+    Each reviewer's binding names its chain's private variables in
+    ``credentialEnv``; the values travel under those names and, with ``setdefault``,
+    under the provider's own variable because native availability checks precede
+    dispatch.  The run no longer writes a ``local-review-pipeline`` file.
     """
     blockers: list[Blocker] = []
+    reviewers = pipeline_v2(chains)
     providers = _providers(config)
     agents_value = config.get("agents")
     agents: dict = agents_value if isinstance(agents_value, dict) else {}
@@ -207,12 +215,11 @@ def apply_review_pipeline(
         or (binding.get("role") or name).lower() != "reviewer"
     }
     provider_env: dict[str, str] = {}
-    routes: dict[str, list[dict[str, str]]] = {}
+    credentials: dict[str, list[str]] = {}
     created: list[str] = []
-    previous: str | None = None
-    for index, chain in enumerate(chains):
-        models = [slot["model"] for slot in chain]
-        name = reviewer_name(index)
+    for index, reviewer in enumerate(reviewers):
+        name = reviewer.name or reviewer_name(index)
+        models = [slot.model for slot in reviewer.chain]
         if name in roster:
             blockers.append(
                 Blocker(
@@ -222,18 +229,32 @@ def apply_review_pipeline(
                 )
             )
             continue
-        binding = {**agents.get(name, {}), "role": "reviewer", "modelChain": models, "required": True}
-        binding.pop("model", None)
-        binding.pop("after", None)
-        if previous:
-            binding["after"] = previous
+        # The pipeline owns every field it writes; a stale base binding with the
+        # same name is replaced rather than merged (D2/D3).
+        base_binding = agents.get(name)
+        binding = {
+            key: value
+            for key, value in (base_binding if isinstance(base_binding, dict) else {}).items()
+            if key not in ("model", "modelChain", "credentialEnv", "after", "lens", "required", "timeoutS")
+        }
+        binding.update(
+            {"role": "reviewer", "modelChain": models, "credentialEnv": [], "required": reviewer.required}
+        )
+        if reviewer.after is not None:
+            binding["after"] = reviewer.after
+        if reviewer.lens is not None:
+            binding["lens"] = reviewer.lens
+        if reviewer.timeout_seconds is not None:
+            binding["timeoutS"] = reviewer.timeout_seconds
         roster[name] = binding
         created.append(name)
-        previous = name
-        routes[name] = []
-        for position, slot in enumerate(chain):
-            target = _provider_target(providers, slot["model"], name, position, blockers)
-            source = slot["credential"]
+        credentials[name] = []
+        for position, slot in enumerate(reviewer.chain):
+            private_name = f"LOCALCI_REVIEW_KEY_{index}_{position}"
+            binding["credentialEnv"].append(private_name)
+            credentials[name].append(private_name)
+            target = _provider_target(providers, slot.model, name, position, blockers)
+            source = slot.credential
             if secrets is None:
                 if source not in secret_names:
                     blockers.append(
@@ -258,24 +279,29 @@ def apply_review_pipeline(
                 continue
             if target is None:
                 continue
-            private_name = f"LOCALCI_REVIEW_KEY_{index}_{position}"
             provider_env[private_name] = value
             provider_env.setdefault(target, value)  # Native provider availability checks precede dispatch.
-            routes[name].append({"model": slot["model"], "target": target, "source": private_name})
-    first = [slot["model"] for slot in chains[0]]
+    first = [slot.model for slot in reviewers[0].chain]
+    not_required = any(not reviewer.required for reviewer in reviewers)
+    pipeline_config: dict = {
+        "agents": roster,
+        "models": first,
+        "modelPin": len(first) == 1,
+        # Baseline rule: only a backup slot in a chain is a fallback model.
+        "allowFallback": any(len(reviewer.chain) > 1 for reviewer in reviewers),
+        "modelFallbacks": {first[0]: []},
+    }
+    if not_required:
+        review = config.get("review")
+        if isinstance(review, dict):
+            pipeline_config["review"] = {**review, "rosterRequired": "marked"}
     return ReviewPipeline(
-        config={
-            "agents": roster,
-            "models": first,
-            "modelPin": len(first) == 1,
-            # Baseline rule: only a backup slot in a chain is a fallback model.
-            "allowFallback": any(len(chain) > 1 for chain in chains),
-            "modelFallbacks": {first[0]: []},
-        },
+        config=pipeline_config,
         provider_env=provider_env,
-        routes=routes,
+        credentials=credentials,
         created=created,
         blockers=blockers,
+        not_required=not_required,
     )
 
 
