@@ -171,6 +171,12 @@ async def exercise(root: Path, retry: bool) -> None:
                 success = model == B if retry else model == A
             else:
                 success = model == C and retry
+            if success:
+                from mergecraft.mcp.tool_state import record_reviewer_dispatch_run
+
+                record_reviewer_dispatch_run(
+                    tool.tool_state, agent_id=agent_id, findings=[], model_slug=model
+                )
             return AgentResult(
                 success=success,
                 terminal_submission_received=success,
