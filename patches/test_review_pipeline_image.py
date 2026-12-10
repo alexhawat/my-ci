@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import yaml
+from mergecraft.agents.harness_render import _reviewer_batches_without_bound
 from mergecraft.agents.registry import load_registry
 from mergecraft.agents.resolution import credentials
 from mergecraft.agents.resolution.chain import run_with_model_chain
@@ -25,7 +26,7 @@ from mergecraft.config.settings import load_repo_settings
 from mergecraft.mcp.context import PayloadEvent, RepoIdentity, ResolvedPayload, ToolContext
 from mergecraft.mcp.tool_state import init_tool_state
 from mergecraft.review.roster_dispatch import reviewer_dispatch_batches
-from mergecraft.review.roster_execution import _reviewer_batches_without_bound, run_pending_roster_reviewers
+from mergecraft.review.roster_execution import run_pending_roster_reviewers
 from mergecraft.utils.github import GitHubClient
 from mergecraft.utils.instructions import ResolvedInstructions
 from mergecraft.utils.run_bounds import BudgetTracker, resolve_run_bounds
