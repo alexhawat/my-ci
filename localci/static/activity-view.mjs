@@ -22,7 +22,8 @@ export function renderActivity({state, rows, selected, selection, batching, pend
     const call = action === 'clear' || action === 'sync'
       ? '<button type="button" class="button" data-empty-action="' + action + '">' + actions[action] + '</button>'
       : action ? '<a class="button" data-view="' + action + '" href="' + routeHref(action) + '">' + actions[action] + '</a>' : '';
-    updatePanel(panel, '<div class="empty"><strong>' + title + '</strong>' + body + '<div>' + call + '</div></div>');
+    const skeleton = title === 'Loading activity' ? ' loading-skeleton' : '';
+    updatePanel(panel, '<div class="empty' + skeleton + '"><strong>' + title + '</strong>' + body + '<div>' + call + '</div></div>');
     detail.hidden = true;
     return null;
   }
@@ -37,10 +38,10 @@ export function renderActivity({state, rows, selected, selection, batching, pend
       aria-label="Select ${esc(r.repo)} #${esc(r.pr)} attempt ${esc(r.attempt || 1)}" ${selection.has(r.id)?'checked':''} ${pending?'disabled':''}>` : '';
     values.repository = checkbox + link(r,title(r),'activity-title','title') + '<div class="row-meta">' + prLink(r.repo,r.pr) +
       ' · Attempt ' + esc(r.attempt || 1) + '</div>' + (notes.length ? '<small>' + notes.map(esc).join(' · ') + '</small>' : '');
-    values.result = '<span class="state-label status-' + esc(r.state) + '">' + esc(stateLabel(r.state)) + '</span>';
+    values.result = '<span class="state-label status-' + esc(r.state) + '" data-motion-status>' + esc(stateLabel(r.state)) + '</span>';
     values.repository += `<button type="button" class="preview-button" data-preview="${id}" data-focus="preview:${id}" aria-label="Preview ${esc(title(r))}" aria-pressed="${chosen}">Preview</button>`;
     values.actions = link(r,'Open run','text-button','open') + ' ' + pauseButton(pullRequestForRun(r, byPR), r.id);
-    return '<tr class="activity-row' + (chosen ? ' selected' : '') + '">' + tableCells('overview',values) + '</tr>';
+    return '<tr class="activity-row' + (chosen ? ' selected' : '') + '" data-motion-row data-motion-key="' + id + '" data-motion-state="' + esc(r.state) + '">' + tableCells('overview',values) + '</tr>';
   }).join('');
   updatePanel(panel,dataTable('overview','<tbody>' + body + '</tbody>',{sort,sortable:historyColumns,busy:pending}));
   detail.hidden = false;

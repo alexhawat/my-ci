@@ -30,6 +30,8 @@ export function restoreScroll(root, positions) {
   }
 }
 
+import {reconcileListMotion, snapshotRows} from './motion.mjs';
+
 // Match controls by record and action, including after a row moves on refresh.
 export function controlSelector(node) {
   if (!node?.getAttributeNames) return null;
@@ -60,7 +62,9 @@ export function replaceHTML(root, html) {
     for (const item of root.querySelectorAll('details')) disclosureState.set(disclosureKey(item), item.open);
   }
   const positions = scrollPositions(root);
+  const motionBefore = snapshotRows(root);
   root.innerHTML = html;
+  reconcileListMotion(root, motionBefore);
   if (root.ownerDocument) {
     for (const item of root.querySelectorAll('details')) {
       const key = disclosureKey(item);
