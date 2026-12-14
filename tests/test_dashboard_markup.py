@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 STATIC = Path(__file__).resolve().parents[1] / "localci" / "static"
 # Rendered by the script itself before it is looked up.
 CREATED_BY_SCRIPT = {"select-visible-runs"}
@@ -215,3 +217,50 @@ def test_the_configure_dialog_shows_the_summary_and_the_edit_link():
 def test_the_static_markup_has_no_iframe():
     page = (STATIC / "index.html").read_text()
     assert "<iframe" not in page
+
+
+@pytest.mark.xfail(reason="green after W4: retire the dialog's own editor", strict=False)
+def test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed():
+    page = (STATIC / "index.html").read_text()
+    for element_id in ("pipeline-graph", "add-reviewer", "slot-editor"):
+        assert f'id="{element_id}"' not in page
+    assert "Reviewer pipeline" not in page
+    assert not (STATIC / "pipeline.mjs").exists()
+
+    help_text = (STATIC / "help-content.mjs").read_text()
+    for key in (
+        "slot-editor",
+        "add-reviewer",
+        "slot-label",
+        "slot-model",
+        "slot-chain",
+        "slot-position",
+        "slot-key",
+        "slot-value",
+        "remove-slot",
+        "slot-form",
+        "Reviewer pipeline",
+    ):
+        assert f"'{key}'" not in help_text, key
+
+    css = (STATIC / "style.css").read_text()
+    for selector in (
+        "#pipeline-graph",
+        ".pipeline-row",
+        ".pipeline-heading",
+        ".pipeline-node",
+        "#slot-editor",
+        "#slot-error",
+    ):
+        assert selector not in css, selector
+
+    script = (STATIC / "app.js").read_text()
+    for name in ("pipelineEditor", "placeSlot", "isV1Expressible", "toChains", "pipeline.mjs"):
+        assert name not in script, name
+
+
+@pytest.mark.xfail(reason="green after W4: retire the dialog's own editor", strict=False)
+def test_base_credentials_stays_in_the_dialog_without_the_editor_sentence():
+    page = (STATIC / "index.html").read_text()
+    assert 'id="base-credentials"' in page
+    assert "Credentials staged in the pipeline editor apply with repository settings" not in page

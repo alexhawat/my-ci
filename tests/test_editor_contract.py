@@ -10,7 +10,10 @@ import json
 import os
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from agent_editor_support import AGENT, agent_editor_harness, agent_url, auth
 from editor_base_pull_support import base_pull_harness
 from editor_base_pull_support import body as base_pull_body
@@ -31,10 +34,27 @@ ROUTES = (
     "effective",
     "index",
     "key-audit",
+    "preview",
     "repo",
     "repos",
     "review",
+    "try",
 )
+BASE_ROUTES = tuple(name for name in ROUTES if name not in {"preview", "try"})
+PREVIEW_PR = {
+    "number": 7,
+    "title": "Add the reviewer panel",
+    "state": "open",
+    "draft": False,
+    "user": {"login": "octocat", "type": "User"},
+    "labels": [{"name": "review"}],
+    "head": {"sha": "a" * 40, "ref": "feature", "repo": {"full_name": "o/r"}},
+    "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "o/r"}},
+    "created_at": "2026-12-01T10:00:00Z",
+    "updated_at": "2026-12-02T10:00:00Z",
+}
+PREVIEW_BODY = {"pull": 7, "baseText": BASE_TEXT, "settings": SETTINGS, "pipeline": PIPELINE}
+TRY_RUN_ID = "0123456789abcdef0123456789abcdef"
 AGENT_DIR = CONTRACT / "agent"
 AGENT_ROUTES = ("editor", "effective", "repo", "repos", "review")
 # The dashboard recording each agent success body must equal (D11).
@@ -130,10 +150,41 @@ def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
         ).json()
         answers["base-pull"] = http.post(url("o/r", "/base-pull"), json=base_pull_body()).json()
 
-    for name in ROUTES:
+    for name in BASE_ROUTES:
         if name == "index":
             continue
         assert answers[name] == recorded(name), f"my-ci/{name}.json no longer matches the API"
+
+
+@pytest.mark.xfail(reason="green after W2: POST .../preview recording", strict=False)
+def test_the_preview_recording_equals_the_live_answer(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        harness.controller.store.replace_prs("o/r", [PREVIEW_PR])
+        response = harness.http.post(url("o/r", "/preview"), json=PREVIEW_BODY)
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert harness.github.requests == []
+    assert answer == recorded("preview")
+
+
+@pytest.mark.xfail(reason="green after W3: POST .../try recording", strict=False)
+def test_the_try_recording_equals_the_live_answer(tmp_path, monkeypatch):
+    from localci import store as store_module
+
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        harness.controller.store.execute("UPDATE repos SET enabled=1 WHERE name='o/r'")
+        harness.controller.store.replace_prs("o/r", [PREVIEW_PR])
+        config = json.loads(harness.controller.store.repo("o/r")["config"])
+        old_id = harness.controller.store.enqueue("o/r", PREVIEW_PR, config)
+        assert old_id
+        harness.controller.store.finish(old_id, "failure", "fixture")
+        harness.github.request = AsyncMock(return_value=PREVIEW_PR)
+        harness.github.resolve_bases = AsyncMock(side_effect=lambda repo, prs: prs)
+        monkeypatch.setattr(store_module.uuid, "uuid4", lambda: SimpleNamespace(hex=TRY_RUN_ID))
+        response = harness.http.post(url("o/r", "/try"), json={"pull": 7})
+        assert response.status_code == 200, response.text
+        answer = response.json()
+    assert answer == recorded("try")
 
 
 def test_the_recorded_save_answers_a_new_revision(tmp_path, monkeypatch):
