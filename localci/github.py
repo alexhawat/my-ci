@@ -22,12 +22,20 @@ query($owner: String!, $name: String!, $cursor: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
+        updatedAt
         headRefOid
         baseRefOid
         isDraft
         mergeable
         mergeStateStatus
         reviewDecision
+        latestReviews {
+          nodes {
+            state
+            submittedAt
+            commit { oid }
+          }
+        }
         commits(last: 1) {
           nodes {
             commit {

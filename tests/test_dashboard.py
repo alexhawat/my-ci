@@ -395,6 +395,23 @@ def test_retry_api_and_history_share_the_configured_limit(client):
     assert http.post(f"/api/runs/{rid}/retry").json()["id"]
 
 
+def test_state_needs_decision_lists_retry_exhausted(client):
+    http, c = client
+    c.store.execute("UPDATE repos SET enabled=1 WHERE name='o/r'")
+    c.github.request = AsyncMock(return_value=pr())
+    c.store.replace_prs("o/r", [pr(1)])
+    rid = c.store.enqueue("o/r", pr(1), {})
+    c.store.finish(rid, "failure", "fixture")
+    for _ in range(2):
+        response = http.post(f"/api/runs/{rid}/retry")
+        assert response.status_code == 200
+        c.store.finish(response.json()["id"], "failure", "fixture")
+        rid = response.json()["id"]
+    state = http.get("/api/state").json()
+    assert isinstance(state["needs_decision"], list)
+    assert any(row["kind"] == "retry_exhausted" and row["pr"] == 1 for row in state["needs_decision"])
+
+
 def test_overview_latest_per_repo_pr_is_selected_before_history_limit(client):
     http, c = client
     older = c.store.enqueue("o/r", pr(2), {})
