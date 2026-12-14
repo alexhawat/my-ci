@@ -3,6 +3,8 @@
 // the right was sent back to the left on every refresh. replaceHTML carries each
 // scrolled element's offsets over to the element in the same place in the new content.
 
+import {reconcileListMotion, snapshotRows} from './motion.mjs';
+
 function pathTo(root, node) {
   const steps = [];
   for (let el = node; el !== root; el = el.parentElement) steps.unshift(Array.prototype.indexOf.call(el.parentElement.children, el));
@@ -29,8 +31,6 @@ export function restoreScroll(root, positions) {
     if (el && el.tagName === tag) { el.scrollLeft = left; el.scrollTop = top; }
   }
 }
-
-import {reconcileListMotion, snapshotRows} from './motion.mjs';
 
 // Match controls by record and action, including after a row moves on refresh.
 export function controlSelector(node) {
