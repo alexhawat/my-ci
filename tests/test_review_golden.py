@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 
 from localci.github import GitHub
 from localci.runner import Runner
@@ -86,6 +87,25 @@ CASES = {
         "config": {
             "review_pipeline": [
                 [{"label": "Primary", "model": "openai/gpt-5", "credential": "OPENAI_API_KEY"}],
+            ]
+        },
+        "secrets": {"OPENAI_API_KEY": SECRET},
+    },
+    # The same one-chain reviewer in shape 2 writes the same bytes as the shape 1
+    # case except for the read-as-shape-2 defaults (D2/D3).
+    "one-reviewer-v2": {
+        "base": "{}\n",
+        "config": {
+            "review_pipeline": [
+                {
+                    "name": "reviewer",
+                    "label": "Primary",
+                    "after": None,
+                    "lens": None,
+                    "required": True,
+                    "timeoutSeconds": None,
+                    "chain": [{"label": "Primary", "model": "openai/gpt-5", "credential": "OPENAI_API_KEY"}],
+                }
             ]
         },
         "secrets": {"OPENAI_API_KEY": SECRET},
@@ -320,17 +340,24 @@ def test_golden_env_values_are_sentinels():
     assert SECRET in (GOLDEN / "one-chain" / "review-env").read_text()
 
 
-def test_recorded_pipeline_file_is_json_routes(root):
-    routes = json.loads((GOLDEN / "two-chains-with-backups" / "local-review-pipeline").read_text())
-    assert sorted(routes) == ["reviewer", "reviewer-2"]
-    assert routes["reviewer"] == [
-        {"model": "openai/gpt-5", "target": "OPENAI_API_KEY", "source": "LOCALCI_REVIEW_KEY_0_0"},
-        {
-            "model": "anthropic/claude-sonnet-4",
-            "target": "ANTHROPIC_API_KEY",
-            "source": "LOCALCI_REVIEW_KEY_0_1",
-        },
+def test_no_recorded_case_writes_a_local_review_pipeline_file():
+    """D7: the run hands the native roster ``credentialEnv`` instead of a control file."""
+    assert not list(GOLDEN.glob("*/local-review-pipeline"))
+
+
+def test_two_chains_with_backups_record_their_credential_env():
+    recorded = yaml.safe_load((GOLDEN / "two-chains-with-backups" / "review-config.yaml").read_text())
+    agents = recorded["agents"]
+    assert agents["reviewer"]["credentialEnv"] == [
+        "LOCALCI_REVIEW_KEY_0_0",
+        "LOCALCI_REVIEW_KEY_0_1",
     ]
+    assert agents["reviewer-2"]["credentialEnv"] == [
+        "LOCALCI_REVIEW_KEY_1_0",
+        "LOCALCI_REVIEW_KEY_1_1",
+    ]
+    assert "after" not in agents["reviewer"]
+    assert agents["reviewer-2"]["after"] == "reviewer"
 
 
 def test_two_chains_without_backups_record_no_fallback():

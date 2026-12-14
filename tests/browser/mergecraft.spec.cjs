@@ -271,7 +271,7 @@ for (const [state, text, command] of [
   test(`the ${state} panel keeps the list and shows the command`, async ({page}) => {
     await script(page, 'ready-only');
     const fixture = makeFixture();
-    fixture.editor.state = {state, detail: '', contract: state === 'contract-mismatch' ? 2 : null};
+    fixture.editor.state = {state, detail: '', contract: state === 'contract-mismatch' ? 1 : null};
     await openTab(page, {fixture});
     const panel = page.locator('#mergecraft-panel');
     await expect(panel).toContainText(text);

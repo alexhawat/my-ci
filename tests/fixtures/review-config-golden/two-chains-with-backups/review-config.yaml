@@ -1,5 +1,8 @@
 agents:
   reviewer:
+    credentialEnv:
+    - LOCALCI_REVIEW_KEY_0_0
+    - LOCALCI_REVIEW_KEY_0_1
     modelChain:
     - openai/gpt-5
     - anthropic/claude-sonnet-4
@@ -7,6 +10,9 @@ agents:
     role: reviewer
   reviewer-2:
     after: reviewer
+    credentialEnv:
+    - LOCALCI_REVIEW_KEY_1_0
+    - LOCALCI_REVIEW_KEY_1_1
     modelChain:
     - openai/gpt-5-mini
     - anthropic/claude-haiku-4

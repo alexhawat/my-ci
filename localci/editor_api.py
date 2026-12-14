@@ -62,7 +62,7 @@ from localci.review_config import EffectiveReview, effective_review_config
 logger = logging.getLogger(__name__)
 
 # The number my-ci's editor API, the shell's message set and mergeCraft's compute API share.
-EDITOR_CONTRACT = 1
+EDITOR_CONTRACT = 2
 
 PREFIX = "/api/editor/v1"
 # The one sentence an oversized base configuration is refused with lives with the cap it

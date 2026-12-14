@@ -109,32 +109,40 @@ test('an unknown type is answered unknown-type', async () => {
   assertRefusal(message, 1, 'unknown-type');
 });
 
+test('preview and try are unknown types until plan 0007', async () => {
+  for (const [type, payload] of [['preview', {pull: null}], ['try', {pull: 7}]]) {
+    const harness = makeShell();
+    await send(harness, data(type, payload));
+    assertRefusal(reply(harness, 0).message, 1, 'unknown-type');
+  }
+});
+
 test('ready answers the contract, theme, repository and read-only flag', async () => {
   const run = makeShell({readOnly: false, theme: 'dark'});
-  await send(run, data('ready', {contract: 1}, 7));
+  await send(run, data('ready', {contract: 2}, 7));
   const message = reply(run).message;
   assertEnvelope(message, 7);
-  assert.deepEqual(message.payload, {contract: 1, theme: 'dark', repo: REPO, readOnly: false});
+  assert.deepEqual(message.payload, {contract: 2, theme: 'dark', repo: REPO, readOnly: false});
   assert.equal(run.frame.messages[0].target, '*');
 
   const watched = makeShell({readOnly: true, theme: 'light'});
-  await send(watched, data('ready', {contract: 1}, 8));
+  await send(watched, data('ready', {contract: 2}, 8));
   assert.deepEqual(reply(watched).message.payload,
-    {contract: 1, theme: 'light', repo: REPO, readOnly: true});
+    {contract: 2, theme: 'light', repo: REPO, readOnly: true});
 });
 
-test('a contract-1 ready announces a working frame; a mismatch does not', async () => {
+test('a contract-2 ready announces a working frame; a mismatch does not', async () => {
   let calls = 0;
   const harness = makeShell({ui: {ready: () => { calls += 1; }}});
-  await send(harness, data('ready', {contract: 1}));
-  assert.equal(calls, 1);
   await send(harness, data('ready', {contract: 2}));
+  assert.equal(calls, 1);
+  await send(harness, data('ready', {contract: 1}));
   assert.equal(calls, 1);
 });
 
 test('another contract number is answered contract-mismatch and names both numbers', async () => {
   const harness = makeShell();
-  await send(harness, data('ready', {contract: 2}));
+  await send(harness, data('ready', {contract: 1}));
   const message = reply(harness).message;
   assertRefusal(message, 1, 'contract-mismatch');
   assert.match(message.error.message, /\b1\b/);

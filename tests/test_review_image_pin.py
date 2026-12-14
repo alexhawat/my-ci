@@ -12,9 +12,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
-NEW_REVISION = "f6599f88c683b52a972cac5097d599e9c467c5a2"
-OLD_REVISION = "6dc67ab3ce873a4b313553d5e1ac9e469295eb03"
-NEW_DIGEST = "sha256:5593f475942f63aca1672eb552c55e56c3d25641594fb7cb38ca718966cbcdd5"
+NEW_REVISION = "c10cf8d9456506c456cf133ae00310dcd8a8a5ff"
+OLD_REVISION = "f6599f88c683b52a972cac5097d599e9c467c5a2"
+NEW_DIGEST = "sha256:a85e127f53e44f11c467615ce13c1db4d90779d343e2d984ef20148e4563c5bc"
 CONTRACT_LABEL = "org.my-ci.editor-contract"
 HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 
@@ -109,6 +109,31 @@ def test_the_script_verifies_the_contract_after_the_build():
     # The label must be a small integer, never a guessed value.
     assert "[0-9]{1,4}" in script
     assert re.search(r"(-ne|!=)", script), "the two contract numbers must be compared"
+
+
+def test_the_review_pipeline_patch_and_module_are_gone_from_the_image():
+    """Plan 0006 W4.1: the native credential binding replaces both files (D7)."""
+    dockerfile = read("Dockerfile.review")
+    assert "mergecraft_review_pipeline.patch" not in dockerfile
+    assert "localci_review_pipeline.py" not in dockerfile
+    assert not (ROOT / "patches" / "mergecraft_review_pipeline.patch").exists()
+    assert not (ROOT / "patches" / "localci_review_pipeline.py").exists()
+    # The rewritten test and the untouched live-budget test still run in the image.
+    assert "test_review_pipeline_image.py" in dockerfile
+    assert "test_live_budget.py" in dockerfile
+
+
+def test_the_live_budget_patch_test_is_unchanged():
+    """D9: the image test is a contract and stays byte-equal to the base version.
+
+    A content hash, not a working-tree diff: a committed edit to the file must
+    fail this test too.
+    """
+    import hashlib
+
+    expected = "b807d61ca581971df6099db606856b065ccaef413d6cc00c0ab6f3e3101f151b"
+    actual = hashlib.sha256((ROOT / "patches" / "test_live_budget.py").read_bytes()).hexdigest()
+    assert actual == expected, "patches/test_live_budget.py changed; D9 keeps it unedited"
 
 
 def test_every_patch_test_is_copied_and_run_without_network():

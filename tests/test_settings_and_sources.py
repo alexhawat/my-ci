@@ -506,6 +506,29 @@ def test_edit_review_pipeline_atomic_credentials_and_snapshots(client):
     assert http.put(endpoint, json={"review_pipeline": [[first] * 4]}).status_code == 422
 
 
+def test_deleting_a_key_used_by_a_shape_2_reviewer_is_refused(client):
+    http, c = client
+    endpoint = "/api/repos/o/r"
+    http.put("/api/integrations", json={"mergecraft": True}).raise_for_status()
+    pipeline = [
+        {
+            "name": "reviewer",
+            "label": "Primary",
+            "after": None,
+            "lens": None,
+            "required": True,
+            "timeoutSeconds": None,
+            "chain": [{"label": "Primary", "model": "openai/gpt-5", "credential": "OPENAI_API_KEY"}],
+        }
+    ]
+    http.put(
+        endpoint,
+        json={"review_pipeline": pipeline, "review_key_updates": {"OPENAI_API_KEY": "fixture-only-v2"}},
+    ).raise_for_status()
+    assert json.loads(c.store.repo("o/r")["config"])["review_pipeline"] == pipeline
+    assert http.delete(endpoint + "/secrets/review/OPENAI_API_KEY").status_code == 409
+
+
 def test_pipeline_targets_and_trusted_policy():
     from copy import deepcopy
 
@@ -522,15 +545,16 @@ def test_pipeline_targets_and_trusted_policy():
     assert configure_pipeline(base, [], keys) == (keys, {}) and base == original
     a = {"label": "General", "model": "anthropic/claude-sonnet", "credential": "GENERAL_API_KEY"}
     b = {"label": "Backup", "model": "opencode-go/deepseek-v4.1-flash", "credential": "BACKUP_API_KEY"}
-    env, routes = configure_pipeline(base, [[a, b], [b]], keys)
+    env, credentials = configure_pipeline(base, [[a, b], [b]], keys)
     assert env["ANTHROPIC_API_KEY"] == keys["GENERAL_API_KEY"]
     assert env["LLM_PROVIDER_3_API_KEY"] == keys["BACKUP_API_KEY"]
     assert "OTHER" not in env
-    assert env[routes["reviewer-2"][0]["source"]] == keys["BACKUP_API_KEY"]
+    assert env[credentials["reviewer-2"][0]] == keys["BACKUP_API_KEY"]
     assert base["models"] == [a["model"], b["model"]] and base["allowFallback"] and not base["modelPin"]
     assert base["agents"]["reviewer-2"] == {
         "role": "reviewer",
         "modelChain": [b["model"]],
+        "credentialEnv": ["LOCALCI_REVIEW_KEY_1_0"],
         "required": True,
         "after": "reviewer",
     }

@@ -6,7 +6,7 @@
     },
     "status": 200,
     "body": {
-      "contract": 1,
+      "contract": 2,
       "editor": {
         "state": "not-running",
         "detail": "The editor socket is not there",

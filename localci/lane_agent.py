@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from localci.review_pipeline import BUILTIN_KEYS
+from localci.review_pipeline import BUILTIN_KEYS, pipeline_v2
 from localci.runner import docker_env_file
 
 
@@ -151,11 +151,13 @@ def opencode_cost(text: str) -> float | None:
 def fix_model(config: dict, credentials: dict[str, str]) -> str:
     """The model a fix uses: the first of the repository's reviewer models whose provider
     key is stored under its own name, else a default for a stored provider key, else ``""``."""
-    for chain in config.get("review_pipeline") or []:
-        for slot in chain if isinstance(chain, list) else []:
-            model, key = str(slot.get("model") or ""), str(slot.get("credential") or "")
-            if key in credentials and BUILTIN_KEYS.get(model.split("/", 1)[0]) == key:
-                return model
+    for reviewer in pipeline_v2(config.get("review_pipeline") or []):
+        for slot in reviewer.chain:
+            if (
+                slot.credential in credentials
+                and BUILTIN_KEYS.get(slot.model.split("/", 1)[0]) == slot.credential
+            ):
+                return slot.model
     return next((model for key, model in DEFAULT_MODELS.items() if key in credentials), "")
 
 

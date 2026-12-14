@@ -1,1 +1,0 @@
-{"reviewer": [{"model": "openai/gpt-5", "target": "OPENAI_API_KEY", "source": "LOCALCI_REVIEW_KEY_0_0"}]}
