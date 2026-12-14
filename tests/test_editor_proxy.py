@@ -152,7 +152,6 @@ def test_an_unknown_compute_name_is_404_and_nothing_is_forwarded(tmp_path, monke
 
 
 @pytest.mark.parametrize(("name", "case"), [("plan", "plan-two-levels"), ("catalog", "catalog-init")])
-@pytest.mark.xfail(reason="green after W2: the proxy map gains plan and catalog", strict=False)
 def test_plan_and_catalog_reach_their_recorded_upstream_paths(tmp_path, monkeypatch, name, case):
     from pathlib import Path
 

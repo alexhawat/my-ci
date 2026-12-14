@@ -139,6 +139,12 @@ removal/deprecation markup/browser tests.
 
 ## Amendments
 
+- W2.R: removed every `green after W2` marker from `tests/test_editor_preview.py`,
+  `tests/test_editor_proxy.py::test_plan_and_catalog_reach_their_recorded_upstream_paths`,
+  `tests/test_editor_contract.py::test_the_preview_recording_equals_the_live_answer`, and the
+  shell preview/compute tests. Unmarked result: 75 passed, 1 xfailed (the W3 try recording),
+  node 30 pass, 5 skipped (W3 try shell tests); evidence
+  `.ignorelocal/evidence/0007-try-preview/w2-r.txt`.
 - W1: the plan's W1.2 phrase "bot hold recorded on the new run" is tested as the existing
   `retry_pull_request_run` contract: a held bot revision's retry is an operator approval and
   queues the new run exactly like `POST /api/runs/{rid}/retry`; the old held row keeps

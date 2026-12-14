@@ -109,7 +109,7 @@ test('an unknown type is answered unknown-type', async () => {
   assertRefusal(message, 1, 'unknown-type');
 });
 
-test.skip('preview forwards the draft to the opened repository [green after W2]', async () => {
+test('preview forwards the draft to the opened repository', async () => {
   const answer = {
     skip: null,
     pulls: [{number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review']}],
@@ -133,7 +133,7 @@ test.skip('preview forwards the draft to the opened repository [green after W2]'
   assert.deepEqual(message.payload, answer);
 });
 
-test.skip('preview refuses a repository, an unlisted key or a non-integer pull before any request [green after W2]', async () => {
+test('preview refuses a repository, an unlisted key or a non-integer pull before any request', async () => {
   const harness = makeShell();
   for (const payload of [
     {pull: null, settings: SETTINGS, pipeline: PIPELINE, baseText: null, repo: 'example/relay'},
@@ -257,7 +257,7 @@ test('compute refuses names outside the contract and a body that is not an objec
   assert.deepEqual(harness.calls, []);
 });
 
-test.skip('compute forwards plan and catalog to their own routes [green after W2]', async () => {
+test('compute forwards plan and catalog to their own routes', async () => {
   for (const [index, name] of ['plan', 'catalog'].entries()) {
     const harness = makeShell({api: async (path, options = {}) => {
       harness.calls.push({path, options});

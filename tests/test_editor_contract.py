@@ -156,7 +156,6 @@ def test_the_recorded_answers_equal_the_live_answers(tmp_path, monkeypatch):
         assert answers[name] == recorded(name), f"my-ci/{name}.json no longer matches the API"
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview recording", strict=False)
 def test_the_preview_recording_equals_the_live_answer(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs("o/r", [PREVIEW_PR])

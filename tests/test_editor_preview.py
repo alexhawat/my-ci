@@ -67,7 +67,6 @@ def post(harness, repo: str = "o/r", **overrides):
 # ---------------------------------------------------------------- pure decision (W1.1)
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_review_off_is_the_first_reason_and_uses_its_own_sentence():
     from localci.editor_preview import skip_decision
 
@@ -78,7 +77,6 @@ def test_review_off_is_the_first_reason_and_uses_its_own_sentence():
     }
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_dependabot_uses_the_runner_literal():
     from localci.editor_preview import skip_decision
 
@@ -89,7 +87,6 @@ def test_dependabot_uses_the_runner_literal():
     }
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_bot_hold_uses_the_policy_literal():
     from localci.editor_preview import skip_decision
 
@@ -100,7 +97,6 @@ def test_bot_hold_uses_the_policy_literal():
     }
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_review_off_wins_over_dependabot_and_bot_hold():
     from localci.editor_preview import skip_decision
 
@@ -113,7 +109,6 @@ def test_review_off_wins_over_dependabot_and_bot_hold():
         assert answer == {"code": "review-off", "message": REVIEW_OFF_MESSAGE}
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_dependabot_wins_over_bot_hold_and_run_bot_prs_does_not_lift_it():
     from localci.editor_preview import skip_decision
 
@@ -123,7 +118,6 @@ def test_dependabot_wins_over_bot_hold_and_run_bot_prs_does_not_lift_it():
         assert answer == {"code": "dependabot", "message": DEPENDABOT_MESSAGE}
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_run_bot_prs_true_lifts_bot_hold_but_not_dependabot():
     from localci.editor_preview import skip_decision
 
@@ -140,7 +134,6 @@ def test_run_bot_prs_true_lifts_bot_hold_but_not_dependabot():
     }
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_skip_globs_answer_skip_paths_undetermined_with_the_globs_and_sentence():
     from localci.editor_preview import skip_decision
 
@@ -152,7 +145,6 @@ def test_skip_globs_answer_skip_paths_undetermined_with_the_globs_and_sentence()
     assert set(answer) == {"code", "message"}
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_skip_paths_is_never_answered_in_this_plan():
     from localci.editor_preview import skip_decision
 
@@ -168,7 +160,6 @@ def test_skip_paths_is_never_answered_in_this_plan():
         assert answer is None or answer["code"] != "skip-paths"
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_no_globs_and_no_other_reason_answers_none():
     from localci.editor_preview import skip_decision
 
@@ -176,10 +167,8 @@ def test_no_globs_and_no_other_reason_answers_none():
     assert skip_decision(settings=settings(), base_text=None, pull=pull()) is None
 
 
-@pytest.mark.xfail(reason="green after W2: localci.editor_preview.skip_decision", strict=False)
 def test_a_malformed_draft_base_text_uses_the_invalid_base_config_blocker_sentence():
     from localci.editor_preview import skip_decision
-
     from localci.review_config import effective_review_config
 
     malformed = "review: [\n"
@@ -196,7 +185,6 @@ def test_a_malformed_draft_base_text_uses_the_invalid_base_config_blocker_senten
 # ---------------------------------------------------------------- route (W1.1)
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_pulls_are_capped_at_100_newest_first_with_exactly_four_keys(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         stored = [
@@ -234,7 +222,6 @@ def test_pulls_are_capped_at_100_newest_first_with_exactly_four_keys(tmp_path, m
         assert harness.controller.store.editor_audit("o/r") == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_pull_is_the_stored_author_labels_and_bot_flag_without_paths(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs(
@@ -261,7 +248,6 @@ def test_pull_is_the_stored_author_labels_and_bot_flag_without_paths(tmp_path, m
         assert harness.controller.store.editor_audit("o/r") == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_a_bot_pull_answers_the_bot_flag_and_the_skip_reason(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs(
@@ -280,7 +266,6 @@ def test_a_bot_pull_answers_the_bot_flag_and_the_skip_reason(tmp_path, monkeypat
         assert harness.controller.store.editor_audit("o/r") == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_the_route_previews_the_draft_settings_and_base_text(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs("o/r", [pull(7)])
@@ -309,7 +294,6 @@ def test_the_route_previews_the_draft_settings_and_base_text(tmp_path, monkeypat
         assert harness.controller.store.editor_audit("o/r") == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_an_unknown_pull_number_is_404_unseen_pull(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs("o/r", [pull(7)])
@@ -321,7 +305,6 @@ def test_an_unknown_pull_number_is_404_unseen_pull(tmp_path, monkeypatch):
         assert harness.controller.store.editor_audit("o/r") == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview", strict=False)
 def test_another_repositorys_pull_number_is_404_for_this_repository(tmp_path, monkeypatch):
     with base_pull_harness(tmp_path, monkeypatch) as harness:
         harness.controller.store.replace_prs("o/r", [])
@@ -335,7 +318,6 @@ def test_another_repositorys_pull_number_is_404_for_this_repository(tmp_path, mo
         assert harness.github.requests == []
 
 
-@pytest.mark.xfail(reason="green after W2: POST .../preview body validation", strict=False)
 @pytest.mark.parametrize(
     "payload",
     [
