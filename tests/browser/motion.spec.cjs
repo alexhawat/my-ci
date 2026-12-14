@@ -32,8 +32,7 @@ test('run result change flashes the row when motion is allowed', async ({ page }
   await expect(row).toHaveAttribute('data-motion-state', 'running');
   const changed = page.waitForFunction(key => {
     const rowEl = document.querySelector('[data-motion-key="' + key + '"]');
-    return rowEl?.dataset.motionStateChanged === '1' ||
-      rowEl?.querySelector('[data-motion-status-flash]');
+    return rowEl?.dataset.motionStateChanged === '1';
   }, rowKey, { timeout: 5000 });
   await page.clock.runFor(5100);
   await expect(row).toHaveAttribute('data-motion-state', 'success', { timeout: 5000 });

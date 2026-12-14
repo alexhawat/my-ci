@@ -72,14 +72,6 @@
     }
   }
 
-  .state-label[data-motion-status-flash],
-  .badge[data-motion-status-flash] {
-    transition:
-      background-color var(--motion-duration-md) var(--motion-ease-out),
-      border-color var(--motion-duration-md) var(--motion-ease-out),
-      color var(--motion-duration-md) var(--motion-ease-out);
-  }
-
   .loading-skeleton {
     position: relative;
     overflow: hidden;
@@ -108,21 +100,6 @@
     }
   }
 
-  .motion-row-enter {
-    animation: motion-row-enter var(--motion-duration-md) var(--motion-ease-out) backwards;
-  }
-
-  @keyframes motion-row-enter {
-    from {
-      opacity: 0;
-      transform: translateY(-4px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
   .evidence-panel .observation.status-running {
     border-color: var(--running-border);
     transition: border-color var(--motion-duration-md) var(--motion-ease-out);
@@ -134,8 +111,7 @@
   #notice:not([hidden]),
   .status-node.status-running,
   .worker-health > i,
-  .loading-skeleton::after,
-  .motion-row-enter {
+  .loading-skeleton::after {
     animation: none !important;
   }
 }
