@@ -37,21 +37,6 @@ test('help explains each view, column and dialog, preserving normal control acti
   expect(fixture.requests.filter(r=>r.method !== 'GET')).toEqual([]);
 });
 
-test.skip('the Edit in mergeCraft link has its own help tip [green after W4]',async({page})=>{
-  const fixture=makeFixture();
-  await openDashboard(page,{fixture,query:'?view=repositories'});
-  await page.locator('#repo-list [data-repo]').first().click();
-  const settings=page.locator('#settings');
-  await expect(settings).toBeVisible();
-  await settings.locator('[data-help-toggle]').click();
-  await settings.locator('#repo-mergecraft-edit').click();
-  const tip=page.getByRole('tooltip');
-  await expect(tip.locator('strong')).not.toBeEmpty();
-  await expect(tip.locator('span')).toContainText('mergeCraft tab');
-  await expect(settings).toBeVisible();
-  expect(fixture.requests.filter(r=>r.method !== 'GET')).toEqual([]);
-});
-
 test('PR readiness changes from running to green and retracts on failed refresh',async({page})=>{
   const fixture = makeFixture();
   const pr = fixture.prs[0];
@@ -99,13 +84,12 @@ test('merge methods, merge confirmation and destructive confirmations explain th
   await navigate(page,'repositories');
   await page.locator('#repo-list [data-repo]').first().click();
   const settings=page.locator('#settings');
-  await settings.locator('#add-reviewer').click();
-  const slot=page.locator('#slot-editor');
-  await slot.locator('[data-help-toggle]').click();
-  await slot.locator('#slot-key').click();
-  await expect(tip).toContainText('credential name');
+  await settings.locator('[data-help-toggle]').click();
+  await settings.locator('#repo-mergecraft-edit').click();
+  await expect(tip.locator('strong')).not.toBeEmpty();
+  await expect(tip.locator('span')).toContainText('mergeCraft tab');
   await page.keyboard.press('Escape');
-  await slot.getByRole('button',{name:'Cancel',exact:true}).click();
+  await expect(settings).toBeVisible();
   await settings.locator('[data-delete-secret]').first().click();
   const confirm=page.locator('#confirm-action');
   await confirm.locator('[data-help-toggle]').click();

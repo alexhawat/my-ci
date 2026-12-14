@@ -196,7 +196,7 @@ const PIPELINES = [
 ];
 
 for (const [name, pipeline, sentence] of PIPELINES) {
-  test.skip(`the dialog keeps the summary and link and shows no editor for a ${name} pipeline [green after W4]`, async ({ page }) => {
+  test(`the dialog keeps the summary and link and shows no editor for a ${name} pipeline`, async ({ page }) => {
     const fixture = makeFixture();
     const repo = fixture.state.repos[0];
     repo.config.review = true;
@@ -218,7 +218,7 @@ for (const [name, pipeline, sentence] of PIPELINES) {
     await expect(settings.getByRole('button', {name: 'Add reviewer'})).toHaveCount(0);
   });
 
-  test.skip(`a dialog save omits both pipeline keys and keeps the stored ${name} pipeline [green after W4]`, async ({ page }) => {
+  test(`a dialog save omits both pipeline keys and keeps the stored ${name} pipeline`, async ({ page }) => {
     const fixture = makeFixture();
     const repo = fixture.state.repos[0];
     repo.config.review = true;
@@ -241,30 +241,3 @@ for (const [name, pipeline, sentence] of PIPELINES) {
     expect(repo.config.review_pipeline).toEqual(original);
   });
 }
-
-test('a pipeline the dialog cannot express is edited in the tab and saved without it', async ({page}) => {
-  const fixture = makeFixture(), repo = fixture.state.repos[0];
-  repo.config.review = true;
-  repo.config.review_pipeline = [
-    {name: 'reviewer', label: 'Primary', after: null, lens: null, required: true,
-      timeoutSeconds: null, chain: [{label: 'Primary', model: 'openai/gpt-5', credential: 'OPENAI_API_KEY'}]},
-    {name: 'security', label: 'Security', after: 'reviewer', lens: 'security', required: false,
-      timeoutSeconds: 300, chain: [{label: 'Primary', model: 'anthropic/claude-sonnet', credential: 'ANTHROPIC_API_KEY'}]},
-  ];
-  let payload;
-  await openDashboard(page, {fixture, setup: async page => {
-    await page.route('**/api/repos/example/atlas', async route => {
-      payload = route.request().postDataJSON();
-      await route.fulfill({json: {ok: true}});
-    });
-  }});
-  const settings = await openRepo(page, 'example/atlas');
-  await expect(settings.locator('#add-reviewer')).toBeHidden();
-  await expect(settings.locator('#pipeline-graph')).toBeHidden();
-  await expect(settings.locator('#repo-mergecraft-edit')).toBeVisible();
-  await settings.getByRole('button', {name: 'Save repository settings'}).click();
-  await expect(settings).not.toBeVisible();
-  expect(payload).toBeTruthy();
-  expect(payload.review_pipeline).toBeUndefined();
-  expect(payload.review_key_updates).toBeUndefined();
-});

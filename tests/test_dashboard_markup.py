@@ -3,8 +3,6 @@
 import re
 from pathlib import Path
 
-import pytest
-
 STATIC = Path(__file__).resolve().parents[1] / "localci" / "static"
 # Rendered by the script itself before it is looked up.
 CREATED_BY_SCRIPT = {"select-visible-runs"}
@@ -219,7 +217,6 @@ def test_the_static_markup_has_no_iframe():
     assert "<iframe" not in page
 
 
-@pytest.mark.xfail(reason="green after W4: retire the dialog's own editor", strict=False)
 def test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed():
     page = (STATIC / "index.html").read_text()
     for element_id in ("pipeline-graph", "add-reviewer", "slot-editor"):
@@ -259,7 +256,6 @@ def test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed():
         assert name not in script, name
 
 
-@pytest.mark.xfail(reason="green after W4: retire the dialog's own editor", strict=False)
 def test_base_credentials_stays_in_the_dialog_without_the_editor_sentence():
     page = (STATIC / "index.html").read_text()
     assert 'id="base-credentials"' in page

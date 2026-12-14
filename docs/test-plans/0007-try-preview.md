@@ -104,9 +104,9 @@ the real dashboard app. mergeCraft page-model test names are recorded from pinne
 |----------|------|------------|
 | Removed ids, heading, `pipeline.mjs`, help keys, styles and script references | `tests/test_dashboard_markup.py::test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed` | `#pipeline-graph`, `#add-reviewer`, `#slot-editor`, "Reviewer pipeline", module, help keys, selectors and `pipelineEditor`/`placeSlot` absent |
 | `#base-credentials` stays without the staged sentence | `::test_base_credentials_stays_in_the_dialog_without_the_editor_sentence` | id present; old sentence absent |
-| Summary/link present for empty, v1 and v2; no editor | `tests/browser/repositories.spec.cjs` "the dialog keeps the summary and link and shows no editor for a empty/v1/v2 pipeline [green after W4]" | summary sentence, link href, no editor elements or heading |
-| Dialog save sends neither pipeline key; stored pipeline unchanged | `repositories.spec.cjs` "a dialog save omits both pipeline keys and keeps the stored empty/v1/v2 pipeline [green after W4]" | payload lacks `review_pipeline`/`review_key_updates`; stored pipeline equal |
-| Help tip on the Edit in mergeCraft link | `tests/browser/context-help.spec.cjs` "the Edit in mergeCraft link has its own help tip [green after W4]" | tooltip names the mergeCraft tab; no write |
+| Summary/link present for empty, v1 and v2; no editor | `tests/browser/repositories.spec.cjs` "the dialog keeps the summary and link and shows no editor for a empty/v1/v2 pipeline" | summary sentence, link href, no editor elements or heading |
+| Dialog save sends neither pipeline key; stored pipeline unchanged | `repositories.spec.cjs` "a dialog save omits both pipeline keys and keeps the stored empty/v1/v2 pipeline" | payload lacks `review_pipeline`/`review_key_updates`; stored pipeline equal |
+| Help tip on the Edit in mergeCraft link | `tests/browser/context-help.spec.cjs` "merge methods, merge confirmation and destructive confirmations explain their actions without applying them" (the link tip replaces the old slot-editor block) | tooltip names the mergeCraft tab; no write |
 | `review_key_updates` accepted with deprecation answer and warning | `tests/test_settings_and_sources.py::test_put_review_key_updates_is_accepted_with_a_deprecation_answer` | 200 `{"ok": true, "deprecated": ["review_key_updates"]}`; warning names repo and key names, never values; empty field gives plain `{"ok": true}` |
 
 ### D11 deliberately removed assertions
@@ -114,7 +114,7 @@ the real dashboard app. mergeCraft page-model test names are recorded from pinne
 | Removed assertion | Replacement |
 |-------------------|-------------|
 | `tests/test_pipeline.mjs` whole file (`placeSlot` promote/move/compact; `isV1Expressible`) — deleted in W4.R | W1.4 capability table above + mergeCraft page-model tests |
-| `tests/browser/context-help.spec.cjs:87–93` (`#add-reviewer` → `#slot-editor`, `#slot-key` tip) — deleted in W4.R | `context-help.spec.cjs` "the Edit in mergeCraft link has its own help tip" |
+| `tests/browser/context-help.spec.cjs:87–93` (`#add-reviewer` → `#slot-editor`, `#slot-key` tip) — deleted in W4.R | `context-help.spec.cjs` "merge methods, merge confirmation and destructive confirmations explain their actions without applying them": tooltip on `#repo-mergecraft-edit` in the same test |
 | `tests/browser/repositories.spec.cjs:245` plan 0006 read-only-dialog case ("a pipeline the dialog cannot express…") — deleted in W4.R | `repositories.spec.cjs` "the dialog keeps the summary and link and shows no editor for a empty/v1/v2 pipeline" and dialog-save omission tests |
 | `tests/test_editor_shell.mjs` plan 0006 `unknown-type` case for `preview`/`try` — replaced in W1.3 | W1.3 shell preview/try tests |
 
@@ -139,6 +139,12 @@ removal/deprecation markup/browser tests.
 
 ## Amendments
 
+- W4.R: removed every `green after W4` marker from `tests/test_dashboard_markup.py` and
+  `tests/test_settings_and_sources.py`, unmarked the W1.4/W1.5 browser cases (including the
+  stub-frame try accept/cancel cases), deleted `tests/test_pipeline.mjs`, removed the old
+  `#add-reviewer`/`#slot-editor`/`#slot-key` block from `context-help.spec.cjs` in favour of
+  the `#repo-mergecraft-edit` tip in the same test, and deleted the plan 0006 read-only-dialog
+  case from `repositories.spec.cjs`. Evidence `.ignorelocal/evidence/0007-try-preview/w4-r.txt`.
 - W3.R: removed every `green after W3` marker from `tests/test_editor_try.py`,
   `tests/test_editor_contract.py::test_the_try_recording_equals_the_live_answer`, and the
   shell try tests. Unmarked result: `pytest tests/test_editor_try.py tests/test_editor_contract.py`

@@ -149,7 +149,7 @@ test('the stub frame add, reorder and remove edits save through save-my-ci', asy
   expect(body.review_key_updates).toBeUndefined();
 });
 
-test.skip('the stub frame preview then try confirms natively and posts once on accept [green after W3]', async ({page}) => {
+test('the stub frame preview then try confirms natively and posts once on accept', async ({page}) => {
   const seen = replies(page);
   await script(page, 'preview-try');
   const fixture = withReviewers(makeFixture());
@@ -175,7 +175,7 @@ test.skip('the stub frame preview then try confirms natively and posts once on a
   expect(JSON.parse(tries[0].body)).toEqual({pull: 7});
 });
 
-test.skip('cancelling the stub frame try sends nothing and replies cancelled [green after W3]', async ({page}) => {
+test('cancelling the stub frame try sends nothing and replies cancelled', async ({page}) => {
   const seen = replies(page);
   await script(page, 'preview-try');
   const fixture = withReviewers(makeFixture());

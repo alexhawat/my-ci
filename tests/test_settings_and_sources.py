@@ -507,7 +507,6 @@ def test_edit_review_pipeline_atomic_credentials_and_snapshots(client):
     assert http.put(endpoint, json={"review_pipeline": [[first] * 4]}).status_code == 422
 
 
-@pytest.mark.xfail(reason="green after W4: review_key_updates deprecation answer", strict=False)
 def test_put_review_key_updates_is_accepted_with_a_deprecation_answer(client, caplog):
     http, c = client
     endpoint = "/api/repos/o/r"
