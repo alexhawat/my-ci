@@ -222,6 +222,10 @@ class Controller:
         log.info("Discovered %d GitHub repositories", len(repos), extra=log_context("github-sync"))
 
     async def cache_github_checks(self, repo: str):
+        snapshots = await asyncio.to_thread(self.store.github_checks_snapshots)
+        previous = snapshots.get(repo, {})
+        if time.time() - float(previous.get("saved") or 0) < 300:
+            return
         try:
             data = await self.github.pull_request_checks(repo)
         except Exception:
@@ -252,6 +256,11 @@ class Controller:
                     if not repo["enabled"]:
                         # Watched only: list its PRs for the dashboard, never run or report.
                         await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
+                        await asyncio.to_thread(
+                            self.store.prune_github_checks_snapshot,
+                            repo["name"],
+                            {pr["number"] for pr in prs},
+                        )
                         await self.cache_github_checks(repo["name"])
                         await asyncio.to_thread(
                             self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
@@ -261,6 +270,11 @@ class Controller:
                         self.store.cancel_stale, repo["name"], prs, pr_generations=generations
                     )
                     await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
+                    await asyncio.to_thread(
+                        self.store.prune_github_checks_snapshot,
+                        repo["name"],
+                        {pr["number"] for pr in prs},
+                    )
                     await self.cache_github_checks(repo["name"])
                     config = json.loads(repo["config"])
                     for pr in prs:

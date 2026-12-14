@@ -38,6 +38,8 @@ _AGENT_ITEM_LIMIT = 500
 
 _BLOCKING_RE = re.compile(r"(\d+) of \d+ findings meet failure threshold", re.I)
 _AGE_CAP_SECONDS = 7 * 24 * 3600
+# Ignore GitHub check snapshots older than a few worker polls (see controller.cache_github_checks).
+SNAPSHOT_MAX_AGE_SECONDS = 180
 
 
 def _mergecraft_step(steps: list[dict]) -> dict | None:
@@ -91,7 +93,22 @@ def stale_changes_requested(github: dict, head: str) -> bool:
     ]
     if blocking:
         return False
-    return True
+    stale_older = [
+        review
+        for review in reviews
+        if isinstance(review, dict)
+        and (review.get("state") or "") == "CHANGES_REQUESTED"
+        and (review.get("commit") or "")
+        and (review.get("commit") or "") != head
+    ]
+    return bool(stale_older)
+
+
+def github_waiting_age(github: dict, *, now: float) -> float:
+    since = github.get("waiting_since")
+    if since is None:
+        return 0.0
+    return max(0.0, now - float(since))
 
 
 def score_decision(*, merge_blocked: bool, severity_rank: int, age_seconds: float) -> float:
@@ -110,6 +127,7 @@ def collect_decisions(
     pr_paused: set[tuple[str, int]],
     github_by_pr: dict[tuple[str, int], dict],
     now: float,
+    pr_drafts: set[tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build decision rows from dashboard state inputs."""
     items: list[dict[str, Any]] = []
@@ -214,18 +232,20 @@ def collect_decisions(
                 href=f"/?view=overview&run={run['id']}",
             )
 
+    drafts = pr_drafts or set()
     for key, github in github_by_pr.items():
         if key in seen or key in pr_merged or key in pr_paused:
             continue
         repo, number = key
-        head = pr_heads.get(key) or github.get("head") or ""
-        if github.get("head") and github.get("head") != head:
+        head = pr_heads.get(key)
+        if not head or (github.get("head") and github.get("head") != head):
             continue
-        updated = float(github.get("updated") or now)
-        age = max(0.0, now - updated)
+        age = github_waiting_age(github, now=now)
         pr_href = f"https://github.com/{repo}/pull/{number}"
         decision = github.get("review_decision") or ""
         if decision == "REVIEW_REQUIRED":
+            if key in drafts or github.get("draft"):
+                continue
             add(
                 repo,
                 number,
@@ -376,16 +396,33 @@ def list_ranked_decisions(store, *, now: float | None = None) -> list[dict[str, 
             pr_titles[key] = pr.get("title") or f"Pull request #{pr_row['number']}"
             if pr_execution.get(key, {}).get("paused"):
                 pr_paused.add(key)
+    open_prs: set[tuple[str, int]] = set()
+    pr_drafts: set[tuple[str, int]] = set()
     for row in store.rows("SELECT repo,number,data FROM prs"):
         pr = json.loads(row["data"])
         key = (row["repo"], row["number"])
+        open_prs.add(key)
+        if pr.get("draft"):
+            pr_drafts.add(key)
         pr_titles.setdefault(key, pr.get("title") or f"Pull request #{row['number']}")
         pr_heads.setdefault(key, pr["head"]["sha"])
+    watched = {
+        row["name"]
+        for row in store.rows("SELECT name,enabled,config FROM repos")
+        if row["enabled"] or json.loads(row["config"]).get("watch_only")
+    }
     github_by_pr: dict[tuple[str, int], dict] = {}
     for repo_name, snapshot in store.github_checks_snapshots().items():
+        if repo_name not in watched:
+            continue
+        saved = float(snapshot.get("saved") or 0)
+        if now - saved > SNAPSHOT_MAX_AGE_SECONDS:
+            continue
         for number, github in (snapshot.get("prs") or {}).items():
-            if isinstance(github, dict):
-                github_by_pr[(repo_name, int(number))] = github
+            key = (repo_name, int(number))
+            if key not in open_prs or not isinstance(github, dict):
+                continue
+            github_by_pr[key] = github
     return collect_decisions(
         latest_runs=latest,
         pr_heads=pr_heads,
@@ -394,4 +431,5 @@ def list_ranked_decisions(store, *, now: float | None = None) -> list[dict[str, 
         pr_paused=pr_paused,
         github_by_pr=github_by_pr,
         now=now,
+        pr_drafts=pr_drafts,
     )

@@ -3,6 +3,7 @@ import time
 from localci.decisions import (
     agent_decisions_response,
     collect_decisions,
+    github_waiting_age,
     mergecraft_blocking,
     mergecraft_inconclusive,
     rank_decisions,
@@ -74,7 +75,7 @@ def test_collect_decisions_ranks_mergecraft_above_approval():
                 "head": HEAD,
                 "review_decision": "REVIEW_REQUIRED",
                 "latest_reviews": [],
-                "updated": now - 10,
+                "waiting_since": now - 10,
             }
         },
         now=now,
@@ -119,6 +120,35 @@ def test_mergecraft_inconclusive_excludes_blocking():
     assert mergecraft_inconclusive(blocking) is False
 
 
+def test_github_waiting_age_uses_submitted_state_not_poll_time():
+    now = 1000.0
+    assert github_waiting_age({"waiting_since": 900.0}, now=now) == 100.0
+    assert github_waiting_age({}, now=now) == 0.0
+
+
+def test_collect_decisions_skips_draft_review_required():
+    now = time.time()
+    items = collect_decisions(
+        latest_runs=[],
+        pr_heads={("o/r", 5): HEAD},
+        pr_titles={("o/r", 5): "WIP"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={
+            ("o/r", 5): {
+                "head": HEAD,
+                "review_decision": "REVIEW_REQUIRED",
+                "draft": True,
+                "latest_reviews": [],
+                "waiting_since": now - 999,
+            }
+        },
+        now=now,
+        pr_drafts={("o/r", 5)},
+    )
+    assert items == []
+
+
 def test_agent_decisions_maps_kinds_and_omits_dashboard_only_rows():
     now = time.time()
     rows = agent_decisions_response(
@@ -133,7 +163,7 @@ def test_agent_decisions_maps_kinds_and_omits_dashboard_only_rows():
                     "head": HEAD,
                     "review_decision": "REVIEW_REQUIRED",
                     "latest_reviews": [],
-                    "updated": now,
+                    "waiting_since": now,
                 }
             },
             now=now,

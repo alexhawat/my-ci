@@ -22,6 +22,7 @@ query($owner: String!, $name: String!, $cursor: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
+        updatedAt
         headRefOid
         baseRefOid
         isDraft
@@ -31,6 +32,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         latestReviews {
           nodes {
             state
+            submittedAt
             commit { oid }
           }
         }
