@@ -444,11 +444,13 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             )
         persist_repo_config(controller, name, config)
         if config.review_key_updates:
+            safe_name = name.replace("\r", "").replace("\n", "")
+            safe_keys = ", ".join(sorted(config.review_key_updates)).replace("\r", "").replace("\n", "")
             logger.warning(
                 "Repository %s used the deprecated review_key_updates field for %s; "
                 "store review keys through the secrets route with scope review instead",
-                name,
-                ", ".join(sorted(config.review_key_updates)),
+                safe_name,
+                safe_keys,
                 extra=log_context("repository-config", repo=name),
             )
             return {"ok": True, "deprecated": ["review_key_updates"]}
