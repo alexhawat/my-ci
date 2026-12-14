@@ -5,6 +5,11 @@ from __future__ import annotations
 import time
 from datetime import datetime
 
+# Worker refresh cadence for GraphQL check snapshots (see controller.cache_github_checks).
+GITHUB_CHECKS_REFRESH_SECONDS = 300
+# Read-side expiry: must exceed refresh interval so rows do not blink between polls.
+GITHUB_CHECKS_SNAPSHOT_MAX_AGE_SECONDS = GITHUB_CHECKS_REFRESH_SECONDS * 3
+
 
 def github_unix(value: str | None) -> float | None:
     if not value or not isinstance(value, str):

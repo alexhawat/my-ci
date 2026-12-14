@@ -1,6 +1,14 @@
+import json
 import time
 
-from localci.github_snapshot import compact_github_checks, decision_waiting_since, github_unix
+from localci.decisions import list_ranked_decisions
+from localci.github_snapshot import (
+    GITHUB_CHECKS_REFRESH_SECONDS,
+    GITHUB_CHECKS_SNAPSHOT_MAX_AGE_SECONDS,
+    compact_github_checks,
+    decision_waiting_since,
+    github_unix,
+)
 from localci.store import Store
 
 HEAD = "a" * 40
@@ -56,6 +64,68 @@ def test_store_github_checks_snapshot_round_trip(tmp_path):
     assert store.github_checks_snapshots()["o/r"]["prs"]["1"]["head"] == HEAD
     store.prune_github_checks_snapshot("o/r", set())
     assert "o/r" not in store.github_checks_snapshots()
+    store.close()
+
+
+def test_snapshot_max_age_exceeds_refresh_interval():
+    assert GITHUB_CHECKS_SNAPSHOT_MAX_AGE_SECONDS > GITHUB_CHECKS_REFRESH_SECONDS * 2
+
+
+def test_list_ranked_decisions_keeps_snapshot_between_refresh_and_max_age(tmp_path):
+    repo_name = "o/r"
+    store = Store(tmp_path / "db")
+    store.discover(
+        [
+            {
+                "full_name": repo_name,
+                "private": False,
+                "html_url": f"https://github.com/{repo_name}",
+                "default_branch": "main",
+            }
+        ]
+    )
+    store.execute("UPDATE repos SET enabled=1, config=?", (json.dumps({}),))
+    store.replace_prs(
+        repo_name,
+        [
+            {
+                "number": 1,
+                "title": "Mine",
+                "state": "open",
+                "draft": False,
+                "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": repo_name}},
+                "base": {"sha": OTHER, "repo": {"full_name": repo_name}},
+                "user": {"login": "alice"},
+            }
+        ],
+    )
+    now = 1_000_000.0
+    saved = now - (GITHUB_CHECKS_REFRESH_SECONDS + 60)
+    store.execute(
+        "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (
+            f"github_checks:{repo_name}",
+            json.dumps(
+                {
+                    "saved": saved,
+                    "prs": {
+                        "1": {
+                            "head": HEAD,
+                            "review_decision": "REVIEW_REQUIRED",
+                            "waiting_since": saved - 3600,
+                            "latest_reviews": [],
+                        }
+                    },
+                }
+            ),
+        ),
+    )
+    store.execute(
+        "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (json.dumps({"login": "alice"}),),
+    )
+    items = list_ranked_decisions(store, now=now)
+    assert any(row["kind"] == "approval_waiting" for row in items)
     store.close()
 
 

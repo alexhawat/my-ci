@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet
 
 from localci import backup_ci, updater
 from localci.github import GitHub
-from localci.github_snapshot import compact_github_checks
+from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
 from localci.lane_fix import attempt_directories, remove_scratch
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
@@ -224,7 +224,7 @@ class Controller:
     async def cache_github_checks(self, repo: str):
         snapshots = await asyncio.to_thread(self.store.github_checks_snapshots)
         previous = snapshots.get(repo, {})
-        if time.time() - float(previous.get("saved") or 0) < 300:
+        if time.time() - float(previous.get("saved") or 0) < GITHUB_CHECKS_REFRESH_SECONDS:
             return
         try:
             data = await self.github.pull_request_checks(repo)

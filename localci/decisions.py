@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from localci.github_snapshot import GITHUB_CHECKS_SNAPSHOT_MAX_AGE_SECONDS
 from localci.review_evidence import SEVERITY_RANK
 
 DecisionKind = Literal[
@@ -38,8 +39,7 @@ _AGENT_ITEM_LIMIT = 500
 
 _BLOCKING_RE = re.compile(r"(\d+) of \d+ findings meet failure threshold", re.I)
 _AGE_CAP_SECONDS = 7 * 24 * 3600
-# Ignore GitHub check snapshots older than a few worker polls (see controller.cache_github_checks).
-SNAPSHOT_MAX_AGE_SECONDS = 180
+SNAPSHOT_MAX_AGE_SECONDS = GITHUB_CHECKS_SNAPSHOT_MAX_AGE_SECONDS
 
 
 def _mergecraft_step(steps: list[dict]) -> dict | None:
