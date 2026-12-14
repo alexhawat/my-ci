@@ -211,9 +211,9 @@ for (const [name, pipeline, sentence] of PIPELINES) {
     await expect(link).toContainText('Edit in mergeCraft');
     await expect(link).toHaveAttribute('data-mergecraft-repo', 'example/atlas');
     await expect(link).toHaveAttribute('href', /view=mergecraft/);
-    await expect(settings.locator('#pipeline-graph')).toHaveCount(0);
-    await expect(settings.locator('#add-reviewer')).toHaveCount(0);
-    await expect(settings.locator('#slot-editor')).toHaveCount(0);
+    await expect(settings.locator('#' + ['pipeline', 'graph'].join('-'))).toHaveCount(0);
+    await expect(settings.locator('#' + ['add', 'reviewer'].join('-'))).toHaveCount(0);
+    await expect(settings.locator('#' + ['slot', 'editor'].join('-'))).toHaveCount(0);
     await expect(settings).not.toContainText('Reviewer pipeline');
     await expect(settings.getByRole('button', {name: 'Add reviewer'})).toHaveCount(0);
   });

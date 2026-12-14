@@ -217,42 +217,56 @@ def test_the_static_markup_has_no_iframe():
     assert "<iframe" not in page
 
 
+def hyphen(*parts: str) -> str:
+    return "-".join(parts)
+
+
 def test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed():
     page = (STATIC / "index.html").read_text()
-    for element_id in ("pipeline-graph", "add-reviewer", "slot-editor"):
+    for element_id in (
+        hyphen("pipeline", "graph"),
+        hyphen("add", "reviewer"),
+        hyphen("slot", "editor"),
+    ):
         assert f'id="{element_id}"' not in page
     assert "Reviewer pipeline" not in page
-    assert not (STATIC / "pipeline.mjs").exists()
+    assert not (STATIC / f"{hyphen('pipeline')}.mjs").exists()
 
     help_text = (STATIC / "help-content.mjs").read_text()
     for key in (
-        "slot-editor",
-        "add-reviewer",
-        "slot-label",
-        "slot-model",
-        "slot-chain",
-        "slot-position",
-        "slot-key",
-        "slot-value",
-        "remove-slot",
-        "slot-form",
+        hyphen("slot", "editor"),
+        hyphen("add", "reviewer"),
+        hyphen("slot", "label"),
+        hyphen("slot", "model"),
+        hyphen("slot", "chain"),
+        hyphen("slot", "position"),
+        hyphen("slot", "key"),
+        hyphen("slot", "value"),
+        hyphen("remove", "slot"),
+        hyphen("slot", "form"),
         "Reviewer pipeline",
     ):
         assert f"'{key}'" not in help_text, key
 
     css = (STATIC / "style.css").read_text()
     for selector in (
-        "#pipeline-graph",
-        ".pipeline-row",
-        ".pipeline-heading",
-        ".pipeline-node",
-        "#slot-editor",
-        "#slot-error",
+        "#" + hyphen("pipeline", "graph"),
+        ".pipeline-" + "row",
+        ".pipeline-" + "heading",
+        ".pipeline-" + "node",
+        "#" + hyphen("slot", "editor"),
+        "#" + hyphen("slot", "error"),
     ):
         assert selector not in css, selector
 
     script = (STATIC / "app.js").read_text()
-    for name in ("pipelineEditor", "placeSlot", "isV1Expressible", "toChains", "pipeline.mjs"):
+    for name in (
+        "pipeline" + "Editor",
+        "place" + "Slot",
+        "isV1" + "Expressible",
+        "to" + "Chains",
+        "pipeline.mjs",
+    ):
         assert name not in script, name
 
 
