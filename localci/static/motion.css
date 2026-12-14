@@ -1,0 +1,117 @@
+:root {
+  --motion-duration-xs: 0.12s;
+  --motion-duration-sm: 0.18s;
+  --motion-duration-md: 0.28s;
+  --motion-duration-lg: 0.4s;
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-in-out: cubic-bezier(0.45, 0, 0.55, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] {
+    animation: motion-dialog-in var(--motion-duration-md) var(--motion-ease-out);
+  }
+
+  @keyframes motion-dialog-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  dialog::backdrop {
+    transition: opacity var(--motion-duration-sm) var(--motion-ease-out);
+  }
+
+  #notice:not([hidden]) {
+    animation: motion-notice-in var(--motion-duration-md) var(--motion-ease-out);
+  }
+
+  @keyframes motion-notice-in {
+    from {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .status-node.status-running,
+  .state-label.status-running .status-node,
+  .badge.running {
+    animation: motion-running-pulse 1.6s var(--motion-ease-in-out) infinite;
+  }
+
+  @keyframes motion-running-pulse {
+    0%,
+    100% {
+      box-shadow: 0 0 0 3px var(--running-bg);
+    }
+    50% {
+      box-shadow: 0 0 0 6px color-mix(in srgb, var(--running-border) 45%, transparent);
+    }
+  }
+
+  .worker-health[data-state='online'] > i {
+    animation: motion-worker-dot 2s var(--motion-ease-in-out) infinite;
+  }
+
+  @keyframes motion-worker-dot {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.55;
+    }
+  }
+
+  .loading-skeleton {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .loading-skeleton::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      105deg,
+      transparent 35%,
+      color-mix(in srgb, var(--line) 55%, transparent) 50%,
+      transparent 65%
+    );
+    animation: motion-skeleton 1.4s var(--motion-ease-in-out) infinite;
+    pointer-events: none;
+  }
+
+  @keyframes motion-skeleton {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(100%);
+    }
+  }
+
+  .evidence-panel .observation.status-running {
+    border-color: var(--running-border);
+    transition: border-color var(--motion-duration-md) var(--motion-ease-out);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog[open],
+  #notice:not([hidden]),
+  .status-node.status-running,
+  .worker-health > i,
+  .loading-skeleton::after {
+    animation: none !important;
+  }
+}

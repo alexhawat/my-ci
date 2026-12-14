@@ -3,6 +3,8 @@
 // the right was sent back to the left on every refresh. replaceHTML carries each
 // scrolled element's offsets over to the element in the same place in the new content.
 
+import {reconcileListMotion, snapshotRows} from './motion.mjs';
+
 function pathTo(root, node) {
   const steps = [];
   for (let el = node; el !== root; el = el.parentElement) steps.unshift(Array.prototype.indexOf.call(el.parentElement.children, el));
@@ -60,7 +62,9 @@ export function replaceHTML(root, html) {
     for (const item of root.querySelectorAll('details')) disclosureState.set(disclosureKey(item), item.open);
   }
   const positions = scrollPositions(root);
+  const motionBefore = snapshotRows(root);
   root.innerHTML = html;
+  reconcileListMotion(root, motionBefore);
   if (root.ownerDocument) {
     for (const item of root.querySelectorAll('details')) {
       const key = disclosureKey(item);

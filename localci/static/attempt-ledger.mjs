@@ -27,7 +27,7 @@ export function attemptLedger(runs, actions, {sort, group, esc, badge, format}) 
       data-run-id="${id}" aria-label="${esc(label)} · ${esc(run.repo)} #${esc(run.pr)} attempt ${attempt}"
       title="${esc(action.title)}"${action.disabled ? ' disabled' : ''}>${esc(label)}</button>`;
     values.actions = control + (action.disabled ? '<small>' + esc(action.title) + '</small>' : '');
-    return '<tr>' + tableCells('runs',values) + '</tr>';
+    return '<tr class="activity-row" data-motion-row data-motion-key="' + id + '" data-motion-state="' + esc(run.state) + '">' + tableCells('runs',values) + '</tr>';
   }
   const groups = new Map();
   for (const run of runs) {

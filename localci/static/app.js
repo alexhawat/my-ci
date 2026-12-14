@@ -657,7 +657,8 @@ function renderPullRequests(prs) {
       actions:`<button type="button" class="text-button" data-pull="${key}" data-focus="details:${key}" data-inspect-pr>View details</button>` +
         (run ? ` <a class="text-button" href="${esc(routeHref('prs',run.id))}" data-run="${esc(run.id)}">Open run</a>` : '') + ' ' + pauseButton(pr) + ' ' + mergeButton(pr),
     };
-    return '<tr class="pr-row' + (chosen ? ' selected' : '') + '">' + tableCells('prs',cells) + '</tr>';
+    const motionState = run?.state || 'none';
+    return '<tr class="pr-row' + (chosen ? ' selected' : '') + '" data-motion-row data-motion-key="' + key + '" data-motion-state="' + esc(motionState) + '">' + tableCells('prs',cells) + '</tr>';
   }).join('');
   updatePanel($('pr-list'),dataTable('prs','<tbody>' + body + '</tbody>',{sort:{key:prSort,direction:prDirection},sortable:prColumns}));
   const p = selected, r = p.latest_run, repo = state.repos.find(repo => repo.name === p.repo), config = repo?.config || {};
