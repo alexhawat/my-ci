@@ -139,6 +139,12 @@ removal/deprecation markup/browser tests.
 
 ## Amendments
 
+- W3.R: removed every `green after W3` marker from `tests/test_editor_try.py`,
+  `tests/test_editor_contract.py::test_the_try_recording_equals_the_live_answer`, and the
+  shell try tests. Unmarked result: `pytest tests/test_editor_try.py tests/test_editor_contract.py`
+  34 passed; `node --test tests/test_editor_shell.mjs` 35 pass; evidence
+  `.ignorelocal/evidence/0007-try-preview/w3-r.txt`. Browser try tests stay marked until
+  W4.R because they belong to W1.4.
 - W2.R: removed every `green after W2` marker from `tests/test_editor_preview.py`,
   `tests/test_editor_proxy.py::test_plan_and_catalog_reach_their_recorded_upstream_paths`,
   `tests/test_editor_contract.py::test_the_preview_recording_equals_the_live_answer`, and the

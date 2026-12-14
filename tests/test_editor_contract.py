@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
 from agent_editor_support import AGENT, agent_editor_harness, agent_url, auth
 from editor_base_pull_support import base_pull_harness
 from editor_base_pull_support import body as base_pull_body
@@ -166,7 +165,6 @@ def test_the_preview_recording_equals_the_live_answer(tmp_path, monkeypatch):
     assert answer == recorded("preview")
 
 
-@pytest.mark.xfail(reason="green after W3: POST .../try recording", strict=False)
 def test_the_try_recording_equals_the_live_answer(tmp_path, monkeypatch):
     from localci import store as store_module
 

@@ -170,7 +170,6 @@ def audit_rows(controller) -> list[dict]:
 # ---------------------------------------------------------------- done-when (W1.2)
 
 
-@pytest.mark.xfail(reason="green after W3: POST .../try", strict=False)
 def test_try_retries_the_latest_run_and_audits_ok(tmp_path, monkeypatch):
     with try_harness(tmp_path, monkeypatch) as harness:
         stored_pr = pr()
@@ -200,7 +199,6 @@ def test_try_retries_the_latest_run_and_audits_ok(tmp_path, monkeypatch):
         assert audit[0]["actor"] == f"tailscale:{LOGIN}"
 
 
-@pytest.mark.xfail(reason="green after W3: POST .../try picks latest run", strict=False)
 def test_try_uses_the_latest_run_when_two_exist(tmp_path, monkeypatch):
     with try_harness(tmp_path, monkeypatch) as harness:
         old_pr = pr(head="1" * 40, author="dependabot[bot]", kind="Bot")
@@ -220,7 +218,6 @@ def test_try_uses_the_latest_run_when_two_exist(tmp_path, monkeypatch):
         assert rows[old_id]["head"] == "1" * 40
 
 
-@pytest.mark.xfail(reason="green after W3: unseen-pull refusal", strict=False)
 def test_a_pull_request_with_no_run_is_404_unseen_pull_and_creates_nothing(tmp_path, monkeypatch):
     with try_harness(tmp_path, monkeypatch) as harness:
         seed_prs(harness, [pr(7)])
@@ -236,7 +233,6 @@ def test_a_pull_request_with_no_run_is_404_unseen_pull_and_creates_nothing(tmp_p
         ]
 
 
-@pytest.mark.xfail(reason="green after W3: unseen-pull refusal for absent prs row", strict=False)
 def test_a_pull_request_absent_from_prs_is_404_unseen_pull_and_creates_nothing(tmp_path, monkeypatch):
     with try_harness(tmp_path, monkeypatch) as harness:
         stored_pr = pr(7)
@@ -272,7 +268,6 @@ def compare_refusal(tmp_path, monkeypatch, prepare, expected_status: int, expect
     assert outcomes["try"][1]["code"] == "refused"
 
 
-@pytest.mark.xfail(reason="green after W3: try refusal equals retry", strict=False)
 def test_disabled_repository_refusal_matches_the_retry_route(tmp_path, monkeypatch):
     def prepare(harness):
         stored_pr = pr()
@@ -294,7 +289,6 @@ def test_disabled_repository_refusal_matches_the_retry_route(tmp_path, monkeypat
         assert audit[0]["result"] == "refused:refused"
 
 
-@pytest.mark.xfail(reason="green after W3: try refusal equals retry", strict=False)
 def test_paused_pull_request_refusal_matches_the_retry_route(tmp_path, monkeypatch):
     def prepare(harness):
         stored_pr = pr()
@@ -306,7 +300,6 @@ def test_paused_pull_request_refusal_matches_the_retry_route(tmp_path, monkeypat
     compare_refusal(tmp_path, monkeypatch, prepare, 409, "Resume the pull request before retrying")
 
 
-@pytest.mark.xfail(reason="green after W3: try refusal equals retry", strict=False)
 def test_retry_limit_refusal_matches_the_retry_route(tmp_path, monkeypatch):
     def prepare(harness):
         stored_pr = pr()
@@ -318,7 +311,6 @@ def test_retry_limit_refusal_matches_the_retry_route(tmp_path, monkeypatch):
     compare_refusal(tmp_path, monkeypatch, prepare, 409, MESSAGE_MAX_RETRIES)
 
 
-@pytest.mark.xfail(reason="green after W3: try refusal equals retry", strict=False)
 def test_revision_changed_refusal_matches_the_retry_route(tmp_path, monkeypatch):
     def prepare(harness):
         stored_pr = pr(author="dependabot[bot]", kind="Bot", head="a" * 40)
@@ -330,7 +322,6 @@ def test_revision_changed_refusal_matches_the_retry_route(tmp_path, monkeypatch)
     compare_refusal(tmp_path, monkeypatch, prepare, 409, MESSAGE_REVISION_CHANGED)
 
 
-@pytest.mark.xfail(reason="green after W3: bot-held run approval", strict=False)
 def test_a_bot_held_run_is_approved_by_try_and_queued_like_retry(tmp_path, monkeypatch):
     outcomes = {}
     for label in ("try", "retry"):
@@ -370,7 +361,6 @@ def test_a_bot_held_run_is_approved_by_try_and_queued_like_retry(tmp_path, monke
 # ---------------------------------------------------------------- body, audit, limiter (W1.2)
 
 
-@pytest.mark.xfail(reason="green after W3: POST .../try body validation", strict=False)
 @pytest.mark.parametrize(
     "payload",
     [
@@ -392,7 +382,6 @@ def test_an_extra_or_invalid_body_key_is_422_invalid(tmp_path, monkeypatch, payl
         assert audit_rows(harness.controller) == []
 
 
-@pytest.mark.xfail(reason="green after W3: try rate limiter", strict=False)
 def test_the_try_limiter_answers_429_with_retry_after_and_counts_only_valid_bodies(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
@@ -431,7 +420,6 @@ def test_the_try_limiter_answers_429_with_retry_after_and_counts_only_valid_bodi
         assert all(row["action"] == "try" for row in rows)
 
 
-@pytest.mark.xfail(reason="green after W3: try has its own window separate from base-pull", strict=False)
 def test_the_try_window_is_separate_from_base_pulls_window(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr("localci.editor_api.monotonic", lambda: now[0])
@@ -505,7 +493,6 @@ def test_a_try_without_the_csrf_token_is_refused_before_the_route(tmp_path, monk
         assert audit_rows(harness.controller) == []
 
 
-@pytest.mark.xfail(reason="green after W3: POST .../try with a dashboard session", strict=False)
 def test_a_try_with_a_valid_session_csrf_and_origin_succeeds(tmp_path, monkeypatch):
     with auth_try_harness(tmp_path, monkeypatch) as harness:
         response = harness.http.post(

@@ -447,7 +447,7 @@ test('a read-only shell answers read-only and requests nothing', async () => {
   assert.deepEqual(harness.calls, []);
 });
 
-test.skip('try confirms the repository, pull number and title from the last preview reply [green after W3]', async () => {
+test('try confirms the repository, pull number and title from the last preview reply', async () => {
   const confirmations = [];
   const runId = 'b'.repeat(32);
   const harness = makeShell({
@@ -488,7 +488,7 @@ test.skip('try confirms the repository, pull number and title from the last prev
   assert.deepEqual(reply(harness, 1).message.payload, {run: runId});
 });
 
-test.skip('try adds the unsaved-changes sentence when the shell is dirty [green after W3]', async () => {
+test('try adds the unsaved-changes sentence when the shell is dirty', async () => {
   const confirmations = [];
   const harness = makeShell({
     api: async (path, options = {}) => {
@@ -518,7 +518,7 @@ test.skip('try adds the unsaved-changes sentence when the shell is dirty [green 
   assert.match(details, /runs the saved pipeline as an ordinary retry/);
 });
 
-test.skip('try without confirmation sends nothing and replies cancelled [green after W3]', async () => {
+test('try without confirmation sends nothing and replies cancelled', async () => {
   const harness = makeShell({
     api: async (path, options = {}) => {
       harness.calls.push({path, options});
@@ -541,7 +541,7 @@ test.skip('try without confirmation sends nothing and replies cancelled [green a
   assert.ok(!harness.calls.some(call => call.path.endsWith('/try')));
 });
 
-test.skip('try is busy during a pending write and read-only on a readOnly repository, without a dialog [green after W3]', async () => {
+test('try is busy during a pending write and read-only on a readOnly repository, without a dialog', async () => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   const confirmations = [];
@@ -572,7 +572,7 @@ test.skip('try is busy during a pending write and read-only on a readOnly reposi
   assert.deepEqual(watched.calls, []);
 });
 
-test.skip('try refuses a non-integer pull, an unlisted key or a repository before a dialog [green after W3]', async () => {
+test('try refuses a non-integer pull, an unlisted key or a repository before a dialog', async () => {
   const asked = [];
   const harness = makeShell({
     ui: {confirm: async (...args) => { asked.push(args); return true; }},
