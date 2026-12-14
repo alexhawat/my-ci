@@ -83,7 +83,7 @@ export function mountDecisionLane(panel, rows, context) {
   }
   panel.hidden = false;
   for (const row of list) {
-    const rowEl = panel.querySelector(`.decision-row[data-decision="${CSS.escape(row.id)}"]`);
+    const rowEl = panel.querySelector(`.decision-row[data-decision="${escapeSelector(row.id)}"]`);
     if (!rowEl) continue;
     const ageEl = rowEl.querySelector('.decision-age');
     if (ageEl) ageEl.textContent = formatDecisionAge(row.age_seconds);
