@@ -1,8 +1,10 @@
 import time
 
 from localci.decisions import (
+    agent_decisions_response,
     collect_decisions,
     mergecraft_blocking,
+    mergecraft_inconclusive,
     rank_decisions,
     score_decision,
     stale_changes_requested,
@@ -104,6 +106,40 @@ def test_collect_decisions_includes_retry_exhausted():
         now=now,
     )
     assert items[0]["kind"] == "retry_exhausted"
+
+
+def test_mergecraft_inconclusive_excludes_blocking():
+    step = {"state": "blocked", "message": "Review inconclusive"}
+    assert mergecraft_inconclusive(step) is True
+    blocking = {
+        "state": "failure",
+        "message": "Review completed; 1 of 2 findings meet failure threshold: Major or Critical (CLI exit 11)",
+        "review_failure_threshold": "major",
+    }
+    assert mergecraft_inconclusive(blocking) is False
+
+
+def test_agent_decisions_maps_kinds_and_omits_dashboard_only_rows():
+    now = time.time()
+    rows = agent_decisions_response(
+        collect_decisions(
+            latest_runs=[],
+            pr_heads={},
+            pr_titles={},
+            pr_merged=set(),
+            pr_paused=set(),
+            github_by_pr={
+                ("o/r", 4): {
+                    "head": HEAD,
+                    "review_decision": "REVIEW_REQUIRED",
+                    "latest_reviews": [],
+                    "updated": now,
+                }
+            },
+            now=now,
+        )
+    )
+    assert rows == {"items": []}
 
 
 def test_rank_decisions_is_stable():

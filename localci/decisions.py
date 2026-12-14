@@ -2,18 +2,39 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from localci.review_evidence import SEVERITY_RANK
 
 DecisionKind = Literal[
     "mergecraft_blocking",
     "retry_exhausted",
+    "inconclusive_run",
     "bot_approval",
     "approval_waiting",
     "stale_changes_requested",
 ]
+
+AgentDecisionKind = Literal[
+    "blocking-findings",
+    "past-fix-retry-cap",
+    "stale-review",
+    "inconclusive-run",
+]
+
+AGENT_KIND_MAP: dict[DecisionKind, AgentDecisionKind] = {
+    "mergecraft_blocking": "blocking-findings",
+    "retry_exhausted": "past-fix-retry-cap",
+    "stale_changes_requested": "stale-review",
+    "inconclusive_run": "inconclusive-run",
+}
+
+SEVERITY_LABELS = ("Trivial", "Minor", "Major", "Critical")
+_AGENT_ITEM_LIMIT = 500
 
 _BLOCKING_RE = re.compile(r"(\d+) of \d+ findings meet failure threshold", re.I)
 _AGE_CAP_SECONDS = 7 * 24 * 3600
@@ -32,16 +53,29 @@ def mergecraft_blocking(step: dict | None) -> tuple[bool, int]:
     threshold_rank = SEVERITY_RANK.get(threshold, SEVERITY_RANK["major"])
     message = str(step.get("message") or "")
     match = _BLOCKING_RE.search(message)
-    if state in {"failure", "error", "blocked"}:
-        if match:
-            blocking = int(match.group(1))
-            return blocking > 0, threshold_rank if blocking else 0
-        if state == "blocked":
-            return True, threshold_rank
-        return True, threshold_rank
-    if match and int(match.group(1)) > 0:
-        return True, threshold_rank
+    if match:
+        blocking = int(match.group(1))
+        return blocking > 0, threshold_rank if blocking else 0
+    if state in {"blocked", "error"}:
+        return False, 0
+    if state == "failure":
+        return False, 0
     return False, 0
+
+
+def mergecraft_inconclusive(step: dict | None) -> bool:
+    """mergeCraft ended without a blocking threshold failure (human may need to decide)."""
+    if not step:
+        return False
+    blocking, _ = mergecraft_blocking(step)
+    if blocking:
+        return False
+    state = step.get("state") or ""
+    if state in {"blocked", "error"}:
+        return True
+    if state == "failure":
+        return _BLOCKING_RE.search(str(step.get("message") or "")) is None
+    return False
 
 
 def stale_changes_requested(github: dict, head: str) -> bool:
@@ -113,6 +147,8 @@ def collect_decisions(
                 "age_seconds": age_seconds,
                 "href": href,
                 "run_id": run_id,
+                "merge_blocked": merge_blocked,
+                "severity_rank": severity_rank,
             }
         )
 
@@ -134,6 +170,19 @@ def collect_decisions(
                 reason="mergeCraft review has blocking findings",
                 merge_blocked=True,
                 severity_rank=severity,
+                age_seconds=age,
+                run_id=run["id"],
+                href=f"/?view=overview&run={run['id']}",
+            )
+            continue
+        if mergecraft_inconclusive(mc):
+            add(
+                repo,
+                number,
+                kind="inconclusive_run",
+                reason="mergeCraft review did not reach a conclusive pass or blocking failure",
+                merge_blocked=True,
+                severity_rank=0,
                 age_seconds=age,
                 run_id=run["id"],
                 href=f"/?view=overview&run={run['id']}",
@@ -208,4 +257,141 @@ def rank_decisions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(
         items,
         key=lambda row: (-row["score"], row["repo"].casefold(), row["pr"]),
+    )
+
+
+def _clip(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def highest_severity_label(severity_rank: int) -> str | None:
+    if severity_rank <= 0:
+        return None
+    if severity_rank >= len(SEVERITY_LABELS):
+        return "Critical"
+    return SEVERITY_LABELS[severity_rank]
+
+
+class AgentDecisionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(min_length=3, max_length=200)
+    number: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=500)
+    url: str = Field(max_length=2000)
+    ageSeconds: int = Field(ge=0)
+    mergeBlocked: bool
+    highestSeverity: Literal["Critical", "Major", "Minor", "Trivial"] | None
+    kind: AgentDecisionKind
+    summary: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("repo")
+    @classmethod
+    def owner_name(cls, value: str) -> str:
+        owner, _, name = value.partition("/")
+        if not owner or not name or "/" in name:
+            raise ValueError("repo must be owner/name")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def https_only(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("url must be https")
+        return value
+
+
+class AgentDecisionsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AgentDecisionItem]
+
+
+def agent_decisions_response(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate and return the mergeCraft friend payload."""
+    return AgentDecisionsResponse.model_validate(agent_decision_items(items)).model_dump()
+
+
+def agent_decision_items(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """mergeCraft friend UI shape: ``{"items": [...]}`` only (spec mergeCraft #1729)."""
+    exported: list[dict[str, Any]] = []
+    for row in items:
+        kind = AGENT_KIND_MAP.get(row["kind"])
+        if not kind:
+            continue
+        repo, number = row["repo"], row["pr"]
+        exported.append(
+            {
+                "repo": repo,
+                "number": number,
+                "title": _clip(row.get("title") or f"Pull request #{number}", 500),
+                "url": f"https://github.com/{repo}/pull/{number}",
+                "ageSeconds": int(max(0, round(float(row.get("age_seconds") or 0)))),
+                "mergeBlocked": bool(row.get("merge_blocked")),
+                "highestSeverity": highest_severity_label(int(row.get("severity_rank") or 0)),
+                "kind": kind,
+                "summary": _clip(row.get("reason") or kind, 2000),
+            }
+        )
+        if len(exported) >= _AGENT_ITEM_LIMIT:
+            break
+    return {"items": exported}
+
+
+def list_ranked_decisions(store, *, now: float | None = None) -> list[dict[str, Any]]:
+    """Ranked dashboard decisions from the store (shared by state and the agent API)."""
+    import time
+
+    from localci.dashboard import enrich_run
+    from localci.store import DASHBOARD_LATEST_RUNS
+
+    now = now if now is not None else time.time()
+    pr_execution = store.dashboard_pr_execution()
+    latest_rows = store.rows(DASHBOARD_LATEST_RUNS)
+    runs = store.rows("SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 100")
+
+    def dashboard_run(run: dict) -> dict:
+        return enrich_run(run, store, pr_execution=pr_execution.get((run["repo"], run["pr"])))
+
+    recent = {run["id"]: dashboard_run(dict(run)) for run in runs}
+    latest = [recent[run["id"]] if run["id"] in recent else dashboard_run(dict(run)) for run in latest_rows]
+    merged = {
+        (row["repo"], row["number"])
+        for row in store.rows("SELECT repo,number FROM dashboard_pr_status WHERE merged=1")
+    }
+    pr_heads: dict[tuple[str, int], str] = {}
+    pr_titles: dict[tuple[str, int], str] = {}
+    pr_paused: set[tuple[str, int]] = set()
+    for row in store.rows("SELECT name,enabled,config FROM repos"):
+        config = json.loads(row["config"])
+        if not (row["enabled"] or config.get("watch_only")):
+            continue
+        for pr_row in store.rows("SELECT number,data FROM prs WHERE repo=?", (row["name"],)):
+            pr = json.loads(pr_row["data"])
+            key = (row["name"], pr_row["number"])
+            pr_heads[key] = pr["head"]["sha"]
+            pr_titles[key] = pr.get("title") or f"Pull request #{pr_row['number']}"
+            if pr_execution.get(key, {}).get("paused"):
+                pr_paused.add(key)
+    for row in store.rows("SELECT repo,number,data FROM prs"):
+        pr = json.loads(row["data"])
+        key = (row["repo"], row["number"])
+        pr_titles.setdefault(key, pr.get("title") or f"Pull request #{row['number']}")
+        pr_heads.setdefault(key, pr["head"]["sha"])
+    github_by_pr: dict[tuple[str, int], dict] = {}
+    for repo_name, snapshot in store.github_checks_snapshots().items():
+        for number, github in (snapshot.get("prs") or {}).items():
+            if isinstance(github, dict):
+                github_by_pr[(repo_name, int(number))] = github
+    return collect_decisions(
+        latest_runs=latest,
+        pr_heads=pr_heads,
+        pr_titles=pr_titles,
+        pr_merged=merged,
+        pr_paused=pr_paused,
+        github_by_pr=github_by_pr,
+        now=now,
     )

@@ -31,7 +31,7 @@ from localci.auth_session import session_from_request
 from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
-from localci.decisions import collect_decisions
+from localci.decisions import list_ranked_decisions
 from localci.github import GitHubError, app_jwt
 from localci.lanes import MAX_LANES, LaneConfig, validate_lanes
 from localci.log_context import log_context
@@ -279,35 +279,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             if session is None:
                 session = session_from_request(request, auth.config, auth.store)
             dashboard_auth = {"enabled": True, "session": session is not None}
-        now = time.time()
-        pr_heads: dict[tuple[str, int], str] = {}
-        pr_titles: dict[tuple[str, int], str] = {}
-        pr_paused: set[tuple[str, int]] = set()
-        for repo_row in repos:
-            for pr_row in repo_row.get("prs") or []:
-                key = (repo_row["name"], pr_row["number"])
-                pr_heads[key] = pr_row["head"]
-                if pr_row.get("paused"):
-                    pr_paused.add(key)
-        for row in controller.store.rows("SELECT repo,number,data FROM prs"):
-            pr = json.loads(row["data"])
-            key = (row["repo"], row["number"])
-            pr_titles[key] = pr.get("title") or f"Pull request #{row['number']}"
-            pr_heads.setdefault(key, pr["head"]["sha"])
-        github_by_pr: dict[tuple[str, int], dict] = {}
-        for repo_name, snapshot in controller.store.github_checks_snapshots().items():
-            for number, github in (snapshot.get("prs") or {}).items():
-                if isinstance(github, dict):
-                    github_by_pr[(repo_name, int(number))] = github
-        needs_decision = collect_decisions(
-            latest_runs=latest,
-            pr_heads=pr_heads,
-            pr_titles=pr_titles,
-            pr_merged=merged,
-            pr_paused=pr_paused,
-            github_by_pr=github_by_pr,
-            now=now,
-        )
+        needs_decision = list_ranked_decisions(controller.store, now=time.time())
         return {
             "github_status": status_feed,
             "login": worker["login"],

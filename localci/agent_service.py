@@ -202,6 +202,12 @@ class AgentService:
         self._need("read")
         return await self._editor().index_answer()
 
+    def editor_decisions(self) -> dict:
+        self._need("read")
+        from localci.decisions import agent_decisions_response, list_ranked_decisions
+
+        return self.public_view(agent_decisions_response(list_ranked_decisions(self.controller.store)))
+
     def editor_repos(self) -> list[dict]:
         self._need("read")
         return self._editor().repos_answer(self.controller)

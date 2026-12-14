@@ -35,6 +35,12 @@ On the Overview screen (static SPA polling `GET /api/state`), show a ranked **Ne
 - Extend `tests/browser/fixture.cjs` with `needs_decision` fixture rows.
 - Optional browser spec asserting the lane is visible above the run list.
 
+## Agent API (mergeCraft friend UI, mergeCraft PR #1729)
+
+- `GET /api/agent/v1/editor/decisions` — read scope, mergeCraft add-on required (same as other `/editor/*` agent routes).
+- Response exactly `{"items": [...]}`; items use camelCase fields and the four `kind` values consumed by mergeCraft.
+- Shared ranking via `list_ranked_decisions()` and `agent_decisions_response()`.
+
 ## Non-goals
 
 - No changes to mergeCraft tab embed.
