@@ -443,6 +443,15 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
                 400, "Just watch this repo runs nothing locally; turn it off to run PR checks here"
             )
         persist_repo_config(controller, name, config)
+        if config.review_key_updates:
+            logger.warning(
+                "Repository %s used the deprecated review_key_updates field for %s; "
+                "store review keys through the secrets route with scope review instead",
+                name,
+                ", ".join(sorted(config.review_key_updates)),
+                extra=log_context("repository-config", repo=name),
+            )
+            return {"ok": True, "deprecated": ["review_key_updates"]}
         return {"ok": True}
 
     @app.put("/api/repos/{owner}/{repo}/secrets")

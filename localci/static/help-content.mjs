@@ -13,7 +13,6 @@ const views = {
 };
 const dialogs = {
   settings:'Configure the selected repository. Save the draft to apply its settings. Credential and workflow editors identify changes that save separately.',
-  'slot-editor':'Choose a model, its position and its credential. Apply stages the model in the repository draft.',
   'workflow-editor':'Inspect a workflow revision or save new YAML on this worker. Existing runs keep their original workflow snapshot.',
   'run-detail':'Inspect the exact attempt shown here, including its timing, evidence, artifacts and output.',
   'merge-dialog':'Review the selected method, revision and check results before asking GitHub to merge.',
@@ -122,14 +121,7 @@ const descriptions = {
   'repo-review-token-ceiling':'Set a trusted token budget for new reviews or leave blank to use the base configuration.',
   'repo-review-timeout':'Limit how many minutes a mergeCraft review may run.',
   'repo-save':'Apply the pending repository settings to future work. Existing attempts keep their saved configuration.',
-  'add-reviewer':'Add another reviewer to the staged model pipeline.',
-  'slot-label':'Give the model a recognizable name in the reviewer pipeline.',
-  'slot-model':'Choose the provider model identifier for this pipeline position.',
-  'slot-chain':'Choose the reviewer row that will contain this model.',
-  'slot-position':'Choose whether this model runs first or as a backup within its reviewer row.',
-  'slot-key':'Select or enter the credential name this model will use.',
-  'slot-value':'Stage a new private model key. It takes effect with the saved repository settings.',
-  'remove-slot':'Remove this model from the staged pipeline.',
+  'repo-mergecraft-edit':'Open this repository in the mergeCraft tab to edit its reviewer pipeline.',
   'editor-version':'Load a saved workflow revision into the editor for inspection.',
   'workflow-yaml':'Edit the workflow definition for local execution on this worker.',
   'workflow-reset':'Return this workflow to its GitHub source for future runs.',
@@ -216,7 +208,6 @@ const controlHelp = {
   'edit-workflow':'Open this workflow in the local revision editor.',
   'remove-variable':'Remove this variable from the draft. Save repository settings to apply it.',
   'delete-secret':'Remove the saved credential from the selected scope.',
-  move:'Move this reviewer row earlier or later in the staged pipeline.', column:'Edit this model and its position in the reviewer pipeline.',
   backup:'Add a fallback model to this reviewer row.', discover:descriptions.sync,
   close:'Close this dialog and return to its originating control.',
   'lane-action':'Ask the worker to apply this lane request at its next pass. A confirmation states what the request changes first.',
@@ -230,7 +221,6 @@ const formHelp = {
   'logs-filters':'Apply the chosen filters to retained events.', 'execution-form':'Save the proposed concurrency and resource limits for future work.',
   'auto-merge-form':'Save how often the worker evaluates enabled repositories.', 'agent-token-form':'Issue a token with the selected name, permissions and expiry.',
   'secret-form':'Save this CI credential immediately for the selected repository.', 'base-secret-form':'Save the credential now for trusted review configuration.',
-  'slot-form':'Stage the edited model in the repository’s reviewer pipeline.',
 };
 const nameHelp = {
   'agent-scope':'Include this permission when creating the agent token.', workflow:'Include this workflow when saving the repository’s local CI configuration.',
@@ -253,7 +243,6 @@ const headings = {
   'Check timings':'Compare the recorded intervals of individual checks, including checks that ran concurrently.',
   'Daily measurements':'Read the underlying daily values and their sampling coverage.',
   'Repository mode':'Run local checks, watch PR activity or turn this repository off.',
-  'Reviewer pipeline':'Reviewer rows run in order. Within each row, a backup can take over if the primary model cannot finish.',
   'Concurrency budget':'Preview CPU and memory demand before changing how many pull requests can run together.',
   'Auto-merge':'Configure when the worker evaluates eligible labelled pull requests for a merge.',
   'Workflow variables':'Supply named string values referenced by repository workflow expressions.',
