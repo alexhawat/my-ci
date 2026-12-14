@@ -29,11 +29,11 @@ alongside the other first-level reviewers), and each may carry a lens, a timeout
 when `review.rosterRequired` is `marked`; my-ci sets that value when any stored reviewer
 is optional.
 
-The **Configure** dialog's chain editor still edits only pipelines it can express in the
-old shape: reviewers in sequence, with no lens, required, and the default timeout and
-names. A stored pipeline with anything else is shown as a summary with **Edit in
-mergeCraft** instead of the graph, and a repository save from that dialog leaves the
-stored pipeline unchanged. Edit those pipelines in the tab.
+Every pipeline is edited in the **mergeCraft** tab. The **Configure** dialog no longer has
+its own reviewer graph, slot dialog or staged keys: it shows the reviewer summary and
+**Edit in mergeCraft** for empty, shape 1 and shape 2 pipelines alike, and a save from the
+dialog sends no pipeline keys, so `persist_repo_config` keeps the stored pipeline
+unchanged.
 
 Each model slot keeps its own key. my-ci hands a slot its key as an environment variable
 named in the roster's `credentialEnv` (`LOCALCI_REVIEW_KEY_<reviewer>_<position>`); the
@@ -61,6 +61,35 @@ A my-ci settings save applies from the next run or retry (queued runs keep the s
 were queued with). A base-config change applies only after its pull request merges, because
 my-ci reads the base revision.
 
+## Preview and try
+
+- **Preview.** For a chosen open pull request my-ci has stored, the page asks `preview` with the
+  draft settings, pipeline and base text. The answer carries `pulls` (the repository's stored open
+  pull requests, at most 100, newest first, with number, title, author and labels), the chosen
+  pull request's stored `author`, `labels` and `bot` flag (no `paths`), and the skip reason my-ci
+  would give for that draft: review off, Dependabot, bot hold while `runBotPrs` is off, or
+  `skip-paths-undetermined` when the draft base config has `review.skipWhenOnly` globs. my-ci
+  stores no list of changed paths, so the message names the globs and says my-ci decides this
+  when the run fetches the diff instead of guessing; `skip-paths` is never answered. The route
+  reads the database only: no GitHub call, no secret value, no write and no audit row. The page
+  combines the answer with `compute plan`, which shows which reviewers would run, in which order
+  and with which first model; `plan` and `catalog` are forwarded through the same compute proxy
+  as the other compute names. A number not stored for that repository is `404 unseen-pull`.
+- **Try.** The page asks `try` with one pull request number. The shell confirms it natively,
+  naming the repository, the pull request number and title from the last preview reply, saying
+  that it runs the saved pipeline as an ordinary retry and, when the editor has unsaved work,
+  that unsaved changes are not used. The request names the confirmed number; the route accepts
+  no draft settings or extra keys. It finds the latest run of that stored pull request and calls
+  the same `retry_pull_request_run` as the dashboard's retry route, so the queue, retry budget,
+  disabled-repository, pause, eligibility, bot-approval and revision checks are unchanged and
+  the new run is an ordinary row in run history. A pull request not stored for the repository
+  or with no run is `404 unseen-pull` and creates nothing. Every refusal of the retry passes
+  through with its status and sentence. It is limited to one request per repository per 30
+  seconds (`429 rate-limited` with `Retry-After`, a window separate from the base-config pull
+  request's) and records one `editor_audit` row: action `try`, changed `["pull:<n>"]`, result
+  `ok` or `refused:<code>`. On success the reply carries the run id and the page links to it
+  through the existing `open` message. Preview and try are never exposed to agent tokens.
+
 ## Messages when the editor cannot run
 
 | State | What the tab says |
@@ -83,12 +112,13 @@ until then the tab shows `image-too-old` and reviews keep running on the old ima
 
 **Repositories → Configure → mergeCraft** shows the same reviewer summary as the list and an
 **Edit in mergeCraft** link, beside the run's review result and on a pull request's row. Each
-link opens the tab on that repository.
+link opens the tab on that repository. The dialog itself has no reviewer editor.
 
 ## What the shell will not do
 
 The frame can only send the contract's fixed message set. The dashboard's shell answers only
 those messages, binds every request to the repository it opened (a repository named in a payload
 is refused), confirms each write in my-ci's own dialog, and never sends a token, cookie, login or
-header to the frame. The three writes answer `read-only` in a repository my-ci does not run. A
-second write while one is pending is refused as `busy`.
+header to the frame. The writes (`save-my-ci`, `save-base`, `set-key` and `try`) answer
+`read-only` in a repository my-ci does not run. A second write while one is pending is refused
+as `busy`; a refused or cancelled write sends nothing.
