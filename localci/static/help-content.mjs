@@ -290,6 +290,7 @@ export function helpFor(el) {
   if (laneGroup && el.closest('h4') && laneStateHelp[laneGroup.dataset.state])
     return [laneGroup.querySelector('h4 .state-label')?.textContent.trim() || 'Lane state',laneStateHelp[laneGroup.dataset.state]];
   if (el.classList.contains('worker-health')) return ['Execution worker','Shows whether the worker is reporting in. Open execution settings to inspect its capacity.'];
+  if (descriptions[catalogId]) return [label || 'Dashboard control',descriptions[catalogId]];
   if (el.dataset.view) return [label || 'Open view',views[el.dataset.view]];
   if (el.closest('.column-menu')) {
     if (tag === 'summary') return ['Choose columns','Show or hide fields for this table. Your browser remembers this selection separately for each table.'];
@@ -308,7 +309,6 @@ export function helpFor(el) {
     const detail = tableOverrides[table.dataset.columnTable+'.'+key] || fieldHelp[key];
     return [header.textContent.replace(/\s*[↕↑↓]$/,'').trim(),detail + (el.hasAttribute('data-sort') ? ' Activate to sort by this field.' : '')];
   }
-  if (descriptions[catalogId]) return [label || 'Dashboard control',descriptions[catalogId]];
   if (id === 'history-order') return [label,filterFields.sort];
   if (id === 'history-direction' || id === 'pr-order') return [label,filterFields.order];
   const filter = /^(overview|pr|run|history)-(repo|result|status|period|from|through|search|reset|sort|order)$/.exec(id);
