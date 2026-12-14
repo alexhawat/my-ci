@@ -11,7 +11,7 @@ contract pinned here is:
   and ``slot``;
 * ``origins.agents`` / ``origins.keys`` say who set each value;
 * ``fixed`` names every value my-ci imposes, with a reason;
-* ``provider_env`` and ``routes`` exist only when secret values are supplied.
+* ``provider_env`` exists only when secret values are supplied; ``routes`` is gone.
 
 Every test here is red until W2 creates the module.
 """
@@ -137,10 +137,10 @@ def test_the_offline_prompt_is_never_in_the_config():
     assert result.config["modeInstructions"] == {"Review": "Existing operator instruction."}
 
 
-def test_provider_env_and_routes_need_secret_values():
+def test_provider_env_needs_secret_values_and_routes_are_gone():
     without = effective(base_config(), pipeline=one_chain())
     assert without.provider_env is None
-    assert without.routes is None
+    assert not hasattr(without, "routes")
     assert list(without.blockers) == []
 
     with_values = effective(base_config(), pipeline=one_chain(), secrets={"OPENAI_API_KEY": SECRET})
@@ -148,11 +148,7 @@ def test_provider_env_and_routes_need_secret_values():
         "LOCALCI_REVIEW_KEY_0_0": SECRET,
         "OPENAI_API_KEY": SECRET,
     }
-    assert with_values.routes == {
-        "reviewer": [
-            {"model": "openai/gpt-5", "target": "OPENAI_API_KEY", "source": "LOCALCI_REVIEW_KEY_0_0"}
-        ]
-    }
+    assert with_values.config["agents"]["reviewer"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_0_0"]
 
 
 def test_registered_provider_route_targets_its_env_index():
@@ -166,7 +162,152 @@ def test_registered_provider_route_targets_its_env_index():
         "LOCALCI_REVIEW_KEY_0_0": SECRET,
         "LLM_PROVIDER_3_API_KEY": SECRET,
     }
-    assert result.routes["reviewer"][0]["target"] == "LLM_PROVIDER_3_API_KEY"
+    assert result.config["agents"]["reviewer"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_0_0"]
+
+
+def reviewer(name, *, after=None, lens=None, required=True, timeout=None, slots):
+    return {
+        "name": name,
+        "label": slots[0][0],
+        "after": after,
+        "lens": lens,
+        "required": required,
+        "timeoutSeconds": timeout,
+        "chain": chain(*slots),
+    }
+
+
+def v2(*reviewers):
+    return list(reviewers)
+
+
+def test_shape_1_is_read_as_shape_2_with_the_defaults_of_d2():
+    result = effective(
+        base_config(), pipeline=two_chains(), secret_names={"OPENAI_API_KEY", "TEAM_B_API_KEY"}
+    )
+    agents = result.config["agents"]
+    assert agents["reviewer"]["modelChain"] == ["openai/gpt-5"]
+    assert agents["reviewer"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_0_0"]
+    assert "after" not in agents["reviewer"]
+    assert agents["reviewer"]["required"] is True
+    assert agents["reviewer-2"]["after"] == "reviewer"
+    assert agents["reviewer-2"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_1_0"]
+    assert "lens" not in agents["reviewer"]
+    assert "timeoutS" not in agents["reviewer"]
+
+
+def test_parallel_reviewers_share_no_after_and_sequenced_reviewers_name_the_earlier_one():
+    result = effective(
+        base_config(),
+        pipeline=v2(
+            reviewer("reviewer", slots=(("Primary", "openai/gpt-5", "OPENAI_API_KEY"),)),
+            reviewer("second", slots=(("Second", "openai/gpt-5-mini", "SECOND_API_KEY"),)),
+            reviewer(
+                "third",
+                after="reviewer",
+                slots=(("Third", "openai/gpt-5-mini", "THIRD_API_KEY"),),
+            ),
+        ),
+        secret_names={"OPENAI_API_KEY", "SECOND_API_KEY", "THIRD_API_KEY"},
+        secrets={"OPENAI_API_KEY": SECRET, "SECOND_API_KEY": SECRET, "THIRD_API_KEY": SECRET},
+    )
+    agents = result.config["agents"]
+    assert "after" not in agents["reviewer"]
+    assert "after" not in agents["second"]
+    assert agents["third"]["after"] == "reviewer"
+    assert agents["reviewer"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_0_0"]
+    assert agents["second"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_1_0"]
+    assert agents["third"]["credentialEnv"] == ["LOCALCI_REVIEW_KEY_2_0"]
+
+
+def test_lens_and_timeout_are_carried_to_the_binding():
+    result = effective(
+        base_config(),
+        pipeline=v2(
+            reviewer(
+                "security-lens",
+                lens="security",
+                required=False,
+                timeout=300,
+                slots=(("Primary", "openai/gpt-5", "OPENAI_API_KEY"),),
+            )
+        ),
+        secret_names={"OPENAI_API_KEY"},
+        secrets={"OPENAI_API_KEY": SECRET},
+    )
+    binding = result.config["agents"]["security-lens"]
+    assert binding["lens"] == "security"
+    assert binding["timeoutS"] == 300
+    assert binding["required"] is False
+
+
+def test_one_not_required_reviewer_marks_the_roster_required():
+    result = effective(
+        base_config(),
+        pipeline=v2(
+            reviewer(
+                "reviewer",
+                required=False,
+                slots=(("Primary", "openai/gpt-5", "OPENAI_API_KEY"),),
+            )
+        ),
+        secret_names={"OPENAI_API_KEY"},
+        secrets={"OPENAI_API_KEY": SECRET},
+    )
+    assert result.config["review"]["rosterRequired"] == "marked"
+    assert result.origins.keys["review.rosterRequired"] == "my-ci"
+
+
+def test_an_optional_reviewer_marks_the_roster_even_without_a_review_section():
+    """The base may have no ``review`` block; mergeCraft's default is ``all``."""
+    result = effective(
+        {"agents": {"verifier": {"role": "verifier"}}},
+        pipeline=v2(
+            reviewer(
+                "reviewer",
+                required=False,
+                slots=(("Primary", "openai/gpt-5", "OPENAI_API_KEY"),),
+            )
+        ),
+        secret_names={"OPENAI_API_KEY"},
+        secrets={"OPENAI_API_KEY": SECRET},
+    )
+    assert result.config["review"]["rosterRequired"] == "marked"
+    assert result.origins.keys["review.rosterRequired"] == "my-ci"
+
+
+def test_an_all_required_pipeline_leaves_roster_required_alone():
+    base = base_config()
+    base["review"]["rosterRequired"] = "all"
+    result = effective(base, pipeline=two_chains(), secret_names={"OPENAI_API_KEY", "TEAM_B_API_KEY"})
+    assert result.config["review"]["rosterRequired"] == "all"
+    assert "review.rosterRequired" not in result.origins.keys
+
+
+def test_credential_env_has_one_name_per_chain_entry_and_two_keys_for_one_model():
+    result = effective(
+        base_config(),
+        pipeline=v2(
+            reviewer(
+                "reviewer",
+                slots=(
+                    ("First", "openai/gpt-5", "FIRST_API_KEY"),
+                    ("Same model", "openai/gpt-5", "SECOND_API_KEY"),
+                ),
+            )
+        ),
+        secret_names={"FIRST_API_KEY", "SECOND_API_KEY"},
+        secrets={"FIRST_API_KEY": SECRET, "SECOND_API_KEY": SECRET},
+    )
+    assert result.config["agents"]["reviewer"]["credentialEnv"] == [
+        "LOCALCI_REVIEW_KEY_0_0",
+        "LOCALCI_REVIEW_KEY_0_1",
+    ]
+    assert result.provider_env == {
+        "LOCALCI_REVIEW_KEY_0_0": SECRET,
+        "OPENAI_API_KEY": SECRET,
+        "LOCALCI_REVIEW_KEY_0_1": SECRET,
+    }
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,15 @@ test('the three reviewer sentences use singular and plural', async () => {
   assert.equal(reviewersSentence({reviewers: 'none'}), 'review off');
 });
 
+test('a shape 2 pipeline is counted like a shape 1 one', async () => {
+  const {reviewersSentence} = await load();
+  const pipeline = [
+    {name: 'reviewer', label: 'Primary', after: null, lens: null, required: true, timeoutSeconds: null, chain: []},
+    {name: 'security', label: 'Security', after: 'reviewer', lens: 'security', required: false, timeoutSeconds: 300, chain: []},
+  ];
+  assert.equal(reviewersSentence({reviewers: 'my-ci', reviewerCount: pipeline.length}), 'my-ci pipeline · 2 reviewers');
+});
+
 test('each row carries the threshold label, the first blocker and the read-only flag', async () => {
   const {editorRows} = await load();
   const [reviewed, watched, off] = editorRows([

@@ -1,5 +1,7 @@
 agents:
   reviewer:
+    credentialEnv:
+    - LOCALCI_REVIEW_KEY_0_0
     modelChain:
     - acme/model-1
     required: true

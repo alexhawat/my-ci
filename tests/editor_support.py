@@ -44,6 +44,19 @@ SETTINGS = {
 
 PIPELINE = [[{"label": "Primary", "model": "openai/gpt-5", "credential": API_KEY}]]
 
+# The shape 2 answer the load route gives for the shape 1 pipeline above (D3).
+PIPELINE_V2 = [
+    {
+        "name": "reviewer",
+        "label": "Primary",
+        "after": None,
+        "lens": None,
+        "required": True,
+        "timeoutSeconds": None,
+        "chain": [{"label": "Primary", "model": "openai/gpt-5", "credential": API_KEY}],
+    }
+]
+
 # The stored configurations, one per mode of GET /repos.
 REPO_CONFIG = {
     "o/off": {},

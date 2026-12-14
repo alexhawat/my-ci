@@ -3,7 +3,7 @@
 // fake window. Every request it makes names the repository it opened, never one from a
 // message; every write is confirmed in my-ci's own interface (spec §7.3, D3–D12).
 
-export const EDITOR_CONTRACT = 1;
+export const EDITOR_CONTRACT = 2;
 
 const COMPUTE_NAMES = new Set([
   'check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse',

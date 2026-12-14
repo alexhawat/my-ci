@@ -70,7 +70,7 @@ def test_the_agent_index_is_the_dashboards(harness):
     answer = harness.http.get(f"{AGENT}/editor", headers=auth(raw))
     assert answer.status_code == 200
     assert answer.json() == harness.http.get(f"{EDITOR}/").json()
-    assert answer.json()["contract"] == 1
+    assert answer.json()["contract"] == 2
 
 
 def test_the_agent_repository_list_is_the_dashboards(harness):

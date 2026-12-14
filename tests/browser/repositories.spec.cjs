@@ -184,3 +184,30 @@ test('watch can switch to backup and then immediate local CI',async({page})=>{
   await expect(settings).not.toBeVisible();
   expect(writes[1]).toMatchObject({enabled:true,watch_only:false,backup_workflow:''});
 });
+
+test('a pipeline the dialog cannot express is edited in the tab and saved without it', async ({page}) => {
+  const fixture = makeFixture(), repo = fixture.state.repos[0];
+  repo.config.review = true;
+  repo.config.review_pipeline = [
+    {name: 'reviewer', label: 'Primary', after: null, lens: null, required: true,
+      timeoutSeconds: null, chain: [{label: 'Primary', model: 'openai/gpt-5', credential: 'OPENAI_API_KEY'}]},
+    {name: 'security', label: 'Security', after: 'reviewer', lens: 'security', required: false,
+      timeoutSeconds: 300, chain: [{label: 'Primary', model: 'anthropic/claude-sonnet', credential: 'ANTHROPIC_API_KEY'}]},
+  ];
+  let payload;
+  await openDashboard(page, {fixture, setup: async page => {
+    await page.route('**/api/repos/example/atlas', async route => {
+      payload = route.request().postDataJSON();
+      await route.fulfill({json: {ok: true}});
+    });
+  }});
+  const settings = await openRepo(page, 'example/atlas');
+  await expect(settings.locator('#add-reviewer')).toBeHidden();
+  await expect(settings.locator('#pipeline-graph')).toBeHidden();
+  await expect(settings.locator('#repo-mergecraft-edit')).toBeVisible();
+  await settings.getByRole('button', {name: 'Save repository settings'}).click();
+  await expect(settings).not.toBeVisible();
+  expect(payload).toBeTruthy();
+  expect(payload.review_pipeline).toBeUndefined();
+  expect(payload.review_key_updates).toBeUndefined();
+});

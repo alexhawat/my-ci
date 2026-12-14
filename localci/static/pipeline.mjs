@@ -1,3 +1,30 @@
+// The agent name my-ci gives the reviewer at position `index`.
+const nameAt = index => index === 0 ? 'reviewer' : `reviewer-${index+1}`;
+
+// Whether the dialog's chain editor can express a stored pipeline as shape 1:
+// reviewers in sequence, no lens, required and with the default timeout and names.
+export function isV1Expressible(pipeline) {
+  if (!Array.isArray(pipeline)) return false;
+  return pipeline.every((reviewer, index) => {
+    if (Array.isArray(reviewer)) return true;
+    if (!reviewer || typeof reviewer !== 'object') return false;
+    return (reviewer.name ?? nameAt(index)) === nameAt(index)
+      && (reviewer.after ?? null) === (index === 0 ? null : nameAt(index-1))
+      && (reviewer.lens ?? null) === null
+      && reviewer.required === true
+      && (reviewer.timeoutSeconds ?? null) === null
+      // The dialog sends shape 1 chains, so a reviewer-level label that differs
+      // from its first slot's label would be rewritten on save.
+      && Array.isArray(reviewer.chain) && reviewer.chain.length > 0
+      && reviewer.label === reviewer.chain[0]?.label;
+  });
+}
+
+// The shape 1 chains behind a v1-expressible pipeline, for the chain editor.
+export function toChains(pipeline) {
+  return (Array.isArray(pipeline) ? pipeline : []).map(item => Array.isArray(item) ? item : item.chain);
+}
+
 // Positions in a row are dense: moving its first model promotes the next backup.
 export function placeSlot(chains, source, targetRow, position, slot) {
   const rows = chains.map(row => [...row]);
@@ -8,7 +35,7 @@ export function placeSlot(chains, source, targetRow, position, slot) {
 }
 
 export function pipelineEditor({get, escape, onChange = () => {}}) {
-  let rows = [], updates = new Map(), saved = new Set(), source = null;
+  let rows = [], updates = new Map(), saved = new Set(), source = null, editable = true;
   const dialog = get('slot-editor');
   function render() {
     get('pipeline-graph').innerHTML = rows.map((row, i) => {
@@ -90,14 +117,19 @@ export function pipelineEditor({get, escape, onChange = () => {}}) {
   };
   dialog.addEventListener('close', () => {get('slot-value').value = '';});
   return {
-    reset(chains = [], names = []) {
-      rows = structuredClone(chains);
+    reset(chains = [], names = [], canEdit = true) {
+      editable = canEdit;
+      rows = canEdit ? structuredClone(chains) : [];
       updates.clear();
       saved = new Set(names);
-      render();
+      if (canEdit) render();
+      else { get('pipeline-graph').innerHTML = ''; get('add-reviewer').disabled = true; }
     },
     setKeys(names) { saved = new Set(names); },
     payload() {
+      // A pipeline the chain editor cannot express is left to the tab: omit both
+      // keys so ``persist_repo_config`` keeps the stored value (plan 0006 D12).
+      if (!editable) return {};
       const keys = new Set(rows.flat().map(s => s.credential));
       return {review_pipeline:rows, review_key_updates:Object.fromEntries([...updates].filter(([key]) => keys.has(key)))};
     },
