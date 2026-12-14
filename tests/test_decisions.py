@@ -44,6 +44,11 @@ def test_stale_changes_requested_when_review_is_not_on_head():
     assert stale_changes_requested(github, HEAD) is False
 
 
+def test_stale_changes_requested_false_when_latest_reviews_missing():
+    github = {"review_decision": "CHANGES_REQUESTED", "latest_reviews": []}
+    assert stale_changes_requested(github, HEAD) is False
+
+
 def test_collect_decisions_ranks_mergecraft_above_approval():
     now = time.time()
     run = {
@@ -180,3 +185,161 @@ def test_rank_decisions_is_stable():
         ]
     )
     assert rows[0]["repo"] == "a/a"
+
+
+def test_collect_decisions_github_kinds():
+    now = time.time()
+    other = "b" * 40
+    items = collect_decisions(
+        latest_runs=[],
+        pr_heads={("o/r", 1): HEAD, ("o/r", 2): HEAD},
+        pr_titles={("o/r", 1): "Mine", ("o/r", 2): "Stale"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={
+            ("o/r", 1): {
+                "head": HEAD,
+                "review_decision": "REVIEW_REQUIRED",
+                "waiting_since": now - 60,
+                "latest_reviews": [],
+            },
+            ("o/r", 2): {
+                "head": HEAD,
+                "review_decision": "CHANGES_REQUESTED",
+                "waiting_since": now - 120,
+                "latest_reviews": [{"state": "CHANGES_REQUESTED", "commit": other}],
+            },
+        },
+        now=now,
+        operator_login="alice",
+        pr_authors={("o/r", 1): "alice", ("o/r", 2): "alice"},
+    )
+    kinds = {row["pr"]: row["kind"] for row in items}
+    assert kinds[1] == "approval_waiting"
+    assert kinds[2] == "stale_changes_requested"
+
+
+def test_collect_decisions_approval_waiting_only_for_operator_prs():
+    now = time.time()
+    items = collect_decisions(
+        latest_runs=[],
+        pr_heads={("o/r", 9): HEAD},
+        pr_titles={("o/r", 9): "Other"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={
+            ("o/r", 9): {
+                "head": HEAD,
+                "review_decision": "REVIEW_REQUIRED",
+                "waiting_since": now - 5,
+                "latest_reviews": [],
+            }
+        },
+        now=now,
+        operator_login="alice",
+        pr_authors={("o/r", 9): "dependabot[bot]"},
+    )
+    assert items == []
+
+
+def test_collect_decisions_bot_approval():
+    now = time.time()
+    run = {
+        "id": "3" * 32,
+        "repo": "o/r",
+        "pr": 8,
+        "head": HEAD,
+        "state": "blocked",
+        "end_reason": "awaiting_approval",
+        "created": now - 30,
+        "finished": now - 5,
+        "retry_limit_reached": False,
+        "steps": [],
+    }
+    items = collect_decisions(
+        latest_runs=[run],
+        pr_heads={("o/r", 8): HEAD},
+        pr_titles={("o/r", 8): "Deps"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={},
+        now=now,
+    )
+    assert len(items) == 1
+    assert items[0]["kind"] == "bot_approval"
+
+
+def test_collect_decisions_excludes_merged_paused_and_head_mismatch():
+    now = time.time()
+    run = {
+        "id": "4" * 32,
+        "repo": "o/r",
+        "pr": 10,
+        "head": "c" * 40,
+        "state": "blocked",
+        "end_reason": "awaiting_approval",
+        "created": now,
+        "finished": now,
+        "retry_limit_reached": False,
+        "steps": [],
+    }
+    assert (
+        collect_decisions(
+            latest_runs=[run],
+            pr_heads={("o/r", 10): HEAD},
+            pr_titles={("o/r", 10): "x"},
+            pr_merged={("o/r", 10)},
+            pr_paused=set(),
+            github_by_pr={},
+            now=now,
+        )
+        == []
+    )
+    assert (
+        collect_decisions(
+            latest_runs=[run],
+            pr_heads={("o/r", 10): HEAD},
+            pr_titles={("o/r", 10): "x"},
+            pr_merged=set(),
+            pr_paused={("o/r", 10)},
+            github_by_pr={},
+            now=now,
+        )
+        == []
+    )
+
+
+def test_collect_decisions_dedup_prefers_run_kind_over_github():
+    now = time.time()
+    run = {
+        "id": "5" * 32,
+        "repo": "o/r",
+        "pr": 11,
+        "head": HEAD,
+        "state": "blocked",
+        "end_reason": "awaiting_approval",
+        "created": now,
+        "finished": now,
+        "retry_limit_reached": False,
+        "steps": [],
+    }
+    items = collect_decisions(
+        latest_runs=[run],
+        pr_heads={("o/r", 11): HEAD},
+        pr_titles={("o/r", 11): "Both"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={
+            ("o/r", 11): {
+                "head": HEAD,
+                "review_decision": "REVIEW_REQUIRED",
+                "waiting_since": now,
+                "latest_reviews": [],
+            }
+        },
+        now=now,
+        operator_login="alice",
+        pr_authors={("o/r", 11): "alice"},
+    )
+    assert len(items) == 1
+    assert items[0]["kind"] == "bot_approval"

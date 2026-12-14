@@ -243,7 +243,13 @@ class Controller:
         async with self.lock:
             if time.time() - self.last_discovery > 600:
                 await self.discover()
-            for repo in await asyncio.to_thread(self.store.watched_repos):
+            watched = await asyncio.to_thread(self.store.watched_repos)
+            watched_names = {repo["name"] for repo in watched}
+            stale_snapshots = await asyncio.to_thread(self.store.github_checks_snapshots)
+            for repo_name in stale_snapshots:
+                if repo_name not in watched_names:
+                    await asyncio.to_thread(self.store.delete_github_checks_snapshot, repo_name)
+            for repo in watched:
                 try:
                     generations = await asyncio.to_thread(self.store.pr_execution_generations, repo["name"])
                     # Oldest first: a PR closing between page requests then shifts later

@@ -23,6 +23,10 @@ function decisionIds(rows) {
   return (rows || []).map(row => row.id).join('\0');
 }
 
+function escapeSelector(value) {
+  return typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(value) : String(value);
+}
+
 export function decisionLaneMarkup(rows, {esc} = {}) {
   if (!rows?.length) return '';
   const body = rows.map(row => {

@@ -50,19 +50,12 @@ def mergecraft_blocking(step: dict | None) -> tuple[bool, int]:
     """Whether mergeCraft blocks merging and the highest severity rank among blocking findings."""
     if not step:
         return False, 0
-    state = step.get("state") or ""
+    match = _BLOCKING_RE.search(str(step.get("message") or ""))
+    if not match or int(match.group(1)) <= 0:
+        return False, 0
     threshold = str(step.get("review_failure_threshold") or "major").casefold()
     threshold_rank = SEVERITY_RANK.get(threshold, SEVERITY_RANK["major"])
-    message = str(step.get("message") or "")
-    match = _BLOCKING_RE.search(message)
-    if match:
-        blocking = int(match.group(1))
-        return blocking > 0, threshold_rank if blocking else 0
-    if state in {"blocked", "error"}:
-        return False, 0
-    if state == "failure":
-        return False, 0
-    return False, 0
+    return True, threshold_rank
 
 
 def mergecraft_inconclusive(step: dict | None) -> bool:
@@ -128,6 +121,8 @@ def collect_decisions(
     github_by_pr: dict[tuple[str, int], dict],
     now: float,
     pr_drafts: set[tuple[str, int]] | None = None,
+    pr_authors: dict[tuple[str, int], str] | None = None,
+    operator_login: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build decision rows from dashboard state inputs."""
     items: list[dict[str, Any]] = []
@@ -246,6 +241,10 @@ def collect_decisions(
         if decision == "REVIEW_REQUIRED":
             if key in drafts or github.get("draft"):
                 continue
+            if operator_login:
+                author = (pr_authors or {}).get(key, "").casefold()
+                if author != operator_login.casefold():
+                    continue
             add(
                 repo,
                 number,
@@ -398,12 +397,18 @@ def list_ranked_decisions(store, *, now: float | None = None) -> list[dict[str, 
                 pr_paused.add(key)
     open_prs: set[tuple[str, int]] = set()
     pr_drafts: set[tuple[str, int]] = set()
+    pr_authors: dict[tuple[str, int], str] = {}
+    operator_login: str | None = None
+    status_rows = store.rows("SELECT value FROM settings WHERE key='worker_status'")
+    if status_rows:
+        operator_login = (json.loads(status_rows[0]["value"]) or {}).get("login") or None
     for row in store.rows("SELECT repo,number,data FROM prs"):
         pr = json.loads(row["data"])
         key = (row["repo"], row["number"])
         open_prs.add(key)
         if pr.get("draft"):
             pr_drafts.add(key)
+        pr_authors[key] = (pr.get("user") or {}).get("login") or ""
         pr_titles.setdefault(key, pr.get("title") or f"Pull request #{row['number']}")
         pr_heads.setdefault(key, pr["head"]["sha"])
     watched = {
@@ -432,4 +437,6 @@ def list_ranked_decisions(store, *, now: float | None = None) -> list[dict[str, 
         github_by_pr=github_by_pr,
         now=now,
         pr_drafts=pr_drafts,
+        pr_authors=pr_authors,
+        operator_login=operator_login,
     )
