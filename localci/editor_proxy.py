@@ -49,6 +49,8 @@ COMPUTE_ROUTES = {
     "stage-schema": f"{UPSTREAM_PREFIX}/stages/schema",
     "stage-render": f"{UPSTREAM_PREFIX}/stages/render",
     "stage-parse": f"{UPSTREAM_PREFIX}/stages/parse",
+    "plan": f"{UPSTREAM_PREFIX}/plan",
+    "catalog": f"{UPSTREAM_PREFIX}/catalog",
 }
 
 STAGE_ID = re.compile(r"^[a-z][a-z-]{0,30}$")
