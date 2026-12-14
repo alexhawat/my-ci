@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 
 from localci import backup_ci, updater
 from localci.github import GitHub
+from localci.github_snapshot import compact_github_checks
 from localci.lane_fix import attempt_directories, remove_scratch
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
@@ -220,6 +221,20 @@ class Controller:
         self.last_discovery = time.time()
         log.info("Discovered %d GitHub repositories", len(repos), extra=log_context("github-sync"))
 
+    async def cache_github_checks(self, repo: str):
+        try:
+            data = await self.github.pull_request_checks(repo)
+        except Exception:
+            log.warning(
+                "GitHub pull request check snapshot failed for %s",
+                repo,
+                exc_info=True,
+                extra=log_context("github-sync", repo=repo),
+            )
+            return
+        prs = compact_github_checks(data)
+        await asyncio.to_thread(self.store.save_github_checks_snapshot, repo, prs)
+
     async def poll(self):
         async with self.lock:
             if time.time() - self.last_discovery > 600:
@@ -237,6 +252,7 @@ class Controller:
                     if not repo["enabled"]:
                         # Watched only: list its PRs for the dashboard, never run or report.
                         await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
+                        await self.cache_github_checks(repo["name"])
                         await asyncio.to_thread(
                             self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                         )
@@ -245,6 +261,7 @@ class Controller:
                         self.store.cancel_stale, repo["name"], prs, pr_generations=generations
                     )
                     await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
+                    await self.cache_github_checks(repo["name"])
                     config = json.loads(repo["config"])
                     for pr in prs:
                         if eligible(pr, repo["name"]):

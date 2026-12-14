@@ -28,6 +28,12 @@ query($owner: String!, $name: String!, $cursor: String) {
         mergeable
         mergeStateStatus
         reviewDecision
+        latestReviews {
+          nodes {
+            state
+            commit { oid }
+          }
+        }
         commits(last: 1) {
           nodes {
             commit {

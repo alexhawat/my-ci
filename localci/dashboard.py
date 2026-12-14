@@ -156,6 +156,14 @@ def github_checks(node: dict) -> dict:
         "mergeable": node.get("mergeable") or "UNKNOWN",
         "merge_state": node.get("mergeStateStatus") or "UNKNOWN",
         "review_decision": node.get("reviewDecision") or "",
+        "latest_reviews": [
+            {
+                "state": item.get("state") or "",
+                "commit": ((item.get("commit") or {}).get("oid") or ""),
+            }
+            for item in (node.get("latestReviews") or {}).get("nodes") or []
+            if item
+        ],
     }
 
 

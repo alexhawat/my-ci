@@ -1,0 +1,116 @@
+import time
+
+from localci.decisions import (
+    collect_decisions,
+    mergecraft_blocking,
+    rank_decisions,
+    score_decision,
+    stale_changes_requested,
+)
+
+HEAD = "a" * 40
+
+
+def test_score_decision_prefers_blocking_then_severity_then_age():
+    young = score_decision(merge_blocked=False, severity_rank=2, age_seconds=60)
+    old = score_decision(merge_blocked=False, severity_rank=2, age_seconds=86400)
+    blocked = score_decision(merge_blocked=True, severity_rank=0, age_seconds=60)
+    assert blocked > old > young
+    assert score_decision(merge_blocked=False, severity_rank=3, age_seconds=0) > young
+
+
+def test_mergecraft_blocking_parses_threshold_message():
+    step = {
+        "name": "mergeCraft",
+        "state": "failure",
+        "message": "Review completed; 2 of 5 findings meet failure threshold: Major or Critical (CLI exit 11)",
+        "review_failure_threshold": "major",
+    }
+    blocking, severity = mergecraft_blocking(step)
+    assert blocking is True
+    assert severity == 2
+
+
+def test_stale_changes_requested_when_review_is_not_on_head():
+    github = {
+        "review_decision": "CHANGES_REQUESTED",
+        "latest_reviews": [{"state": "CHANGES_REQUESTED", "commit": "b" * 40}],
+    }
+    assert stale_changes_requested(github, HEAD) is True
+    github["latest_reviews"][0]["commit"] = HEAD
+    assert stale_changes_requested(github, HEAD) is False
+
+
+def test_collect_decisions_ranks_mergecraft_above_approval():
+    now = time.time()
+    run = {
+        "id": "1" * 32,
+        "repo": "o/r",
+        "pr": 9,
+        "head": HEAD,
+        "state": "failure",
+        "created": now - 100,
+        "finished": now - 50,
+        "retry_limit_reached": False,
+        "steps": [
+            {
+                "name": "mergeCraft",
+                "state": "failure",
+                "message": "Review completed; 1 of 2 findings meet failure threshold: Major or Critical (CLI exit 11)",
+                "review_failure_threshold": "major",
+            }
+        ],
+    }
+    items = collect_decisions(
+        latest_runs=[run],
+        pr_heads={("o/r", 9): HEAD},
+        pr_titles={("o/r", 9): "Fix billing"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={
+            ("o/r", 9): {
+                "head": HEAD,
+                "review_decision": "REVIEW_REQUIRED",
+                "latest_reviews": [],
+                "updated": now - 10,
+            }
+        },
+        now=now,
+    )
+    assert len(items) == 1
+    assert items[0]["kind"] == "mergecraft_blocking"
+
+
+def test_collect_decisions_includes_retry_exhausted():
+    now = time.time()
+    run = {
+        "id": "2" * 32,
+        "repo": "o/r",
+        "pr": 3,
+        "head": HEAD,
+        "state": "failure",
+        "created": now - 200,
+        "finished": now - 10,
+        "retry_limit_reached": True,
+        "steps": [{"name": "ci.yml", "state": "failure"}],
+    }
+    items = collect_decisions(
+        latest_runs=[run],
+        pr_heads={("o/r", 3): HEAD},
+        pr_titles={("o/r", 3): "Broken build"},
+        pr_merged=set(),
+        pr_paused=set(),
+        github_by_pr={},
+        now=now,
+    )
+    assert items[0]["kind"] == "retry_exhausted"
+
+
+def test_rank_decisions_is_stable():
+    rows = rank_decisions(
+        [
+            {"score": 10.0, "repo": "z/z", "pr": 1},
+            {"score": 20.0, "repo": "a/a", "pr": 2},
+        ]
+    )
+    assert rows[0]["repo"] == "a/a"

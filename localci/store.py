@@ -935,6 +935,23 @@ class Store:
             (f"auto_merge_result:{repo}", json.dumps(value)),
         )
 
+    def save_github_checks_snapshot(self, repo: str, prs: dict):
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"github_checks:{repo}", json.dumps({"prs": prs, "saved": time.time()})),
+        )
+
+    def github_checks_snapshots(self) -> dict[str, dict]:
+        rows = self.rows("SELECT key,value FROM settings WHERE key LIKE 'github_checks:%'")
+        result = {}
+        for row in rows:
+            repo = row["key"].split(":", 1)[1]
+            try:
+                result[repo] = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+        return result
+
     def auto_merge_results(self) -> dict[str, dict]:
         """The last auto-merge pass per repository."""
         return {
