@@ -1,4 +1,4 @@
-"""Preview whether my-ci would skip a review, from stored data only (plan 0007 D4).
+"""Preview whether my-ci would skip a review, from stored data only (D4).
 
 The runner decides a skip inside the checkout from the pull-request snapshot and the
 trusted base configuration. This module answers the same first three reasons from the
