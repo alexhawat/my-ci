@@ -6,7 +6,7 @@
 export const EDITOR_CONTRACT = 2;
 
 const COMPUTE_NAMES = new Set([
-  'check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse',
+  'check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse', 'plan', 'catalog',
 ]);
 const TOP_LEVEL = ['friend', 'id', 'payload', 'type'];
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,100}$/;
@@ -42,6 +42,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
   const window = () => ui.frameWindow();
   let dirty = false;
   let pending = false;
+  let lastPreview = null;
 
   const post = message => {
     const frame = window();
@@ -102,6 +103,62 @@ export function createShell({repo, origin = 'null', api, ui}) {
       const {code, message} = refusal(error);
       return refuse(id, code, message);
     }
+  }
+
+  async function preview(id, payload) {
+    if (!exact(payload, ['pull', 'settings', 'pipeline', 'baseText'])) {
+      return refuse(id, 'bad-payload', 'preview takes pull, settings, pipeline and baseText');
+    }
+    if (payload.pull !== null && !(Number.isInteger(payload.pull) && payload.pull > 0)) {
+      return refuse(id, 'bad-payload', 'pull must be a pull request number or null');
+    }
+    try {
+      const answer = await api(`/editor/v1/repos/${repoPath(repo)}/preview`, {
+        method: 'POST',
+        body: JSON.stringify({
+          pull: payload.pull, settings: payload.settings,
+          pipeline: payload.pipeline, baseText: payload.baseText,
+        }),
+      });
+      lastPreview = {pull: payload.pull, answer};
+      return succeed(id, answer);
+    } catch (error) {
+      const {code, message} = refusal(error);
+      return refuse(id, code, message);
+    }
+  }
+
+  function tryRun(id, payload) {
+    if (!exact(payload, ['pull'])) return refuse(id, 'bad-payload', 'try takes exactly {pull}');
+    if (!Number.isInteger(payload.pull) || payload.pull <= 0) {
+      return refuse(id, 'bad-payload', 'pull must be a pull request number');
+    }
+    if (readOnly()) return refuse(id, 'read-only', 'This repository is read-only in the editor');
+    return write(id, async () => {
+      const pulls = Array.isArray(lastPreview?.answer?.pulls) ? lastPreview.answer.pulls : [];
+      const listed = pulls.find(item => item && item.number === payload.pull);
+      const title = listed && typeof listed.title === 'string' ? listed.title : '';
+      const details = [
+        `Repository: ${repo}`,
+        `Pull request: #${payload.pull}${title ? ` ${title}` : ''}`,
+        'runs the saved pipeline as an ordinary retry',
+      ];
+      if (dirty) details.push('unsaved changes are not used');
+      const confirmed = await ui.confirm(
+        'Run the review',
+        `Run pull request #${payload.pull} in ${repo}?`,
+        {details: details.join('\n')},
+      );
+      if (!confirmed) return refuse(id, 'cancelled', 'The review was cancelled');
+      try {
+        return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/try`, {
+          method: 'POST', body: JSON.stringify({pull: payload.pull}),
+        }));
+      } catch (error) {
+        const {code, message} = refusal(error);
+        return refuse(id, code, message);
+      }
+    });
   }
 
   async function compute(id, payload) {
@@ -253,6 +310,8 @@ export function createShell({repo, origin = 'null', api, ui}) {
         case 'ready': return ready(id, payload);
         case 'load': return await load(id, payload);
         case 'effective': return await effective(id, payload);
+        case 'preview': return await preview(id, payload);
+        case 'try': return await tryRun(id, payload);
         case 'compute': return await compute(id, payload);
         case 'save-my-ci': return await saveMyCi(id, payload);
         case 'save-base': return await saveBase(id, payload);

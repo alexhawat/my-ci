@@ -1,0 +1,20 @@
+{
+  "skip": null,
+  "pulls": [
+    {
+      "number": 7,
+      "title": "Add the reviewer panel",
+      "author": "octocat",
+      "labels": [
+        "review"
+      ]
+    }
+  ],
+  "pull": {
+    "author": "octocat",
+    "labels": [
+      "review"
+    ],
+    "bot": false
+  }
+}

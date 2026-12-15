@@ -145,10 +145,32 @@ def test_an_invalid_stage_id_is_refused(tmp_path, monkeypatch, bad):
 
 def test_an_unknown_compute_name_is_404_and_nothing_is_forwarded(tmp_path, monkeypatch):
     with editor_app(tmp_path, monkeypatch) as harness:
-        response = harness.http.post("/api/editor/v1/compute/plan", json={}, headers=POST_HEADERS)
+        response = harness.http.post("/api/editor/v1/compute/unknown", json={}, headers=POST_HEADERS)
         assert response.status_code == 404
         assert response.json()["code"] == "unknown-compute"
         assert forwarded(harness.stub) == []
+
+
+@pytest.mark.parametrize(("name", "case"), [("plan", "plan-two-levels"), ("catalog", "catalog-init")])
+def test_plan_and_catalog_reach_their_recorded_upstream_paths(tmp_path, monkeypatch, name, case):
+    from pathlib import Path
+
+    directory = Path(__file__).parent / "fixtures" / "editor-contract" / "mergecraft" / "compute"
+    request = json.loads((directory / f"{case}.request.json").read_text())
+    answer = json.loads((directory / f"{case}.answer.json").read_text())
+    with editor_app(tmp_path, monkeypatch) as harness:
+        response = harness.http.post(
+            f"/api/editor/v1/compute/{name}", json=request["body"], headers=POST_HEADERS
+        )
+        assert response.status_code == 200, response.text
+        [call] = [call for call in forwarded(harness.stub) if call.path == request["path"]]
+        assert call.method == "POST"
+        assert call.headers["authorization"] == f"Bearer {token()}"
+        assert call.headers["content-type"] == "application/json"
+        assert json.loads(call.body) == request["body"]
+        for forbidden in ("cookie", "x-csrf-token", "origin", "tailscale-user-login", "x-planted"):
+            assert forbidden not in call.headers
+        assert response.json() == answer["body"]
 
 
 def test_a_non_json_body_is_415(tmp_path, monkeypatch):

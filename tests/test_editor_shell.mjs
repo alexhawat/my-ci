@@ -109,12 +109,45 @@ test('an unknown type is answered unknown-type', async () => {
   assertRefusal(message, 1, 'unknown-type');
 });
 
-test('preview and try are unknown types until plan 0007', async () => {
-  for (const [type, payload] of [['preview', {pull: null}], ['try', {pull: 7}]]) {
-    const harness = makeShell();
-    await send(harness, data(type, payload));
-    assertRefusal(reply(harness, 0).message, 1, 'unknown-type');
+test('preview forwards the draft to the opened repository', async () => {
+  const answer = {
+    skip: null,
+    pulls: [{number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review']}],
+    pull: {author: 'octocat', labels: ['review'], bot: false},
+  };
+  const harness = makeShell({api: async (path, options = {}) => {
+    harness.calls.push({path, options});
+    return answer;
+  }});
+  await send(harness, data('preview', {
+    pull: 7, settings: SETTINGS, pipeline: PIPELINE, baseText: 'agents: {}\n',
+  }, 2));
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.calls[0].path, `/editor/v1/repos/${REPO}/preview`);
+  assert.equal(harness.calls[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(harness.calls[0].options.body), {
+    pull: 7, settings: SETTINGS, pipeline: PIPELINE, baseText: 'agents: {}\n',
+  });
+  const message = reply(harness).message;
+  assertEnvelope(message, 2);
+  assert.deepEqual(message.payload, answer);
+});
+
+test('preview refuses a repository, an unlisted key or a non-integer pull before any request', async () => {
+  const harness = makeShell();
+  for (const payload of [
+    {pull: null, settings: SETTINGS, pipeline: PIPELINE, baseText: null, repo: 'example/relay'},
+    {pull: null, settings: SETTINGS, pipeline: PIPELINE, baseText: null, extra: 1},
+    {pull: null, settings: SETTINGS, pipeline: PIPELINE},
+    {pull: '7', settings: SETTINGS, pipeline: PIPELINE, baseText: null},
+    {pull: 1.5, settings: SETTINGS, pipeline: PIPELINE, baseText: null},
+    {pull: true, settings: SETTINGS, pipeline: PIPELINE, baseText: null},
+  ]) {
+    await send(harness, data('preview', payload));
   }
+  assert.equal(harness.frame.messages.length, 6);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+  assert.deepEqual(harness.calls, []);
 });
 
 test('ready answers the contract, theme, repository and read-only flag', async () => {
@@ -211,10 +244,10 @@ test('the seven compute names are POSTs to their own route with the body', async
   }
 });
 
-test('compute refuses names outside the seven and a body that is not an object', async () => {
+test('compute refuses names outside the contract and a body that is not an object', async () => {
   const harness = makeShell();
   for (const [name, body] of [
-    ['meta', {}], ['plan', {}], ['../x', {}], ['CHECK', {}], ['check', []], ['check', 'x'],
+    ['meta', {}], ['plan2', {}], ['../x', {}], ['CHECK', {}], ['check', []], ['check', 'x'],
     ['stage-schema', {}],
   ]) {
     await send(harness, data('compute', {name, body}));
@@ -222,6 +255,22 @@ test('compute refuses names outside the seven and a body that is not an object',
   assert.equal(harness.frame.messages.length, 7);
   for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
   assert.deepEqual(harness.calls, []);
+});
+
+test('compute forwards plan and catalog to their own routes', async () => {
+  for (const [index, name] of ['plan', 'catalog'].entries()) {
+    const harness = makeShell({api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {name, echoed: true};
+    }});
+    const body = name === 'plan' ? {effective: {}, pull: {}} : {configText: null};
+    await send(harness, data('compute', {name, body}, index + 1));
+    assert.equal(harness.calls.length, 1, name);
+    assert.equal(harness.calls[0].path, `/editor/v1/compute/${name}`);
+    assert.equal(harness.calls[0].options.method, 'POST');
+    assert.deepEqual(JSON.parse(harness.calls[0].options.body), body);
+    assert.deepEqual(reply(harness).message.payload, {name, echoed: true});
+  }
 });
 
 // --------------------------------------------------------------- writes (W1.5)
@@ -396,6 +445,165 @@ test('a read-only shell answers read-only and requests nothing', async () => {
   assert.equal(harness.frame.messages.length, 3);
   for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'read-only');
   assert.deepEqual(harness.calls, []);
+});
+
+test('try confirms the repository, pull number and title from the last preview reply', async () => {
+  const confirmations = [];
+  const runId = 'b'.repeat(32);
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      if (path.endsWith('/preview')) {
+        return {
+          skip: null,
+          pulls: [{number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review']}],
+          pull: {author: 'octocat', labels: ['review'], bot: false},
+        };
+      }
+      return {run: runId};
+    },
+    ui: {confirm: async (action, explanation, options) => {
+      confirmations.push({action, explanation, options});
+      return true;
+    }},
+  });
+  await send(harness, data('preview', {
+    pull: 7, settings: SETTINGS, pipeline: PIPELINE, baseText: null,
+  }, 20));
+  await send(harness, data('try', {pull: 7}, 21));
+  assert.equal(confirmations.length, 1);
+  assert.equal(typeof confirmations[0].options.details, 'string');
+  const details = confirmations[0].options.details;
+  assert.match(details, new RegExp(REPO));
+  assert.match(details, /#7/);
+  assert.match(details, /Add the reviewer panel/);
+  assert.match(details, /runs the saved pipeline as an ordinary retry/);
+  assert.ok(!details.includes('unsaved changes are not used'));
+  const tryCall = harness.calls.find(call => call.path.endsWith('/try'));
+  assert.ok(tryCall);
+  assert.equal(tryCall.path, `/editor/v1/repos/${REPO}/try`);
+  assert.equal(tryCall.options.method, 'POST');
+  assert.deepEqual(JSON.parse(tryCall.options.body), {pull: 7});
+  assertEnvelope(reply(harness, 1).message, 21);
+  assert.deepEqual(reply(harness, 1).message.payload, {run: runId});
+});
+
+test('try adds the unsaved-changes sentence when the shell is dirty', async () => {
+  const confirmations = [];
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      if (path.endsWith('/preview')) {
+        return {
+          skip: null,
+          pulls: [{number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review']}],
+          pull: {author: 'octocat', labels: ['review'], bot: false},
+        };
+      }
+      return {run: 'c'.repeat(32)};
+    },
+    ui: {confirm: async (action, explanation, options) => {
+      confirmations.push({action, explanation, options});
+      return true;
+    }},
+  });
+  await send(harness, data('dirty', {dirty: true}, 30));
+  await send(harness, data('preview', {
+    pull: 7, settings: SETTINGS, pipeline: PIPELINE, baseText: null,
+  }, 31));
+  await send(harness, data('try', {pull: 7}, 32));
+  assert.equal(confirmations.length, 1);
+  const details = confirmations[0].options.details;
+  assert.match(details, /unsaved changes are not used/);
+  assert.match(details, /runs the saved pipeline as an ordinary retry/);
+});
+
+test('try without confirmation sends nothing and replies cancelled', async () => {
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      if (path.endsWith('/preview')) {
+        return {
+          skip: null,
+          pulls: [{number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review']}],
+          pull: {author: 'octocat', labels: ['review'], bot: false},
+        };
+      }
+      return {run: 'd'.repeat(32)};
+    },
+    ui: {confirm: async () => false},
+  });
+  await send(harness, data('preview', {
+    pull: 7, settings: SETTINGS, pipeline: PIPELINE, baseText: null,
+  }, 40));
+  await send(harness, data('try', {pull: 7}, 41));
+  assertRefusal(reply(harness, 1).message, 41, 'cancelled');
+  assert.ok(!harness.calls.some(call => call.path.endsWith('/try')));
+});
+
+test('try is busy during a pending write and read-only on a readOnly repository, without a dialog', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const confirmations = [];
+  const busy = makeShell({
+    api: async (path, options = {}) => {
+      busy.calls.push({path, options});
+      return {diff: 'SERVER DIFF', branch: 'main'};
+    },
+    ui: {confirm: async (...args) => { confirmations.push(args); await gate; return false; }},
+  });
+  const first = send(busy, data('save-base', {baseCommit: COMMIT, configText: 'a\n', summary: []}, 50));
+  await new Promise(resolve => setImmediate(resolve));
+  await send(busy, data('try', {pull: 7}, 51));
+  assertRefusal(reply(busy).message, 51, 'busy');
+  assert.equal(confirmations.length, 1);
+  release();
+  await first;
+  assert.ok(!busy.calls.some(call => call.path.endsWith('/try')));
+
+  const readOnlyConfirmations = [];
+  const watched = makeShell({
+    readOnly: true,
+    ui: {confirm: async (...args) => { readOnlyConfirmations.push(args); return true; }},
+  });
+  await send(watched, data('try', {pull: 7}, 52));
+  assertRefusal(reply(watched).message, 52, 'read-only');
+  assert.deepEqual(readOnlyConfirmations, []);
+  assert.deepEqual(watched.calls, []);
+});
+
+test('try refuses a non-integer pull, an unlisted key or a repository before a dialog', async () => {
+  const asked = [];
+  const harness = makeShell({
+    ui: {confirm: async (...args) => { asked.push(args); return true; }},
+  });
+  for (const payload of [
+    {pull: '7'}, {pull: 1.5}, {pull: null}, {pull: true}, {pull: 0}, {pull: -1},
+    {pull: 7, repo: 'example/relay'}, {pull: 7, settings: SETTINGS}, {},
+  ]) {
+    await send(harness, data('try', payload));
+  }
+  assert.equal(harness.frame.messages.length, 9);
+  for (const {message} of harness.frame.messages) assertRefusal(message, 1, 'bad-payload');
+  assert.deepEqual(asked, []);
+  assert.deepEqual(harness.calls, []);
+});
+
+test('a new key stored from the frame never has its value in any reply', async () => {
+  const value = 'fixture-only-new-key-value';
+  const harness = makeShell({
+    api: async (path, options = {}) => {
+      harness.calls.push({path, options});
+      return {ok: true};
+    },
+    ui: {askKey: async name => { assert.equal(name, 'TEAM_B_API_KEY'); return value; }},
+  });
+  await send(harness, data('set-key', {name: 'TEAM_B_API_KEY'}, 60));
+  assert.deepEqual(reply(harness).message.payload, {stored: true});
+  assert.ok(!JSON.stringify(harness.frame.messages).includes(value));
+  assert.deepEqual(JSON.parse(harness.calls[0].options.body),
+    {name: 'TEAM_B_API_KEY', value, scope: 'review'});
+  assert.deepEqual(JSON.parse(harness.calls[1].options.body), {name: 'TEAM_B_API_KEY'});
 });
 
 test('summary lines and the returned diff reach the UI as plain strings', async () => {

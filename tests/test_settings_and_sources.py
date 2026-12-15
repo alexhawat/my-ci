@@ -2,6 +2,7 @@
 workflows loaded from any YAML source: a repository path, an uploaded file or pasted text."""
 
 import json
+import logging
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -504,6 +505,47 @@ def test_edit_review_pipeline_atomic_credentials_and_snapshots(client):
     assert json.loads(c.store.repo("o/r")["config"])["review_pipeline"][0][0]["label"] == "New primary"
     assert http.put(endpoint, json={"review_pipeline": [[{**first, "label": " "}]]}).status_code == 422
     assert http.put(endpoint, json={"review_pipeline": [[first] * 4]}).status_code == 422
+
+
+def test_put_review_key_updates_is_accepted_with_a_deprecation_answer(client, caplog):
+    http, c = client
+    endpoint = "/api/repos/o/r"
+    http.put("/api/integrations", json={"mergecraft": True}).raise_for_status()
+    first = {"label": "General", "model": "anthropic/claude-sonnet", "credential": "GENERAL_API_KEY"}
+    backup = {"label": "Backup", "model": "openai/gpt-5.3-codex", "credential": "BACKUP_API_KEY"}
+    key = "fixture-only-pipeline-key"
+    backup_key = "fixture-only-backup-key"
+    config = {
+        "review_pipeline": [[first, backup]],
+        "review_key_updates": {"GENERAL_API_KEY": key, "BACKUP_API_KEY": backup_key},
+    }
+    with caplog.at_level(logging.WARNING):
+        response = http.put(endpoint, json=config)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "deprecated": ["review_key_updates"]}
+    warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any(
+        "o/r" in message and "GENERAL_API_KEY" in message and "BACKUP_API_KEY" in message
+        for message in warnings
+    ), warnings
+    joined = "\n".join(warnings)
+    assert key not in joined and backup_key not in joined
+    assert key not in response.text and backup_key not in response.text
+    persisted = json.loads(c.store.repo("o/r")["config"])
+    assert persisted["review_pipeline"] == config["review_pipeline"]
+    assert "review_key_updates" not in persisted
+    assert c.secrets("o/r", "review")["GENERAL_API_KEY"] == key
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        plain = http.put(endpoint, json={"review_key_updates": {}})
+    assert plain.status_code == 200
+    assert plain.json() == {"ok": True}
+    assert not [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and "deprecated" in record.getMessage().lower()
+    ]
 
 
 def test_deleting_a_key_used_by_a_shape_2_reviewer_is_refused(client):
