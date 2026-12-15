@@ -2,6 +2,22 @@ import { appendFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Plugin } from "@opencode/plugin";
 
+// One OpenCode server can run several copies of this plugin: one for each location it
+// opens, and a new one whenever it reloads plugins. Every copy receives every usage
+// event, but only the copy that was live for a request saw that request. So the copies
+// writing to one journal share their state, wherever the server loaded them from.
+const journals = (globalThis[Symbol.for("localci.review-usage")] ??= new Map());
+
+function sharedState(journal, nonce) {
+  const key = JSON.stringify([journal, nonce]);
+  // Post-run verdict nudges launch a new CLI process for the same session.
+  // Its requests share the journal and must not reuse earlier identities.
+  if (!journals.has(key)) {
+    journals.set(key, { pending: new Map(), seen: new Set(), instance: randomUUID(), sequence: 0, starts: 0 });
+  }
+  return journals.get(key);
+}
+
 export default Plugin.define({
   id: "localci.review-usage",
   async setup(ctx) {
@@ -10,12 +26,9 @@ export default Plugin.define({
       throw new Error("Local CI usage journal configuration missing");
     }
     const write = (data) => appendFileSync(journal, JSON.stringify({ nonce, ...data }) + "\n");
-    const pending = new Map();
-    const seen = new Set();
-    // Post-run verdict nudges launch a new CLI process for the same session.
-    // Its requests share the journal and must not reuse earlier identities.
-    const instance = randomUUID();
-    let sequence = 0;
+    const state = sharedState(journal, nonce);
+    const { pending, seen } = state;
+    state.starts += 1;
     const controller = new AbortController();
     const listening = (async () => {
       try {
@@ -28,7 +41,9 @@ export default Plugin.define({
           const queue = pending.get(data.sessionID) || [];
           const request = queue.shift();
           if (!request) {
-            write({ kind: "error", reason: "Usage arrived without a metered request" });
+            // Counts only: they tell a request no copy saw from one lost between copies.
+            write({ kind: "error", reason: "Usage arrived without a metered request",
+              starts: state.starts, requests: state.sequence });
             continue;
           }
           write({ kind: "usage", session: data.sessionID, request: request.id,
@@ -39,7 +54,7 @@ export default Plugin.define({
       }
     })();
     await ctx.session.hook("http.request", (event) => {
-      const request = { id: `${instance}:${++sequence}`, kind: event.kind };
+      const request = { id: `${state.instance}:${++state.sequence}`, kind: event.kind };
       const queue = pending.get(event.sessionID) || [];
       queue.push(request);
       pending.set(event.sessionID, queue);

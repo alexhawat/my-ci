@@ -319,6 +319,15 @@ def test_mistral_completion_gaps_are_advisory_but_a_torn_journal_is_not(tmp_path
             "Provider request failed; complete usage unavailable",
         ),
         ({"reason": "Usage arrived without a metered request"}, "Usage arrived without a metered request"),
+        (
+            {"reason": "Usage arrived without a metered request", "starts": 2, "requests": 0},
+            "Usage arrived without a metered request (plugin starts: 2, requests seen: 0)",
+        ),
+        # Counts that are not plain counts are left out.
+        (
+            {"reason": "Usage arrived without a metered request", "starts": "fixture-text", "requests": 1},
+            "Usage arrived without a metered request",
+        ),
         # A status that is not an HTTP status code is left out.
         (
             {"reason": "Usage event subscription failed", "status": "429 fixture-text"},
