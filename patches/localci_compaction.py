@@ -18,12 +18,13 @@ class JournalGap(ValueError):
     """
 
 
-# Failures the usage plugin reports. Only these fixed texts and an HTTP status are
-# copied into the evidence, so nothing a provider sent can reach it.
+# Failures the usage plugin reports. Only these fixed texts, an HTTP status and the
+# plugin's own counts are copied into the evidence, so nothing a provider sent can reach it.
+_UNMATCHED = "Usage arrived without a metered request"
 _PLUGIN_FAILURES = frozenset(
     {
         "Provider request failed; complete usage unavailable",
-        "Usage arrived without a metered request",
+        _UNMATCHED,
         "Usage event subscription failed",
     }
 )
@@ -38,13 +39,16 @@ def plugin_failure(row):
     status = row.get("status")
     if type(status) is int and 100 <= status <= 599:
         return f"{reason} (HTTP {status})"
+    counts = (row.get("starts"), row.get("requests"))
+    if reason == _UNMATCHED and all(type(n) is int and 0 <= n < 10_000 for n in counts):
+        return f"{reason} (plugin starts: {counts[0]}, requests seen: {counts[1]})"
     return reason
 
 
 def failure_detail(exc):
     """Name an accounting failure without copying text this module did not write.
 
-    The journal's own errors carry fixed texts (plus, at most, an HTTP status). Any
+    The journal's own errors carry fixed texts (plus, at most, an HTTP status or counts). Any
     other exception, a ``ValueError`` from the upstream usage callback included, is
     named by its type only.
     """
