@@ -143,8 +143,21 @@ def finding_rows(data):
     return values
 
 
+def draft_notes_count(data) -> int:
+    """Count draft notes in a report or packet; any value that is not a list is ignored."""
+    if not isinstance(data, dict):
+        return 0
+    notes = data.get("draft_notes")
+    return len(notes) if isinstance(notes, list) else 0
+
+
+def primary_evidence(directory: Path) -> tuple[list[dict], int]:
+    data = read_json(directory / "mergecraft.json", 2_000_000)
+    return finding_rows(data), draft_notes_count(data)
+
+
 def primary_findings(directory: Path):
-    return finding_rows(read_json(directory / "mergecraft.json", 2_000_000))
+    return primary_evidence(directory)[0]
 
 
 def bound_packet(run: dict, directory: Path):
@@ -156,6 +169,7 @@ def bound_packet(run: dict, directory: Path):
         "1.19.0",
         "1.21.0",
         "1.23.0",
+        "1.24.0",
     }:
         raise ValueError("Unsupported or missing evidence schema")
     if (
@@ -176,8 +190,8 @@ def bound_packet(run: dict, directory: Path):
     return packet
 
 
-def recover_findings(run: dict, directory: Path):
-    """Exact duplicates only; preserve distinct draft/final entries with provenance."""
+def recover_evidence(run: dict, directory: Path) -> tuple[list[dict], int]:
+    """Bound packet findings (exact duplicates only) and its draft-note count."""
     packet = bound_packet(run, directory)
     rows, seen = [], set()
     for item in packet["findings"]:
@@ -187,7 +201,12 @@ def recover_findings(run: dict, directory: Path):
         if identity not in seen:
             seen.add(identity)
             rows.append(item)
-    return rows
+    return rows, draft_notes_count(packet)
+
+
+def recover_findings(run: dict, directory: Path):
+    """Exact duplicates only; preserve distinct draft/final entries with provenance."""
+    return recover_evidence(run, directory)[0]
 
 
 def configuration_diagnostic(store, run_id: str) -> str:

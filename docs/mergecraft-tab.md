@@ -75,6 +75,9 @@ my-ci reads the base revision.
   combines the answer with `compute plan`, which shows which reviewers would run, in which order
   and with which first model; `plan` and `catalog` are forwarded through the same compute proxy
   as the other compute names. A number not stored for that repository is `404 unseen-pull`.
+  The review image's hosted page accepts this preview reply without a `paths` key; rebuild it
+  with `scripts/build_review.sh` and start the editor service again when upgrading from an
+  older pin whose page refused it.
 - **Try.** The page asks `try` with one pull request number. The shell confirms it natively,
   naming the repository, the pull request number and title from the last preview reply, saying
   that it runs the saved pipeline as an ordinary retry and, when the editor has unsaved work,
