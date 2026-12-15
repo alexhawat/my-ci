@@ -27,9 +27,17 @@ from typing import Any
 import yaml
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+)
 
-from localci.agent_operations import persist_repo_config
+from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.app import RepoConfig, SecretInput
 from localci.editor_base_pull import (
     BASE_PATH,
@@ -57,6 +65,7 @@ from localci.editor_model import (
 )
 from localci.github import GitHubError
 from localci.log_context import log_context
+from localci.policy import bot_pr
 from localci.review_config import EffectiveReview, effective_review_config
 
 logger = logging.getLogger(__name__)
@@ -73,6 +82,9 @@ PREFIX = "/api/editor/v1"
 # process, so the times live here, keyed by the repository of the request.
 BASE_PULL_WINDOW = 30.0
 RATE_LIMITED = "Only one pull request can be opened per repository every 30 seconds"
+# Try has the same one-request-per-repository window as base-pull, with its own dictionary (D7).
+TRY_WINDOW = 30.0
+TRY_RATE_LIMITED = "Only one review can be started per repository every 30 seconds"
 
 
 class EditorError(Exception):
@@ -133,6 +145,25 @@ class EffectiveBody(BaseModel):
     base_text: str | None = Field(default=None, alias="baseText")
     settings: MyCiSettings
     pipeline: MyCiPipeline
+
+
+class PreviewBody(BaseModel):
+    """``POST …/preview``: the chosen pull request and the draft being edited (D3)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    pull: StrictInt | None
+    base_text: str | None = Field(alias="baseText")
+    settings: MyCiSettings
+    pipeline: MyCiPipeline
+
+
+class TryBody(BaseModel):
+    """``POST …/try``: the stored pull request whose latest run is retried (D6)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pull: StrictInt
 
 
 class ReviewSaveBody(BaseModel):
@@ -295,6 +326,17 @@ def _audit_safely(controller, actor: str, repo: str, result: str) -> None:
     except Exception:
         logger.exception(
             "Could not record the base-pull audit row",
+            extra=log_context("editor-api", repo=repo),
+        )
+
+
+def _audit_try_safely(controller, actor: str, repo: str, changed: list[str], result: str) -> None:
+    """Record one try row; a storage failure is logged, never allowed to mask the answer."""
+    try:
+        _audit(controller, actor, repo, "try", changed, result)
+    except Exception:
+        logger.exception(
+            "Could not record the try audit row",
             extra=log_context("editor-api", repo=repo),
         )
 
@@ -483,6 +525,70 @@ def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict
     return {"revision": review_revision(saved)}
 
 
+def _stored_open_pulls(controller, name: str) -> list[dict]:
+    """The stored open pull requests of one repository, newest first."""
+    pulls: list[dict] = []
+    for row in controller.store.rows("SELECT data FROM prs WHERE repo=?", (name,)):
+        try:
+            data = json.loads(row["data"])
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("state") == "open" and isinstance(data.get("number"), int):
+            pulls.append(data)
+    pulls.sort(
+        key=lambda data: (str(data.get("updated_at") or ""), int(data["number"])),
+        reverse=True,
+    )
+    return pulls
+
+
+def _pull_labels(pull: dict) -> list[str]:
+    labels: list[str] = []
+    for label in pull.get("labels") or []:
+        if isinstance(label, dict) and isinstance(label.get("name"), str):
+            labels.append(label["name"])
+    return labels
+
+
+def _pull_author(pull: dict) -> str:
+    user = pull.get("user") or {}
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) else ""
+
+
+def preview_answer(controller, name: str, body: PreviewBody) -> dict:
+    """The preview answer (spec §3, D3–D5), read from the database and no network."""
+    if body.base_text is not None and _over_base_limit(body.base_text):
+        raise EditorError(422, "invalid", TOO_LARGE)
+    stored = _stored_open_pulls(controller, name)
+    pulls = [
+        {
+            "number": pull["number"],
+            "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
+            "author": _pull_author(pull),
+            "labels": _pull_labels(pull),
+        }
+        for pull in stored[:100]
+    ]
+    if body.pull is None:
+        return {"skip": None, "pulls": pulls, "pull": None}
+    chosen = next((pull for pull in stored if pull["number"] == body.pull), None)
+    if chosen is None:
+        raise EditorError(404, "unseen-pull", "my-ci has not seen that open pull request")
+    from localci.editor_preview import skip_decision
+
+    skip = skip_decision(body.settings, body.base_text, chosen)
+    return {
+        "skip": skip,
+        "pulls": pulls,
+        "pull": {
+            "author": _pull_author(chosen),
+            "labels": _pull_labels(chosen),
+            "bot": bot_pr(chosen),
+        },
+    }
+
+
 def register_editor_api(app, controller) -> None:
     """Register the editor routes and their refusal handler; the access guard gates them."""
 
@@ -490,6 +596,8 @@ def register_editor_api(app, controller) -> None:
 
     # D10: a dictionary of monotonic times in the one dashboard process, keyed by repository.
     base_pull_times: dict[str, float] = {}
+    # D7: try has the same window with its own dictionary, separate from base-pull's.
+    try_times: dict[str, float] = {}
 
     def base_pull_wait(name: str) -> float | None:
         """Seconds still to wait before another real request, or ``None`` when allowed."""
@@ -509,6 +617,18 @@ def register_editor_api(app, controller) -> None:
         """Roll back a reservation only if it is still the one this request took."""
         if base_pull_times.get(name) == token:
             base_pull_times.pop(name, None)
+
+    def try_wait(name: str) -> float | None:
+        last = try_times.get(name)
+        if last is None:
+            return None
+        wait = TRY_WINDOW - (monotonic() - last)
+        return wait if wait > 0 else None
+
+    def try_started(name: str) -> float:
+        now = monotonic()
+        try_times[name] = now
+        return now
 
     @router.get("")
     @router.get("/")
@@ -532,6 +652,56 @@ def register_editor_api(app, controller) -> None:
     async def save(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
         name = resolve_repository(controller, f"{owner}/{repo}")
         return save_answer(controller, name, _actor(request), parse_body(ReviewSaveBody, payload))
+
+    @router.post("/repos/{owner}/{repo}/preview")
+    async def preview(owner: str, repo: str, payload: Any = Body(default=None)) -> dict:
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        return preview_answer(controller, name, parse_body(PreviewBody, payload))
+
+    @router.post("/repos/{owner}/{repo}/try")
+    async def try_review(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:
+        name = resolve_repository(controller, f"{owner}/{repo}")
+        body = parse_body(TryBody, payload)
+        actor = _actor(request)
+        changed = [f"pull:{body.pull}"]
+        result = "ok"
+        try:
+            wait = try_wait(name)
+            if wait is not None:
+                result = "refused:rate-limited"
+                raise EditorError(
+                    429,
+                    "rate-limited",
+                    TRY_RATE_LIMITED,
+                    headers={"Retry-After": str(math.ceil(wait))},
+                )
+            try_started(name)
+            seen = controller.store.rows(
+                "SELECT 1 AS present FROM prs WHERE repo=? AND number=?", (name, body.pull)
+            )
+            if not seen:
+                result = "refused:unseen-pull"
+                raise EditorError(404, "unseen-pull", "my-ci has not seen that pull request")
+            latest = controller.store.rows(
+                "SELECT id FROM runs WHERE repo=? AND pr=? ORDER BY created DESC, rowid DESC LIMIT 1",
+                (name, body.pull),
+            )
+            if not latest:
+                result = "refused:unseen-pull"
+                raise EditorError(404, "unseen-pull", "my-ci has no run for that pull request")
+            try:
+                new_id = await retry_pull_request_run(controller, latest[0]["id"])
+            except HTTPException as exc:
+                result = "refused:refused"
+                raise EditorError(exc.status_code, "refused", detail_text(exc)) from None
+            return {"run": new_id}
+        except EditorError:
+            raise
+        except Exception:
+            result = "refused:error"
+            raise
+        finally:
+            _audit_try_safely(controller, actor, name, changed, result)
 
     @router.post("/repos/{owner}/{repo}/base-pull")
     async def base_pull(owner: str, repo: str, request: Request, payload: Any = Body(default=None)) -> dict:

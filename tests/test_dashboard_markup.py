@@ -215,3 +215,62 @@ def test_the_configure_dialog_shows_the_summary_and_the_edit_link():
 def test_the_static_markup_has_no_iframe():
     page = (STATIC / "index.html").read_text()
     assert "<iframe" not in page
+
+
+def hyphen(*parts: str) -> str:
+    return "-".join(parts)
+
+
+def test_the_retired_dialog_editor_markup_help_styles_and_script_are_removed():
+    page = (STATIC / "index.html").read_text()
+    for element_id in (
+        hyphen("pipeline", "graph"),
+        hyphen("add", "reviewer"),
+        hyphen("slot", "editor"),
+    ):
+        assert f'id="{element_id}"' not in page
+    assert "Reviewer pipeline" not in page
+    assert not (STATIC / f"{hyphen('pipeline')}.mjs").exists()
+
+    help_text = (STATIC / "help-content.mjs").read_text()
+    for key in (
+        hyphen("slot", "editor"),
+        hyphen("add", "reviewer"),
+        hyphen("slot", "label"),
+        hyphen("slot", "model"),
+        hyphen("slot", "chain"),
+        hyphen("slot", "position"),
+        hyphen("slot", "key"),
+        hyphen("slot", "value"),
+        hyphen("remove", "slot"),
+        hyphen("slot", "form"),
+        "Reviewer pipeline",
+    ):
+        assert f"'{key}'" not in help_text, key
+
+    css = (STATIC / "style.css").read_text()
+    for selector in (
+        "#" + hyphen("pipeline", "graph"),
+        ".pipeline-" + "row",
+        ".pipeline-" + "heading",
+        ".pipeline-" + "node",
+        "#" + hyphen("slot", "editor"),
+        "#" + hyphen("slot", "error"),
+    ):
+        assert selector not in css, selector
+
+    script = (STATIC / "app.js").read_text()
+    for name in (
+        "pipeline" + "Editor",
+        "place" + "Slot",
+        "isV1" + "Expressible",
+        "to" + "Chains",
+        "pipeline.mjs",
+    ):
+        assert name not in script, name
+
+
+def test_base_credentials_stays_in_the_dialog_without_the_editor_sentence():
+    page = (STATIC / "index.html").read_text()
+    assert 'id="base-credentials"' in page
+    assert "Credentials staged in the pipeline editor apply with repository settings" not in page
