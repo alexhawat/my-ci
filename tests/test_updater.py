@@ -56,11 +56,27 @@ def test_helper_runs_outside_the_compose_project_with_the_checkout_at_its_host_p
     assert not any(a.startswith("com.docker.compose") for a in args)
     assert f"{DIRECTORY}:{DIRECTORY}" in args and "/run/docker.sock:/var/run/docker.sock" in args
     env = dict(a.split("=", 1) for a, flag in zip(args[1:], args[:-1], strict=True) if flag == "-e")
-    assert env["LOCALCI_COMPOSE"] == (
-        f"docker compose --project-name myci --project-directory {DIRECTORY} -f {DIRECTORY}/compose.yaml"
-    )
+    assert "LOCALCI_COMPOSE" not in env
     assert env["LOCALCI_RUNNING_VERSION"] == "a" * 40 and env["LOCALCI_SERVICES"] == "app worker"
-    assert args[-5:] == ["--entrypoint", "sh", target["image"], "-c", updater.SCRIPT]
+    compose = [
+        "docker",
+        "compose",
+        "--project-name",
+        "myci",
+        "--project-directory",
+        DIRECTORY,
+        "-f",
+        f"{DIRECTORY}/compose.yaml",
+    ]
+    assert args[-len(compose) - 6 :] == [
+        "--entrypoint",
+        "sh",
+        target["image"],
+        "-c",
+        updater.SCRIPT,
+        "sh",
+        *compose,
+    ]
 
 
 def test_a_pending_or_running_update_stops_new_runs():
@@ -225,16 +241,16 @@ def test_helper_script_fast_forwards_and_rebuilds(tmp_path):
         "LOCALCI_CHECKOUT": str(checkout),
         "LOCALCI_UPDATE_BRANCH": "main",
         "LOCALCI_RUNNING_VERSION": "",
-        "LOCALCI_COMPOSE": "echo compose",
         "LOCALCI_SERVICES": "app worker",
     }
-    result = subprocess.run(["sh", "-c", updater.SCRIPT], env=env, capture_output=True, text=True)
+    run_script = ["sh", "-c", updater.SCRIPT, "sh", "echo", "compose"]
+    result = subprocess.run(run_script, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert (checkout / "file").read_text() == "two\n"
     assert "compose build --build-arg LOCALCI_VERSION=" in result.stdout
     assert "compose up -d --no-build app worker" in result.stdout
     (checkout / "file").write_text("local edit\n")
-    result = subprocess.run(["sh", "-c", updater.SCRIPT], env=env, capture_output=True, text=True)
+    result = subprocess.run(run_script, env=env, capture_output=True, text=True)
     assert result.returncode == 3 and "uncommitted changes" in result.stderr
 
 
@@ -257,12 +273,16 @@ def _run_editor_block(tmp_path, *, addon_exit: int, editor_exit: int):
     log = tmp_path / "compose.log"
     env = {
         **os.environ,
-        "LOCALCI_COMPOSE": str(compose),
         "COMPOSE_LOG": str(log),
         "ADDON_EXIT": str(addon_exit),
         "EDITOR_EXIT": str(editor_exit),
     }
-    result = subprocess.run(["sh", "-c", updater.EDITOR_BLOCK], env=env, capture_output=True, text=True)
+    result = subprocess.run(
+        ["sh", "-c", updater.EDITOR_BLOCK, "sh", str(compose)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     return result, log.read_text() if log.exists() else ""
 
 

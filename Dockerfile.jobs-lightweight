@@ -2,10 +2,13 @@
 FROM docker:29-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d AS docker
 FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+# The sudo whitelist admits only the runner-preparation step the policy engine injects
+# (localci/policy.py): it chown/chgrp/chmods the workspace and the Docker socket. Anything
+# else a lightweight workflow tries under sudo fails instead of getting a root shell.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git python3 sudo \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1001 -g root -s /bin/bash runner \
-    && echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner \
+    && echo 'runner ALL=(ALL) NOPASSWD: /usr/bin/chown, /usr/bin/chgrp, /usr/bin/chmod' > /etc/sudoers.d/runner \
     && chmod 440 /etc/sudoers.d/runner
 USER runner:root

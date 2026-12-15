@@ -15,7 +15,6 @@ import asyncio
 import json
 import os
 import posixpath
-import shlex
 import time
 
 KEY = "update"
@@ -30,8 +29,8 @@ SERVICES = ("app", "worker")
 # cannot read the database, so it asks the app for the add-on flag. A failure of either
 # command prints a line and never fails the update.
 EDITOR_BLOCK = r"""
-if eval "$LOCALCI_COMPOSE exec -T app python -m localci.editor_proxy --state --require-addon"; then
-  eval "$LOCALCI_COMPOSE --profile mergecraft up -d --no-build editor" || echo "The editor did not start; start it with docker compose --profile mergecraft up -d editor." >&2
+if "$@" exec -T app python -m localci.editor_proxy --state --require-addon; then
+  "$@" --profile mergecraft up -d --no-build editor || echo "The editor did not start; start it with docker compose --profile mergecraft up -d editor." >&2
 else
   code=$?
   # Exit 3 is the add-on off (stay silent). Any other failure is not the add-on
@@ -41,7 +40,9 @@ fi
 """
 
 # Runs in the helper container as root, for the Docker socket. Git runs as the checkout's
-# owner so that no file in the checkout becomes root-owned.
+# owner so that no file in the checkout becomes root-owned. The Compose invocation arrives
+# as this script's positional parameters ("$@"), passed after the `-c` argument in
+# helper_command(): argv all the way, with no eval of an environment string.
 SCRIPT = (
     r"""set -eu
 owner=$(stat -c %u:%g "$LOCALCI_CHECKOUT")
@@ -62,8 +63,8 @@ if [ "$after" = "$LOCALCI_RUNNING_VERSION" ]; then
   echo "Already running $after; nothing to rebuild."
   exit 0
 fi
-eval "$LOCALCI_COMPOSE build --build-arg LOCALCI_VERSION=$after $LOCALCI_SERVICES"
-eval "$LOCALCI_COMPOSE up -d --no-build $LOCALCI_SERVICES"
+"$@" build --build-arg "LOCALCI_VERSION=$after" $LOCALCI_SERVICES
+"$@" up -d --no-build $LOCALCI_SERVICES
 echo "Updated to $after."
 """
     + EDITOR_BLOCK
@@ -147,17 +148,15 @@ def deployment(inspect: dict) -> tuple[dict | None, str]:
 
 
 def helper_command(target: dict, name: str, branch: str, running: str) -> list[str]:
-    compose = shlex.join(
-        [
-            "docker",
-            "compose",
-            "--project-name",
-            target["project"],
-            "--project-directory",
-            target["directory"],
-            *[arg for f in target["files"] for arg in ("-f", f)],
-        ]
-    )
+    compose = [
+        "docker",
+        "compose",
+        "--project-name",
+        target["project"],
+        "--project-directory",
+        target["directory"],
+        *[arg for f in target["files"] for arg in ("-f", f)],
+    ]
     return [
         "docker",
         "run",
@@ -181,14 +180,16 @@ def helper_command(target: dict, name: str, branch: str, running: str) -> list[s
         "-e",
         f"LOCALCI_RUNNING_VERSION={running}",
         "-e",
-        f"LOCALCI_COMPOSE={compose}",
-        "-e",
         f"LOCALCI_SERVICES={' '.join(SERVICES)}",
         "--entrypoint",
         "sh",
         target["image"],
         "-c",
         SCRIPT,
+        # sh(1): the first operand after the script is $0; the rest become the
+        # positional parameters the script invokes as its Compose command.
+        "sh",
+        *compose,
     ]
 
 
