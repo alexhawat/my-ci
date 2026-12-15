@@ -457,3 +457,36 @@ def test_native_mistral_ignores_a_config_without_custom_providers():
     config = {"permission": {}}
     use_native_mistral(config)
     assert config == {"permission": {}}
+
+
+@pytest.mark.parametrize(
+    ("model", "config", "expected"),
+    [
+        # Without a block of its own, the account's settings would decide the transport.
+        ("opencode-go/fixture", {"permission": {}}, {"opencode-go": {"options": {"transport": "http"}}}),
+        (
+            "openai/fixture",
+            {
+                "permission": {},
+                "provider": {
+                    "openai": {"name": "Fixture", "options": {"apiKey": "fixture", "transport": "websocket"}}
+                },
+            },
+            {"openai": {"name": "Fixture", "options": {"apiKey": "fixture", "transport": "http"}}},
+        ),
+    ],
+)
+def test_a_metered_review_sends_its_requests_over_http(tmp_path, monkeypatch, model, config, expected):
+    import sys
+    import types
+
+    from patches import localci_compaction
+
+    live, _ = bind_live(monkeypatch, None, mistral=False)
+    agent = types.ModuleType("mergecraft.agents.opencode")
+    agent._hand_xdg_data_home_to_agent = lambda path: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mergecraft.agents", types.ModuleType("mergecraft.agents"))
+    monkeypatch.setitem(sys.modules, "mergecraft.agents.opencode", agent)
+    localci_compaction.configure(types.SimpleNamespace(tmpdir=str(tmp_path)), model, config)
+    assert config["provider"] == expected
+    assert config["plugins"][0]["options"]["journal"] == str(live.journal.path)
