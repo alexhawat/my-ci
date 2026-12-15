@@ -15,6 +15,10 @@ const SETTINGS = {
   timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
 };
 const PIPELINE = [];
+const LOADED = {
+  revision: REVISION, settings: SETTINGS, pipeline: PIPELINE, secretNames: [], baseText: null,
+  base: {branch: 'main', commit: COMMIT, present: false, error: null},
+};
 
 function fakeFrame() {
   const messages = [];
@@ -197,12 +201,12 @@ test('ready refuses a payload that is not exactly {contract}', async () => {
 test('load and effective name only the shell repository', async () => {
   const harness = makeShell({api: async (path, options = {}) => {
     harness.calls.push({path, options});
-    return path.endsWith('/effective') ? {blockers: []} : {repo: REPO};
+    return path.endsWith('/effective') ? {blockers: []} : {repo: REPO, ...LOADED};
   }});
   await send(harness, data('load', {}, 2));
   assert.equal(harness.calls[0].path, `/editor/v1/repos/${REPO}`);
   assert.equal(harness.calls[0].options.method || 'GET', 'GET');
-  assert.deepEqual(reply(harness, 0).message.payload, {repo: REPO});
+  assert.deepEqual(reply(harness, 0).message.payload, LOADED);
 
   await send(harness, data('effective', {baseText: null, settings: SETTINGS, pipeline: PIPELINE}, 3));
   assert.equal(harness.calls[1].path, `/editor/v1/repos/${REPO}/effective`);

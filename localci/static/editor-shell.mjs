@@ -8,6 +8,9 @@ export const EDITOR_CONTRACT = 2;
 const COMPUTE_NAMES = new Set([
   'check', 'edit', 'view', 'route', 'stage-schema', 'stage-render', 'stage-parse', 'plan', 'catalog',
 ]);
+// The load reply of friend spec §5.2. The editor API also answers `repo`, which the page
+// already has from `ready`; the page refuses a reply with any other key.
+const LOAD_KEYS = ['base', 'baseText', 'pipeline', 'revision', 'secretNames', 'settings'];
 const TOP_LEVEL = ['friend', 'id', 'payload', 'type'];
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,100}$/;
 const SLOT_CREDENTIAL = /^(?:[A-Z][A-Z0-9_]*_)?API_KEY$/;
@@ -83,7 +86,8 @@ export function createShell({repo, origin = 'null', api, ui}) {
   async function load(id, payload) {
     if (!exact(payload, [])) return refuse(id, 'bad-payload', 'load takes an empty payload');
     try {
-      return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}`));
+      const answer = await api(`/editor/v1/repos/${repoPath(repo)}`);
+      return succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
     } catch (error) {
       const {code, message} = refusal(error);
       return refuse(id, code, message);
