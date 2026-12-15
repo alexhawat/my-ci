@@ -152,6 +152,8 @@ def persist_repo_config(
         keys = {
             slot.credential for reviewer in pipeline_v2(saved["review_pipeline"]) for slot in reviewer.chain
         }
+        # Deprecated: PUT /api/repos still accepts review_key_updates for one release; the
+        # mergeCraft tab no longer sends it. New keys use the secrets route.
         for key, secret_value in config.review_key_updates.items():
             raw = secret_value.get_secret_value()
             if key not in keys or not raw.strip() or len(raw) > 20000 or any(c in raw for c in "\0\n\r"):

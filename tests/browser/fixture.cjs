@@ -92,6 +92,14 @@ function makeFixture() {
       base: { branch: 'main', commit: 'c'.repeat(40), present: true, error: null },
     },
     effective: { config: {}, blockers: [], origins: { agents: {}, keys: {} }, fixed: [] },
+    preview: {
+      skip: null,
+      pulls: [
+        { number: 7, title: 'Add the reviewer panel', author: 'octocat', labels: ['review'] },
+      ],
+      pull: { author: 'octocat', labels: ['review'], bot: false },
+    },
+    tryReply: { run: '9'.repeat(32) },
     diff: '--- a/.mergecraft/config.yaml\n+++ b/.mergecraft/config.yaml\n@@ -1,2 +1,2 @@\n agents:\n-  verifier: {role: verifier}\n+  verifier: {role: verifier, model: openai/gpt-5}\n',
   };
   return { state, runs, prs, events, lanes, editor, requests: [] };
@@ -244,7 +252,7 @@ function editorWrite(fixture, url, request) {
   const method = request.method();
   const json = () => { try { return request.postDataJSON(); } catch { return null; } };
   if (method === 'PUT' && /^\/api\/repos\/[^/]+\/[^/]+\/secrets$/.test(url.pathname)) return { ok: true };
-  const repoRoute = url.pathname.match(/^\/api\/editor\/v1\/repos\/([^/]+)\/([^/]+)\/(review|base-pull|key-audit|effective)$/);
+  const repoRoute = url.pathname.match(/^\/api\/editor\/v1\/repos\/([^/]+)\/([^/]+)\/(review|base-pull|key-audit|effective|preview|try)$/);
   if (!repoRoute) {
     if (method === 'POST' && /^\/api\/editor\/v1\/compute\/[a-z-]+$/.test(url.pathname)) return {};
     return undefined;
@@ -253,6 +261,18 @@ function editorWrite(fixture, url, request) {
   if (action === 'review') return { revision: 'next-revision' };
   if (action === 'key-audit') return { ok: true };
   if (action === 'effective') return fixture.editor.effective;
+  if (action === 'preview') {
+    if (body?.pull === null) return { skip: null, pulls: fixture.editor.preview.pulls, pull: null };
+    return fixture.editor.preview;
+  }
+  if (action === 'try') {
+    if (fixture.editor.tryRefusal) {
+      return { status: fixture.editor.tryRefusal.status, json: {
+        detail: fixture.editor.tryRefusal.detail, code: fixture.editor.tryRefusal.code,
+      } };
+    }
+    return fixture.editor.tryReply;
+  }
   if (action === 'base-pull') {
     if (fixture.editor.basePullRefusal) {
       return {status: fixture.editor.basePullRefusal.status, json: {

@@ -116,6 +116,79 @@ test('cancelling save-my-ci sends nothing', async ({page}) => {
   expect(fixture.requests.filter(row => row.path.endsWith('/review'))).toEqual([]);
 });
 
+test('the stub frame add, reorder and remove edits save through save-my-ci', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'pipeline-edits-save');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const dialog = page.locator('#confirm-action');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#confirmation-details')).toContainText(REPO);
+  await expect(dialog.locator('#confirmation-details')).toContainText('Added a reviewer');
+  await expect(dialog.locator('#confirmation-details')).toContainText('Reordered reviewers');
+  await expect(dialog.locator('#confirmation-details')).toContainText('Removed a slot');
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(() => seen.some(reply => reply.id === 2 && reply.ok)).toBe(true);
+  const writes = fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/review');
+  expect(writes).toHaveLength(1);
+  expect(writes[0].method).toBe('PUT');
+  const body = JSON.parse(writes[0].body);
+  expect(Object.keys(body).sort()).toEqual(['pipeline', 'revision', 'settings']);
+  expect(body.pipeline).toEqual([
+    {
+      name: 'reviewer-2', label: 'Second', after: null, lens: null, required: true,
+      timeoutSeconds: null,
+      chain: [{label: 'Primary', model: 'anthropic/claude-sonnet', credential: 'ANTHROPIC_API_KEY'}],
+    },
+    {
+      name: 'reviewer', label: 'Primary', after: null, lens: null, required: true,
+      timeoutSeconds: null,
+      chain: [{label: 'Primary', model: 'openai/gpt-5', credential: 'OPENAI_API_KEY'}],
+    },
+  ]);
+  expect(body.review_key_updates).toBeUndefined();
+});
+
+test('the stub frame preview then try confirms natively and posts once on accept', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'preview-try');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const dialog = page.locator('#confirm-action');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText(REPO);
+  const details = dialog.locator('#confirmation-details');
+  await expect(details).toContainText('#7');
+  await expect(details).toContainText('Add the reviewer panel');
+  await expect(details).toContainText('runs the saved pipeline as an ordinary retry');
+  await expect(details).toContainText('unsaved changes are not used');
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(() => seen.some(reply => reply.ok && reply.payload?.run)).toBe(true);
+  expect(seen.find(reply => reply.ok && reply.payload?.run).payload).toEqual({run: '9'.repeat(32)});
+  const previews = fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/preview');
+  expect(previews).toHaveLength(1);
+  expect(previews[0].method).toBe('POST');
+  expect(JSON.parse(previews[0].body).pull).toBe(7);
+  const tries = fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/try');
+  expect(tries).toHaveLength(1);
+  expect(tries[0].method).toBe('POST');
+  expect(JSON.parse(tries[0].body)).toEqual({pull: 7});
+});
+
+test('cancelling the stub frame try sends nothing and replies cancelled', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'preview-try');
+  const fixture = withReviewers(makeFixture());
+  await openTab(page, {fixture});
+  const dialog = page.locator('#confirm-action');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#confirmation-details')).toContainText('Add the reviewer panel');
+  await page.locator('#confirmation-cancel').click();
+  await expect.poll(() => seen.some(reply => reply.ok === false && reply.error.code === 'cancelled')).toBe(true);
+  await expect(dialog).toBeHidden();
+  expect(fixture.requests.filter(row => row.path === '/api/editor/v1/repos/example/atlas/try')).toEqual([]);
+});
+
 test('save-base shows my-ci\'s dry-run diff, then sends the same body with dryRun false', async ({page}) => {
   await script(page, 'save-base');
   const fixture = makeFixture();

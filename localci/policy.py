@@ -352,6 +352,8 @@ def bot_pr(pr: dict) -> bool:
 
 
 BOT_HOLD = "Bot-authored PR awaiting operator approval; review the change, then run it from the dashboard"
+DEPENDABOT_SKIP = "Dependabot PR: mergeCraft review is disabled"
+SKIP_PATHS_SKIP = "Review skipped by trusted base policy (review.skipWhenOnly)"
 
 
 def dependabot_pr(pr: dict) -> bool:

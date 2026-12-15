@@ -24,6 +24,8 @@ import yaml
 from localci import ci_report
 from localci.github import GitHub
 from localci.policy import (
+    DEPENDABOT_SKIP,
+    SKIP_PATHS_SKIP,
     Blocked,
     dependabot_pr,
     diff_matches_review_skip,
@@ -1073,9 +1075,7 @@ class Runner:
         pr = json.loads(run["snapshot"])
         review_enabled = bool(config.get("review"))
         gated = bool(config.get("ci_requires_review"))
-        skip_reason = (
-            "Dependabot PR: mergeCraft review is disabled" if review_enabled and dependabot_pr(pr) else ""
-        )
+        skip_reason = DEPENDABOT_SKIP if review_enabled and dependabot_pr(pr) else ""
         run_review = review_enabled and not skip_reason
         # The trusted base's own review.skipWhenOnly policy matched: the repository decided
         # this diff needs no review, so the skip meets a "CI requires a passing review" gate.
@@ -1153,7 +1153,7 @@ class Runner:
 
                 globs = take_review_skip_globs(review_config)
                 if globs and await self.review_paths_match(checkout, run["base"], run["head"], globs):
-                    skip_reason = "Review skipped by trusted base policy (review.skipWhenOnly)"
+                    skip_reason = SKIP_PATHS_SKIP
                     skipped_by_policy = True
                     run_review = False
                     use_lightweight_jobs = (
