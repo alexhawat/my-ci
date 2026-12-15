@@ -308,10 +308,6 @@ def test_new_image_evidence_schema_preserves_bound_findings(tmp_path, version):
     assert recover_findings(run, directory)
 
 
-@pytest.mark.xfail(
-    reason="green after W3: evidence schema 1.24.0 joins the accepted set and keeps bound findings",
-    strict=False,
-)
 def test_evidence_schema_1_24_0_preserves_bound_findings(tmp_path):
     import hashlib
 

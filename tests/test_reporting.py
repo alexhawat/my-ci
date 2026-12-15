@@ -834,10 +834,6 @@ def _write_d4_artifacts(tmp_path, run, *, source, draft_notes=_ABSENT, schema="1
 
 
 @pytest.mark.parametrize("source", ["primary", "evidence"])
-@pytest.mark.xfail(
-    reason="green after W3: D4 reports draft notes as one count-only diagnostic",
-    strict=False,
-)
 def test_early_stopped_review_reports_draft_notes_as_one_count_only_diagnostic(tmp_path, source):
     store, run = completed(tmp_path, review_state="blocked")
     _write_d4_artifacts(tmp_path, run, source=source, draft_notes=_draft_notes())
@@ -888,10 +884,6 @@ def test_draft_notes_absent_empty_or_malformed_add_no_diagnostic_to_primary_repo
     "draft_notes",
     [_ABSENT, [], "DRMALSTRING not a list", {"message": "DRMALOBJECT not a list"}],
     ids=["absent", "empty", "string", "object"],
-)
-@pytest.mark.xfail(
-    reason="green after W3: 1.24.0 packet with absent/empty/malformed draft notes adds no diagnostic",
-    strict=False,
 )
 def test_draft_notes_absent_empty_or_malformed_add_no_diagnostic_to_recovered_packet(tmp_path, draft_notes):
     store, run = completed(tmp_path, review_state="blocked")

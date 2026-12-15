@@ -112,5 +112,5 @@ suite does not touch the browser tests.
 | W2.R | W1.1 pin tests (3 markers removed from `tests/test_review_image_pin.py`) | `uv run pytest -q tests/test_review_image_pin.py` | 9 passed |
 | W2.R | image build `wv0009-w2` (log `w2-build.txt`) | `REVIEW_IMAGE=wv0009-w2 bash scripts/build_review.sh` | exit 0; 23 PASS lines; contract label 2; revision `31aec597…` |
 | W2.R | `git diff d65d5b0 -- patches/test_*.py` | file diff | only `1.23.0` → `1.24.0` in `patches/test_review_config.py` |
-| W3.R | pending | | |
+| W3.R | W1.2 + W1.3 markers removed from `tests/test_review_startup.py` and `tests/test_reporting.py` | `uv run pytest -q tests/test_review_startup.py tests/test_review_evidence.py tests/test_reporting.py` | 133 passed; no `green after W` markers remain |
 
