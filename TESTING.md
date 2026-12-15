@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-The Python suite covers queue persistence, retries, cancellation, workflow policy, reporting, redaction, credential isolation, artifact handling, dashboard authentication, execution limits, backup archive creation (read-only, non-migrating snapshots) and failure handling, and database restore from backups. JavaScript tests cover the dashboard modules: run history, filtering, sorting, selection, bounded reruns, the review pipeline editor, repository and worker UI, mergeCraft UI, PR links, the worklist, log paths, and investigation views.
+The Python suite covers queue persistence, retries, cancellation, workflow policy, reporting, redaction, credential isolation, artifact handling, dashboard authentication, execution limits, backup archive creation (read-only, non-migrating snapshots) and failure handling, and database restore from backups. JavaScript tests cover the dashboard modules: run history, filtering, sorting, selection, bounded reruns, the mergeCraft shell (including preview and try), repository and worker UI, mergeCraft UI, PR links, the worklist, log paths, and investigation views.
 
 ```sh
 uv sync --frozen

@@ -12,6 +12,7 @@ const settings = {
   timeoutSeconds: 3000, tokenCeiling: null, publishWorkflowReview: false, runBotPrs: false,
 };
 let nextId = 1;
+let tryAfterPreview = null;
 const send = (type, payload) => parent.postMessage({friend: 1, id: nextId++, type, payload}, '*');
 const log = (label, value) => console.log('MERGE_' + label + ' ' + JSON.stringify(value));
 
@@ -21,6 +22,10 @@ addEventListener('message', event => {
   if (!data || data.friend !== 1) return;
   log('REPLY', {origin: event.origin, data});
   if (data.id === 1 && data.ok) drive(data.payload);
+  else if (data.ok && data.id === tryAfterPreview) {
+    tryAfterPreview = null;
+    send('try', {pull: 7});
+  }
 });
 
 function drive(ready) {
@@ -65,6 +70,36 @@ function drive(ready) {
       send('dirty', {dirty: true});
       send('open', {target: 'run', id: '9'.repeat(32)});
       break;
+    case 'pipeline-edits-save':
+      send('save-my-ci', {
+        revision: 'a4ff1559f95837bf',
+        settings,
+        pipeline: [
+          {
+            name: 'reviewer-2', label: 'Second', after: null, lens: null, required: true,
+            timeoutSeconds: null,
+            chain: [{label: 'Primary', model: 'anthropic/claude-sonnet', credential: 'ANTHROPIC_API_KEY'}],
+          },
+          {
+            name: 'reviewer', label: 'Primary', after: null, lens: null, required: true,
+            timeoutSeconds: null,
+            chain: [{label: 'Primary', model: 'openai/gpt-5', credential: 'OPENAI_API_KEY'}],
+          },
+        ],
+        summary: ['Added a reviewer', 'Reordered reviewers', 'Removed a slot'],
+      });
+      break;
+    case 'preview-try': {
+      if (ready?.readOnly) break;
+      send('dirty', {dirty: true});
+      const previewId = nextId;
+      send('preview', {
+        pull: 7, settings, pipeline: [],
+        baseText: 'agents:\n  verifier: {role: verifier}\n',
+      });
+      tryAfterPreview = previewId;
+      break;
+    }
     default:
       break;
   }
