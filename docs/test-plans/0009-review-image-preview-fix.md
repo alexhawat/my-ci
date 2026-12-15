@@ -104,3 +104,13 @@ Ordinary run without `--runxfail` (log `w1-normal.txt`): **132 passed, 10 xfaile
 Baseline environment note from W0.1: the browser gate starts Chromium, 258 passed and two
 pre-existing `lanes.spec.cjs:332` app-bar wrap assertions fail at 761 px on this machine; this
 suite does not touch the browser tests.
+
+## Reconciliation record
+
+| Wave | Unmarked tests / check | Command | Outcome |
+|------|------------------------|---------|---------|
+| W2.R | W1.1 pin tests (3 markers removed from `tests/test_review_image_pin.py`) | `uv run pytest -q tests/test_review_image_pin.py` | 9 passed |
+| W2.R | image build `wv0009-w2` (log `w2-build.txt`) | `REVIEW_IMAGE=wv0009-w2 bash scripts/build_review.sh` | exit 0; 23 PASS lines; contract label 2; revision `31aec597…` |
+| W2.R | `git diff d65d5b0 -- patches/test_*.py` | file diff | only `1.23.0` → `1.24.0` in `patches/test_review_config.py` |
+| W3.R | pending | | |
+
