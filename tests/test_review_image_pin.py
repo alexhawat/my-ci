@@ -11,10 +11,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).parents[1]
-NEW_REVISION = "c10cf8d9456506c456cf133ae00310dcd8a8a5ff"
-OLD_REVISION = "f6599f88c683b52a972cac5097d599e9c467c5a2"
-NEW_DIGEST = "sha256:a85e127f53e44f11c467615ce13c1db4d90779d343e2d984ef20148e4563c5bc"
+NEW_REVISION = "31aec5973b3df406c752db91fe9b6403dff8478c"
+OLD_REVISION = "c10cf8d9456506c456cf133ae00310dcd8a8a5ff"
+NEW_DIGEST = "sha256:6528457f9322768c6599d4083bf7ac262e6631558de58f1d09aff6c00e3d3138"
 CONTRACT_LABEL = "org.my-ci.editor-contract"
 HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 
@@ -59,6 +61,10 @@ def review_build_commands(script: str) -> list[str]:
     return commands
 
 
+@pytest.mark.xfail(
+    reason="green after W2: review image moves to the mergeCraft preview-fix revision",
+    strict=False,
+)
 def test_the_revision_is_one_value_in_the_four_places():
     script = read("scripts/build_review.sh")
     dockerfile = read("Dockerfile.review")
@@ -68,11 +74,19 @@ def test_the_revision_is_one_value_in_the_four_places():
     assert HEX40.findall(readme) == [NEW_REVISION]
 
 
+@pytest.mark.xfail(
+    reason="green after W2: review image moves to the mergeCraft preview-fix revision",
+    strict=False,
+)
 def test_the_revision_is_not_the_previous_pin():
     for name in ("scripts/build_review.sh", "Dockerfile.review", "README.md"):
         assert OLD_REVISION not in read(name), name
 
 
+@pytest.mark.xfail(
+    reason="green after W2: review image moves to the mergeCraft preview-fix revision",
+    strict=False,
+)
 def test_the_base_image_is_digest_pinned_to_the_verified_release():
     dockerfile = read("Dockerfile.review")
     [base] = re.findall(r"^ARG BASE_IMAGE=(\S+)$", dockerfile, re.M)
