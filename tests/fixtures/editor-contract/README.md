@@ -18,6 +18,12 @@ pairs, now contract 2. The in-process editor stub in `tests/editor_stub.py` answ
 them. `contract.json` here says 2, matching my-ci's `EDITOR_CONTRACT` and mergeCraft's
 `CONTRACT_VERSION`.
 
+`page/hosted-model.mjs` is the hosted page's own reply checks, copied byte for byte from
+`src/mergecraft/friend/static/hosted-model.js` in `alexhawat/mergeCraft` at the revision in
+`page/source.json`. `tests/test_editor_page.mjs` sends the recorded answers through the
+shell and these checks, and fails when that revision is not the one
+`scripts/build_review.sh` builds. Copy the file again whenever the pin moves.
+
 `agent/` holds plan 0008's recorded answers of the agent editor routes, one file per
 route. Each file maps a scenario (`success`, `forbidden`, `not-loaded`, `stale`,
 `read-only`, `unknown`, `addon-off`) to `{"request", "status", "body"}`; a route carries
