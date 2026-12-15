@@ -60,7 +60,15 @@ function makeFixture() {
     { name: 'example/relay', enabled: false, private: false, description: 'Event processing', config: { watch_only: true }, prs: [], secrets: [] },
   ];
   const execution = { max_parallel_runs: 3, cpus_per_run: 2, memory_gb_per_run: 4, max_retries: 2, paused: false };
-  const state = { repos, runs, latest_runs: runs, host: 'build-01', login: 'example-operator', queue: { running: 1, queued: 1 },
+  const needs_decision = [
+    {id: 'example/atlas#148:mergecraft_blocking', repo, pr: 148, title: titles[0], kind: 'mergecraft_blocking',
+      reason: 'mergeCraft review has blocking findings', score: 1200, age_seconds: 1800,
+      href: '/?view=overview&run=' + runs[0].id, run_id: runs[0].id},
+    {id: 'example/atlas#147:approval_waiting', repo, pr: 147, title: titles[1], kind: 'approval_waiting',
+      reason: 'GitHub is waiting for a required approval', score: 1000, age_seconds: 7200,
+      href: 'https://github.com/' + repo + '/pull/147'},
+  ];
+  const state = { repos, runs, latest_runs: runs, needs_decision, host: 'build-01', login: 'example-operator', queue: { running: 1, queued: 1 },
     worker: { online: true }, integrations: { mergecraft: true, agent_access: false }, disk_free: 80 * 2 ** 30,
     retention_days: 14, last_poll: now, poll_seconds: 60, execution, capacity,
     dashboard_auth: { enabled: false, session: false } };

@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -30,6 +31,7 @@ from localci.auth_session import session_from_request
 from localci.auto_merge import AutoMergeConfig
 from localci.controller import Controller
 from localci.dashboard import enrich_run, register_dashboard
+from localci.decisions import list_ranked_decisions
 from localci.github import GitHubError, app_jwt
 from localci.lanes import MAX_LANES, LaneConfig, validate_lanes
 from localci.log_context import log_context
@@ -277,6 +279,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             if session is None:
                 session = session_from_request(request, auth.config, auth.store)
             dashboard_auth = {"enabled": True, "session": session is not None}
+        needs_decision = list_ranked_decisions(controller.store, now=time.time())
         return {
             "github_status": status_feed,
             "login": worker["login"],
@@ -296,6 +299,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "capacity": worker["capacity"],
             "worker": worker,
             "dashboard_auth": dashboard_auth,
+            "needs_decision": needs_decision,
         }
 
     def repo_name(owner: str, repo: str):

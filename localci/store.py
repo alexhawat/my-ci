@@ -935,6 +935,46 @@ class Store:
             (f"auto_merge_result:{repo}", json.dumps(value)),
         )
 
+    def save_github_checks_snapshot(self, repo: str, prs: dict):
+        self.execute(
+            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"github_checks:{repo}", json.dumps({"prs": prs, "saved": time.time()})),
+        )
+
+    def prune_github_checks_snapshot(self, repo: str, open_numbers: set[int]) -> None:
+        key = f"github_checks:{repo}"
+        rows = self.rows("SELECT value FROM settings WHERE key=?", (key,))
+        if not rows:
+            return
+        data = json.loads(rows[0]["value"])
+        prs = {
+            int(number): github
+            for number, github in (data.get("prs") or {}).items()
+            if int(number) in open_numbers
+        }
+        if prs:
+            data["prs"] = prs
+            self.execute(
+                "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(data)),
+            )
+        else:
+            self.execute("DELETE FROM settings WHERE key=?", (key,))
+
+    def delete_github_checks_snapshot(self, repo: str) -> None:
+        self.execute("DELETE FROM settings WHERE key=?", (f"github_checks:{repo}",))
+
+    def github_checks_snapshots(self) -> dict[str, dict]:
+        rows = self.rows("SELECT key,value FROM settings WHERE key LIKE 'github_checks:%'")
+        result = {}
+        for row in rows:
+            repo = row["key"].split(":", 1)[1]
+            try:
+                result[repo] = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+        return result
+
     def auto_merge_results(self) -> dict[str, dict]:
         """The last auto-merge pass per repository."""
         return {

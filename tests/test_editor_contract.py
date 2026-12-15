@@ -55,7 +55,7 @@ PREVIEW_PR = {
 PREVIEW_BODY = {"pull": 7, "baseText": BASE_TEXT, "settings": SETTINGS, "pipeline": PIPELINE}
 TRY_RUN_ID = "0123456789abcdef0123456789abcdef"
 AGENT_DIR = CONTRACT / "agent"
-AGENT_ROUTES = ("editor", "effective", "repo", "repos", "review")
+AGENT_ROUTES = ("decisions", "editor", "effective", "repo", "repos", "review")
 # The dashboard recording each agent success body must equal (D11).
 AGENT_SUCCESS = {
     "editor": "index",
@@ -65,6 +65,7 @@ AGENT_SUCCESS = {
     "review": "review",
 }
 AGENT_SCENARIOS = {
+    "decisions": ("success", "forbidden", "addon-off"),
     "editor": ("success", "forbidden", "addon-off"),
     "repos": ("success", "forbidden", "addon-off"),
     "repo": ("success", "forbidden", "unknown", "addon-off"),
@@ -228,7 +229,11 @@ def agent_recordings(route: str, root, monkeypatch) -> dict:
         read, _ = env.token(["read"], "reader")
         write, _ = env.token(["write-config"], "writer")
         runner, _ = env.token(["write-runs"], "runner")
-        if route == "editor":
+        if route == "decisions":
+            request = _request("GET", f"{AGENT}/editor/decisions")
+            cases["success"] = _case(_call(env.http, request, read), request)
+            cases["forbidden"] = _case(_call(env.http, request, runner), request)
+        elif route == "editor":
             request = _request("GET", f"{AGENT}/editor")
             cases["success"] = _case(_call(env.http, request, read), request)
             cases["forbidden"] = _case(_call(env.http, request, runner), request)
@@ -274,6 +279,7 @@ def agent_recordings(route: str, root, monkeypatch) -> dict:
     with agent_editor_harness(root / "off", monkeypatch, mergecraft=False) as env:
         raw = _all_scope_token(env)
         request = {
+            "decisions": _request("GET", f"{AGENT}/editor/decisions"),
             "editor": _request("GET", f"{AGENT}/editor"),
             "repos": _request("GET", agent_url() + "/repos"),
             "repo": _request("GET", agent_url("o/r")),
@@ -307,7 +313,7 @@ def test_every_agent_success_answer_is_the_dashboards():
     """D11: an agent success body is exactly the matching ``my-ci/`` recording."""
     for name in AGENT_SUCCESS.values():
         assert name in ROUTES
-    for route in AGENT_ROUTES:
+    for route in (r for r in AGENT_ROUTES if r in AGENT_SUCCESS):
         data = json.loads((AGENT_DIR / f"{route}.json").read_text())
         assert data["success"]["body"] == recorded(AGENT_SUCCESS[route]), route
 

@@ -5,6 +5,7 @@ import {attemptLedger} from './attempt-ledger.mjs';
 import {investigationView} from './investigator-view.mjs';
 import {activitySource} from './worklist.mjs';
 import {renderActivity, updatePanel} from './activity-view.mjs';
+import {mountDecisionLane} from './decisions.mjs';
 import {destinations, routeFrom, routeHref} from './navigation.mjs';
 import {agentConnections} from './connections.mjs';
 import {allocation, usageDays} from './worker-ui.mjs';
@@ -703,7 +704,12 @@ function overviewSource() {
 function overviewRuns() {
   return filteredRuns(overviewSource(),'overview',overviewSort).slice(0,Number($('overview-limit').value));
 }
+function renderDecisionsLane() {
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  mountDecisionLane($('needs-decision'), state.needs_decision || [], {esc, reducedMotion});
+}
 function renderOverviewRuns() {
+  renderDecisionsLane();
   const source=overviewSource();
   updateRunRepositories('overview-repo',source);
   const matching=filteredRuns(source,'overview',overviewSort);

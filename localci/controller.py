@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 
 from localci import backup_ci, updater
 from localci.github import GitHub
+from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
 from localci.lane_fix import attempt_directories, remove_scratch
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
@@ -220,11 +221,35 @@ class Controller:
         self.last_discovery = time.time()
         log.info("Discovered %d GitHub repositories", len(repos), extra=log_context("github-sync"))
 
+    async def cache_github_checks(self, repo: str):
+        snapshots = await asyncio.to_thread(self.store.github_checks_snapshots)
+        previous = snapshots.get(repo, {})
+        if time.time() - float(previous.get("saved") or 0) < GITHUB_CHECKS_REFRESH_SECONDS:
+            return
+        try:
+            data = await self.github.pull_request_checks(repo)
+        except Exception:
+            log.warning(
+                "GitHub pull request check snapshot failed for %s",
+                repo,
+                exc_info=True,
+                extra=log_context("github-sync", repo=repo),
+            )
+            return
+        prs = compact_github_checks(data)
+        await asyncio.to_thread(self.store.save_github_checks_snapshot, repo, prs)
+
     async def poll(self):
         async with self.lock:
             if time.time() - self.last_discovery > 600:
                 await self.discover()
-            for repo in await asyncio.to_thread(self.store.watched_repos):
+            watched = await asyncio.to_thread(self.store.watched_repos)
+            watched_names = {repo["name"] for repo in watched}
+            stale_snapshots = await asyncio.to_thread(self.store.github_checks_snapshots)
+            for repo_name in stale_snapshots:
+                if repo_name not in watched_names:
+                    await asyncio.to_thread(self.store.delete_github_checks_snapshot, repo_name)
+            for repo in watched:
                 try:
                     generations = await asyncio.to_thread(self.store.pr_execution_generations, repo["name"])
                     # Oldest first: a PR closing between page requests then shifts later
@@ -238,6 +263,12 @@ class Controller:
                         # Watched only: list its PRs for the dashboard, never run or report.
                         await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
                         await asyncio.to_thread(
+                            self.store.prune_github_checks_snapshot,
+                            repo["name"],
+                            {pr["number"] for pr in prs},
+                        )
+                        await self.cache_github_checks(repo["name"])
+                        await asyncio.to_thread(
                             self.store.execute, "UPDATE repos SET error='' WHERE name=?", (repo["name"],)
                         )
                         continue
@@ -245,6 +276,12 @@ class Controller:
                         self.store.cancel_stale, repo["name"], prs, pr_generations=generations
                     )
                     await asyncio.to_thread(self.store.replace_prs, repo["name"], prs)
+                    await asyncio.to_thread(
+                        self.store.prune_github_checks_snapshot,
+                        repo["name"],
+                        {pr["number"] for pr in prs},
+                    )
+                    await self.cache_github_checks(repo["name"])
                     config = json.loads(repo["config"])
                     for pr in prs:
                         if eligible(pr, repo["name"]):

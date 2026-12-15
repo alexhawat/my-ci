@@ -63,6 +63,15 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
         audit(token, request, "read")
         return await svc.editor_status()
 
+    @router.get("/editor/decisions")
+    def editor_decisions(
+        request: Request,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.editor_decisions()
+
     @router.get("/editor/repos")
     def editor_repos(
         request: Request,
