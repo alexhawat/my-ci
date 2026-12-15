@@ -308,6 +308,27 @@ def test_new_image_evidence_schema_preserves_bound_findings(tmp_path, version):
     assert recover_findings(run, directory)
 
 
+def test_evidence_schema_1_24_0_preserves_bound_findings(tmp_path):
+    import hashlib
+
+    from test_review_evidence import evidence_fixture
+
+    from localci.review_evidence import bound_packet, recover_findings
+
+    store, run, directory, packet, runtime = evidence_fixture(tmp_path)
+    packet["schema_version"] = "1.24.0"
+    packet["draft_notes"] = []
+    path = directory / "mergecraft-evidence.json"
+    path.write_text(json.dumps(packet))
+    runtime["evidence_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (directory / "mergecraft-runtime.json").write_text(json.dumps(runtime))
+    bound = bound_packet(run, directory)
+    assert bound["schema_version"] == "1.24.0"
+    recovered = recover_findings(run, directory)
+    assert len(recovered) == 2
+    assert {item["fingerprint"] for item in recovered} == {"draft", "final"}
+
+
 def test_budget_exhaustion_is_reported_even_without_final_artifacts(tmp_path):
     store = Store(tmp_path / "db")
     rid = store.enqueue("owner/repo", pr(), {"review": True})

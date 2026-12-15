@@ -12,8 +12,8 @@ from localci.review_evidence import (
     REVIEW_THRESHOLDS,
     budget_diagnostic,
     configuration_diagnostic,
-    primary_findings,
-    recover_findings,
+    primary_evidence,
+    recover_evidence,
 )
 from localci.review_profile import summarize as summarize_profile
 from localci.runner import sanitize
@@ -21,6 +21,9 @@ from localci.workflow_review import ARTIFACT as WORKFLOW_REVIEW_ARTIFACT
 from localci.workflow_review import report as workflow_review_report
 
 TERMINAL = {"success", "failure", "error", "blocked", "cancelled", "skipped"}
+DRAFT_NOTES_SENTENCE = (
+    "The review stopped before it reached a result; these notes are unverified and are not findings."
+)
 
 
 def clean(value, secrets: list[str], limit=3000) -> str:
@@ -88,16 +91,17 @@ def reports(run: dict, root: Path, store, secrets: list[str]) -> dict:
             )
             directory = root / "artifacts" / run["id"]
             values = None
+            draft_notes = 0
             report["findings_source"] = "unavailable"
             try:
-                values = primary_findings(directory)
+                values, draft_notes = primary_evidence(directory)
                 report["findings_source"] = "primary"
             except (ValueError, TypeError, OSError):
                 report["diagnostics"].append(
                     "No readable primary mergeCraft JSON report; it is missing, invalid or could not be parsed."
                 )
                 try:
-                    values = recover_findings(run, directory)
+                    values, draft_notes = recover_evidence(run, directory)
                     report["findings_source"] = "evidence"
                     report["diagnostics"].append(
                         "Findings recovered from run-bound evidence. Review completion remains governed by the CLI outcome; draft/final entries may overlap and are not unique confirmed defects."
@@ -107,6 +111,11 @@ def reports(run: dict, root: Path, store, secrets: list[str]) -> dict:
                         "Findings unavailable: no supported evidence packet with matching run/revision provenance and digest."
                     )
             if values is not None:
+                if draft_notes:
+                    noun = "note" if draft_notes == 1 else "notes"
+                    report["diagnostics"].append(
+                        f"The review left {draft_notes} draft {noun}. {DRAFT_NOTES_SENTENCE}"
+                    )
                 report["finding_count"] = len(values)
                 for item in values[:100]:
                     report["findings"].append(

@@ -12,9 +12,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
-NEW_REVISION = "c10cf8d9456506c456cf133ae00310dcd8a8a5ff"
-OLD_REVISION = "f6599f88c683b52a972cac5097d599e9c467c5a2"
-NEW_DIGEST = "sha256:a85e127f53e44f11c467615ce13c1db4d90779d343e2d984ef20148e4563c5bc"
+NEW_REVISION = "31aec5973b3df406c752db91fe9b6403dff8478c"
+OLD_REVISION = "c10cf8d9456506c456cf133ae00310dcd8a8a5ff"
+NEW_DIGEST = "sha256:6528457f9322768c6599d4083bf7ac262e6631558de58f1d09aff6c00e3d3138"
 CONTRACT_LABEL = "org.my-ci.editor-contract"
 HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 

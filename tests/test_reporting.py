@@ -743,3 +743,170 @@ def test_finding_echoes_do_not_crowd_real_review_errors_out_of_diagnostics(tmp_p
         "mergeCraft: mergeCraft timeout: step 3: — gave up",
     ]
     assert not any("Broken" in line or '"event"' in line for line in report["diagnostics"])
+
+
+DRAFT_SENTENCE = (
+    "The review stopped before it reached a result; these notes are unverified and are not findings."
+)
+_ABSENT = object()
+
+
+def _analyzer_finding():
+    return {
+        "scope": "change",
+        "severity": "Major",
+        "path": "src/analyzer.py",
+        "start_line": 12,
+        "end_line": 13,
+        "message": "Analyzer finding fixture",
+        "evidence": ["scanner evidence"],
+        "remediation": "Fix the analyzer finding",
+        "rule_id": "scanner:fixture",
+        "fingerprint": "a" * 64,
+        "source": "analyzer",
+        "tool": "scanner",
+    }
+
+
+def _draft_notes():
+    return [
+        {
+            "scope": "change",
+            "severity": "Critical",
+            "path": "src/draft-alpha.py",
+            "start_line": 1,
+            "end_line": 2,
+            "message": "DRALPHA9384 unverified draft note alpha",
+            "evidence": ["evidence DRALPHA9384"],
+            "remediation": "Do not act on DRALPHA9384",
+            "rule_id": "agent:draft-alpha",
+            "fingerprint": "b" * 64,
+            "source": "agent",
+            "tool": "agent",
+        },
+        {
+            "scope": "change",
+            "severity": "Critical",
+            "path": "src/draft-beta.py",
+            "start_line": 3,
+            "end_line": 4,
+            "message": "DRBETA7382 unverified draft note beta",
+            "evidence": ["evidence DRBETA7382"],
+            "remediation": "Do not act on DRBETA7382",
+            "rule_id": "agent:draft-beta",
+            "fingerprint": "c" * 64,
+            "source": "agent",
+            "tool": "agent",
+        },
+    ]
+
+
+def _write_d4_artifacts(tmp_path, run, *, source, draft_notes=_ABSENT, schema="1.24.0"):
+    directory = tmp_path / "artifacts" / run["id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    finding = _analyzer_finding()
+    report_payload = {"findings": [finding]}
+    packet = {
+        "schema_version": schema,
+        "reviewed_head_sha": None,
+        "change_id": "local/review@patch",
+        "findings": [finding],
+    }
+    if draft_notes is not _ABSENT:
+        report_payload["draft_notes"] = draft_notes
+        packet["draft_notes"] = draft_notes
+    if source == "primary":
+        (directory / "mergecraft.json").write_text(json.dumps(report_payload))
+        packet.pop("draft_notes", None)
+        (directory / "mergecraft-evidence.json").write_text(json.dumps(packet))
+    else:
+        (directory / "mergecraft.json").write_text("{")
+        path = directory / "mergecraft-evidence.json"
+        path.write_text(json.dumps(packet))
+        runtime = {key: run[key] for key in ("repo", "head", "base")}
+        runtime.update(
+            run_id=run["id"],
+            evidence_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            exit_code=11,
+        )
+        (directory / "mergecraft-runtime.json").write_text(json.dumps(runtime))
+    return directory
+
+
+@pytest.mark.parametrize("source", ["primary", "evidence"])
+def test_early_stopped_review_reports_draft_notes_as_one_count_only_diagnostic(tmp_path, source):
+    store, run = completed(tmp_path, review_state="blocked")
+    _write_d4_artifacts(tmp_path, run, source=source, draft_notes=_draft_notes())
+
+    report = reports(run, tmp_path, store, [])["review"]
+    assert report["state"] == "blocked"
+    assert report["finding_count"] == 1
+    assert [finding["message"] for finding in report["findings"]] == ["Analyzer finding fixture"]
+    draft_diagnostics = [text for text in report["diagnostics"] if DRAFT_SENTENCE in text]
+    assert len(draft_diagnostics) == 1
+    assert re.search(r"\b2\b", draft_diagnostics[0])
+    if source == "primary":
+        assert report["diagnostics"] == draft_diagnostics
+
+    body = comment_body(run, "review", report, "https://private.test")
+    serialized = json.dumps(report)
+    assert (
+        "The review stopped before it reached a result; these notes are unverified and are not findings"
+        in body
+    )
+    assert "Analyzer finding fixture" in body
+    for token in ("DRALPHA9384", "DRBETA7382"):
+        assert token not in serialized and token not in body
+    for path in ("src/draft-alpha.py", "src/draft-beta.py"):
+        assert path not in serialized
+        assert reporting.literal(path) not in body
+
+
+@pytest.mark.parametrize(
+    "draft_notes",
+    [_ABSENT, [], "DRMALSTRING not a list", {"message": "DRMALOBJECT not a list"}],
+    ids=["absent", "empty", "string", "object"],
+)
+def test_draft_notes_absent_empty_or_malformed_add_no_diagnostic_to_primary_report(tmp_path, draft_notes):
+    store, run = completed(tmp_path, review_state="blocked")
+    _write_d4_artifacts(tmp_path, run, source="primary", draft_notes=draft_notes)
+
+    report = reports(run, tmp_path, store, [])["review"]
+    assert report["findings_source"] == "primary" and report["finding_count"] == 1
+    assert not any(DRAFT_SENTENCE in text for text in report["diagnostics"])
+    serialized = json.dumps(report)
+    body = comment_body(run, "review", report, "https://private.test")
+    for token in ("DRMALSTRING", "DRMALOBJECT"):
+        assert token not in serialized and token not in body
+
+
+@pytest.mark.parametrize(
+    "draft_notes",
+    [_ABSENT, [], "DRMALSTRING not a list", {"message": "DRMALOBJECT not a list"}],
+    ids=["absent", "empty", "string", "object"],
+)
+def test_draft_notes_absent_empty_or_malformed_add_no_diagnostic_to_recovered_packet(tmp_path, draft_notes):
+    store, run = completed(tmp_path, review_state="blocked")
+    _write_d4_artifacts(tmp_path, run, source="evidence", draft_notes=draft_notes)
+
+    report = reports(run, tmp_path, store, [])["review"]
+    assert report["findings_source"] == "evidence" and report["finding_count"] == 1
+    assert not any(DRAFT_SENTENCE in text for text in report["diagnostics"])
+    serialized = json.dumps(report)
+    body = comment_body(run, "review", report, "https://private.test")
+    for token in ("DRMALSTRING", "DRMALOBJECT"):
+        assert token not in serialized and token not in body
+
+
+def test_finished_review_is_unchanged_with_no_draft_diagnostic(tmp_path):
+    store, run = completed(tmp_path, review_state="success")
+    _write_d4_artifacts(tmp_path, run, source="primary", draft_notes=[])
+
+    report = reports(run, tmp_path, store, [])["review"]
+    assert report["state"] == "success"
+    assert report["findings_source"] == "primary"
+    assert report["finding_count"] == 1
+    assert [finding["message"] for finding in report["findings"]] == ["Analyzer finding fixture"]
+    assert not any(DRAFT_SENTENCE in text for text in report["diagnostics"])
+    body = comment_body(run, "review", report, "https://private.test")
+    assert "Analyzer finding fixture" in body

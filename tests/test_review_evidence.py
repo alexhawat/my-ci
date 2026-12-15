@@ -162,9 +162,9 @@ def test_primary_valid_empty_result_takes_precedence(tmp_path):
     assert report["findings_source"] == "primary" and report["finding_count"] == 0
 
 
-@pytest.mark.parametrize("version", ["1.24.0", None], ids=["unknown", "missing"])
+@pytest.mark.parametrize("version", ["1.25.0", None], ids=["unknown", "missing"])
 def test_an_unknown_or_missing_evidence_schema_is_refused(tmp_path, version):
-    """D5 adds 1.23.0 to the accepted set; every other value keeps failing closed."""
+    """D4 adds 1.24.0 to the accepted set; every other value keeps failing closed."""
     from localci.review_evidence import bound_packet
 
     _, run, directory, packet, _ = evidence_fixture(tmp_path)
