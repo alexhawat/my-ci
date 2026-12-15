@@ -222,6 +222,10 @@ def configure(ctx, model, config):
         if isinstance(endpoint, str)
         else provider == "mistral"
     )
+    # The usage plugin meters HTTP requests. OpenCode sends some models over a WebSocket,
+    # by default or because the account's remote settings say so, and their usage would
+    # arrive without a request. This config is applied after the account's settings.
+    config.setdefault("provider", {}).setdefault(provider, {}).setdefault("options", {})["transport"] = "http"
     live.journal = UsageJournal(ctx.tmpdir)
     if live.mistral:
         live.save()  # Record unknown subscription cost even if the provider returns no usage.
