@@ -11,7 +11,7 @@ from mergecraft.agents import opencode
 from mergecraft.localci_compaction import configure
 from mergecraft.localci_live_budget import bind
 from mergecraft.mcp.tool_state import init_tool_state
-from mergecraft.utils.run_bounds import BudgetTracker, RunBounds, record_agent_usage
+from mergecraft.utils.run_bounds import BudgetTracker, RunBounds, StreamCharges, record_agent_usage
 
 requests = []
 rejected = []
@@ -179,6 +179,7 @@ for case, ceiling, first_tokens, primary_reads in [
             budget_tracker=tracker,
             idle_timeout_s=90,
             resolved_model=f"fixture/{model_id}",
+            stream_charges=StreamCharges(),
         )
         with bind(tracker) as live:
             os.environ["LOCALCI_PROFILE_PATH"] = str(root / "profile.jsonl")
@@ -294,7 +295,7 @@ for case, ceiling, first_tokens, primary_reads in [
             assert tracker.tokens_used == expected, (tracker.tokens_used, live.journal.path.read_text())
             assert result.usage.input_tokens + result.usage.output_tokens == expected
             assert live.totals["cache_read"] == len(requests) * 100
-            record_agent_usage(tracker, result.usage)
+            record_agent_usage(tracker, result.usage, streamed=ctx.stream_charges)
             assert tracker.tokens_used == expected, "Final accounting must not double-charge summaries"
             saved = json.loads((root / "mergecraft-usage.json").read_text())
             assert saved["total_tokens"] == expected and saved["compaction_steps"] == 1
@@ -312,7 +313,7 @@ for case, ceiling, first_tokens, primary_reads in [
                 assert tracker.tokens_used == 8040
                 assert live.journal.compactions == 1
                 assert len(requests) == 4
-                record_agent_usage(tracker, resumed.usage)
+                record_agent_usage(tracker, resumed.usage, streamed=ctx.stream_charges)
                 assert tracker.tokens_used == 8040, "Resume usage must not be charged twice"
                 print("PASS: post-run CLI resume retains cumulative usage without request-ID collisions")
 

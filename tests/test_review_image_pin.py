@@ -139,7 +139,7 @@ def test_the_live_budget_patch_test_is_unchanged():
 def test_every_patch_test_is_copied_and_run_without_network():
     dockerfile = read("Dockerfile.review")
     tests = sorted(path.name for path in (ROOT / "patches").glob("test_*.py"))
-    assert len(tests) == 14
+    assert len(tests) == 15
 
     copied = set()
     for line in dockerfile.splitlines():
