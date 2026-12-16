@@ -16,6 +16,7 @@ from editor_support import API, BASE_TEXT, PIPELINE, SETTINGS, url
 
 from localci.editor_model import MyCiSettings
 from localci.policy import BOT_HOLD
+from localci.review_config import NO_REVIEW_CREDENTIAL
 
 PREVIEW_BODY = {"pull": 7, "baseText": BASE_TEXT, "settings": SETTINGS, "pipeline": PIPELINE}
 DEPENDABOT_MESSAGE = "Dependabot PR: mergeCraft review is disabled"
@@ -374,3 +375,28 @@ def test_an_agent_bearer_token_does_not_reach_preview(tmp_path, monkeypatch):
         assert response.status_code == 401
         assert github.requests == []
         assert controller.store.editor_audit("o/r") == []
+
+
+def test_a_missing_provider_credential_is_the_reason_a_review_would_not_start(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        store = harness.controller.store
+        store.replace_prs("o/r", [pull(7)])
+        store.execute("DELETE FROM secrets WHERE repo=?", ("o/r",))
+        expected = {"code": "no-review-credential", "message": NO_REVIEW_CREDENTIAL}
+        for base_text in (None, BASE_TEXT, SKIP_GLOBS_TEXT):
+            answer = post(harness, pipeline=[], baseText=base_text).json()
+            assert answer["skip"] == expected, base_text
+        # A certain skip is still named first: no credential would be needed for it.
+        off = post(harness, pipeline=[], settings={**SETTINGS, "review": False}).json()
+        assert off["skip"]["code"] == "review-off"
+        # A my-ci pipeline names the key its own slot misses instead.
+        assert post(harness).json()["skip"]["code"] == "missing-credential"
+        assert harness.github.requests == []
+
+
+def test_a_pipeline_the_run_would_refuse_is_named_in_the_preview(tmp_path, monkeypatch):
+    with base_pull_harness(tmp_path, monkeypatch) as harness:
+        harness.controller.store.replace_prs("o/r", [pull(7)])
+        pipeline = [[{**PIPELINE[0][0], "model": "nowhere/model-1"}]]
+        skip = post(harness, pipeline=pipeline).json()["skip"]
+        assert "Register provider nowhere" in skip["message"]

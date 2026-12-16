@@ -10,8 +10,9 @@ answer `404`.
 
 - **The repository list.** One row per repository with whether review is on, where its reviewers
   come from (`my-ci pipeline · N reviewers`, `base config`, or `review off`), the failure
-  threshold, and the first problem that would block the next review. Repositories my-ci only
-  watches, or that are off, appear last and open a read-only editor.
+  threshold, and the first problem that would block the next review, a missing provider
+  credential included. Repositories my-ci only watches, or that are off, appear last and open a
+  read-only editor.
 - **The editor.** A sandboxed iframe (`sandbox="allow-scripts"`, `referrerpolicy="no-referrer"`)
   that loads `/mergecraft/static/hosted.html` from the same dashboard address. The frame has an
   opaque origin: no dashboard cookie, no session, no network access of its own. It asks the
@@ -52,6 +53,7 @@ and no `local-review-pipeline` file.
   default-branch tip to the edited text, shows that diff, and on confirmation opens one pull
   request on a new `my-ci/reviewers-<8>` branch. my-ci never reads a diff from the frame: a
   request that carries one is refused, and my-ci computes the diff it displays and publishes.
+  The dashboard then names the pull request it opened, with a link.
 - **A key** typed in the tab goes from the browser to my-ci's existing secret store over the
   dashboard session. It never reaches the editor process and never appears in a message. A
   stored key can only be replaced or deleted; it cannot be read back, and deleting one that a
@@ -68,7 +70,9 @@ my-ci reads the base revision.
   pull requests, at most 100, newest first, with number, title, author and labels), the chosen
   pull request's stored `author`, `labels` and `bot` flag (no `paths`), and the skip reason my-ci
   would give for that draft: review off, Dependabot, bot hold while `runBotPrs` is off, or
-  `skip-paths-undetermined` when the draft base config has `review.skipWhenOnly` globs. my-ci
+  `skip-paths-undetermined` when the draft base config has `review.skipWhenOnly` globs. When
+  none of the first three applies, the reason is instead the first blocker of the run, such as
+  `no-review-credential` when the repository has no stored provider credential. my-ci
   stores no list of changed paths, so the message names the globs and says my-ci decides this
   when the run fetches the diff instead of guessing; `skip-paths` is never answered. The route
   reads the database only: no GitHub call, no secret value, no write and no audit row. The page
@@ -100,9 +104,9 @@ my-ci reads the base revision.
 | `not-running` | The editor service is not running. Start it on the my-ci host: `docker compose --profile mergecraft up -d editor` |
 | `image-too-old` | The review image is older than the editor. Rebuild it with `scripts/build_review.sh`, then start the editor service. |
 | `contract-mismatch` | my-ci speaks editor contract N and the review image speaks M. Update my-ci, or rebuild the review image, so that they match. |
-| no answer | The editor did not answer. It can be framed only from the address in `LOCALCI_URL`; open the dashboard through that address. |
+| no answer | The editor did not answer. It may still be starting, or the connection was interrupted. **Try again** loads it once more; if it keeps failing, check that the dashboard is open at the address in `LOCALCI_URL`. |
 
-The last panel is the usual symptom of opening the dashboard under a hostname that is not
+If **Try again** never helps, the usual cause is a dashboard opened under a hostname that is not
 `LOCALCI_URL`: the editor allows framing by that one origin only. Open the dashboard through the
 address in `LOCALCI_URL` (the same address the rest of the dashboard uses) and reload.
 

@@ -66,7 +66,12 @@ from localci.editor_model import (
 from localci.github import GitHubError
 from localci.log_context import log_context
 from localci.policy import bot_pr
-from localci.review_config import EffectiveReview, effective_review_config
+from localci.review_config import (
+    NO_REVIEW_CREDENTIAL,
+    Blocker,
+    EffectiveReview,
+    effective_review_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +288,19 @@ def _base_mapping(text: str | None) -> object:
     return {} if parsed is None else parsed
 
 
+def review_blockers(settings, effective: EffectiveReview, secret_names: list[str]) -> list[Blocker]:
+    """Every reason the next review would be blocked, the missing credential included.
+
+    The runner blocks a review that has no stored provider credential before it resolves
+    any configuration. A my-ci pipeline already reports each missing slot key, so the
+    general reason is added only when nothing else names a credential.
+    """
+    blockers = list(effective.blockers)
+    if settings.review and not secret_names and not any(b.code == "missing-credential" for b in blockers):
+        blockers.insert(0, Blocker("no-review-credential", NO_REVIEW_CREDENTIAL))
+    return blockers
+
+
 def _blocker(blocker) -> dict:
     entry: dict = {"code": blocker.code, "message": blocker.message}
     if blocker.agent is not None:
@@ -292,7 +310,9 @@ def _blocker(blocker) -> dict:
     return entry
 
 
-def _effective_answer(effective: EffectiveReview, secret_names: list[str], base: dict) -> dict:
+def _effective_answer(
+    effective: EffectiveReview, blockers: list[Blocker], secret_names: list[str], base: dict
+) -> dict:
     """``Effective`` (friend spec §3.2): what a run would use, and why."""
     return {
         "config": effective.config,
@@ -300,7 +320,7 @@ def _effective_answer(effective: EffectiveReview, secret_names: list[str], base:
         "fixed": [
             {"key": entry.key, "value": entry.value, "reason": entry.reason} for entry in effective.fixed
         ],
-        "blockers": [_blocker(blocker) for blocker in effective.blockers],
+        "blockers": [_blocker(blocker) for blocker in blockers],
         "secretNames": secret_names,
         "base": base,
     }
@@ -459,7 +479,7 @@ async def load_answer(controller, name: str) -> dict:
             "branch": branch,
             "commit": base["commit"],
             "present": base["present"],
-            "blockers": [blocker.message for blocker in effective.blockers],
+            "blockers": [blocker.message for blocker in review_blockers(settings, effective, secret_names)],
         },
     )
     return {
@@ -491,7 +511,7 @@ async def effective_answer(controller, name: str, body: EffectiveBody) -> dict:
         token_ceiling=body.settings.token_ceiling,
     )
     base = {"branch": record["branch"], "commit": record["commit"], "present": record["present"]}
-    return _effective_answer(result, secret_names, base)
+    return _effective_answer(result, review_blockers(body.settings, result, secret_names), secret_names, base)
 
 
 def save_answer(controller, name: str, actor: str, body: ReviewSaveBody) -> dict:
@@ -578,6 +598,18 @@ def preview_answer(controller, name: str, body: PreviewBody) -> dict:
     from localci.editor_preview import skip_decision
 
     skip = skip_decision(body.settings, body.base_text, chosen)
+    if skip is None or skip["code"] == "skip-paths-undetermined":
+        # No rule skips it for certain, so the next thing that can stop it is a blocked run.
+        secret_names = _secret_names(controller, name)
+        effective = effective_review_config(
+            _base_mapping(body.base_text),
+            pipeline=body.pipeline.model_dump(),
+            secret_names=set(secret_names),
+            token_ceiling=body.settings.token_ceiling,
+        )
+        blockers = review_blockers(body.settings, effective, secret_names)
+        if blockers:
+            skip = {"code": blockers[0].code, "message": blockers[0].message}
     return {
         "skip": skip,
         "pulls": pulls,

@@ -4,7 +4,9 @@
 import {reviewThresholdLabel} from './mergecraft-ui.mjs';
 import {routeHref} from './navigation.mjs';
 
-const rank = row => row.review ? 0 : row.mode === 'watch' ? 1 : row.mode === 'run' ? 2 : 3;
+// Repositories my-ci runs come first, reviewed ones before the rest; the read-only ones
+// (watched, then off) come last whatever their stored review setting says.
+const rank = row => row.mode === 'run' ? (row.review ? 0 : 1) : row.mode === 'watch' ? 2 : 3;
 
 export function reviewersSentence(row) {
   if (row.reviewers === 'my-ci') {

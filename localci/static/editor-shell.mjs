@@ -31,7 +31,7 @@ function allowed(payload, keys, required) {
 
 function refusal(error) {
   const body = error?.body;
-  const code = error?.code || body?.code || 'request-failed';
+  const code = error?.code || body?.code || body?.error?.code || 'request-failed';
   const detail = error?.detail ?? body?.detail ?? error?.message ?? 'The request failed';
   return {code, message: typeof detail === 'string' ? detail : 'The request failed'};
 }
@@ -41,11 +41,25 @@ function validKeyName(name) {
     && name !== 'GITHUB_TOKEN' && name !== 'GH_TOKEN';
 }
 
+function pullMessage(repo, answer) {
+  return Number.isInteger(answer?.number)
+    ? `Opened pull request ${repo}#${answer.number}. The change applies after it merges.`
+    : `Opened a pull request in ${repo}. The change applies after it merges.`;
+}
+
 export function createShell({repo, origin = 'null', api, ui}) {
   const window = () => ui.frameWindow();
   let dirty = false;
   let pending = false;
   let lastPreview = null;
+  // The list's blockers are the ones the last load recorded, so a load after a write is
+  // when the list can show what the write fixed.
+  let wrote = false;
+
+  function saved(message) {
+    wrote = true;
+    ui.saved?.(message);
+  }
 
   const post = message => {
     const frame = window();
@@ -87,7 +101,12 @@ export function createShell({repo, origin = 'null', api, ui}) {
     if (!exact(payload, [])) return refuse(id, 'bad-payload', 'load takes an empty payload');
     try {
       const answer = await api(`/editor/v1/repos/${repoPath(repo)}`);
-      return succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
+      const reply = succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
+      if (wrote) {
+        wrote = false;
+        ui.reloaded?.();
+      }
+      return reply;
     } catch (error) {
       const {code, message} = refusal(error);
       return refuse(id, code, message);
@@ -200,7 +219,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
           method: 'PUT',
           body: JSON.stringify({revision: payload.revision, settings: payload.settings, pipeline: payload.pipeline}),
         });
-        ui.saved?.();
+        saved(`Review settings saved for ${repo}. They apply from the next run or retry.`);
         return succeed(id, answer);
       } catch (error) {
         const {code, message} = refusal(error);
@@ -241,7 +260,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         const answer = await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {
           method: 'POST', body: JSON.stringify({...body, dryRun: false}),
         });
-        ui.saved?.();
+        saved(pullMessage(repo, answer));
         return succeed(id, answer);
       } catch (error) {
         const {code, message} = refusal(error);
@@ -265,7 +284,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         await api(`/editor/v1/repos/${repoPath(repo)}/key-audit`, {
           method: 'POST', body: JSON.stringify({name: payload.name}),
         });
-        ui.saved?.();
+        saved(`Key ${payload.name} stored for ${repo}.`);
         return succeed(id, {stored: true});
       } catch (error) {
         const {code, message} = refusal(error);
