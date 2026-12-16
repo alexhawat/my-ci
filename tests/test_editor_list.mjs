@@ -7,7 +7,7 @@ const repo = (name, fields = {}) => ({
   repo: name, mode: 'run', review: true, reviewers: 'base', threshold: 'major', blockers: [], ...fields,
 });
 
-test('reviewed repositories come first, then watch, run without review and off', async () => {
+test('repositories my-ci runs come first, reviewed ones before the rest, then watched and off', async () => {
   const {editorRows} = await load();
   const rows = editorRows([
     repo('o/off', {mode: 'off', review: false, reviewers: 'none'}),
@@ -17,8 +17,18 @@ test('reviewed repositories come first, then watch, run without review and off',
     repo('o/reviewed-a'),
   ]);
   assert.deepEqual(rows.map(row => row.repo),
-    ['o/reviewed-a', 'o/reviewed-b', 'o/watch', 'o/run-off', 'o/off']);
+    ['o/reviewed-a', 'o/reviewed-b', 'o/run-off', 'o/watch', 'o/off']);
   assert.deepEqual(editorRows([]), []);
+});
+
+test('a watched or off repository stays last even when its stored review setting is on', async () => {
+  const {editorRows} = await load();
+  const rows = editorRows([
+    repo('o/a-off', {mode: 'off'}),
+    repo('o/a-watch', {mode: 'watch'}),
+    repo('o/z-run', {review: false, reviewers: 'none'}),
+  ]);
+  assert.deepEqual(rows.map(row => row.repo), ['o/z-run', 'o/a-watch', 'o/a-off']);
 });
 
 test('the three reviewer sentences use singular and plural', async () => {

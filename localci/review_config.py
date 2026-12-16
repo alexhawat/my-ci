@@ -47,6 +47,9 @@ _SKIP_PATHS_REASON = "The trusted base configuration skips review for these chan
 
 _TOP_LEVEL_INVALID = "Base .mergecraft/config.yaml is invalid: the top level must be a mapping"
 
+# The runner blocks a review on this before it resolves a configuration; the editor says it first.
+NO_REVIEW_CREDENTIAL = "Configure a local review provider credential"
+
 # The config keys the pipeline writes are reported with ``my-ci`` as their origin.
 _MODEL_KEYS = ("models", "modelPin", "allowFallback", "modelFallbacks")
 # The keys are reported by path, as the operator sees them in the base file.

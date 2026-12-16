@@ -732,3 +732,52 @@ test('every reply goes to the frame window with "*" and only the D6 keys', async
     }
   }
 });
+
+// --------------------------------------------------------------- the host's own words for a write
+
+test('a compute refusal keeps the code and sentence of the editor service', async () => {
+  const message = 'timeoutSeconds: Input should be less than or equal to 3000';
+  const harness = makeShell({api: async () => {
+    throw Object.assign(new Error(message), {status: 422, body: {error: {code: 'invalid', message}}});
+  }});
+  await send(harness, data('compute', {name: 'stage-parse', body: {stage: 'my-ci', text: '{}'}}, 9));
+  const answer = replyFor(harness, 9).message;
+  assertRefusal(answer, 9, 'invalid');
+  assert.equal(answer.error.message, message);
+});
+
+test('each write reports what happened and posts no reload event to the frame that asked', async () => {
+  const saved = [];
+  const harness = makeShell({
+    api: async () => ({revision: REVISION, number: 7, url: 'https://github.com/example/atlas/pull/7'}),
+    ui: {saved: message => saved.push(message), askKey: async () => 'typed-in-the-test'},
+  });
+  await send(harness, data('save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: PIPELINE, summary: []}, 1));
+  await send(harness, data('save-base', {baseCommit: COMMIT, configText: 'a: 1\n', summary: []}, 2));
+  await send(harness, data('set-key', {name: 'OPENAI_API_KEY'}, 3));
+  assert.equal(saved.length, 3);
+  assert.match(saved[0], /Review settings saved for example\/atlas/);
+  assert.match(saved[1], /example\/atlas#7/);
+  assert.match(saved[2], /OPENAI_API_KEY stored/);
+  assert.ok(saved.every(message => !message.includes('typed-in-the-test')));
+  assert.deepEqual(harness.frame.messages.map(({message}) => message.id), [1, 2, 3]);
+});
+
+test('a cancelled key entry reports nothing', async () => {
+  const saved = [];
+  const harness = makeShell({ui: {saved: message => saved.push(message)}});
+  await send(harness, data('set-key', {name: 'OPENAI_API_KEY'}, 1));
+  assert.deepEqual(replyFor(harness, 1).message.payload, {stored: false});
+  assert.deepEqual(saved, []);
+});
+
+test('only the first load after a write asks the page to read the list again', async () => {
+  let reloads = 0;
+  const harness = makeShell({api: async () => LOADED, ui: {reloaded: () => { reloads += 1; }}});
+  await send(harness, data('load', {}, 1));
+  assert.equal(reloads, 0);
+  await send(harness, data('save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: PIPELINE, summary: []}, 2));
+  await send(harness, data('load', {}, 3));
+  await send(harness, data('load', {}, 4));
+  assert.equal(reloads, 1);
+});
