@@ -66,6 +66,8 @@ RUN chmod -R a+rX /opt/localci/usage-plugin \
     && python /tmp/localci-compaction-patch.py && rm /tmp/localci-compaction-patch.py
 COPY patches/test_compaction_usage.py /opt/localci/test_compaction_usage.py
 RUN --network=none python /opt/localci/test_compaction_usage.py
+COPY patches/test_journal_charges.py /opt/localci/test_journal_charges.py
+RUN --network=none python /opt/localci/test_journal_charges.py
 COPY --chmod=0644 patches/localci_citation.py /opt/mergecraft/src/mergecraft/localci_citation.py
 COPY patches/mergecraft_citation.py /tmp/localci-citation-patch.py
 RUN python /tmp/localci-citation-patch.py && rm /tmp/localci-citation-patch.py
