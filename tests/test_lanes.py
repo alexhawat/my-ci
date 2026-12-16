@@ -63,6 +63,8 @@ def test_a_minimal_lane_takes_the_spec_defaults():
         "id": "deps",
         "enabled": False,
         "paused": False,
+        "hourly_dependabot": False,
+        "dependabot_auto_merge": False,
         "staging_branch": "dep_test",
         "target_branch": "",
         "create_branch": True,

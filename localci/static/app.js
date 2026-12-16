@@ -2049,6 +2049,7 @@ let laneChoices = noLaneChoices(), laneChoicesRequest = 0;
 // Each editor field: its id, where it lives in a lane, and how its value is read.
 const laneFields = [
   ['lane-id', ['id'], 'text'], ['lane-staging', ['staging_branch'], 'text'], ['lane-target', ['target_branch'], 'text'],
+  ['lane-hourly-merge', ['dependabot_auto_merge'], 'check'],
   ['lane-enabled', ['enabled'], 'check'], ['lane-create-branch', ['create_branch'], 'check'],
   ['lane-merge-method', ['merge', 'method'], 'text'], ['lane-ignore-checks', ['green', 'ignore_checks'], 'lines'], ['lane-merge-delete', ['merge', 'delete_branch'], 'check'],
   ['lane-fix-enabled', ['fix', 'enabled'], 'check'], ['lane-fix-attempts', ['fix', 'max_attempts'], 'number'],
@@ -2202,6 +2203,17 @@ function renderLaneEditor() {
     else if (kind === 'lines') $(id).value = (value || []).join('\n');
     else $(id).value = value ?? '';
   }
+  const hourly = !!lane.hourly_dependabot;
+  $('lane-hourly-options').hidden = !hourly;
+  $('lane-base-name').textContent = hourly ? 'Existing base branch' : 'Staging branch';
+  $('lane-staging-hint').textContent = hourly ? 'Enter the branch Dependabot targets. The worker never changes the base.' : 'Pick an existing branch or type a new name, such as deps-staging.';
+  $('lane-target').closest('.lane-field').hidden = hourly;
+  $('lane-create-branch').closest('label').hidden = hourly;
+  $('lane-step-branches').parentElement.querySelector('.lane-why').hidden = hourly;
+  for (const step of ['match', 'green', 'promote']) $('lane-step-' + step).parentElement.hidden = hourly;
+  $('lane-step-merge').parentElement.hidden = hourly && !lane.dependabot_auto_merge;
+  $('lane-step-merge').textContent = hourly ? 'Merge options' : 'Merging into the staging branch';
+  $('lane-step-merge').parentElement.querySelector('.lane-why').hidden = hourly;
   $('lane-advanced').open = false;
   renderMatchers(lane);
   renderLaneEffect();
@@ -2237,12 +2249,18 @@ function renderLaneEffect() {
   $('lane-editor-state').textContent = status.key === 'active' ? 'On' : status.key === 'paused' ? 'Paused' : 'Off';
   $('lane-editor-state').dataset.switch = status.key;
   $('lane-summary').textContent = laneSummary(lane, branch);
-  $('lane-staging-note').textContent = stagingNote(lane.staging_branch, {branches:laneChoices.branches, target, create:lane.create_branch});
+  $('lane-staging-note').textContent = lane.hourly_dependabot ? '' : stagingNote(lane.staging_branch, {branches:laneChoices.branches, target, create:lane.create_branch});
   const who = (lane.match || []).some(m => m.authors?.length || m.labels?.length || m.title_regex || m.head_prefix);
   const lines = [];
   if (!lane.enabled) lines.push('This lane is off: saving it routes, merges and promotes nothing until you turn it on.');
   else if (lane.paused) lines.push('This lane is paused: nothing is routed, fixed, merged or promoted until you resume it on the Lanes screen.');
   if (mode === 'off') lines.push('This repository is off. Lanes act only on repositories my-ci runs or watches, so choose Watch or Run local checks for this lane to work.');
+  if (lane.hourly_dependabot) {
+    $('lane-step-merge').parentElement.hidden = !lane.dependabot_auto_merge;
+    lines.push('No retargeting or promotion. After an agent pushes a fix, the worker checks the new commit on its next hourly pass. Exhausted attempts are parked for manual retry.');
+    $('lane-effect').innerHTML = lines.map(line => `<p>${esc(line)}</p>`).join('');
+    return;
+  }
   lines.push(`When saved, every open pull request ${who ? 'that matches a matcher' : '(once a matcher is filled in)'} and targets ${target} is retargeted to ${staging}: the worker changes its base branch on GitHub` +
     (lane.create_branch ? `, creating ${staging} at ${target}'s tip if it is missing.` : `; ${staging} must already exist.`) +
     ` This applies to watched-only repositories as well as to ones that run checks here. Pull requests already based on ${staging} are tracked as they are; drafts and forks are left alone.`);

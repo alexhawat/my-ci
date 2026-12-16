@@ -37,6 +37,7 @@ export function ruleSentence(lane, defaultBranch = '') {
   const promotion = promote.enabled ? `promoted to ${target} ${every}` : `not promoted to ${target}`;
   const attempts = fix.max_attempts === 1 ? '1 attempt' : `${fix.max_attempts} attempts`;
   const fixing = fix.enabled ? `fixing on, ${attempts}` : 'fixing off';
+  if (lane.hourly_dependabot) return `Hourly Dependabot checks on ${lane.staging_branch}, ${fixing}, automatic merge ${lane.dependabot_auto_merge ? 'on' : 'off'}`;
   return `Pull requests ${who} go to ${lane.staging_branch}; ${promotion}; ${fixing}`;
 }
 

@@ -91,6 +91,8 @@ query($owner: String!, $name: String!, $cursor: String) {
         headRefName
         headRefOid
         mergeable
+        mergeStateStatus
+        reviewDecision
         labels(first: 100) { nodes { name } }
         commits(last: 1) {
           nodes {
