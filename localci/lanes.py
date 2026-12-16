@@ -4,8 +4,8 @@ A lane is a per-repository rule saved with the repository's settings. Its matche
 open pull requests by author and label (title and branch name only beside one of those:
 the pull request's author writes them), and :class:`localci.lane_engine.LaneEngine`
 retargets them to the lane's staging branch, judges them with :func:`lane_refusal` and
-merges the green ones there. The ``fix`` and ``promote`` sections are stored and
-validated here but not acted on yet.
+merges the green ones there. Hourly Dependabot lanes work in place on an existing
+base and require a separate opt-in to merge.
 """
 
 import re
@@ -133,6 +133,8 @@ class LaneConfig(BaseModel):
     id: str
     enabled: bool = False
     paused: bool = False
+    hourly_dependabot: bool = False
+    dependabot_auto_merge: bool = False
     staging_branch: str = Field(min_length=1, max_length=100)
     target_branch: str = Field(default="", max_length=100)  # empty: the default branch
     create_branch: bool = True
@@ -167,6 +169,17 @@ class LaneConfig(BaseModel):
 
     @model_validator(mode="after")
     def branches(self):
+        if self.hourly_dependabot:
+            if any(
+                [login.casefold() for login in rule.authors] != ["dependabot[bot]"] for rule in self.match
+            ):
+                raise ValueError("Hourly repair requires Dependabot as the only author in every matcher")
+            if self.target_branch or self.promote.enabled or self.green.ignore_checks:
+                raise ValueError(
+                    "Hourly repair works on the existing base without promotion or ignored checks"
+                )
+            if ".github/workflows/" not in self.fix.deny_paths:
+                raise ValueError("Hourly repair must keep .github/workflows/ protected")
         if self.staging_branch.startswith(RESERVED_PREFIXES):
             raise ValueError(
                 "Staging branch names starting with promote/, lane-fix/ or lane-sync/ are reserved for my-ci"
@@ -240,9 +253,15 @@ def matches(pr: dict, match: dict) -> bool:
 
 def lane_for(pr: dict, lanes: list[dict]) -> dict | None:
     """The first enabled lane, in configured order, one of whose matchers holds for the
-    pull request. Reads only its author, labels, title and head branch name."""
+    pull request. An hourly rule is scoped to one existing base branch."""
     return next(
-        (lane for lane in lanes if lane["enabled"] and any(matches(pr, match) for match in lane["match"])),
+        (
+            lane
+            for lane in lanes
+            if lane["enabled"]
+            and (not lane.get("hourly_dependabot") or pr.get("baseRefName") == lane["staging_branch"])
+            and any(matches(pr, match) for match in lane["match"])
+        ),
         None,
     )
 
@@ -264,7 +283,7 @@ def lane_refusal(
     staging = lane["staging_branch"]
     if pr.get("baseRefName") != staging:
         return f"targets {pr.get('baseRefName') or 'an unknown branch'}, not the staging branch {staging}"
-    return head_refusal(
+    refusal = head_refusal(
         pr,
         repo=repo,
         repository=repository,
@@ -273,6 +292,25 @@ def lane_refusal(
         local=local,
         require_my_ci=require_my_ci,
     )
+
+    if not lane.get("hourly_dependabot"):
+        return refusal
+    outcomes, complete = check_outcomes(pr)
+    # A sole failed check needs repair even before any successful check exists.
+    if refusal == "no check has passed yet" and complete and failing_checks(pr, lane):
+        return "checks pending or failing: " + ", ".join(failing_checks(pr, lane))
+    if refusal:
+        return refusal
+    if author_login(pr).casefold() != "dependabot[bot]":
+        return "only Dependabot pull requests qualify"
+    if any(outcome == "NEUTRAL" for _, outcome in outcomes):
+        return "waiting for a conclusive check result"
+    if pr.get("mergeStateStatus") != "CLEAN" or pr.get("reviewDecision") in (
+        "CHANGES_REQUESTED",
+        "REVIEW_REQUIRED",
+    ):
+        return "waiting for GitHub to confirm a clean merge and review state"
+    return None
 
 
 # Head branches of my-ci's own promotion and sync pull requests.

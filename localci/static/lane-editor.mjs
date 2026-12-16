@@ -30,6 +30,7 @@ export function uniqueName(base, taken) {
 // The starting points "Add lane" offers. Every template starts Off, so saving one moves no
 // pull request until the user has read its summary and turned it on.
 export const laneTemplates = [
+  {key:'hourly', title:'Hourly Dependabot', detail:'Check one existing branch every hour. Let an agent repair failed checks and optionally merge green pull requests in place.'},
   {key:'deps', title:'Dependency updates', detail:'Dependabot and Renovate pull requests collect on a staging branch and reach the target together, every 6 hours.'},
   {key:'agents', title:'Agent branches', detail:'Pull requests from branches starting with factory/, pushed by your agent login, collect on a staging branch.'},
   {key:'blank', title:'Blank lane', detail:'Start from empty fields and choose everything yourself.'},
@@ -40,7 +41,15 @@ export const laneTemplates = [
 export function templateLane(key, {lanes = [], login = ''} = {}) {
   const lane = newLane();
   const ids = lanes.map(other => other.id), branches = lanes.map(other => other.staging_branch);
-  if (key === 'deps') {
+  if (key === 'hourly') {
+    lane.id = uniqueName('dependabot', ids);
+    lane.hourly_dependabot = true;
+    lane.dependabot_auto_merge = false;
+    lane.create_branch = false;
+    lane.match = [{...emptyMatcher(), authors:['dependabot[bot]']}];
+    lane.fix.enabled = true;
+    lane.merge.delete_branch = false;
+  } else if (key === 'deps') {
     lane.id = uniqueName('deps', ids);
     lane.staging_branch = uniqueName('deps-staging', branches);
     lane.match = [{...emptyMatcher(), authors:[...COMMON_BOTS]}];
@@ -66,6 +75,12 @@ export function laneSummary(lane, defaultBranch = '') {
   const target = lane.target_branch || defaultBranch || 'the default branch';
   const staging = lane.staging_branch || 'the staging branch';
   const promote = lane.promote || {}, fix = lane.fix || {};
+  if (lane.hourly_dependabot) {
+    const base = lane.staging_branch || 'the selected base branch';
+    const repair = fix.enabled ? `Try up to ${fix.max_attempts} agent fixes per pull request.` : 'Agent fixes are off.';
+    return `Check Dependabot pull requests into ${base} every hour. ${repair} ` +
+      (lane.dependabot_auto_merge ? `Merge into ${base} when checks pass.` : 'Leave merging to you.');
+  }
   let text = `${who} opened against ${target} merge into ${staging} once their checks pass`;
   text += promote.enabled ? `, then promote to ${target} ${hours(promote.every_hours)}` +
     (promote.auto_merge ? ' automatically.' : ' (you merge each promotion).') : `; nothing is promoted to ${target}.`;

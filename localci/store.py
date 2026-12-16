@@ -1027,6 +1027,19 @@ class Store:
             (json.dumps(LaneSettings.model_validate(value).model_dump()),),
         )
 
+    def claim_dependabot_hour(self, repo: str, lane: str, now: float) -> bool:
+        """Reserve a scan before contacting GitHub, including across worker restarts."""
+        with self.connect() as db:
+            return (
+                db.execute(
+                    """INSERT INTO settings(key,value) VALUES(?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                WHERE CAST(settings.value AS REAL) <= ?""",
+                    (f"dependabot_scan:{repo}:{lane}", str(now), now - 3600),
+                ).rowcount
+                == 1
+            )
+
     def record_lane_result(self, repo: str, value: dict):
         self.execute(
             "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -903,7 +903,7 @@ test('Add lane offers templates; Dependency updates fills a lane that saves in t
   await add.click();
   await expect(add).toHaveAttribute('aria-expanded', 'true');
   const templates = section.getByRole('group', {name: 'Start the new lane from:'});
-  await expect(templates.getByRole('button')).toHaveText([/^Dependency updates/, /^Agent branches/, /^Blank lane/]);
+  await expect(templates.getByRole('button')).toHaveText([/^Hourly Dependabot/, /^Dependency updates/, /^Agent branches/, /^Blank lane/]);
   await expect(templates.getByRole('button', {name: 'Agent branches', exact: true})).toHaveAccessibleDescription(/factory\//);
   await templates.getByRole('button', {name: 'Dependency updates', exact: true}).click();
   await expect(templates).toBeHidden();
@@ -1062,4 +1062,23 @@ test('the lane editor fits the dialog without sideways scrolling and keeps its t
   expect(await settings.evaluate(dialog => dialog.scrollWidth - dialog.clientWidth)).toBeLessThanOrEqual(1);
   const editor = await page.evaluate(lowestContrast, '#lane-editor');
   expect(editor.ratio, `lowest contrast "${editor.sample}"`).toBeGreaterThanOrEqual(4.5);
+});
+
+test('hourly Dependabot repairs an existing base with merging separately opted in', async ({page}) => {
+  const saves = [];
+  const {settings, section} = await openLaneSection(page, {saves});
+  await section.getByRole('button', {name:'Add lane', exact:true}).click();
+  await section.getByRole('button', {name:'Hourly Dependabot', exact:true}).click();
+  await expect(section.locator('#lane-enabled')).not.toBeChecked();
+  await expect(section.locator('#lane-hourly-merge')).not.toBeChecked();
+  await expect(section.locator('#lane-target')).toBeHidden();
+  await expect(section.locator('#lane-ignore-checks')).toBeHidden();
+  await section.getByLabel('Existing base branch', {exact:true}).fill('updates');
+  await section.locator('#lane-enabled').check();
+  await section.locator('#lane-hourly-merge').check();
+  await expect(section.locator('#lane-summary')).toContainText('Merge into updates when checks pass');
+  await settings.locator('#repo-save').click();
+  await expect(settings).toBeHidden();
+  expect(saves[0].lanes[1]).toMatchObject({hourly_dependabot:true, enabled:true, dependabot_auto_merge:true,
+    staging_branch:'updates', create_branch:false, fix:{enabled:true}, match:[{authors:['dependabot[bot]']}]});
 });

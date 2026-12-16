@@ -702,11 +702,12 @@ def test_the_fixer_never_merges_enqueues_or_lifts_a_hold(tmp_path):
     assert case.store.rows("SELECT * FROM pr_execution") == []
 
 
-def test_the_shared_candidate_query_is_unchanged():
+def test_shared_candidate_query_includes_merge_and_review_state():
     from localci.github import AUTO_MERGE_QUERY
 
+    assert "mergeStateStatus" in AUTO_MERGE_QUERY and "reviewDecision" in AUTO_MERGE_QUERY
     assert hashlib.sha256(AUTO_MERGE_QUERY.encode()).hexdigest() == (
-        "25c99f34a0b70563ff4f3d0a88888879af0b1d6478cbc8c7331561cf04016c22"
+        "2e3e00ac6b4c072279a197176c021a4b83b7dd25dd335f8ab2d3e7a3398156a6"
     )
 
 

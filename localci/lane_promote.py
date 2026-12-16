@@ -363,7 +363,7 @@ class LanePromoter:
         default = (self.current.repository.get("defaultBranchRef") or {}).get("name") or ""
         for lane in self.current.lanes:
             target = lane["target_branch"] or default
-            if not self.current.active(lane):
+            if lane.get("hourly_dependabot") or not self.current.active(lane):
                 continue
             # A lane that cannot route (no target) has its error from ``route``.
             promoting = lane["promote"]["enabled"] and bool(target) and target != lane["staging_branch"]

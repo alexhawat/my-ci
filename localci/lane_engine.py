@@ -286,6 +286,17 @@ class LaneEngine:
             await self.release_removed(name, config, lanes)
             if not any(lane["enabled"] and not lane["paused"] for lane in lanes):
                 continue
+            if name in watched:
+                for lane in lanes:
+                    if lane["hourly_dependabot"] and lane["enabled"] and not lane["paused"]:
+                        # Keep the lane in the routing order and protect its branches while
+                        # it sleeps. This is a pass-local copy, never written to config.
+                        if not await asyncio.to_thread(
+                            self.store.claim_dependabot_hour, name, lane["id"], self.wall_clock()
+                        ):
+                            lane["paused"] = True
+                if not any(lane["enabled"] and not lane["paused"] for lane in lanes):
+                    continue
             if name not in watched:
                 message = UNWATCHED.format(repo=name)
                 self.log_once(name, 0, message)
@@ -360,7 +371,10 @@ class LaneEngine:
         targets: dict[str, str] = {}
         for lane in filter(current.active, current.lanes):
             target = lane["target_branch"] or default
-            if not target:
+            if lane.get("hourly_dependabot"):
+                # Direct mode never creates a branch or changes the PR base.
+                targets[lane["id"]] = lane["staging_branch"]
+            elif not target:
                 current.errors[lane["id"]] = "GitHub reported no default branch; nothing is routed"
             elif target == lane["staging_branch"]:
                 # Validation cannot see this when the target is the default branch.
@@ -396,6 +410,8 @@ class LaneEngine:
                 # not, never takes a routed pull request away.
                 if own is None or not any(matches(pr, match) for match in own["match"]):
                     await self.release(name, number, "no longer matches the lane")
+                elif own.get("hourly_dependabot") and base != own["staging_branch"]:
+                    await self.release(name, number, "outside the configured Dependabot base")
                 elif base != row["base"]:
                     await self.release(name, number, f"base changed to {base or 'an unknown branch'}")
                 continue
@@ -419,6 +435,9 @@ class LaneEngine:
             if base == lane["staging_branch"]:
                 # The author, or Dependabot's target-branch, already put it there.
                 await self.routed(current, pr, lane)
+                if lane.get("hourly_dependabot"):
+                    # No retarget: these checks are already for the right base.
+                    current.routed.discard(number)
             elif base == targets[lane["id"]]:
                 refused = self.remembered(current, lane, pr)
                 if refused:
@@ -592,6 +611,7 @@ class LaneEngine:
             if row["kind"] in ("routed", "base-fix", "promotion", "sync")
             and row["state"] not in FINISHED
             and row["lane"] in lanes
+            and (row["kind"] == "routed" or not lanes[row["lane"]].get("hourly_dependabot"))
             and row["number"] not in current.routed
             and not (row["state"] == "fixing" and await self.in_flight(name, row["number"]))
         }
@@ -775,6 +795,8 @@ class LaneEngine:
             # Merged first: it brings the staging branch level with the target.
             current.green.setdefault(lane["id"], []).insert(0, pr)
             current.syncs.add(number)
+        elif state == "green" and lane.get("hourly_dependabot") and not lane["dependabot_auto_merge"]:
+            await self.set_state(name, number, "green", "checks passed; automatic merging is off")
         elif state == "green" and not promotion:
             current.green.setdefault(lane["id"], []).append(pr)
         elif state == "green" and lane["promote"]["auto_merge"]:
@@ -901,6 +923,9 @@ class LaneEngine:
                     await self.set_state(name, row["number"], "red", f"{row['reason']}; {why}", warning=True)
                     continue
                 diagnosis = classify(pr, lane, peers=peers, staging=tip, history=history, runs=runs)
+            if diagnosis.klass == "base-wide" and lane.get("hourly_dependabot"):
+                # Restrict writes to the bot PR, even when multiple updates fail together.
+                diagnosis = Diagnosis("own", diagnosis.checks, "fix")
             if diagnosis.klass == "base-wide" and await self.behind_a_base_fix(name, lane, pr, tip, history):
                 diagnosis = Diagnosis("stale", diagnosis.checks, "update")
             if diagnosis.klass == "base-wide" and self.fixing(lane):
@@ -1333,11 +1358,24 @@ class LaneEngine:
             outcome = await push(outcome)
         await finished(outcome)
 
+    def hourly_rule_current(self, name: str, lane: dict) -> bool:
+        """A long-running proposal must not outlive the operator's permission."""
+        try:
+            repo = self.store.repo(name)
+            config = json.loads(repo["config"])
+            return lane in repo_lanes(config) and bool(repo["enabled"] or config.get("watch_only"))
+        except (KeyError, ValueError):
+            return False
+
     async def push_fix(
         self, current: Pass, lane: dict, number: int, head: str, attempt: str, outcome: Outcome
     ) -> Outcome:
         assert outcome.patch is not None
         assert self.fixer is not None
+        if lane.get("hourly_dependabot") and not await asyncio.to_thread(
+            self.hourly_rule_current, current.repo, lane
+        ):
+            return Outcome("refused", "Dependabot settings changed during repair")
         # The summary was redacted when read; agent text is redacted again on its way out.
         secrets = await asyncio.to_thread(self.fixer.redaction, current.repo)
         message = redact(commit_message(lane["id"], outcome.summary, attempt), secrets)
@@ -1642,6 +1680,26 @@ class LaneEngine:
         A ``promotion`` is merged into its target branch with the promotion's method, and
         its head branch is left to ``promote``, which deletes it after the sync-back."""
         name, number = current.repo, pr["number"]
+        if lane.get("hourly_dependabot"):
+            # GitHub's merge API binds only the head SHA. Recheck the base, permissions,
+            # review and check rollup immediately before requesting the merge.
+            repository, candidates = await self.github.lane_candidates(name)
+            fresh = next((item for item in candidates if item["number"] == number), None)
+            if (
+                not lane["dependabot_auto_merge"]
+                or not await asyncio.to_thread(self.hourly_rule_current, name, lane)
+                or repository.get("viewerPermission") not in WRITE_PERMISSIONS
+                or not fresh
+                or any(fresh.get(key) != pr.get(key) for key in ("headRefName", "headRefOid", "baseRefOid"))
+                or not any(matches(fresh, rule) for rule in lane["match"])
+                or lane_refusal(
+                    fresh, lane, repo=name, repository=repository, require_my_ci=current.runs_here
+                )
+            ):
+                await self.set_state(
+                    name, number, "waiting", "Dependabot merge conditions changed; checking next hour"
+                )
+                return False
         staging = (pr.get("baseRefName") or "") if promotion else lane["staging_branch"]
         # A sync pull request is always merged with a merge commit (spec §10.5) and its
         # snapshot branch is left to ``promote``.

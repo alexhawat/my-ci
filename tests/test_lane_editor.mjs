@@ -19,8 +19,8 @@ test('a new lane has every field the server stores, with its defaults, in its or
 });
 
 test('Add lane offers the dependency, agent and blank templates', () => {
-  assert.deepEqual(laneTemplates.map(template => template.key), ['deps', 'agents', 'blank']);
-  assert.deepEqual(laneTemplates.map(template => template.title), ['Dependency updates', 'Agent branches', 'Blank lane']);
+  assert.deepEqual(laneTemplates.map(template => template.key), ['hourly', 'deps', 'agents', 'blank']);
+  assert.deepEqual(laneTemplates.map(template => template.title), ['Hourly Dependabot', 'Dependency updates', 'Agent branches', 'Blank lane']);
 });
 
 test('the dependency template routes Dependabot and Renovate and promotes every 6 hours, starting Off', () => {
@@ -127,4 +127,14 @@ test('adding values skips duplicates (authors without case) and stops at the ser
   const values = ['a'];
   addValues(values, ['b'], 'labels');
   assert.deepEqual(values, ['a'], 'the given list is left as it is');
+});
+
+test('hourly Dependabot starts off, without automatic merging or branch creation', () => {
+  const lane = templateLane('hourly');
+  assert.equal(lane.enabled, false);
+  assert.equal(lane.create_branch, false);
+  assert.equal(lane.dependabot_auto_merge, false);
+  assert.equal(lane.fix.enabled, true);
+  assert.deepEqual(lane.match, [matcher({authors:['dependabot[bot]']})]);
+  assert.match(laneSummary(lane), /every hour.*Leave merging to you/);
 });
