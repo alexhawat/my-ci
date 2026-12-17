@@ -103,6 +103,8 @@ test('save-my-ci confirms the repository and sends exactly one review PUT', asyn
   const body = JSON.parse(writes[0].body);
   expect(Object.keys(body).sort()).toEqual(['pipeline', 'revision', 'settings']);
   expect(body.revision).toBe('a4ff1559f95837bf');
+  await expect(page.locator('#notice')).toContainText('Review settings saved for example/atlas');
+  expect(seen.some(message => message.type === 'reload')).toBe(false);
   expect(await page.evaluate(() => window.__frameXss)).toBeUndefined();
 });
 
@@ -205,6 +207,7 @@ test('save-base shows my-ci\'s dry-run diff, then sends the same body with dryRu
   expect(real.baseCommit).toBe(dry.baseCommit);
   expect(real.configText).toBe(dry.configText);
   expect(real.summary).toEqual(dry.summary);
+  await expect(page.locator('#notice a.pr-link')).toHaveAttribute('href', /^https:\/\/github\.com\/example\/atlas\/pull\/\d+$/);
 });
 
 test('a refused dry run reports the server code and opens no dialog', async ({page}) => {
@@ -363,6 +366,27 @@ test('the editor that never answers is replaced by the no-answer panel', async (
   await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(0);
   await expect(page.locator('#mergecraft-list')).toContainText(REPO);
 });
+
+for (const [name, target] of [
+  ['Try again', '[data-mergecraft-retry]'],
+  ['a click on the selected repository', `[data-mergecraft-repo="${REPO}"]`],
+]) {
+  test(`${name} loads an editor that did not answer once more`, async ({page}) => {
+    const seen = replies(page);
+    await page.clock.install();
+    await script(page, 'never-ready');
+    await openTab(page);
+    await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+    await page.clock.fastForward(11_000);
+    await expect(page.locator('#mergecraft-panel')).toContainText('The editor did not answer');
+
+    await script(page, 'ready-only');
+    await page.locator(target).click();
+    await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+    await expect.poll(() => seen.some(reply => reply.id === 1 && reply.ok)).toBe(true);
+    await expect(page.locator('#mergecraft-panel')).not.toContainText('The editor did not answer');
+  });
+}
 
 test('the dirty guard asks before a nav click and before Back', async ({page}) => {
   const seen = replies(page);

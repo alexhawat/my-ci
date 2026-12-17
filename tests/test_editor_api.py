@@ -33,6 +33,7 @@ from editor_support import (
 )
 
 import localci.editor_api as editor_api
+from localci.review_config import NO_REVIEW_CREDENTIAL
 
 BODY = {"settings": SETTINGS, "pipeline": PIPELINE}
 WRITE_BODY = {"revision": "0" * 16, **BODY}
@@ -848,3 +849,17 @@ async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeyp
     assert sorted([first_response.status_code, second_response.status_code]) == [200, 429]
     rows = harness.controller.store.editor_audit("o/r")
     assert sorted(row["result"] for row in rows) == ["ok", "refused:rate-limited"]
+
+
+def test_a_repository_without_a_provider_credential_reports_it_before_a_run(editor):
+    """The runner blocks such a review, so the draft and the list must not look clean."""
+    editor.controller.store.execute("DELETE FROM secrets WHERE repo=?", ("o/r",))
+    editor.http.get(url("o/r"))
+    draft = {"baseText": None, "settings": SETTINGS, "pipeline": []}
+    body = editor.http.post(url("o/r", "/effective"), json=draft).json()
+    assert body["blockers"] == [{"code": "no-review-credential", "message": NO_REVIEW_CREDENTIAL}]
+    by_repo = {item["repo"]: item for item in editor.http.get(f"{API}/repos").json()}
+    assert by_repo["o/r"]["blockers"] == [NO_REVIEW_CREDENTIAL]
+
+    off = {**draft, "settings": {**SETTINGS, "review": False}}
+    assert editor.http.post(url("o/r", "/effective"), json=off).json()["blockers"] == []

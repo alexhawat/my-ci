@@ -14,6 +14,7 @@ import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
 import * as prLinks from './pr-link.mjs';
+import {requestErrorMessage} from './request-error.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
@@ -69,7 +70,7 @@ async function api(path, options={}) {
   const method=(options.method||'GET').toUpperCase();
   if(method!=='GET'&&method!=='HEAD'){const token=csrfToken();if(token)headers['X-CSRF-Token']=token;}
   const response=await fetch('/api'+path,{credentials:'same-origin',...options,headers});
-  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail||`Request failed (${response.status})`)); error.status=response.status; error.detail=body.detail; error.code=body.code; error.body=body; throw error;}
+  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(requestErrorMessage(body,response.status)); error.status=response.status; error.detail=body.detail; error.code=body.code; error.body=body; throw error;}
   return response.headers.get('content-type')?.includes('json')?response.json():response.text();
 }
 function renderCurrentList() {
@@ -974,10 +975,13 @@ function mergecraftUi() {
       if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
       mergecraftData.ready = true;
     },
-    saved: () => {
-      mergecraftData.shell?.reload();
+    // The frame that asked for the write gets its reply and reloads by itself; a `reload`
+    // event is only for a change made outside it (the Configure dialog).
+    saved: message => {
+      notice(message);
       loadMergecraft(mergecraftData.selected).catch(error => notice(error.message));
     },
+    reloaded: () => { loadMergecraft(mergecraftData.selected).catch(error => notice(error.message)); },
     dirtyChanged: flag => mergecraftDirty(flag),
   };
 }
@@ -1008,16 +1012,26 @@ function renderMergecraftPanel() {
   mergecraftData.readyTimer = setTimeout(() => {
     if (mergecraftData.ready || !mergecraftData.frame) return;
     mergecraftDropFrame();
-    replaceHTML(panel, '<p>The editor did not answer. It can be framed only from the address in <code>LOCALCI_URL</code>; open the dashboard through that address.</p>');
+    replaceHTML(panel, `<p>The editor did not answer. It may still be starting, or the connection was interrupted.</p>
+      <button type="button" class="button" data-mergecraft-retry>Try again</button>
+      <p class="muted">If it keeps failing, check the address: the editor can be framed only from the address in <code>LOCALCI_URL</code>.</p>`);
   }, 10000);
 }
 $('mergecraft-list').addEventListener('click', async event => {
   const button = event.target.closest('[data-mergecraft-repo]');
   if (!button) return;
   const repo = button.dataset.mergecraftRepo;
+  // The route does not change for the selected repository, so ask again for a missing frame.
+  if (repo === mergecraftData.selected && !mergecraftData.frame) return loadMergecraft(repo);
   if (!await mergecraftCanLeave(repo)) return;
   history.pushState({}, '', routeHref('mergecraft', null, repo));
   applyRoute().catch(error => notice(error.message));
+});
+$('mergecraft-panel').addEventListener('click', event => {
+  const button = event.target.closest('[data-mergecraft-retry]');
+  if (!button) return;
+  button.disabled = true;
+  loadMergecraft(mergecraftData.selected).catch(error => notice(error.message));
 });
 async function goMergecraft(repo) {
   if (!await mergecraftCanLeave(repo)) return;

@@ -36,7 +36,12 @@ from localci.policy import (
     take_review_skip_globs,
     workflow_files,
 )
-from localci.review_config import apply_token_ceiling, effective_review_config, review_environment
+from localci.review_config import (
+    NO_REVIEW_CREDENTIAL,
+    apply_token_ceiling,
+    effective_review_config,
+    review_environment,
+)
 from localci.review_evidence import (
     classify_review,
     configuration_diagnostic,
@@ -1283,9 +1288,7 @@ class Runner:
             ci_secret_dir = work / "ci-secrets"
             if not prepared and (not run_review or not review_secrets):
                 if run_review and not review_secrets:
-                    await asyncio.to_thread(
-                        self.step, "mergeCraft", "blocked", "Configure a local review provider credential"
-                    )
+                    await asyncio.to_thread(self.step, "mergeCraft", "blocked", NO_REVIEW_CREDENTIAL)
                     blockers.append("mergeCraft requires a locally configured provider credential")
                 raise Blocked("; ".join(blockers) or "No CI workflows selected")
             artifact_dir = self.root / "artifacts" / run["id"]
