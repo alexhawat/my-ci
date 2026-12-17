@@ -6,7 +6,7 @@ set -euo pipefail
 # Dockerfile.review. No linux/arm64 image is published, so that target first builds
 # the same mergeCraft revision from public source and uses it as the base.
 # No private registry authentication or provider credential is used.
-revision=31aec5973b3df406c752db91fe9b6403dff8478c
+revision=16a319876ba27637bfce396d09b711f9fe068d06
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 source_dir="$root/runtime/mergecraft-source"
 # Normalize a Docker platform spelling to linux/amd64 or linux/arm64, or fail.

@@ -1,16 +1,16 @@
 # The published reviewer image, pinned by digest. It exists for linux/amd64 only; for
 # linux/arm64, scripts/build_review.sh passes a base built from the same public
 # source revision. Either way the revision check below must hold.
-ARG BASE_IMAGE=ghcr.io/alexhawat/mergecraft@sha256:6528457f9322768c6599d4083bf7ac262e6631558de58f1d09aff6c00e3d3138
+ARG BASE_IMAGE=ghcr.io/alexhawat/mergecraft@sha256:27f0e3a49c54d4632b628b1a9904ff66c903bd4a3bd726477861921fe8518492
 FROM ${BASE_IMAGE}
 ARG TARGETARCH
 USER root
 RUN install -d -o mergecraft -g mergecraft -m 0750 /run/editor
 RUN python - <<'CHECK'
 from mergecraft import _build_metadata
-assert _build_metadata.__commit__ == '31aec5973b3df406c752db91fe9b6403dff8478c'
+assert _build_metadata.__commit__ == '16a319876ba27637bfce396d09b711f9fe068d06'
 CHECK
-LABEL org.opencontainers.image.revision=31aec5973b3df406c752db91fe9b6403dff8478c
+LABEL org.opencontainers.image.revision=16a319876ba27637bfce396d09b711f9fe068d06
 COPY patches/mergecraft_fingerprints.py /tmp/localci-fingerprint-patch.py
 COPY patches/test_mergecraft_fingerprints.py /opt/localci/test_mergecraft_fingerprints.py
 COPY patches/mergecraft_opencode_diagnostics.py /tmp/localci-opencode-patch.py
