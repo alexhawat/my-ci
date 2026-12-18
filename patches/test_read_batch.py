@@ -40,6 +40,7 @@ async def main():
         ctx = SimpleNamespace(
             tool_state=state,
             tmpdir=str(root),
+            local_review=False,
             budget_tracker=BudgetTracker(
                 RunBounds(
                     token_budget=5000000,
