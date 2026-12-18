@@ -39,7 +39,7 @@ tracker = BudgetTracker(
     )
 )
 tracker.record_tokens(2500000)
-ctx = SimpleNamespace(tool_state=state, tmpdir=str(fixture_root), budget_tracker=tracker)
+ctx = SimpleNamespace(tool_state=state, tmpdir=str(fixture_root), budget_tracker=tracker, local_review=False)
 result = asyncio.run(read_batch_tool(ctx).execute({"requests": [{"path": "@diff", "limit": 2000}]}))
 assert not result.is_error
 payload = result.content[0]["text"]

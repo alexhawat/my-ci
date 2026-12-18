@@ -46,7 +46,9 @@ async def main():
             max_diff_lines=10000,
             external_operation_timeout_s=10,
         )
-        ctx = SimpleNamespace(tool_state=state, tmpdir=str(root), budget_tracker=BudgetTracker(bounds))
+        ctx = SimpleNamespace(
+            tool_state=state, tmpdir=str(root), budget_tracker=BudgetTracker(bounds), local_review=False
+        )
         tool = git_batch_tool(ctx)
         assert not tool.mutates
         os.environ["LOCALCI_PROFILE_PATH"] = str(root / "profile.jsonl")
