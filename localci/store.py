@@ -16,7 +16,8 @@ from localci.results import aggregate
 ACTIVE = ("queued", "running")
 # Why a run ended, when the system rather than its checks decided. Only these
 # system-caused endings are re-queued automatically; an operator's cancel is final.
-RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted")
+NESTED_DOCKER_FAULT = "nested_docker_fault"
+RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
 SCHEMA_VERSION = 13
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass

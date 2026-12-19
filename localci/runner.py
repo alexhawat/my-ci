@@ -23,6 +23,7 @@ import yaml
 
 from localci import ci_report
 from localci.github import GitHub
+from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
     DEPENDABOT_SKIP,
     SKIP_PATHS_SKIP,
@@ -48,7 +49,7 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
-from localci.store import PR_PAUSED, PR_PAUSED_MESSAGE, Store
+from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
 
@@ -65,6 +66,10 @@ def apply_review_token_ceiling(review_config, token_ceiling: int | None) -> None
 
 class Cancelled(RuntimeError):
     pass
+
+
+class NestedDockerFault(RuntimeError):
+    """The CI worker's nested Docker is broken; the run's failures say nothing about the code."""
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -659,6 +664,7 @@ class Runner:
         self.time_limit = 7200
         self.deadline = 0.0
         self.completed_jobs = 0
+        self.fault_evidence = FaultEvidence()
         self._lane = ContextVar("runner_lane", default="setup")
         self._phases: dict[str, str] = {}
         self._write_lock = threading.RLock()
@@ -690,8 +696,10 @@ class Runner:
         if self._lane.get() != "review":
             for line in text.splitlines():
                 parsed = re.match(r"^\[([^]]+)\] ?(.*)", line)
-                if parsed and ci_report.job_result(parsed[1], parsed[2]) == "success":
-                    self.completed_jobs += 1
+                if parsed:
+                    self.fault_evidence.feed(parsed[1], parsed[2])
+                    if ci_report.job_result(parsed[1], parsed[2]) == "success":
+                        self.completed_jobs += 1
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         if self.log_path.exists() and self.log_path.stat().st_size > 8_000_000:
             return
@@ -949,6 +957,34 @@ class Runner:
                 max_seconds=max_seconds,
             )
 
+    async def nested_docker_fault(self, name: str) -> bool:
+        """Whether the worker's nested dockerd fails as after Sysbox's listener loss.
+
+        Asks dockerd itself, so nothing a job printed can produce this answer. Also runs
+        past the deadline: a job that hangs on a dead dockerd ends in the run's timeout.
+        """
+        if worker_runtime() != "sysbox-runc":
+            return False
+        try:
+            code, output = await self.command(
+                "docker",
+                "exec",
+                name,
+                "sh",
+                "-c",
+                PROBE,
+                check=False,
+                capture=True,
+                max_seconds=60,
+                honor_cancel=False,
+            )
+        except Exception:
+            return False
+        if not code or not any(has_fault(line) for line in output.splitlines()):
+            return False
+        await asyncio.to_thread(self.log, f"Nested Docker probe failed:\n{output}\n")
+        return True
+
     async def copy_artifacts_from_worker(self, name: str, dest: Path, sysbox: bool):
         """Copy the worker's /artifacts tree into ``dest``; missing artifacts are not an error."""
         if not sysbox:
@@ -1099,6 +1135,7 @@ class Runner:
         resources = config.get("execution", {})
         final_state, message = "success", "All configured checks passed"
         end_reason = None
+        docker_fault = False
         executed = 0  # CI jobs that ran, plus the review.
         ci_jobs = 0  # CI jobs alone: a passing review must not stand in for CI that never ran.
         try:
@@ -1474,6 +1511,7 @@ class Runner:
                                 f"CI worker; stopping CI before {filename}"
                             )
                         self.completed_jobs = 0
+                        self.fault_evidence = FaultEvidence()
                         await asyncio.to_thread(self.step, filename, "running")
                         await asyncio.to_thread(self.log, f"\n--- {filename} ---\n")
                         args = [
@@ -1540,6 +1578,8 @@ class Runner:
                             raise RuntimeError(
                                 f"Could not remove {filename} secrets from the CI worker; stopping CI"
                             )
+                        if code and self.fault_evidence.verdict() and await self.nested_docker_fault(name):
+                            raise NestedDockerFault(FAULT_MESSAGE)
                         executed += self.completed_jobs
                         ci_jobs += self.completed_jobs
                         state = "failure" if code else ("success" if self.completed_jobs else "skipped")
@@ -1557,6 +1597,21 @@ class Runner:
                     ci_artifacts = artifact_dir / "ci"
                     ci_artifacts.mkdir(exist_ok=True)
                     await self.copy_artifacts_from_worker(name, ci_artifacts, sysbox)
+
+            async def ci_lane():
+                try:
+                    await ci_phase()
+                except (Cancelled, NestedDockerFault):
+                    raise
+                except Exception as exc:
+                    # The fault can also break my-ci's own commands (loading the job image,
+                    # cleaning up between workflows) or leave jobs hanging until the timeout.
+                    # A timeout alone may be the code's: it needs a failed step that shows the fault.
+                    verdict = self.fault_evidence.verdict()
+                    blameless = verdict is True or (verdict is None and not isinstance(exc, TimeoutError))
+                    if blameless and await self.nested_docker_fault(name):
+                        raise NestedDockerFault(f"{FAULT_MESSAGE}; {exc}") from exc
+                    raise
 
             async def review_phase():
                 nonlocal executed, final_state, message
@@ -1818,7 +1873,7 @@ class Runner:
                         return state
 
             async def guarded(lane, names, action):
-                nonlocal final_state, message
+                nonlocal final_state, message, docker_fault
                 self._lane.set(lane)
                 if names:
                     self.phase = names[0]
@@ -1827,6 +1882,7 @@ class Runner:
                 except Cancelled:
                     raise
                 except Exception as exc:
+                    docker_fault = docker_fault or isinstance(exc, NestedDockerFault)
                     final_state, message = "error", redact(str(exc), self.sensitive)
                     await asyncio.to_thread(self.log, f"ERROR: {message}\n")
                     steps = json.loads(
@@ -1849,7 +1905,7 @@ class Runner:
                     for filename in prepared:
                         await asyncio.to_thread(self.step, filename, "skipped", reason)
                     return
-                await guarded("ci", prepared, ci_phase)
+                await guarded("ci", prepared, ci_lane)
 
             tasks = [review_task, asyncio.create_task(conditional_ci())]
             try:
@@ -1858,6 +1914,16 @@ class Runner:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+            if docker_fault:
+                rows = await asyncio.to_thread(
+                    self.store.rows, "SELECT steps FROM runs WHERE id=?", (run["id"],)
+                )
+                # A check that really failed, here or in the review, keeps the run's result.
+                if not any(step["state"] == "failure" for step in json.loads(rows[0]["steps"])):
+                    end_reason = NESTED_DOCKER_FAULT
+                    await asyncio.to_thread(
+                        self.log, "Re-queued automatically in a fresh container if still eligible.\n"
+                    )
             if blockers and final_state == "success":
                 final_state, message = "blocked", "; ".join(blockers)
             if prepared and not ci_jobs and final_state == "success":
@@ -1886,7 +1952,7 @@ class Runner:
             end_reason = "worker_interrupted"
         except Cancelled as exc:
             # Operator/superseded cancellation: the store recorded its reason at request time.
-            final_state, message = "cancelled", str(exc)
+            final_state, message, end_reason = "cancelled", str(exc), None
         except Blocked as exc:
             final_state, message = "blocked", str(exc)
         except Exception as exc:
