@@ -18,52 +18,7 @@ def job_step(job, label):
     return next(step["run"] for step in steps if step.get("id", step.get("name")) == label)
 
 
-@pytest.mark.parametrize(
-    "packet,check,kind,settings,expected",
-    [
-        ("", "", "", {}, "sdk"),  # Action failed before it emitted anything.
-        ("neutral", "neutral", "infra_error", {}, "sdk"),
-        ("neutral", "neutral", "timed_out", {}, "sdk"),
-        ("neutral", "neutral", "", {"DIAGNOSTIC": "provider_failure"}, "sdk"),
-        ("neutral", "neutral", "", {"FAILOVER_ELIGIBLE": "true"}, "sdk"),
-        ("success", "success", "infra_error", {}, "claude"),
-        ("failure", "failure", "infra_error", {}, None),
-        ("", "failure", "infra_error", {}, None),
-        ("failure", "", "infra_error", {}, None),
-        ("neutral", "success", "infra_error", {}, None),
-        ("success", "neutral", "infra_error", {}, None),
-        ("neutral", "neutral", "inconclusive", {}, None),
-        ("neutral", "neutral", "infra_error", {"DIAGNOSTIC": "policy_rejection"}, None),
-        ("neutral", "neutral", "infra_error", {"REVIEW_SKIP_RECOGNIZER": "ignorePaths"}, "ignored"),
-        ("", "", "infra_error", {"HAS_SDK_AUTH": "false"}, None),
-        ("", "", "", {"ACTION_OUTCOME": "success"}, None),
-        # A review-policy skip passes only on this event's head, after a clean step.
-        ("neutral", "neutral", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, "policy"),
-        (
-            "neutral",
-            "neutral",
-            "",
-            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": "b" * 40},
-            None,
-        ),
-        (
-            "neutral",
-            "neutral",
-            "",
-            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": ""},
-            None,
-        ),
-        (
-            "neutral",
-            "neutral",
-            "infra_error",
-            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", "REVIEWED_HEAD_SHA": HEAD},
-            None,
-        ),
-        ("neutral", "success", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, None),
-    ],
-)
-def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
+def run_claude_gate(tmp_path, packet, check, kind, settings):
     check_runs = (
         [
             {
@@ -115,10 +70,70 @@ def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
         | settings
     )
     result = subprocess.run(["bash", "-c", job_step("primary", "gate")], env=env, capture_output=True)
+    return result, output.read_text().strip() if output.exists() else None
+
+
+@pytest.mark.parametrize(
+    "packet,check,kind,settings,expected",
+    [
+        ("", "", "", {}, "sdk"),  # Action failed before it emitted anything.
+        ("neutral", "neutral", "infra_error", {}, "sdk"),
+        ("neutral", "neutral", "timed_out", {}, "sdk"),
+        ("neutral", "neutral", "", {"DIAGNOSTIC": "provider_failure"}, "sdk"),
+        ("neutral", "neutral", "", {"FAILOVER_ELIGIBLE": "true"}, "sdk"),
+        ("success", "success", "infra_error", {}, "claude"),
+        ("failure", "failure", "infra_error", {}, None),
+        ("", "failure", "infra_error", {}, None),
+        ("failure", "", "infra_error", {}, None),
+        ("neutral", "success", "infra_error", {}, None),
+        ("success", "neutral", "infra_error", {}, None),
+        ("neutral", "neutral", "inconclusive", {}, None),
+        ("neutral", "neutral", "infra_error", {"DIAGNOSTIC": "policy_rejection"}, None),
+        ("neutral", "neutral", "infra_error", {"REVIEW_SKIP_RECOGNIZER": "ignorePaths"}, "ignored"),
+        ("", "", "infra_error", {"HAS_SDK_AUTH": "false"}, None),
+        ("", "", "", {"ACTION_OUTCOME": "success"}, None),
+        # A review-policy skip passes only on this event's head, after a clean step.
+        ("neutral", "neutral", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, "policy"),
+        (
+            "neutral",
+            "neutral",
+            "",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": "b" * 40},
+            None,
+        ),
+        (
+            "neutral",
+            "neutral",
+            "",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY, "REVIEWED_HEAD_SHA": ""},
+            None,
+        ),
+        (
+            "neutral",
+            "neutral",
+            "infra_error",
+            {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", "REVIEWED_HEAD_SHA": HEAD},
+            None,
+        ),
+        ("neutral", "success", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, None),
+    ],
+)
+def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
+    result, output = run_claude_gate(tmp_path, packet, check, kind, settings)
     assert (result.returncode == 0) == (expected is not None), result.stderr
-    assert (output.read_text().strip() if output.exists() else None) == (
-        f"reviewer={expected}" if expected else None
-    )
+    assert output == (f"reviewer={expected}" if expected else None)
+
+
+@pytest.mark.parametrize(
+    "recognizer,title",
+    [("supersededHead", "mergeCraft review superseded"), ("", "mergeCraft requested changes")],
+)
+def test_claude_gate_names_a_superseded_run(tmp_path, recognizer, title):
+    settings = {"REVIEW_SKIP_RECOGNIZER": recognizer, **POLICY}
+    result, output = run_claude_gate(tmp_path, "neutral", "neutral", "", settings)
+    # It must not pass: nothing reviewed this commit.
+    assert result.returncode == 1 and output is None
+    assert f"::error title={title}::" in result.stdout.decode()
 
 
 @pytest.mark.parametrize(
