@@ -487,40 +487,44 @@ jobs:
           set -euo pipefail
           verdict="${REVIEW_VERDICT:-}"
 
+          # Corroborate: same head, this run's external id, and an issuer this
+          # repository trusts — github-actions, or the configured App when an id
+          # is set. A check that cannot be attributed is ignored, never trusted.
           # Name-filtered and paged so a large CI matrix cannot push the check
-          # off the first page.
+          # off the first page. The check completes moments before this step and
+          # GitHub can still list it as missing or unfinished, so a run that has
+          # a verdict asks again before it treats the check as absent.
           expected_external="${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}"
-          checks=""; queried=""
+          check=""; queried=""
           for attempt in $(seq 1 5); do
             if checks="$(gh api "/repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=mergecraft-approval&filter=all&per_page=100")"; then
-              queried="yes"; break
+              queried="yes"
+              check="$(printf '%s' "${checks}" | jq -r \
+                --arg head "${HEAD_SHA}" \
+                --arg ext "${expected_external}" \
+                --arg app "${EXPECTED_APP_ID:-}" '
+                  [ .check_runs[]
+                    | select(.name == "mergecraft-approval")
+                    | select(.head_sha == $head)
+                    | select(.external_id == $ext)
+                    | select((.app.slug // "") == "github-actions"
+                             or ($app != "" and ((.app.id // 0) | tostring) == $app))
+                  ]
+                  | sort_by(.completed_at // .started_at)
+                  | last
+                  | "\(.conclusion // "")"
+                ')"
+              if [ -n "${check}" ] || [ -z "${verdict}" ]; then break; fi
+              echo "No finished mergecraft-approval check from this run yet (attempt ${attempt}/5)." >&2
+            else
+              echo "check-runs query failed (attempt ${attempt}/5)." >&2
             fi
-            echo "check-runs query failed (attempt ${attempt}/5); retrying in 5s…" >&2
-            sleep 5
+            if [ "${attempt}" -lt 5 ]; then sleep 5; fi
           done
           if [ -z "${queried}" ]; then
             echo "::error title=mergeCraft approval unknown::Could not query check-runs for ${HEAD_SHA} after retries, so the review result cannot be corroborated. Failing closed; re-run this job."
             exit 1
           fi
-
-          # Corroborate: same head, this run's external id, and an issuer this
-          # repository trusts — github-actions, or the configured App when an id
-          # is set. A check that cannot be attributed is ignored, never trusted.
-          check="$(printf '%s' "${checks}" | jq -r \
-            --arg head "${HEAD_SHA}" \
-            --arg ext "${expected_external}" \
-            --arg app "${EXPECTED_APP_ID:-}" '
-              [ .check_runs[]
-                | select(.name == "mergecraft-approval")
-                | select(.head_sha == $head)
-                | select(.external_id == $ext)
-                | select((.app.slug // "") == "github-actions"
-                         or ($app != "" and ((.app.id // 0) | tostring) == $app))
-              ]
-              | sort_by(.completed_at // .started_at)
-              | last
-              | "\(.conclusion // "")"
-            ')"
 
           # A blocking or approving packet/check is terminal even if the
           # container exited nonzero. Only infrastructure can hand off a
