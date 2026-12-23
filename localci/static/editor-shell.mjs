@@ -29,11 +29,24 @@ function allowed(payload, keys, required) {
     && Object.keys(payload).every(key => keys.includes(key));
 }
 
+function validationBound(detail) {
+  const item = detail[0];
+  const field = Array.isArray(item?.loc) && item.loc.at(-1);
+  if (!['timeoutSeconds', 'tokenCeiling'].includes(field)) return null;
+  if (item.type === 'less_than_equal' && Number.isSafeInteger(item.ctx?.le)) return `${field}: Maximum ${item.ctx.le}`;
+  if (item.type === 'greater_than_equal' && Number.isSafeInteger(item.ctx?.ge)) return `${field}: Minimum ${item.ctx.ge}`;
+  return null;
+}
+
 function refusal(error) {
   const body = error?.body;
-  const code = error?.code || body?.code || body?.error?.code || 'request-failed';
-  const detail = error?.detail ?? body?.detail ?? error?.message ?? 'The request failed';
-  return {code, message: typeof detail === 'string' ? detail : 'The request failed'};
+  const raw = error?.code || body?.code || body?.error?.code;
+  const code = typeof raw === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(raw) ? raw : 'request-failed';
+  const detail = error?.detail ?? body?.detail ?? body?.error?.message ?? error?.message;
+  const fallback = {code, message: 'The request failed'};
+  if (Array.isArray(detail)) return {code, message: validationBound(detail) || fallback.message};
+  if (typeof detail !== 'string' || detail.length > 512 || /[\r\n]|bearer\s|(?:password|token|key|secret)\s*[:=]/i.test(detail)) return fallback;
+  return {code, message: detail};
 }
 
 function validKeyName(name) {

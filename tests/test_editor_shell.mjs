@@ -807,3 +807,19 @@ test('retiring a frame during confirmation prevents the pending write', async ()
   await save;
   assert.deepEqual(h.calls, []);
 });
+
+test('structured validation exposes only supported fields and numeric bounds', async () => {
+  for (const [field, expected] of [['timeoutSeconds', 'timeoutSeconds: Maximum 3000'], ['private', 'The request failed']]) {
+    const detail = [{loc: ['body', 'settings', field], type: 'less_than_equal', ctx: {le: 3000},
+      input: 'private value', msg: 'private value'}];
+    const h = makeShell({api: async () => { throw {body: {detail, code: 'invalid'}}; }});
+    await send(h, data('load', {}));
+    assert.deepEqual(reply(h).message.error, {code: 'invalid', message: expected});
+  }
+});
+
+test('unexpected compute diagnostics cannot expose input to the frame', async () => {
+  const h = makeShell({api: async () => { throw {body: {error: {code: 'bad value', message: 'token=private'}}}; }});
+  await send(h, data('compute', {name: 'edit', body: {}}));
+  assert.deepEqual(reply(h).message.error, {code: 'request-failed', message: 'The request failed'});
+});

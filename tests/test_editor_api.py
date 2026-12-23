@@ -863,3 +863,27 @@ def test_a_repository_without_a_provider_credential_reports_it_before_a_run(edit
 
     off = {**draft, "settings": {**SETTINGS, "review": False}}
     assert editor.http.post(url("o/r", "/effective"), json=off).json()["blockers"] == []
+
+
+def test_list_checks_credentials_before_load_and_after_adding_an_alternate(editor):
+    store = editor.controller.store
+    store.execute("UPDATE secrets SET name='other' WHERE repo=?", ("o/r",))
+
+    def listed():
+        return next(row for row in editor.http.get(f"{API}/repos").json() if row["repo"] == "o/r")
+
+    assert listed()["blockers"] == [NO_REVIEW_CREDENTIAL]
+    editor.http.get(url("o/r"))
+    store.execute("UPDATE secrets SET name='review:ALTERNATE_API_KEY' WHERE repo=?", ("o/r",))
+    assert listed()["blockers"] == []
+    draft = {"baseText": None, "settings": SETTINGS, "pipeline": []}
+    assert editor.http.post(url("o/r", "/effective"), json=draft).json()["blockers"] == []
+
+
+def test_timeout_bound_does_not_echo_the_value(editor):
+    body = {**WRITE_BODY, "settings": {**SETTINGS, "timeoutSeconds": 3060}}
+    response = editor.http.put(url("o/r", "/review"), json=body)
+    assert response.status_code == 422
+    assert "timeoutSeconds" in response.json()["detail"]
+    assert "3000" in response.text
+    assert "3060" not in response.text
