@@ -781,3 +781,29 @@ test('only the first load after a write asks the page to read the list again', a
   await send(harness, data('load', {}, 4));
   assert.equal(reloads, 1);
 });
+
+test('retiring a frame suppresses late replies, saves and messages on its replacement', async () => {
+  let finish;
+  const saved = [];
+  const h = makeShell({api: () => new Promise(resolve => { finish = resolve; }),
+    ui: {saved: message => saved.push(message)}});
+  const save = send(h, data('save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: [], summary: []}));
+  await Promise.resolve();
+  h.shell.dispose();
+  const next = fakeFrame();
+  h.ui.frameWindow = () => next;
+  finish({});
+  await save;
+  await send(h, data('dirty', {dirty: true}), {source: next});
+  assert.equal(h.shell.dirty, false);
+  assert.deepEqual(next.messages, []);
+  assert.deepEqual(saved, []);
+});
+
+test('retiring a frame during confirmation prevents the pending write', async () => {
+  const h = makeShell();
+  const save = send(h, data('save-my-ci', {revision: REVISION, settings: SETTINGS, pipeline: [], summary: []}));
+  h.shell.dispose();
+  await save;
+  assert.deepEqual(h.calls, []);
+});

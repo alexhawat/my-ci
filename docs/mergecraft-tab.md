@@ -106,6 +106,9 @@ my-ci reads the base revision.
 | `contract-mismatch` | my-ci speaks editor contract N and the review image speaks M. Update my-ci, or rebuild the review image, so that they match. |
 | no answer | The editor did not answer. It may still be starting, or the connection was interrupted. **Try again** loads it once more; if it keeps failing, check that the dashboard is open at the address in `LOCALCI_URL`. |
 
+Retry starts a new session. Switching repositories retires the old session, so delayed replies
+cannot change the next editor. Selecting an already connected repository keeps the draft intact.
+
 If **Try again** never helps, the usual cause is a dashboard opened under a hostname that is not
 `LOCALCI_URL`: the editor allows framing by that one origin only. Open the dashboard through the
 address in `LOCALCI_URL` (the same address the rest of the dashboard uses) and reload.
