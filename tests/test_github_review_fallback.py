@@ -18,6 +18,72 @@ def job_step(job, label):
     return next(step["run"] for step in steps if step.get("id", step.get("name")) == label)
 
 
+def run_claude_gate(tmp_path, packet, check, kind, settings, stale=None, stale_reads=0):
+    check_runs = (
+        [
+            {
+                "head_sha": HEAD,
+                "external_id": "12:2",
+                "name": "mergecraft-approval",
+                "app": {"slug": "github-actions"},
+                "conclusion": check,
+            }
+        ]
+        if check
+        else []
+    )
+    # An unrelated approving check must never suppress a needed backup.
+    check_runs.append(
+        {
+            "head_sha": HEAD,
+            "external_id": "12:1",
+            "name": "mergecraft-approval",
+            "app": {"slug": "github-actions"},
+            "conclusion": "success",
+        }
+    )
+    gh = tmp_path / "gh"
+    # The first `stale_reads` queries answer with what GitHub listed earlier.
+    gh.write_text(
+        '#!/bin/sh\necho read >> "$READS"\n'
+        'if [ "$(wc -l < "$READS")" -le "$STALE_READS" ]; then printf "%s" "$STALE_RESPONSE"\n'
+        'else printf "%s" "$CHECK_RESPONSE"; fi\n'
+    )
+    gh.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\n")
+    sleep.chmod(0o755)
+    output = tmp_path / "output"
+    env = (
+        os.environ
+        | {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CHECK_RESPONSE": json.dumps({"check_runs": check_runs}),
+            "STALE_RESPONSE": json.dumps({"check_runs": stale or []}),
+            "STALE_READS": str(stale_reads),
+            "READS": str(tmp_path / "reads"),
+            "REPO": "example/project",
+            "GITHUB_RUN_ID": "12",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "HEAD_SHA": HEAD,
+            "REVIEW_VERDICT": packet,
+            "REVIEW_SKIP_RECOGNIZER": "",
+            "REVIEWED_HEAD_SHA": "",
+            "HAS_SDK_AUTH": "true",
+            "ACTION_OUTCOME": "failure",
+            "FAILOVER_ELIGIBLE": "false",
+            "DIAGNOSTIC": "",
+            "FAILURE_KIND": kind,
+            "NO_OUTPUT": str(not packet and not kind).lower(),
+        }
+        | settings
+    )
+    result = subprocess.run(["bash", "-c", job_step("primary", "gate")], env=env, capture_output=True)
+    return result, output.read_text().strip() if output.exists() else None
+
+
 @pytest.mark.parametrize(
     "packet,check,kind,settings,expected",
     [
@@ -64,61 +130,47 @@ def job_step(job, label):
     ],
 )
 def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
-    check_runs = (
-        [
-            {
-                "head_sha": HEAD,
-                "external_id": "12:2",
-                "name": "mergecraft-approval",
-                "app": {"slug": "github-actions"},
-                "conclusion": check,
-            }
-        ]
-        if check
-        else []
-    )
-    # An unrelated approving check must never suppress a needed backup.
-    check_runs.append(
-        {
-            "head_sha": HEAD,
-            "external_id": "12:1",
-            "name": "mergecraft-approval",
-            "app": {"slug": "github-actions"},
-            "conclusion": "success",
-        }
-    )
-    gh = tmp_path / "gh"
-    gh.write_text('#!/bin/sh\nprintf "%s" "$CHECK_RESPONSE"\n')
-    gh.chmod(0o755)
-    output = tmp_path / "output"
-    env = (
-        os.environ
-        | {
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "CHECK_RESPONSE": json.dumps({"check_runs": check_runs}),
-            "REPO": "example/project",
-            "GITHUB_RUN_ID": "12",
-            "GITHUB_RUN_ATTEMPT": "2",
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
-            "HEAD_SHA": HEAD,
-            "REVIEW_VERDICT": packet,
-            "REVIEW_SKIP_RECOGNIZER": "",
-            "REVIEWED_HEAD_SHA": "",
-            "HAS_SDK_AUTH": "true",
-            "ACTION_OUTCOME": "failure",
-            "FAILOVER_ELIGIBLE": "false",
-            "DIAGNOSTIC": "",
-            "FAILURE_KIND": kind,
-            "NO_OUTPUT": str(not packet and not kind).lower(),
-        }
-        | settings
-    )
-    result = subprocess.run(["bash", "-c", job_step("primary", "gate")], env=env, capture_output=True)
+    result, output = run_claude_gate(tmp_path, packet, check, kind, settings)
     assert (result.returncode == 0) == (expected is not None), result.stderr
-    assert (output.read_text().strip() if output.exists() else None) == (
-        f"reviewer={expected}" if expected else None
-    )
+    assert output == (f"reviewer={expected}" if expected else None)
+
+
+UNFINISHED = {
+    "head_sha": HEAD,
+    "external_id": "12:2",
+    "name": "mergecraft-approval",
+    "app": {"slug": "github-actions"},
+    "status": "in_progress",
+    "conclusion": None,
+}
+
+
+@pytest.mark.parametrize("stale", [[], [UNFINISHED]], ids=["missing", "unfinished"])
+@pytest.mark.parametrize("check,expected", [("success", "reviewer=claude"), ("failure", None)])
+def test_claude_gate_waits_for_its_own_check(tmp_path, stale, check, expected):
+    result, output = run_claude_gate(tmp_path, check, check, "", POLICY, stale, 2)
+    assert (result.returncode == 0) == (expected is not None), result.stderr
+    assert output == expected
+    assert len((tmp_path / "reads").read_text().split()) == 3
+
+
+def test_claude_gate_fails_when_its_check_never_appears(tmp_path):
+    result, output = run_claude_gate(tmp_path, "success", "", "", POLICY)
+    assert result.returncode == 1 and output is None
+    assert "::error title=mergeCraft review incomplete::" in result.stdout.decode()
+    assert len((tmp_path / "reads").read_text().split()) == 5
+
+
+@pytest.mark.parametrize(
+    "recognizer,title",
+    [("supersededHead", "mergeCraft review superseded"), ("", "mergeCraft requested changes")],
+)
+def test_claude_gate_names_a_superseded_run(tmp_path, recognizer, title):
+    settings = {"REVIEW_SKIP_RECOGNIZER": recognizer, **POLICY}
+    result, output = run_claude_gate(tmp_path, "neutral", "neutral", "", settings)
+    # It must not pass: nothing reviewed this commit.
+    assert result.returncode == 1 and output is None
+    assert f"::error title={title}::" in result.stdout.decode()
 
 
 @pytest.mark.parametrize(
