@@ -36,7 +36,11 @@
 <p class="muted lanes-intro">Each lane moves matching pull requests to its staging branch, follows their checks and merges the green ones there. Controls here are requests: the execution worker applies them at the lane's next pass. Rules are edited in Repositories → Configure → Lanes.</p>
 <p id="lanes-status" class="muted" role="status"></p><p id="lanes-announce" class="lanes-announce" role="status" aria-live="polite"></p><div id="lanes-list"></div><section id="lane-inspector" class="evidence-panel" aria-label="Selected lane attempt" hidden></section></section>
 <section id="mergecraft" class="view" hidden>
-<div class="section-head"><button type="button" class="button" id="mergecraft-toggle" aria-controls="mergecraft-nav" aria-keyshortcuts="Control+k Meta+k">Repositories</button><strong id="mergecraft-current"></strong></div>
+<div class="section-head"><button type="button" class="button" id="mergecraft-toggle" aria-controls="mergecraft-nav" aria-keyshortcuts="Control+k Meta+k">Repositories</button><strong id="mergecraft-current"></strong>
+<small class="muted" id="mergecraft-revision"></small>
+<span id="mergecraft-connection" role="status"></span>
+<button type="button" class="text-button" id="mergecraft-reload" hidden>Reload editor</button></div>
+<button type="button" class="button" id="mergecraft-return" hidden>Return to draft</button>
 <p id="mergecraft-status" class="muted" role="status"></p>
 <p id="mergecraft-banner" class="help-box" role="status" hidden>my-ci does not review this repository; nothing can be saved from here</p>
 <div id="mergecraft-workspace">

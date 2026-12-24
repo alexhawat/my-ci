@@ -32,7 +32,13 @@ function drive(ready) {
   switch (scenario) {
     case 'ready-only':
       break;
+    case 'dirty-loaded':
+      send('load', {});
+      send('dirty', {dirty: true});
+      break;
+    case 'dirty-save':
     case 'save-my-ci':
+      if (scenario === 'dirty-save') send('dirty', {dirty: true});
       send('save-my-ci', {
         revision: 'a4ff1559f95837bf', settings, pipeline: [],
         summary: ['Raise the review budget', '<img src=x onerror="window.__frameXss=1">'],

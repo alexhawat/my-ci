@@ -823,3 +823,14 @@ test('unexpected compute diagnostics cannot expose input to the frame', async ()
   await send(h, data('compute', {name: 'edit', body: {}}));
   assert.deepEqual(reply(h).message.error, {code: 'request-failed', message: 'The request failed'});
 });
+
+test('credential storage refusals never relay server echoes to the editor', async () => {
+  const value = 'synthetic-private-input';
+  const h = makeShell({
+    ui: {askKey: async () => value},
+    api: async () => { throw {body: {code: value, detail: `Invalid input ${value}`}}; },
+  });
+  await send(h, data('set-key', {name: 'OPENAI_API_KEY'}, 41));
+  assert.ok(!JSON.stringify(h.frame.messages).includes(value));
+  assertRefusal(reply(h).message, 41, 'request-failed');
+});

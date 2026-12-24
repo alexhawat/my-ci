@@ -50,6 +50,13 @@ and no `local-review-pipeline` file.
 
 ## Where a save goes
 
+The workspace shows the selected repository, loaded branch and short settings revision.
+Resizing the window or toggling Repositories keeps the editor and undo history mounted.
+If a refresh fails while a draft is open, **Return to draft** focuses that same session.
+**Reload editor** starts over from the server and asks before discarding unsaved changes.
+No draft is saved in browser storage. A closed tab, lost frame or browser crash can lose
+unsaved edits. Retrying after session loss starts fresh and never repeats a write.
+
 - **my-ci settings and my-ci reviewers** are stored at once through the same validation and the
   same code path as **Repositories → Configure**, and are refused if the stored settings changed
   since the editor read them.

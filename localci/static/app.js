@@ -975,6 +975,10 @@ function mergecraftDropFrame() {
   mergecraftDirty(false);
   if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
   mergecraftData.ready = false;
+  $('mergecraft-revision').textContent = '';
+  $('mergecraft-connection').textContent = '';
+  $('mergecraft-reload').hidden = true;
+  $('mergecraft-return').hidden = true;
   mergecraftData.shell?.dispose();
   mergecraftData.shell = null;
   mergecraftData.frameRepo = null;
@@ -982,6 +986,7 @@ function mergecraftDropFrame() {
   if (mergecraftData.frame) { mergecraftData.frame.remove(); mergecraftData.frame = null; }
 }
 function mergecraftDirty(flag) {
+  if (mergecraftData.ready) $('mergecraft-connection').textContent = flag ? 'Connected · Unsaved changes' : 'Connected';
   if (flag) window.addEventListener('beforeunload', mergecraftBeforeUnload);
   else window.removeEventListener('beforeunload', mergecraftBeforeUnload);
 }
@@ -1014,6 +1019,7 @@ function mergecraftAskKey(name) {
       $('mergecraft-key-save').removeEventListener('click', save);
       $('mergecraft-key-cancel').removeEventListener('click', cancel);
       dialog.removeEventListener('close', close);
+      $('mergecraft-key-value').value = '';
       if (dialog.open) dialog.close();
       resolve(value);
     };
@@ -1032,10 +1038,15 @@ function mergecraftAskKey(name) {
   });
 }
 function mergecraftUi() {
+  let branch = '';
   return {
     frameWindow: () => mergecraftData.frame?.contentWindow || null,
     theme: () => document.documentElement.dataset.theme || 'light',
-    readOnly: () => Boolean(mergecraftRow()?.readOnly),
+    readOnly: () => !mergecraftRow() || mergecraftRow().readOnly || mergecraftData.editor?.editor?.state !== 'ready',
+    loaded: (name, revision) => {
+      if (typeof name === 'string') branch = name;
+      $('mergecraft-revision').textContent = [branch, typeof revision === 'string' && revision.slice(0, 8)].filter(Boolean).join(' · ');
+    },
     confirm: (action, explanation, options) => confirmAction(action, explanation, options),
     askKey: name => mergecraftAskKey(name),
     openRun: id => {
@@ -1047,6 +1058,8 @@ function mergecraftUi() {
     ready: () => {
       if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
       mergecraftData.ready = true;
+      $('mergecraft-connection').textContent = 'Connected';
+      $('mergecraft-reload').hidden = false;
     },
     // The frame that asked for the write gets its reply and reloads by itself; a `reload`
     // event is only for a change made outside it (the Configure dialog).
@@ -1062,6 +1075,15 @@ function renderMergecraftPanel() {
   const panel = $('mergecraft-panel');
   const row = mergecraftRow();
   const state = mergecraftData.editor?.editor?.state;
+  const live = mergecraftData.frame && mergecraftData.frameRepo === mergecraftData.selected;
+  if (live && mergecraftData.shell?.dirty && (!row || state !== 'ready' || mergecraftData.error)) {
+    $('mergecraft-status').textContent = 'Refresh failed. The draft is still open in this tab. Reloading will discard unsaved changes.';
+    $('mergecraft-connection').textContent = 'Interrupted · Unsaved changes';
+    $('mergecraft-return').hidden = false;
+    return;
+  }
+  $('mergecraft-return').hidden = true;
+  if (live && mergecraftData.ready) mergecraftDirty(mergecraftData.shell.dirty);
   if (!row || state !== 'ready') {
     mergecraftDropFrame();
     if (!row) replaceHTML(panel, '<p class="muted">Choose a repository to open its review pipeline.</p>');
@@ -1073,12 +1095,18 @@ function renderMergecraftPanel() {
   mergecraftDropFrame();
   mergecraftData.frameRepo = row.repo;
   mergecraftData.panelMode = 'frame';
+  $('mergecraft-connection').textContent = 'Connecting…';
   panel.replaceChildren();
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.setAttribute('src', '/mergecraft/static/hosted.html');
   frame.setAttribute('title', 'mergeCraft pipeline editor');
+  let loaded = false;
+  frame.addEventListener('load', () => {
+    if (loaded && mergecraftData.frame === frame) mergecraftLostFrame();
+    loaded = true;
+  });
   panel.append(frame);
   mergecraftData.frame = frame;
   mergecraftData.shell = createShell({repo: row.repo, origin: 'null', api, ui: mergecraftUi()});
@@ -1090,6 +1118,23 @@ function renderMergecraftPanel() {
       <p class="muted">If it keeps failing, check the address: the editor can be framed only from the address in <code>LOCALCI_URL</code>.</p>`);
   }, 10000);
 }
+function mergecraftLostFrame() {
+  ++mergecraftData.request;
+  $('mergecraft-status').textContent = '';
+  mergecraftDropFrame();
+  replaceHTML($('mergecraft-panel'), `<p>The editor session ended. Unsaved changes cannot be recovered.</p>
+    <button type="button" class="button" data-mergecraft-retry>Try again</button>`);
+}
+new MutationObserver(() => {
+  if (mergecraftData.frame && !mergecraftData.frame.isConnected) mergecraftLostFrame();
+}).observe($('mergecraft-panel'), {childList: true});
+$('mergecraft-return').addEventListener('click', () => mergecraftData.frame?.focus());
+$('mergecraft-reload').addEventListener('click', async () => {
+  const frame = mergecraftData.frame;
+  if (!frame || !await mergecraftCanLeave(null, true) || frame !== mergecraftData.frame) return;
+  mergecraftLeave();
+  await loadMergecraft(mergecraftData.selected);
+});
 $('mergecraft-list').addEventListener('click', async event => {
   const button = event.target.closest('[data-mergecraft-repo],[data-pin],[data-shortcut]');
   if (!button) return;

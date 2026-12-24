@@ -116,6 +116,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     if (!exact(payload, [])) return refuse(id, 'bad-payload', 'load takes an empty payload');
     try {
       const answer = await api(`/editor/v1/repos/${repoPath(repo)}`);
+      if (!disposed) ui.loaded?.(answer.base?.branch, answer.revision);
       const reply = succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
       if (wrote && !disposed) {
         wrote = false;
@@ -236,6 +237,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
           method: 'PUT',
           body: JSON.stringify({revision: payload.revision, settings: payload.settings, pipeline: payload.pipeline}),
         });
+        if (!disposed) ui.loaded?.(undefined, answer.revision);
         saved(`Review settings saved for ${repo}. They apply from the next run or retry.`);
         return succeed(id, answer);
       } catch (error) {
@@ -306,9 +308,10 @@ export function createShell({repo, origin = 'null', api, ui}) {
         });
         saved(`Key ${payload.name} stored for ${repo}.`);
         return succeed(id, {stored: true});
-      } catch (error) {
-        const {code, message} = refusal(error);
-        return refuse(id, code, message);
+      } catch {
+        // This is the only request carrying a private value. Neither a server error
+        // code nor its text is safe to forward if the endpoint echoes that input.
+        return refuse(id, 'request-failed', 'Could not confirm key storage. Check the stored names before retrying.');
       }
     });
   }
