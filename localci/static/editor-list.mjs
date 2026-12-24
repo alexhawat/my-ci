@@ -29,3 +29,14 @@ export function editorRows(repos) {
     }))
     .sort((a, b) => rank(a) - rank(b) || a.repo.localeCompare(b.repo));
 }
+
+export const groups = ['Review on', 'Run with review off', 'Watched', 'Off'];
+export const groupName = row => groups[rank(row)];
+
+export function explorer(rows, {query = '', mode = '', pins = [], recent = []}) {
+  const match = query.trim().toLowerCase();
+  const matches = rows.filter(row => row.repo.toLowerCase().includes(match)
+    && (!mode || String(rank(row)) === mode));
+  const names = new Set(matches.map(row => row.repo));
+  return {rows: matches, pins: pins.filter(id => names.has(id)), recent: recent.filter(id => names.has(id))};
+}

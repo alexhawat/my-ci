@@ -8,6 +8,11 @@ answer `404`.
 
 ## What the tab shows
 
+- **Find a repository.** Open Repositories with Ctrl+K or Cmd+K in the dashboard. Search
+  by owner or name, narrow the list by mode, and use the arrow keys and Enter to open a
+  result. Escape closes the navigator. Clear restores all repositories. Stars and recent
+  selections are shortcuts for this dashboard page only. Filtering preserves the current
+  editor, including unsaved work.
 - **The repository list.** One row per repository with whether review is on, where its reviewers
   come from (`my-ci pipeline · N reviewers`, `base config`, or `review off`), the failure
   threshold, and the first problem that would block the next review, a missing provider

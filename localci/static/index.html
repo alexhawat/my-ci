@@ -35,11 +35,18 @@
 <section id="lanes" class="view" hidden>
 <p class="muted lanes-intro">Each lane moves matching pull requests to its staging branch, follows their checks and merges the green ones there. Controls here are requests: the execution worker applies them at the lane's next pass. Rules are edited in Repositories → Configure → Lanes.</p>
 <p id="lanes-status" class="muted" role="status"></p><p id="lanes-announce" class="lanes-announce" role="status" aria-live="polite"></p><div id="lanes-list"></div><section id="lane-inspector" class="evidence-panel" aria-label="Selected lane attempt" hidden></section></section>
-<section id="mergecraft" class="view" hidden><div class="section-head"><h2>mergeCraft</h2></div>
+<section id="mergecraft" class="view" hidden>
+<div class="section-head"><button type="button" class="button" id="mergecraft-toggle" aria-controls="mergecraft-nav" aria-keyshortcuts="Control+k Meta+k">Repositories</button><strong id="mergecraft-current"></strong></div>
 <p id="mergecraft-status" class="muted" role="status"></p>
 <p id="mergecraft-banner" class="help-box" role="status" hidden>my-ci does not review this repository; nothing can be saved from here</p>
-<div id="mergecraft-panel" role="status"></div>
-<div id="mergecraft-list"></div></section>
+<div id="mergecraft-workspace">
+<nav id="mergecraft-nav" aria-label="Review repositories">
+<input type="search" id="mergecraft-search" placeholder="Search owner/repository" aria-label="Search repositories">
+<div class="editor-choice"><select id="mergecraft-filter" aria-label="Filter by mode"><option value="">All modes</option><option value="0">Review on</option><option value="1">Run with review off</option><option value="2">Watched</option><option value="3">Off</option></select>
+<button class="text-button" id="mergecraft-clear" type="button">Clear</button></div>
+<small class="muted" id="mergecraft-count" role="status"></small>
+<div id="mergecraft-list"></div></nav>
+<div id="mergecraft-panel" role="status"></div></div></section>
 <section id="runs" class="view" hidden><div class="section-head"><h2>Run history</h2><input id="run-search" type="search" placeholder="Search every column, PR number or title…" aria-label="Search all run history columns"><span id="history-count" class="muted"></span></div><div class="history-filters"><fieldset id="run-repo" class="category-filter" data-categories=""><legend>Repository</legend><div class="category-rows"></div></fieldset><fieldset id="run-result" class="category-filter" data-categories="Queued, Running, Success, Failure, Error, Blocked, Cancelled, Skipped"><legend>Result</legend><div class="category-rows"></div></fieldset><label>Created<select id="run-period" aria-controls="run-dates"><option value="0">Any time</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="custom">Custom period</option></select></label><fieldset id="run-dates" class="custom-dates" hidden><legend>Created dates</legend><label>From<input id="run-from" type="date" aria-describedby="run-date-hint"></label><label>Through<input id="run-through" type="date" aria-describedby="run-date-hint"></label><small id="run-date-hint" class="muted" aria-live="polite">Choose one date for a single day, or both for a date range.</small></fieldset><button id="history-reset" class="button">Reset filters &amp; sorting</button></div><div class="ledger-controls"><label><input type="checkbox" id="history-group"> Group by pull request</label><column-picker for="runs"></column-picker>
 <label class="ledger-sort">Sort by<select id="history-order"></select></label><button class="button ledger-sort" id="history-direction">Newest first</button></div><div id="all-runs"></div></section>
 <section id="logs" class="view" hidden>
