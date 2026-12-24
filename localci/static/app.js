@@ -20,7 +20,7 @@ import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
 import {MAX_LANES, MAX_MATCHERS, addValues, authorSuggestions, emptyMatcher, labelSuggestions, laneStatus, laneSummary, laneTemplates, prefixSuggestions, splitValues, stagingNote, targetOptions, templateLane} from './lane-editor.mjs';
 import {mergecraftPrSummary, reviewThresholdLabel} from './mergecraft-ui.mjs';
-import {editorRows, reviewersSentence} from './editor-list.mjs';
+import {editorRows, explorer, groupName, reviewersSentence} from './editor-list.mjs';
 import {createShell, EDITOR_CONTRACT} from './editor-shell.mjs';
 import {externalEvidence, githubNotes, localEvidence, localResult, mergeMethods, mergeReadiness, prColumns, prRows, prState} from './prs.mjs';
 const $ = id => document.getElementById(id);
@@ -876,13 +876,84 @@ async function loadMergecraft(repo = null) {
   mergecraftData.selected = repo || null;
   renderMergecraft();
 }
+const narrowEditor = matchMedia('(max-width: 760px)');
+// Scoped to this dashboard page. Never retain a repository after it disappears.
+let pins = [], recent = [];
+function showExplorer(open) {
+  $('mergecraft-nav').hidden = !open;
+  $('mergecraft-toggle').setAttribute('aria-expanded', String(open));
+}
+function renderExplorer() {
+  const result = explorer(mergecraftData.rows, {
+    query: $('mergecraft-search').value, mode: $('mergecraft-filter').value, pins, recent,
+  });
+  const selected = mergecraftData.selected;
+  $('mergecraft-count').textContent = `${result.rows.length} of ${mergecraftData.rows.length} repositories`;
+  const shortcut = (title, names) => names.length ? `<h3>${title}</h3>` + names.map(id =>
+    `<button class="text-button" type="button" data-shortcut="${esc(id)}">${esc(id)}</button>`).join('') : '';
+  let last = '';
+  const list = result.rows.map(row => {
+    const group = groupName(row);
+    const heading = last === group ? '' : `<h3>${group}</h3>`;
+    last = group;
+    const pinned = pins.includes(row.repo);
+    return `${heading}<div class="editor-choice">
+      <button type="button" class="button${row.repo === selected ? ' primary' : ''}" data-mergecraft-repo="${esc(row.repo)}" aria-pressed="${row.repo === selected}">
+      <strong>${esc(row.repo)}</strong><small>${esc(row.sentence)} · ${esc(row.threshold || 'No threshold')}${row.blocker ? ' · ' + esc(row.blocker) : ''}</small></button>
+      <button type="button" class="text-button" data-pin="${esc(row.repo)}" aria-pressed="${pinned}" aria-label="Pin ${esc(row.repo)}">${pinned ? '★' : '☆'}</button></div>`;
+  }).join('');
+  replaceHTML($('mergecraft-list'), shortcut('Pinned', result.pins) + shortcut('Recent', result.recent) +
+    (list || '<p class="muted">No matching repositories.</p>'));
+}
+$('mergecraft-search').addEventListener('input', renderExplorer);
+$('mergecraft-filter').addEventListener('change', renderExplorer);
+$('mergecraft-clear').addEventListener('click', () => {
+  $('mergecraft-search').value = $('mergecraft-filter').value = '';
+  renderExplorer();
+  $('mergecraft-search').focus();
+});
+$('mergecraft-toggle').addEventListener('click', () => {
+  showExplorer($('mergecraft-nav').hidden);
+  if (!$('mergecraft-nav').hidden) $('mergecraft-search').focus();
+});
+document.addEventListener('keydown', event => {
+  if (currentView !== 'mergecraft' || !mergecraft() || document.querySelector('dialog[open]') || event.isComposing) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    showExplorer(true);
+    $('mergecraft-search').focus();
+    return;
+  }
+  if (!$('mergecraft-nav').contains(event.target)) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    showExplorer(false);
+    $('mergecraft-toggle').focus();
+    return;
+  }
+  const buttons = [...$('mergecraft-list').querySelectorAll('[data-mergecraft-repo]')];
+  const index = buttons.indexOf(event.target);
+  if (index < 0 && event.target !== $('mergecraft-search')) return;
+  if (event.key === 'Enter' && index < 0) {
+    event.preventDefault();
+    buttons[0]?.click();
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const next = index + (event.key === 'ArrowDown' ? 1 : -1);
+    (buttons[next] || $('mergecraft-search')).focus();
+  }
+});
 function renderMergecraft() {
   if (!mergecraft()) return;
   $('mergecraft-status').textContent = mergecraftData.error;
-  const selected = mergecraftData.selected;
-  const list = mergecraftData.rows.map(row => `<button type="button" class="button${row.repo === selected ? ' primary' : ''}" data-mergecraft-repo="${esc(row.repo)}" aria-pressed="${row.repo === selected}">
-    <strong>${esc(row.repo)}</strong><small>${esc(row.sentence)} · ${esc(row.threshold || 'No threshold')}${row.blocker ? ' · ' + esc(row.blocker) : ''}</small></button>`).join('');
-  replaceHTML($('mergecraft-list'), list ? `<div class="button-row">${list}</div>` : '<p class="muted">No repositories.</p>');
+  const available = explorer(mergecraftData.rows, {pins, recent});
+  pins = available.pins;
+  recent = available.recent;
+  const selected = mergecraftRow()?.repo;
+  if (selected) recent = [selected, ...recent.filter(id => id !== selected)].slice(0, 5);
+  $('mergecraft-current').textContent = selected || 'Choose a repository';
+  if (!$('mergecraft-toggle').hasAttribute('aria-expanded') || !selected) showExplorer(!selected || !narrowEditor.matches);
+  renderExplorer();
   $('mergecraft-banner').hidden = !mergecraftRow()?.readOnly;
   renderMergecraftPanel();
 }
@@ -1020,15 +1091,23 @@ function renderMergecraftPanel() {
   }, 10000);
 }
 $('mergecraft-list').addEventListener('click', async event => {
-  const button = event.target.closest('[data-mergecraft-repo]');
+  const button = event.target.closest('[data-mergecraft-repo],[data-pin],[data-shortcut]');
   if (!button) return;
-  const repo = button.dataset.mergecraftRepo;
+  const {pin, shortcut, mergecraftRepo} = button.dataset;
+  if (pin) {
+    pins = pins.includes(pin) ? pins.filter(id => id !== pin) : [...pins, pin];
+    renderExplorer();
+    $('mergecraft-list').querySelector(`[data-pin="${CSS.escape(pin)}"]`)?.focus();
+    return;
+  }
+  const repo = mergecraftRepo || shortcut;
+  if (!await mergecraftCanLeave(repo)) { button.focus(); return; }
+  if (narrowEditor.matches) showExplorer(false);
   // The route does not change for the selected repository, so ask again for a missing frame.
   if (repo === mergecraftData.selected) {
     if (!mergecraftData.frame) await loadMergecraft(repo);
     return;
   }
-  if (!await mergecraftCanLeave(repo)) return;
   history.pushState({}, '', routeHref('mergecraft', null, repo));
   applyRoute().catch(error => notice(error.message));
 });

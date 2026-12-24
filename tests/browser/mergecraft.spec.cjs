@@ -32,6 +32,10 @@ async function openTab(page, {fixture = makeFixture(), repo = REPO, query} = {})
 
 const editorRequests = fixture => fixture.requests.filter(row => row.path.startsWith('/api/editor/'));
 
+async function openExplorer(page) {
+  if (await page.locator('#mergecraft-nav').isHidden()) await page.locator('#mergecraft-toggle').click();
+}
+
 async function navClick(page, view) {
   const toggle = page.locator('#menu-toggle');
   if (await toggle.isVisible() && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
@@ -381,6 +385,7 @@ for (const [name, target] of [
     await expect(page.locator('#mergecraft-panel')).toContainText('The editor did not answer');
 
     await script(page, 'ready-only');
+    if (target.includes('mergecraft-repo')) await openExplorer(page);
     await page.locator(target).click();
     await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
     await expect.poll(() => seen.some(reply => reply.id === 1 && reply.ok)).toBe(true);
@@ -430,6 +435,7 @@ test('switching repositories while dirty asks before dropping the frame', async 
   });
   expect(await beforeUnload()).toBe(true);
 
+  await openExplorer(page);
   const relay = page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]');
   await relay.click();
   await expect(page.locator('#confirm-action')).toBeVisible();
@@ -531,4 +537,35 @@ test('with the add-on off the tab is absent and its address shows Overview', asy
   await expect(page.locator('#primary-nav a[data-view="mergecraft"]')).toBeHidden();
   expect(fixture.requests.some(row => row.path.startsWith('/api/editor/'))).toBe(false);
   expect(fixture.requests.some(row => row.path.startsWith('/mergecraft/'))).toBe(false);
+});
+
+test('search, shortcuts and keyboard selection preserve a dirty editor until confirmed', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty');
+  const fixture = await openTab(page);
+  await expect.poll(() => seen.some(reply => reply.id === 2)).toBe(true);
+  const original = page.url();
+  const requests = editorRequests(fixture).length;
+  const frame = await page.locator('#mergecraft-panel iframe').elementHandle();
+  await page.keyboard.press('Control+k');
+  const search = page.locator('#mergecraft-search');
+  await expect(search).toBeFocused();
+  await search.fill('no-such-owner');
+  await expect(page.locator('#mergecraft-list')).toContainText('No matching');
+  await page.locator('#mergecraft-clear').click();
+  await page.locator('[data-pin="example/relay"]').click();
+  await expect(page.locator('[data-shortcut="example/relay"]')).toHaveCount(1);
+  await search.fill('EXAMPLE/REL');
+  await expect(page.locator('#mergecraft-current')).toHaveText(REPO);
+  expect(editorRequests(fixture)).toHaveLength(requests);
+  await search.press('ArrowDown');
+  const destination = page.locator('#mergecraft-list [data-mergecraft-repo="example/relay"]');
+  await expect(destination).toBeFocused();
+  await destination.press('Enter');
+  await page.locator('#confirmation-cancel').click();
+  await expect(destination).toBeFocused();
+  await expect(page).toHaveURL(original);
+  expect(await frame.evaluate(node => node.isConnected)).toBe(true);
+  await destination.press('Escape');
+  await expect(page.locator('#mergecraft-toggle')).toBeFocused();
 });

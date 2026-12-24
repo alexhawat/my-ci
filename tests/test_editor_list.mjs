@@ -78,3 +78,17 @@ test('editorRows leaves the input untouched', async () => {
   editorRows(input);
   assert.deepEqual(input, before);
 });
+
+test('owner-qualified search keeps canonical order and drops inaccessible shortcuts', async () => {
+  const {editorRows, explorer} = await load();
+  const rows = editorRows([repo('beta/tools', {mode: 'watch'}), repo('alpha/tools'), repo('alpha/main')]);
+  const options = {query: ' TOOLS ', pins: ['beta/tools', 'gone/private'], recent: ['alpha/tools']};
+  const result = explorer(rows, options);
+  assert.deepEqual(result.rows.map(row => row.repo), ['alpha/tools', 'beta/tools']);
+  assert.deepEqual(result.pins, ['beta/tools']);
+  assert.deepEqual(result.recent, ['alpha/tools']);
+  assert.deepEqual(explorer(rows, {...options, query: 'beta/tools'}).rows, [rows[2]]);
+  assert.deepEqual(explorer(rows, {...options, mode: '0'}).rows, [rows[1]]);
+  assert.deepEqual(explorer(rows, {...options, query: 'unseen'}).rows, []);
+  assert.equal(rows.length, 3);
+});
