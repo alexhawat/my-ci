@@ -13,7 +13,7 @@ answers").
 
 `mergecraft/` holds mergeCraft's recorded compute answers, copied byte for byte by plan
 0006 from `tests/friend/hosted/contract/` in `alexhawat/mergeCraft` (`main`
-`16a31987`): `contract.json` and the `compute/<case>.request.json` / `.answer.json`
+`367adc96`): `contract.json` and the `compute/<case>.request.json` / `.answer.json`
 pairs, now contract 2. The in-process editor stub in `tests/editor_stub.py` answers from
 them. `contract.json` here says 2, matching my-ci's `EDITOR_CONTRACT` and mergeCraft's
 `CONTRACT_VERSION`.

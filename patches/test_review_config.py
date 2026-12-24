@@ -27,5 +27,5 @@ settings = RepoSettings.model_validate(
 )
 assert settings.review.ignore_paths == ["**/.env", "**/*.pem", "reports/**"]
 assert settings.agents["reviewer"].credential_env == ["LOCALCI_REVIEW_KEY_0_0"]
-assert PACKET_SCHEMA_VERSION == "1.24.0"
+assert PACKET_SCHEMA_VERSION == "1.25.0"
 print("PASS: consumer ignorePaths configuration and evidence schema supported")

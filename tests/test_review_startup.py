@@ -308,7 +308,8 @@ def test_new_image_evidence_schema_preserves_bound_findings(tmp_path, version):
     assert recover_findings(run, directory)
 
 
-def test_evidence_schema_1_24_0_preserves_bound_findings(tmp_path):
+@pytest.mark.parametrize("version", ["1.24.0", "1.25.0"])
+def test_evidence_schema_preserves_bound_findings(tmp_path, version):
     import hashlib
 
     from test_review_evidence import evidence_fixture
@@ -316,14 +317,18 @@ def test_evidence_schema_1_24_0_preserves_bound_findings(tmp_path):
     from localci.review_evidence import bound_packet, recover_findings
 
     store, run, directory, packet, runtime = evidence_fixture(tmp_path)
-    packet["schema_version"] = "1.24.0"
+    packet["schema_version"] = version
+    if version == "1.25.0":
+        packet["coverage"] = {"hunks_covered": 1, "hunks_credited": 2, "credited_pulls": [7]}
     packet["draft_notes"] = []
     path = directory / "mergecraft-evidence.json"
     path.write_text(json.dumps(packet))
     runtime["evidence_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     (directory / "mergecraft-runtime.json").write_text(json.dumps(runtime))
     bound = bound_packet(run, directory)
-    assert bound["schema_version"] == "1.24.0"
+    assert bound["schema_version"] == version
+    if version == "1.25.0":
+        assert bound["coverage"]["hunks_covered"] == 1
     recovered = recover_findings(run, directory)
     assert len(recovered) == 2
     assert {item["fingerprint"] for item in recovered} == {"draft", "final"}

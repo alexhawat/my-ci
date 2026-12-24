@@ -6,7 +6,7 @@ set -euo pipefail
 # Dockerfile.review. No linux/arm64 image is published, so that target first builds
 # the same mergeCraft revision from public source and uses it as the base.
 # No private registry authentication or provider credential is used.
-revision=16a319876ba27637bfce396d09b711f9fe068d06
+revision=367adc9618feb1d19d307cda87d6316a64ad2a46
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 source_dir="$root/runtime/mergecraft-source"
 # Normalize a Docker platform spelling to linux/amd64 or linux/arm64, or fail.
@@ -44,7 +44,7 @@ if [ "$platform" = linux/amd64 ]; then
     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
     --certificate-github-workflow-sha "$revision" "$base_image" >/dev/null
   # D6: the editor contract is read from the verified base image, never guessed.
-  contract=$(docker run --rm --network none --user mergecraft --entrypoint mergecraft \
+  contract=$(docker run --platform "$platform" --rm --network none --user mergecraft --entrypoint mergecraft \
     "$base_image" friend --hosted --print-contract) || {
     printf 'The mergeCraft image for %s has no hosted editor; rebuild it from a revision that does\n' "$revision" >&2
     exit 1
@@ -60,7 +60,7 @@ if [ "$platform" = linux/amd64 ]; then
     --label "org.my-ci.editor-contract=$contract" \
     --tag "$review_image" \
     "$root"
-  built_contract=$(docker run --rm --network none --user mergecraft --entrypoint mergecraft \
+  built_contract=$(docker run --platform "$platform" --rm --network none --user mergecraft --entrypoint mergecraft \
     "$review_image" friend --hosted --print-contract) || {
     printf 'The review image for %s does not answer with its editor contract\n' "$revision" >&2
     exit 1
@@ -94,7 +94,7 @@ docker build \
   --tag "$base_image" \
   "$source_dir"
 # D6: the editor contract is read from the verified base image, never guessed.
-contract=$(docker run --rm --network none --user mergecraft --entrypoint mergecraft \
+contract=$(docker run --platform "$platform" --rm --network none --user mergecraft --entrypoint mergecraft \
   "$base_image" friend --hosted --print-contract) || {
   printf 'The mergeCraft image for %s has no hosted editor; rebuild it from a revision that does\n' "$revision" >&2
   exit 1
@@ -110,7 +110,7 @@ docker build \
   --label "org.my-ci.editor-contract=$contract" \
   --tag "$review_image" \
   "$root"
-built_contract=$(docker run --rm --network none --user mergecraft --entrypoint mergecraft \
+built_contract=$(docker run --platform "$platform" --rm --network none --user mergecraft --entrypoint mergecraft \
   "$review_image" friend --hosted --print-contract) || {
   printf 'The review image for %s does not answer with its editor contract\n' "$revision" >&2
   exit 1
