@@ -48,7 +48,8 @@ function pullMessage(repo, answer) {
 }
 
 export function createShell({repo, origin = 'null', api, ui}) {
-  const window = () => ui.frameWindow();
+  let disposed = false;
+  const window = () => disposed ? null : ui.frameWindow();
   let dirty = false;
   let pending = false;
   let lastPreview = null;
@@ -57,6 +58,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
   let wrote = false;
 
   function saved(message) {
+    if (disposed) return;
     wrote = true;
     ui.saved?.(message);
   }
@@ -102,7 +104,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     try {
       const answer = await api(`/editor/v1/repos/${repoPath(repo)}`);
       const reply = succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
-      if (wrote) {
+      if (wrote && !disposed) {
         wrote = false;
         ui.reloaded?.();
       }
@@ -172,6 +174,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         `Run pull request #${payload.pull} in ${repo}?`,
         {details: details.join('\n')},
       );
+      if (disposed) return;
       if (!confirmed) return refuse(id, 'cancelled', 'The review was cancelled');
       try {
         return succeed(id, await api(`/editor/v1/repos/${repoPath(repo)}/try`, {
@@ -213,6 +216,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
       const details = [`Repository: ${repo}`, ...payload.summary.map(line => `• ${line}`)].join('\n');
       const confirmed = await ui.confirm('Save review settings',
         `Save the review settings for ${repo}?`, {details});
+      if (disposed) return;
       if (!confirmed) return refuse(id, 'cancelled', 'The save was cancelled');
       try {
         const answer = await api(`/editor/v1/repos/${repoPath(repo)}/review`, {
@@ -248,6 +252,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         const {code, message} = refusal(error);
         return refuse(id, code, message);
       }
+      if (disposed) return;
       const details = [
         `Repository: ${repo}`,
         `Base branch: ${dry?.branch ?? 'unknown'}`,
@@ -255,6 +260,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
       ].join('\n');
       const confirmed = await ui.confirm('Open the base-config pull request',
         `Open a pull request against ${repo}?`, {details});
+      if (disposed) return;
       if (!confirmed) return refuse(id, 'cancelled', 'The pull request was cancelled');
       try {
         const answer = await api(`/editor/v1/repos/${repoPath(repo)}/base-pull`, {
@@ -275,6 +281,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     if (readOnly()) return refuse(id, 'read-only', 'This repository is read-only in the editor');
     return write(id, async () => {
       const value = await ui.askKey(payload.name);
+      if (disposed) return;
       if (value === null || value === undefined) return succeed(id, {stored: false});
       if (typeof value !== 'string' || !value.length) return refuse(id, 'bad-payload', 'Enter a private value');
       try {
@@ -321,7 +328,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
   }
 
   async function handle(event) {
-    if (!event || event.source !== window() || event.origin !== origin) return null;
+    if (disposed || !event?.source || event.source !== window() || event.origin !== origin) return null;
     const message = event.data;
     if (!object(message) || Object.keys(message).length !== TOP_LEVEL.length) return null;
     if (!TOP_LEVEL.every(key => Object.hasOwn(message, key))) return null;
@@ -350,6 +357,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
 
   return {
     handle,
+    dispose() { disposed = true; },
     get dirty() { return dirty; },
     sendTheme: theme => post({friend: 1, type: 'theme', payload: {theme}}),
     reload: () => post({friend: 1, type: 'reload', payload: {}}),

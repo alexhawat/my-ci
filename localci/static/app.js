@@ -859,6 +859,7 @@ function mergecraftRow() {
 }
 async function loadMergecraft(repo = null) {
   if (!mergecraft()) return;
+  if (mergecraftData.frame && repo !== mergecraftData.frameRepo) mergecraftLeave();
   const request = ++mergecraftData.request;
   try {
     const [editor, repos] = await Promise.all([api('/editor/v1'), api('/editor/v1/repos')]);
@@ -903,6 +904,7 @@ function mergecraftDropFrame() {
   mergecraftDirty(false);
   if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
   mergecraftData.ready = false;
+  mergecraftData.shell?.dispose();
   mergecraftData.shell = null;
   mergecraftData.frameRepo = null;
   mergecraftData.panelMode = null;
@@ -1010,7 +1012,7 @@ function renderMergecraftPanel() {
   mergecraftData.frame = frame;
   mergecraftData.shell = createShell({repo: row.repo, origin: 'null', api, ui: mergecraftUi()});
   mergecraftData.readyTimer = setTimeout(() => {
-    if (mergecraftData.ready || !mergecraftData.frame) return;
+    if (mergecraftData.ready || mergecraftData.frame !== frame) return;
     mergecraftDropFrame();
     replaceHTML(panel, `<p>The editor did not answer. It may still be starting, or the connection was interrupted.</p>
       <button type="button" class="button" data-mergecraft-retry>Try again</button>
@@ -1022,7 +1024,10 @@ $('mergecraft-list').addEventListener('click', async event => {
   if (!button) return;
   const repo = button.dataset.mergecraftRepo;
   // The route does not change for the selected repository, so ask again for a missing frame.
-  if (repo === mergecraftData.selected && !mergecraftData.frame) return loadMergecraft(repo);
+  if (repo === mergecraftData.selected) {
+    if (!mergecraftData.frame) await loadMergecraft(repo);
+    return;
+  }
   if (!await mergecraftCanLeave(repo)) return;
   history.pushState({}, '', routeHref('mergecraft', null, repo));
   applyRoute().catch(error => notice(error.message));
