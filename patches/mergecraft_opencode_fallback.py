@@ -56,33 +56,16 @@ if __name__ == "__main__":
         stream
         + '            session["error_type"] = str(detail.get("type", "")) if isinstance(detail, dict) else ""\n',
     )
+    # Upstream now classifies all stream errors before returning the result.
+    # Preserve that metadata, including explicit retry refusals. Only the two
+    # typed failures on our free route need an additional failover signal.
+    result = '            return AgentResult(\n                success=False,\n                error=f"opencode reported an error: {stream_error}",\n'
     replace_once(
         "agents/opencode.py",
-        '                metadata={"retryable": True} if retryable else {},\n',
-        "                metadata={\n"
-        '                    **({"retryable": True} if retryable else {}),\n'
-        '                    "failover_eligible": (\n'
-        f'                        ctx.resolved_model == "{FREE_MODEL}"\n'
-        '                        and (session or {}).get("error_type") in {"provider.no-route", "provider.free-limit"}\n'
-        "                    ),\n"
-        "                },\n",
-    )
-    # A typed provider failure ends the turn with the error the provider reported;
-    # upstream marks that result failover-eligible only on a zero exit. My-ci's free
-    # route needs the next model even when the CLI exits non-zero.
-    replace_once(
-        "agents/opencode.py",
-        "                metadata=provider_error_metadata(returncode=returncode, retryable=retryable),\n",
-        "                metadata={\n"
-        "                    **provider_error_metadata(returncode=returncode, retryable=retryable),\n"
-        '                    "failover_eligible": (\n'
-        "                        provider_error_metadata(\n"
-        "                            returncode=returncode, retryable=retryable\n"
-        '                        ).get("failover_eligible", False)\n'
-        "                        or (\n"
-        f'                            ctx.resolved_model == "{FREE_MODEL}"\n'
-        '                            and (session or {}).get("error_type") in {"provider.no-route", "provider.free-limit"}\n'
-        "                        )\n"
-        "                    ),\n"
-        "                },\n",
+        result,
+        "            if (\n"
+        f'                ctx.resolved_model == "{FREE_MODEL}"\n'
+        '                and (session or {}).get("error_type") in {"provider.no-route", "provider.free-limit"}\n'
+        "            ):\n"
+        '                metadata = {**metadata, "failover_eligible": True}\n' + result,
     )

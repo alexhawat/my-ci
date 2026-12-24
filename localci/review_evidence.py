@@ -170,6 +170,7 @@ def bound_packet(run: dict, directory: Path):
         "1.21.0",
         "1.23.0",
         "1.24.0",
+        "1.25.0",
     }:
         raise ValueError("Unsupported or missing evidence schema")
     if (

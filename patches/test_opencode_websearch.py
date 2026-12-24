@@ -117,15 +117,28 @@ for permission in ("allow", "deny"):
         text=True,
         timeout=90,
     )
+    searches = [
+        part["state"]
+        for line in r.stdout.splitlines()
+        if (part := json.loads(line).get("part", {})).get("tool") == "websearch"
+    ]
     if permission == "allow":
-        assert r.returncode == 1 and "Web search cancelled" in r.stdout, (
+        assert (
+            r.returncode == 1
+            and len(searches) == 1
+            and searches[0]["status"] == "error"
+            and searches[0]["input"]["query"] == "fixture"
+            and searches[0]["error"] == "Unable to search the web for fixture"
+        ), (
             r.returncode,
             r.stdout,
             r.stderr[-1000:],
         )
     else:
-        assert (
-            r.returncode == 0 and "Fixture response." in r.stdout and "Web search cancelled" not in r.stdout
-        ), (r.returncode, r.stdout, r.stderr[-1000:])
+        assert r.returncode == 0 and "Fixture response." in r.stdout and not searches, (
+            r.returncode,
+            r.stdout,
+            r.stderr[-1000:],
+        )
     print("PASS: websearch", permission, "exit", r.returncode, flush=True)
 s.shutdown()
