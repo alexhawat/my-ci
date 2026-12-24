@@ -434,6 +434,10 @@ async def index_answer() -> dict:
 def repos_answer(controller) -> list[dict]:
     """The repository list the tab and an agent read (spec §3, D2)."""
     items: list[dict] = []
+    with_credentials = {
+        row["repo"]
+        for row in controller.store.rows("SELECT DISTINCT repo FROM secrets WHERE name LIKE 'review:%'")
+    }
     for row in controller.store.rows("SELECT name,config FROM repos ORDER BY name"):
         config = json.loads(row["config"])
         settings = settings_from_config(config)
@@ -442,7 +446,10 @@ def repos_answer(controller) -> list[dict]:
         blockers: list[str] = []
         # A recorded blocker belongs to the revision it was computed for (spec §3).
         if record is not None and record.get("revision") == review_revision(config):
-            blockers = record.get("blockers") or []
+            blockers = [b for b in record.get("blockers") or [] if b != NO_REVIEW_CREDENTIAL]
+        # Credentials can change without advancing the configuration revision.
+        if settings.review and row["name"] not in with_credentials and not blockers:
+            blockers = [NO_REVIEW_CREDENTIAL]
         items.append(
             {
                 "repo": row["name"],

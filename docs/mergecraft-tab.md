@@ -65,6 +65,11 @@ my-ci reads the base revision.
 
 ## Preview and try
 
+The list checks for stored review credentials even before opening a repository. Storing a
+credential removes that general warning on refresh. A stored name alone cannot prove that
+a provider accepts the key. Structured validation errors show numeric limits for timeout
+and token ceiling without forwarding the submitted input to the editor.
+
 - **Preview.** For a chosen open pull request my-ci has stored, the page asks `preview` with the
   draft settings, pipeline and base text. The answer carries `pulls` (the repository's stored open
   pull requests, at most 100, newest first, with number, title, author and labels), the chosen
