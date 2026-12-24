@@ -569,3 +569,47 @@ test('search, shortcuts and keyboard selection preserve a dirty editor until con
   await destination.press('Escape');
   await expect(page.locator('#mergecraft-toggle')).toBeFocused();
 });
+
+test('resizing and cancelling reload keep the same draft, a lost session cannot restore it', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty-loaded');
+  await openTab(page);
+  await expect.poll(() => seen.some(reply => reply.id === 3)).toBe(true);
+  await expect(page.locator('#mergecraft-revision')).toContainText('main · a4ff1559');
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+  const frame = await page.locator('#mergecraft-panel iframe').elementHandle();
+  for (const width of [1280, 768, 320, 1280]) {
+    await page.setViewportSize({width, height: 720});
+    await page.locator('#mergecraft-toggle').click();
+    expect(await frame.evaluate(node => node.isConnected)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+  await page.locator('#mergecraft-reload').click();
+  await page.locator('#confirmation-cancel').click();
+  expect(await frame.evaluate(node => node.isConnected)).toBe(true);
+  await frame.evaluate(node => node.remove());
+  await expect(page.locator('#mergecraft-panel')).toContainText('cannot be recovered');
+  await expect(page.locator('#mergecraft-revision')).toBeEmpty();
+  await expect(page.locator('#mergecraft-reload')).toBeHidden();
+  await page.locator('[data-mergecraft-retry]').click();
+  await expect.poll(() => seen.filter(reply => reply.id === 3).length).toBe(2);
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(1);
+});
+
+test('a service outage preserves the dirty frame and offers explicit reload', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty-save');
+  const fixture = await openTab(page);
+  await expect(page.locator('#confirmation-accept')).toBeVisible();
+  const frame = await page.locator('#mergecraft-panel iframe').elementHandle();
+  fixture.editor.state = {state: 'not-running', detail: '', contract: null};
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#mergecraft-return')).toBeVisible();
+  await page.locator('#mergecraft-return').click();
+  expect(await frame.evaluate(node => document.activeElement === node)).toBe(true);
+  await page.locator('#mergecraft-reload').click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#mergecraft-panel')).toContainText('not running');
+  expect(await frame.evaluate(node => node.isConnected)).toBe(false);
+  expect(seen.filter(reply => reply.id === 3)).toHaveLength(1);
+});
