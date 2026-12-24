@@ -12,9 +12,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
-NEW_REVISION = "16a319876ba27637bfce396d09b711f9fe068d06"
-OLD_REVISION = "31aec5973b3df406c752db91fe9b6403dff8478c"
-NEW_DIGEST = "sha256:27f0e3a49c54d4632b628b1a9904ff66c903bd4a3bd726477861921fe8518492"
+NEW_REVISION = "367adc9618feb1d19d307cda87d6316a64ad2a46"
+OLD_REVISION = "16a319876ba27637bfce396d09b711f9fe068d06"
+NEW_DIGEST = "sha256:4b7bac0a949ccce7588c51f4f987b30e090c92f8566fc5cd510ecfc0630c24a1"
 CONTRACT_LABEL = "org.my-ci.editor-contract"
 HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 
@@ -104,7 +104,7 @@ def test_the_script_verifies_the_contract_after_the_build():
     assert len(reads) >= 2, "the script must ask for the contract before and after the build"
     assert min(reads) < builds[0]
     assert max(reads) > builds[-1]
-    assert "--network none" in script
+    assert script.count('docker run --platform "$platform" --rm --network none') == 4
     assert "--user mergecraft" in script
     # The label must be a small integer, never a guessed value.
     assert "[0-9]{1,4}" in script

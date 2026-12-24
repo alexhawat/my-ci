@@ -149,3 +149,8 @@ is refused), confirms each write in my-ci's own dialog, and never sends a token,
 header to the frame. The writes (`save-my-ci`, `save-base`, `set-key` and `try`) answer
 `read-only` in a repository my-ci does not run. A second write while one is pending is refused
 as `busy`; a refused or cancelled write sends nothing.
+
+The promoted editor still uses contract 2. Cancelling credential setup leaves the draft
+intact. Saving review settings and opening a pull request for the base file are separate
+confirmations. Finish both if you edited both, or the remaining draft can still trigger
+a navigation warning. The shell never applies a template or starts a review on your behalf.
