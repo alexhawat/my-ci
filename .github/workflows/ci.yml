@@ -8,12 +8,17 @@
 # Job names start with "CI (" on purpose: the mergeCraft review workflow waits
 # for check-runs with that prefix before it reviews (CI_JOB_PREFIX there).
 # "CI gate" is the single context to mark as required in the branch ruleset.
+#
+# Pull requests to `test` run a lightweight tier (no Chromium, no dependency
+# review). Pull requests to `main` and pushes to `main` run the full promotion
+# tier. Path filters skip Python or JavaScript when a change touches only the
+# other stack.
 name: CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, test]
   # No `merge_group` trigger: the other required check, `mergeCraft review`,
   # cannot report on a merge-group ref, so a merge queue would wait forever.
   # See docs/repository-security.md before enabling a merge queue.
@@ -26,6 +31,52 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      javascript: ${{ steps.filter.outputs.javascript }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect touched paths
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python=false
+          javascript=false
+          if [ "${EVENT}" = "pull_request" ]; then
+            mapfile -t files < <(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}")
+          elif [ -n "${BASE_SHA}" ] && [ "${BASE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            mapfile -t files < <(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}")
+          else
+            mapfile -t files < <(git ls-files)
+          fi
+          if [ "${#files[@]}" -eq 0 ]; then
+            python=true
+            javascript=true
+          else
+            for file in "${files[@]}"; do
+              case "${file}" in
+                *.py|pyproject.toml|uv.lock|.github/scripts/*|.github/requirements/*)
+                  python=true
+                  ;;
+                localci/static/*.js|localci/static/*.mjs|tests/*.mjs|tests/browser/*)
+                  javascript=true
+                  ;;
+              esac
+            done
+          fi
+          echo "python=${python}" >> "${GITHUB_OUTPUT}"
+          echo "javascript=${javascript}" >> "${GITHUB_OUTPUT}"
+
   workflows:
     name: CI (workflows)
     runs-on: ubuntu-latest
@@ -36,7 +87,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: false
+          enable-cache: true
       - name: actionlint
         run: uvx --from actionlint-py==1.7.12.25 actionlint
       - name: zizmor
@@ -44,6 +95,8 @@ jobs:
 
   python:
     name: CI (python)
+    needs: [changes]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -64,7 +117,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: steps.detect.outputs.present == 'true'
         with:
-          enable-cache: false
+          enable-cache: true
       - name: Install (locked)
         if: steps.detect.outputs.present == 'true'
         run: uv sync --frozen
@@ -79,7 +132,7 @@ jobs:
         run: uv run pyright
       - name: Test
         if: steps.detect.outputs.present == 'true'
-        run: uv run pytest -q
+        run: uv run pytest -n auto -q
 
       - name: Test the hosted SDK reviewer
         run: |
@@ -90,6 +143,13 @@ jobs:
 
   javascript:
     name: CI (javascript)
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.javascript == 'true' &&
+      (
+        (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -111,6 +171,18 @@ jobs:
         if: steps.detect.outputs.present == 'true'
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
+      - name: Cache Playwright and browser dependencies
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            tests/browser/node_modules
+          key: js-browser-${{ runner.os }}-${{ hashFiles('tests/browser/package-lock.json') }}
+          restore-keys: |
+            js-browser-${{ runner.os }}-
       - name: Syntax check
         if: steps.detect.outputs.present == 'true'
         run: |
@@ -178,7 +250,9 @@ jobs:
 
   dependency-review:
     name: CI (dependency review)
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -193,7 +267,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [workflows, python, javascript, secrets, dependency-review]
+    needs: [changes, workflows, python, javascript, secrets, dependency-review]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
