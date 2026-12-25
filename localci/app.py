@@ -178,7 +178,7 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             return JSONResponse({"detail": details}, status_code=422)
         return await request_validation_exception_handler(request, exc)
 
-    app.add_middleware(RequestLimits)
+    app.add_middleware(RequestLimits, token_store=token_store)
 
     @app.middleware("http")
     async def access(request: Request, call_next):

@@ -1,8 +1,12 @@
 """Bound the actual wire body before FastAPI, form parsers or MCP can consume it."""
 
 from starlette._utils import get_route_path
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from localci.agent_api import audit_oversized_agent_request
+from localci.agent_tokens import AgentTokenStore
 
 MAX_AGENT_BODY_BYTES = 1024 * 1024
 MAX_FORM_BODY_BYTES = 16 * 1024
@@ -11,7 +15,8 @@ _AGENT_PREFIXES = ("/api/agent/", "/agent/mcp/", "/api/agent-tokens/")
 
 
 class RequestLimits:
-    def __init__(self, app: ASGIApp):
+    def __init__(self, app: ASGIApp, token_store: AgentTokenStore):
+        self.token_store = token_store
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -35,6 +40,8 @@ class RequestLimits:
                 return
             chunk = message.get("body", b"")
             if len(body) + len(chunk) > limit:
+                if path.startswith(("/api/agent/", "/agent/mcp")):
+                    await audit_oversized_agent_request(Request(scope), self.token_store)
                 response = JSONResponse({"code": "too-large", "detail": detail}, status_code=413)
                 return await response(scope, receive, send)
             body.extend(chunk)

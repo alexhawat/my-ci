@@ -26,6 +26,24 @@ def _bearer(authorization: Annotated[str | None, Header()] = None) -> str:
     return authorization[7:].strip()
 
 
+async def audit_oversized_agent_request(request: Request, token_store: AgentTokenStore) -> None:
+    """Preserve authenticated editor audit events when the parser never runs."""
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        return
+    token = await token_store.verify_async(_bearer(authorization))
+    if token is None:
+        return
+    path = request.url.path
+    editor_repo = rf"{EDITOR_MOUNT}/repos/[^/]+/[^/]+"
+    if request.method == "PUT" and re.fullmatch(editor_repo + "/review", path):
+        token_store.audit(token.id, "write", path, "review pipeline")
+    elif request.method == "POST" and re.fullmatch(editor_repo + "/effective", path):
+        token_store.audit(token.id, "read", path)
+    else:
+        token_store.audit(token.id, "denied", path, "request too large")
+
+
 def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> None:
     router = APIRouter()
 
