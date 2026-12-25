@@ -43,7 +43,13 @@ jobs:
         run: uvx zizmor==1.32.0 --offline --config .github/zizmor.yml .github/
 
   python:
-    name: CI (python)
+    name: CI (python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.12"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -79,9 +85,10 @@ jobs:
         run: uv run pyright
       - name: Test
         if: steps.detect.outputs.present == 'true'
-        run: uv run pytest -q
+        run: uv run pytest -q --cov --cov-report=term-missing
 
       - name: Test the hosted SDK reviewer
+        if: matrix.python == '3.12'
         run: |
           uv venv --seed --python 3.12 "${RUNNER_TEMP}/review-sdk"
           "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check \
