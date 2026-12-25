@@ -26,6 +26,8 @@ from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
     DEPENDABOT_SKIP,
+    EXTERNAL_RUNNERS,
+    LOCAL_RUNNERS,
     SKIP_PATHS_SKIP,
     Blocked,
     dependabot_pr,
@@ -33,6 +35,7 @@ from localci.policy import (
     github_token_referenced,
     is_local_workflow,
     plan,
+    runtime_image,
     secret_references,
     take_review_skip_globs,
     workflow_files,
@@ -1554,10 +1557,10 @@ class Runner:
                             str(config.get("job_parallelism", 1)),
                             "--rm",
                         ]
-                        for label in ("ubuntu-latest", "ubuntu-24.04"):
+                        for label in LOCAL_RUNNERS:
                             args += ["-P", f"{label}={job_image}"]
-                        for version in ("22.04", "20.04"):
-                            args += ["-P", f"ubuntu-{version}=ghcr.io/catthehacker/ubuntu:act-{version}"]
+                        for label in EXTERNAL_RUNNERS:
+                            args += ["-P", f"{label}={runtime_image(label, filename)}"]
                         # Only this workflow's secrets are present in the worker, and only
                         # while its act invocation runs; removed before the next starts.
                         ci_secret_dir.mkdir(mode=0o700, exist_ok=True)
