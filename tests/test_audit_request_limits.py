@@ -172,3 +172,19 @@ def test_server_requires_explicit_proxy_addresses(monkeypatch):
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
     with pytest.raises(ValueError):
         web.main()
+
+
+@pytest.mark.parametrize("peer,trusted", [("127.0.0.1", False), ("192.0.2.1", True)])
+async def test_uvicorn_resolves_only_explicit_ingress(signup_env, peer, trusted):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    http, controller, _ = signup_env
+    service = http.app.state.auth
+    service.config = replace(service.config, max_login_failures=1)
+    service.store.create_local_user(ACCOUNT, PASSWORD)
+    app = ProxyHeadersMiddleware(http.app, trusted_hosts=["192.0.2.1"])
+    transport = httpx.ASGITransport(app=app, client=(peer, 1234))
+    async with httpx.AsyncClient(transport=transport, base_url=controller.base_url) as session:
+        await login(session, "other@example.com")
+        response = await login(session, ACCOUNT, PASSWORD)
+        assert (SESSION_COOKIE in response.cookies) == trusted
