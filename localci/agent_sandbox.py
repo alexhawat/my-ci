@@ -106,27 +106,46 @@ class ProviderRelay:
         if not isinstance(body, dict) or not self.permits(path, body):
             return 403, "text/plain", b"Denied"
         self.usage.append(None)
+        try:
+            return await self._request(path, body)
+        except httpx.TimeoutException:
+            return 504, "text/plain", b"Provider timeout"
+        except httpx.HTTPError:
+            return 502, "text/plain", b"Provider unavailable"
+
+    async def _request(self, path: str, body: dict) -> tuple[int, str, bytes]:
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, transport=self.transport, timeout=120
         ) as client:
             async with client.stream(
                 "POST", self.origin + path, headers=self.headers(), json=body
             ) as response:
-                if not response.is_success:
+                if not response.is_success and not response.is_error:
                     return 502, "text/plain", b"Provider request failed"
+                # Keep retry and context-limit signals without forwarding headers or redirects.
+                limit = 64 * 1024 if response.is_error else MAX_FRAME
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > limit:
+                        status = response.status_code if response.is_error else 502
+                        return status, "text/plain", b"Provider response exceeds limit"
                     data.extend(chunk)
-                    if len(data) > MAX_FRAME:
-                        raise RuntimeError("provider response exceeds limit")
                 content_type = (
                     "text/event-stream"
                     if response.headers.get("content-type", "").startswith("text/event-stream")
                     else "application/json"
                 )
                 result = bytes(data)
-                self.record(result)
-                return 200, content_type, result.replace(self._secret.encode(), b"[redacted]")
+                if response.is_success:
+                    self.record(result)
+                redacted = result.replace(self._secret.encode(), b"[redacted]")
+                if len(redacted) > limit:
+                    return (
+                        response.status_code if response.is_error else 502,
+                        "text/plain",
+                        b"Response too large",
+                    )
+                return response.status_code, content_type, redacted
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         while frame := await reader.readline():

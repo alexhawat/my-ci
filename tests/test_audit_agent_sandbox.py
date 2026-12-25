@@ -166,3 +166,60 @@ async def test_launch_contains_no_secrets_and_redacts_output(tmp_path):
     result = await engine.run(*dirs, lane_agent.Limits(30, 1, "openai/new", "fixture"), env=KEYS)
     assert all(value not in result.log for value in KEYS.values())
     assert result.provider_usage == ()
+
+
+async def test_worker_relay_survives_provider_errors():
+    from localci.agent_sandbox import ProviderRelay
+
+    replies = iter([httpx.ReadTimeout("fixture-a"), httpx.ConnectError("fixture-a"), 429, 400, 401, 200])
+
+    def endpoint(request):
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return httpx.Response(result, json={"error": "fixture-a", "usage": {"input_tokens": 2}})
+
+    relay = ProviderRelay("openai/new", KEYS, transport=httpx.MockTransport(endpoint))
+    for expected in [504, 502, 429, 400, 401, 200]:
+        status, _, data = await relay.post("/v1/responses", b'{"model":"new"}')
+        assert status == expected
+        assert b"fixture-a" not in data
+    assert relay.usage == [None] * 5 + [{"input_tokens": 2}]
+
+
+def test_real_loopback_bridge_handles_framing_and_eof():
+    import base64
+    import json
+    import sys
+
+    from localci import agent_sandbox_bridge
+
+    # Exercise the actual isolated entry point, with a tiny local CLI stand-in.
+    cli = """
+from http.client import HTTPConnection
+for length, expected in [(None,413), ("invalid",413), ("10485761",413), ("2",200), ("2",502)]:
+    conn = HTTPConnection("127.0.0.1", 18765, timeout=5)
+    conn.putrequest("POST", "/v1/responses")
+    if length is not None:
+        conn.putheader("Content-Length", length)
+    conn.endheaders(b"{}" if length == "2" else None)
+    response = conn.getresponse()
+    assert response.status == expected, response.status
+    if expected == 200:
+        assert response.read() == b"ok"
+    conn.close()
+print("cli done")
+"""
+    reply = json.dumps([200, "application/json", base64.b64encode(b"ok").decode()])
+    result = subprocess.run(
+        [sys.executable, "-I", agent_sandbox_bridge.__file__, sys.executable, "-I", "-c", cli],
+        input=reply + "\n",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.strip() == "cli done"
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        ["/v1/responses", base64.b64encode(b"{}").decode()]
+    ] * 2

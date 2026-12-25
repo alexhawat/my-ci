@@ -17,14 +17,21 @@ class Bridge(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        size = int(self.headers.get("Content-Length", "-1"))
+        try:
+            size = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            size = -1
         if not 0 <= size <= 10 * 1024 * 1024:
             self.send_error(413)
             return
         encoded = base64.b64encode(self.rfile.read(size)).decode()
         print(json.dumps([self.path, encoded]), flush=True)
-        status, mime, payload = json.loads(sys.stdin.buffer.readline())
-        body = base64.b64decode(payload)
+        try:
+            status, mime, payload = json.loads(sys.stdin.buffer.readline())
+            body = base64.b64decode(payload, validate=True)
+        except (ValueError, TypeError):
+            self.send_error(502, "Worker relay unavailable")
+            return
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
