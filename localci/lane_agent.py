@@ -1,19 +1,14 @@
 """The fix agent's container: the engine seam the fixer calls (:class:`FixEngine`) and its
 one adapter, :class:`OpenCodeEngine`, which drives the OpenCode CLI the review image ships.
 
-The adapter is kept thin on purpose. What it assumes about the CLI and the image has not
+What the adapter assumes about the CLI and the image has not
 been seen in a real run yet, and is all here: the command line and its exit codes, the
 environment and config names (``OPENCODE_*``, the ``permission`` and ``steps`` keys), the
-JSON event that reports a step's cost (``step_finish`` → ``part.cost``), the default
-models, and that removing the container stops the agent. ``docs/lanes.md`` lists them as
+JSON event that reports a step's cost (``step_finish`` → ``part.cost``), and that removing the container stops the agent. ``docs/lanes.md`` lists them as
 the checks an operator makes with one real attempt before turning fixing on.
 
-The container is created the way the review container is: Docker's default bridge (the
-provider must be reachable), memory, CPU and process limits, files copied in and out with
-``docker cp`` (the worker itself runs in a container, so nothing is bind-mounted), and an
-env file holding only the credentials it is given, written outside every directory the
-agent sees and removed after the run. It never gets a socket, a device, a capability or
-the host's network.
+The container has no external network or provider secret. A loopback adapter
+relays inference over Docker stdio to the worker, which owns the provider policy.
 """
 
 import asyncio
@@ -30,8 +25,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from localci.review_pipeline import BUILTIN_KEYS, pipeline_v2
-from localci.runner import docker_env_file
+from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY, ProviderRelay, fallback_models, selected_key
+from localci.review_pipeline import pipeline_v2
+from localci.runner import docker_env_file, redact
 
 
 @dataclass(frozen=True)
@@ -44,11 +40,12 @@ class Limits:
 
 @dataclass(frozen=True)
 class EngineResult:
-    # What the provider reported the attempt cost, or None when it reported nothing usable.
+    # Untrusted CLI estimate, separate from usage observed on the worker.
     cost_usd: float | None
     log: str
     budget_exhausted: bool = False
     exit_code: int = 0
+    provider_usage: tuple[dict | None, ...] = ()
 
 
 class FixEngine(Protocol):
@@ -96,7 +93,7 @@ OPENCODE_CONFIG = {
         "list": "allow",
         "edit": "allow",
         # Outside /work (the working directory) only the task, evidence and summary
-        # directories: never /proc, where the agent's own environment holds the key.
+        # directories: never /proc, which can expose process state.
         "external_directory": {"*": "deny", "/control/**": "allow", "/out/**": "allow"},
         "execute": "deny",
         "webfetch": "deny",
@@ -107,12 +104,6 @@ OPENCODE_CONFIG = {
 # The review image's unprivileged account, the one the review's bootstrap drops to.
 CONTAINER_USER = "mergecraft"
 OPENCODE_ENV = {"OPENCODE_CONFIG": "/control/opencode.json", "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
-# The model when the repository's review pipeline names none, by stored credential.
-DEFAULT_MODELS = {
-    "ANTHROPIC_API_KEY": "anthropic/claude-sonnet-4-5",
-    "OPENAI_API_KEY": "openai/gpt-5",
-    "GEMINI_API_KEY": "google/gemini-2.5-pro",
-}
 # More output than this ends the attempt as an error: its cost could not be read whole.
 OUTPUT_LIMIT = 8 * 1024 * 1024
 # How long a command ended early (its process group killed) may take to close its output.
@@ -151,14 +142,17 @@ def opencode_cost(text: str) -> float | None:
 def fix_model(config: dict, credentials: dict[str, str]) -> str:
     """The model a fix uses: the first of the repository's reviewer models whose provider
     key is stored under its own name, else a default for a stored provider key, else ``""``."""
+    fallback = fallback_models()
     for reviewer in pipeline_v2(config.get("review_pipeline") or []):
         for slot in reviewer.chain:
-            if (
-                slot.credential in credentials
-                and BUILTIN_KEYS.get(slot.model.split("/", 1)[0]) == slot.credential
-            ):
-                return slot.model
-    return next((model for key, model in DEFAULT_MODELS.items() if key in credentials), "")
+            with contextlib.suppress(ValueError):
+                if slot.credential in selected_key(slot.model, credentials):
+                    return slot.model
+    for model in fallback:
+        with contextlib.suppress(ValueError):
+            selected_key(model, credentials)
+            return model
+    return ""
 
 
 class BudgetReached(Exception):
@@ -177,29 +171,37 @@ async def run_command(
     stdin_file: Path | None = None,
     stdout_file: Path | None = None,
     limit: int = OUTPUT_LIMIT,
+    relay: ProviderRelay | None = None,
 ) -> tuple[int, str]:
     """Run a command (``docker``), with stdout and stderr together, at most ``max_seconds``
     (``TimeoutError``) and ``limit`` bytes of output (``RuntimeError``). ``on_line`` sees
     each line as it comes; what it raises ends the command. ``stdin_file`` is fed to its
     input. With ``stdout_file`` its stdout goes to that file instead, stderr is dropped,
     and more than ``limit`` bytes raises :class:`WorkTooLarge`. The process group is
-    killed on every early exit."""
+    killed on every early exit. With a relay, stdio is reserved for inference and only
+    stderr (including the CLI logs) reaches the log and meter."""
     output = bytearray()
     with contextlib.ExitStack() as files:
         stdin = files.enter_context(stdin_file.open("rb")) if stdin_file else asyncio.subprocess.DEVNULL
         sink = files.enter_context(stdout_file.open("wb")) if stdout_file else None
         proc = await asyncio.create_subprocess_exec(
             *args,
-            stdin=stdin,
+            stdin=asyncio.subprocess.PIPE if relay else stdin,
+            limit=MAX_FRAME if relay else 65536,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL if sink else asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE
+            if relay
+            else asyncio.subprocess.DEVNULL
+            if sink
+            else asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
 
         async def read():
-            assert proc.stdout is not None
+            stream = proc.stderr if relay else proc.stdout
+            assert stream is not None
             pending, written = b"", 0
-            while chunk := await proc.stdout.read(65536):
+            while chunk := await stream.read(65536):
                 if sink is not None:
                     written += len(chunk)
                     if written > limit:
@@ -218,7 +220,19 @@ async def run_command(
             await proc.wait()
 
         try:
-            await asyncio.wait_for(read(), max_seconds)
+            async with asyncio.timeout(max_seconds):
+                if relay:
+                    assert proc.stdout and proc.stdin
+                    bridge = asyncio.create_task(relay.serve(proc.stdout, proc.stdin))
+                    logs = asyncio.create_task(read())
+                    try:
+                        await asyncio.gather(bridge, logs)
+                    finally:
+                        bridge.cancel()
+                        logs.cancel()
+                        await asyncio.gather(bridge, logs, return_exceptions=True)
+                else:
+                    await read()
         except BaseException:
             # Ended early: kill the whole group, which may outlive the command itself.
             with contextlib.suppress(ProcessLookupError):
@@ -301,7 +315,7 @@ def unpack_work(archive: Path, dest: Path, *, max_members: int, max_bytes: int, 
                 continue  # Below a link: the link itself is reported, and refused.
             target = parent / relative.rsplit("/", 1)[-1]
             if target.is_symlink() or target.exists():
-                if member.isdir() and target.is_dir() and not target.is_symlink():
+                if member.isdir() and not target.is_symlink() and target.is_dir():
                     continue
                 raise RuntimeError("the agent's work directory came back malformed")
             if member.isdir():
@@ -355,6 +369,21 @@ def pack_inputs(archive: Path, *, work: Path, control: Path, out: Path):
             bundle.add(path, arcname=name, filter=writable)
 
 
+async def verify_isolation(command: Command, name: str):
+    """Refuse even a successful create if Docker did not apply the requested isolation."""
+    status, actual = await command(
+        "docker",
+        "inspect",
+        "--type=container",
+        "--format",
+        "{{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}} {{len .Mounts}}",
+        name,
+        max_seconds=15,
+    )
+    if status or actual.strip() != "none false 0":
+        raise RuntimeError("could not verify agent network and mount isolation")
+
+
 class OpenCodeEngine:
     def __init__(self, command: Command, *, image: str, cpus: float, memory_gb: float):
         self.command, self.image, self.cpus, self.memory_gb = command, image, cpus, memory_gb
@@ -368,7 +397,14 @@ class OpenCodeEngine:
         ``limits.usd`` stops the agent (``budget_exhausted``); nothing is copied back then."""
         if not self.image:
             raise RuntimeError("LOCALCI_REVIEW_IMAGE is not set")
-        (control / "opencode.json").write_text(json.dumps(OPENCODE_CONFIG))
+        relay = ProviderRelay(limits.model, env)
+        endpoint = "http://127.0.0.1:18765" + relay.prefix
+        config = {
+            **OPENCODE_CONFIG,
+            "provider": {relay.provider: {"options": {"baseURL": endpoint, "apiKey": "worker-relay"}}},
+        }
+        (control / "opencode.json").write_text(json.dumps(config))
+        shutil.copyfile(Path(__file__).with_name("agent_sandbox_bridge.py"), control / "bridge.py")
         name, spent, lines = limits.container, [0.0], []
 
         def meter(line: str):
@@ -383,7 +419,9 @@ class OpenCodeEngine:
         private.mkdir(mode=0o700)
         env_file = private / "env"
         try:
-            env_file.write_text(docker_env_file({**env, **OPENCODE_ENV}), encoding="utf-8")
+            env_file.write_text(
+                docker_env_file({relay.key: "worker-relay", **OPENCODE_ENV}), encoding="utf-8"
+            )
             env_file.chmod(0o600)
             await self.command(
                 "docker",
@@ -393,20 +431,22 @@ class OpenCodeEngine:
                 name,
                 "--label",
                 "localci.worker=true",
-                # No --network: the default bridge reaches the model provider, as for the review.
+                *NETWORK_POLICY,
+                "--interactive",
                 f"--memory={self.memory_gb}g",
                 f"--cpus={self.cpus}",
                 "--pids-limit=1024",
                 f"--user={CONTAINER_USER}",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
                 "--env-file",
                 str(env_file),
                 "-w",
                 "/work",
                 "--entrypoint",
-                "opencode",
+                "python",
                 self.image,
+                "-I",
+                "/control/bridge.py",
+                "opencode",
                 *OPENCODE_ARGS,
                 "--title",
                 "my-ci-lane-fix",
@@ -414,18 +454,36 @@ class OpenCodeEngine:
                 limits.model,
                 PROMPT,
             )
+            await verify_isolation(self.command, name)
             inputs = private / "inputs.tar"
             await asyncio.to_thread(pack_inputs, inputs, work=work, control=control, out=out)
             await self.command("docker", "cp", "-", f"{name}:/", stdin_file=inputs)
             try:
                 code, log = await self.command(
-                    "docker", "start", "-a", name, check=False, max_seconds=limits.seconds, on_line=meter
+                    "docker",
+                    "start",
+                    "-ai",
+                    name,
+                    check=False,
+                    max_seconds=limits.seconds,
+                    on_line=meter,
+                    relay=relay,
                 )
             except BudgetReached:
-                return EngineResult(cost_usd=spent[0], log="".join(lines), budget_exhausted=True)
+                return EngineResult(
+                    cost_usd=spent[0],
+                    log=redact("".join(lines), list(env.values())),
+                    budget_exhausted=True,
+                    provider_usage=tuple(relay.usage),
+                )
             if not code:
                 await self.copy_out(name, work, out, private)
-            return EngineResult(cost_usd=opencode_cost(log), log=log, exit_code=code)
+            return EngineResult(
+                cost_usd=opencode_cost(log),
+                log=redact(log, list(env.values())),
+                exit_code=code,
+                provider_usage=tuple(relay.usage),
+            )
         finally:
             shutil.rmtree(private, ignore_errors=True)
             await self.command("docker", "rm", "-fv", name, check=False)
