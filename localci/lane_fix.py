@@ -31,6 +31,7 @@ from typing import Literal
 
 import httpx
 
+from localci.agent_sandbox import selected_key
 from localci.github import GitHubError
 from localci.lane_agent import PROMPT as PROMPT
 from localci.lane_agent import EngineResult as EngineResult
@@ -295,7 +296,7 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
     run and the checkout's own ``.git`` is never read. Links are reported as links (mode
     ``120000``, the target as content), never followed. Every file is hashed as it is read;
     only a changed one's content is kept. More changed paths or content than any lane
-    allows raises :class:`PatchRefused` at once. A submodule is not reported as deleted."""
+    allows raises :class:`PatchRefused` at once. Omitted links and submodules are not reported as deleted."""
     seen: set[str] = set()
     changes: list[Change] = []
     content = 0
@@ -327,7 +328,7 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
     changes += [
         Change(path, "delete", mode)
         for path, (mode, _) in manifest.items()
-        if path not in seen and mode != "160000"
+        if path not in seen and mode not in ("120000", "160000")
     ]
     return sorted(changes, key=lambda change: change.path)
 
@@ -388,32 +389,27 @@ def tree_entries(listing: bytes) -> dict[str, tuple[str, str]]:
 
 def copy_blob(source, size: int, target: Path, mode: str) -> str:
     """Write the next ``size`` bytes of ``source`` (``git cat-file --batch``'s output) to
-    the new file ``target`` exactly, or as a link for mode ``120000``; the blob id of them."""
+    the new file ``target`` exactly; the blob id of them."""
     digest = hashlib.sha1(b"blob %d\0" % size)
-    if mode == "120000":
-        data = source.read(size)
-        digest.update(data)
-        os.symlink(data, target)
-    else:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            remaining = size
-            while remaining:
-                chunk = source.read(min(remaining, 65536))
-                if not chunk:
-                    raise RuntimeError("git ended a blob early")
-                digest.update(chunk)
-                handle.write(chunk)
-                remaining -= len(chunk)
-        target.chmod(0o755 if mode == "100755" else 0o644)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        remaining = size
+        while remaining:
+            chunk = source.read(min(remaining, 65536))
+            if not chunk:
+                raise RuntimeError("git ended a blob early")
+            digest.update(chunk)
+            handle.write(chunk)
+            remaining -= len(chunk)
+    target.chmod(0o755 if mode == "100755" else 0o644)
     source.read(1)  # The newline after each object.
     return digest.hexdigest()
 
 
 def materialise(work: Path, tree: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """Write every file and link of ``tree`` into ``work`` byte for byte, as git stores it:
+    """Write every regular file of ``tree`` into ``work`` byte for byte, as git stores it:
     no line-ending, ``ident``, encoding or filter conversion, whatever the tree's
-    ``.gitattributes`` say. Submodules are recorded, not written; a path that is not plain
+    ``.gitattributes`` say. Submodules and symlinks are recorded, not written; a path that is not plain
     is left out. The tree as written: path → ``(mode, blob id of the bytes written)``."""
     written: dict[str, tuple[str, str]] = {}
     with subprocess.Popen(
@@ -425,10 +421,10 @@ def materialise(work: Path, tree: dict[str, tuple[str, str]]) -> dict[str, tuple
     ) as proc:
         assert proc.stdin is not None and proc.stdout is not None
         for path, (mode, sha) in sorted(tree.items()):
-            if mode == "160000":
+            if mode in ("120000", "160000"):
                 written[path] = (mode, sha)
                 continue
-            if mode not in ("100644", "100755", "120000") or unsafe_path(path, tree):
+            if mode not in ("100644", "100755") or unsafe_path(path, tree):
                 continue
             directory = real_directory(work, path)
             if directory is None:
@@ -772,7 +768,7 @@ class Fixer:
 
     ``root`` is ``$LOCALCI_DATA``: an attempt works under ``lanes/<attempt id>/``, and only
     its ``agent.log`` stays. ``secrets(repo, scope)`` reads a repository's stored
-    credentials: the container gets the ``review`` scope only, and both scopes are
+    credentials: the worker selects one review key for inference and both scopes are
     redacted from everything kept. ``token()`` is the host's GitHub token, used for nothing
     but fetching the head into the work directory."""
 
@@ -797,7 +793,7 @@ class Fixer:
         self.ready = ready
 
     def credentials(self, repo: str) -> dict[str, str]:
-        """What the fix container may hold: the repository's review-scope credentials."""
+        """Review-scope candidates for worker-side model selection."""
         return self.secrets(repo, "review")
 
     def redaction(self, repo: str) -> list[str]:
@@ -875,7 +871,7 @@ class Fixer:
                 container=f"localci-lane-fix-{attempt}",
             )
             try:
-                result = await self.engine.run(work, control, out, limits, env=env)
+                result = await self.engine.run(work, control, out, limits, env=selected_key(model, env))
             except TimeoutError:
                 return Outcome("error", f"the fix agent did not finish within {FIX_SECONDS // 60} minutes")
             except WorkTooLarge as exc:

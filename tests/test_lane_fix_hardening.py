@@ -241,6 +241,8 @@ class RecordingDocker:
         import tarfile
 
         self.calls.append((args, kwargs))
+        if args[:2] == ("docker", "inspect"):
+            return 0, "none false 0"
         if kwargs.get("stdin_file") is not None:
             self.archives.append(Path(kwargs["stdin_file"]).read_bytes())
         if args[:2] == ("docker", "start"):
@@ -1157,7 +1159,8 @@ async def test_a_command_ended_while_its_output_is_unread_still_finishes(tmp_pat
     original = asyncio.create_subprocess_exec
 
     async def paused_early(*args, **kwargs):
-        return await original(*args, **kwargs, limit=1)
+        kwargs["limit"] = 1
+        return await original(*args, **kwargs)
 
     monkeypatch.setattr(lane_agent.asyncio, "create_subprocess_exec", paused_early)
     script = "yes x | head -c 3000000; sleep 30"
