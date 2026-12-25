@@ -111,8 +111,10 @@ import asyncio
 import os
 import runpy
 import signal
+from unittest.mock import Mock
 
 from localci.controller import Controller
+from localci.runner import Runner
 
 
 async def idle(self):
@@ -120,8 +122,20 @@ async def idle(self):
 
 
 async def stop_worker(self):
-    os.kill(os.getpid(), signal.SIGTERM)
-    await idle(self)
+    work = self.root / "work" / "fixture"
+    work.mkdir(parents=True)
+    (work / "review-env").touch()
+    runner = Runner(Mock(), Mock(), self.root, Mock())
+    runner.log = Mock()
+    async def teardown(name):
+        if not work.exists():
+            (self.root / "removed-before-docker").touch()
+    runner.cleanup = teardown
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        await idle(self)
+    finally:
+        await runner._finalize("fixture", work, ("ci",), None, "error", "fixture", "worker_interrupted")
 
 
 Controller.monitor = idle
@@ -129,6 +143,7 @@ Controller.worker = stop_worker
 runpy.run_module("localci.worker", run_name="__main__", alter_sys=True)
 """
     subprocess.run([sys.executable, "-c", launcher], check=True, timeout=10)
+    assert (tmp_path / "removed-before-docker").exists()
     retained = (tmp_path / "service-logs" / "worker.log").read_text()
     assert "Execution worker starting" in retained
     assert "Execution worker stopped" in retained
@@ -143,9 +158,9 @@ def test_dashboard_compose_has_no_docker_access():
     import yaml
 
     services = yaml.safe_load(Path("compose.yaml").read_text())["services"]
-    assert all(
-        "docker.sock" not in value and "runner-image.tar" not in value for value in services["app"]["volumes"]
-    )
+    for mount in services["app"]["volumes"]:
+        paths = mount if isinstance(mount, str) else mount["source"] + ":" + mount["target"]
+        assert "docker.sock" not in paths and "runner-image.tar" not in paths
     assert any("docker.sock" in value for value in services["worker"]["volumes"])
     assert "ports" not in services["worker"] and "depends_on" not in services["worker"]
     assert services["worker"]["image"] != services["app"]["image"]
