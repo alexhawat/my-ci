@@ -171,3 +171,53 @@ def test_exact_rule_and_duplicate_fields(signup_env):
     _signup_ack(_signup_post(http, "other@example.com"))
     _signup_ack(_signup_post(http, "user@example.com"))
     assert [message.to for message in mailer.sent] == ["user@example.com"]
+
+
+def test_signup_lock_survives_counter_eviction(signup_env, monkeypatch):
+    from localci.auth_maintenance import prune_auth_tables
+
+    http, controller, mailer = signup_env
+    monkeypatch.setattr("localci.auth_maintenance.LOGIN_ATTEMPTS_ROW_CAP", 2)
+    monkeypatch.setenv("MYCI_LOGIN_MAX_FAILURES", "2")
+    service = http.app.state.auth
+    service.config = replace(service.config, max_login_failures=2)
+    for _ in range(2):
+        _signup_ack(_signup_post(http, "locked@example.com"))
+    assert len(mailer.sent) == 2
+    for i in range(5):
+        _signup_ack(_signup_post(http, f"noise{i}@example.org"))
+    prune_auth_tables(controller.store)
+    _signup_ack(_signup_post(http, "locked@example.com"))
+    assert len(mailer.sent) == 2
+    _signup_ack(_signup_post(http, "fresh@example.com"))
+    assert len(mailer.sent) == 3
+
+
+@pytest.mark.parametrize(
+    "address", ["old@example.org", "other@example.org,user@example.com", "ü@example.com"]
+)
+def test_legacy_signup_link_rechecked_at_both_routes(signup_env, address):
+    import time
+
+    from localci.auth_session import SIGNUP_CSRF_COOKIE
+    from localci.auth_tokens import hash_signup_token, new_signup_token
+
+    http, controller, _ = signup_env
+    token = new_signup_token()
+    now = time.time()
+    controller.store.execute(
+        "INSERT INTO auth_pending_signups(email,token_hash,created,expires_at,used) VALUES(?,?,?,?,0)",
+        (address, hash_signup_token(token), now, now + 600),
+    )
+    route = "/auth/signup/verify"
+    assert http.get(route, params={"token": token}).status_code == 400
+    http.cookies.set(SIGNUP_CSRF_COOKIE, "fixture")
+    response = http.post(
+        route,
+        data=dict(
+            token=token, csrf_token="fixture", password="fixture-only", password_confirm="fixture-only"
+        ),
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert not controller.store.rows("SELECT id FROM auth_users")
