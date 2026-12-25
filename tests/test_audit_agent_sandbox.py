@@ -223,3 +223,16 @@ print("cli done")
     assert [json.loads(line) for line in result.stdout.splitlines()] == [
         ["/v1/responses", base64.b64encode(b"{}").decode()]
     ] * 2
+
+
+@pytest.mark.parametrize(("code", "limit", "expected"), [(429, 65536, 429), (200, 1024, 502)])
+async def test_worker_relay_limits_provider_bodies(monkeypatch, code, limit, expected):
+    from localci.agent_sandbox import ProviderRelay
+
+    monkeypatch.setattr("localci.agent_sandbox.MAX_FRAME", 1024)
+    transport = httpx.MockTransport(lambda request: httpx.Response(code, content=b"x" * (limit + 1)))
+    relay = ProviderRelay("openai/new", KEYS, transport=transport)
+    status, _, data = await relay.post("/v1/responses", b'{"model":"new"}')
+    assert status == expected
+    assert data == b"Provider response exceeds limit"
+    assert relay.usage == [None]
