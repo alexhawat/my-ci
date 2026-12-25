@@ -35,12 +35,12 @@ from tests.test_lane_router import (
     add_repo,
     check,
     lane,
-    node,
     repository,
 )
 from tests.test_lane_router import (
     make_engine as router_engine,
 )
+from tests.test_lane_router import node as router_node
 
 BASE_MAIN = "b" * 40
 MERGE_SHA = "d" * 40
@@ -57,13 +57,18 @@ def status(context="my-ci", state="SUCCESS"):
     return {"__typename": "StatusContext", "context": context, "state": state}
 
 
+def node(number=1, **fields):
+    """The router's PR with a confirmed GitHub merge state for lane tracking."""
+    fields.setdefault("mergeStateStatus", "CLEAN")
+    fields.setdefault("reviewDecision", None)
+    return router_node(number, **fields)
+
+
 def staged(number, *, checks=None, total=None, sha=None, labels=(), **fields):
     """An open pull request already on the deps lane's staging branch, with its own head."""
     sha = sha or head(number)
     contexts = [check()] if checks is None else checks
     # A routed pull request's base commit is the staging branch's tip (plan 0003 reads it).
-    fields.setdefault("mergeStateStatus", "CLEAN")
-    fields.setdefault("reviewDecision", None)
     fields.setdefault("baseRefOid", STAGING_TIP)
     value = node(number, base=STAGING, labels=labels, **{"headRefOid": sha, **fields})
     if "commits" not in fields:
