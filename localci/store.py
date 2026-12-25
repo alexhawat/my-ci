@@ -105,6 +105,11 @@ class Store:
                     with sqlite3.connect(backup) as target:
                         db.backup(target)
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS auth_signup_attempts (
+                    address_hash TEXT PRIMARY KEY, attempts INTEGER NOT NULL, resets_at REAL NOT NULL,
+                    reservation TEXT UNIQUE, reserved_until REAL
+                );
+                CREATE INDEX IF NOT EXISTS signup_reserved_until ON auth_signup_attempts(reserved_until);
                 CREATE TABLE IF NOT EXISTS repos (
                     name TEXT PRIMARY KEY, data TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
                     config TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT ''

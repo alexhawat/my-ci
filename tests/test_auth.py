@@ -620,18 +620,15 @@ def test_signup_attacker_cannot_pre_set_victim_password(signup_env):
     assert SESSION_COOKIE in login.cookies
 
 
-def test_signup_mailer_failure_still_acks_and_records_cap(signup_env):
+def test_signup_mailer_failure_still_acks_without_charging_cap(signup_env):
     http, controller, _ = signup_env
     http.app.state.auth.mailer = FailingSignupMailer()
     ack = _signup_post(http, "newuser@example.com")
     _signup_ack(ack)
     ineligible = _signup_post(http, "stranger@example.org")
     _signup_ack(ineligible)
-    from localci.auth_store import AuthStore
-
-    assert AuthStore(controller.store).signup_global_capped(
-        SIGNUP_GLOBAL_KEY, max_per_window=1, window_seconds=3600
-    )
+    assert not controller.store.rows("SELECT key FROM auth_login_attempts WHERE key=?", (SIGNUP_GLOBAL_KEY,))
+    assert not controller.store.rows("SELECT email FROM auth_pending_signups")
 
 
 def test_signup_same_response_for_all_emails(signup_env):
@@ -760,11 +757,12 @@ def test_signup_failures_do_not_lock_admin_login(signup_env):
     assert not mailer.sent
 
 
-def test_ineligible_signup_writes_only_global_counter(signup_env):
+def test_ineligible_signup_writes_only_address_counter(signup_env):
     http, controller, _ = signup_env
     _signup_post(http, "stranger@example.org")
     keys = [row["key"] for row in controller.store.rows("SELECT key FROM auth_login_attempts")]
-    assert keys == [SIGNUP_GLOBAL_KEY]
+    assert keys == []
+    assert controller.store.rows("SELECT attempts FROM auth_signup_attempts") == [{"attempts": 1}]
 
 
 def test_signup_flood_does_not_clear_admin_login_lock(signup_env, monkeypatch):
