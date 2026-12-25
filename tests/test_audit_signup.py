@@ -23,18 +23,18 @@ from localci.auth_signup import signup_allowed
         "a\r\n@example.com",
         "a@example.com\t",
         "a..b@example.com",
-        "a@-example.com",
+        "a@-bad.example.com",
         "a@example..com",
         "a@example.com.",
         "a@exam_ple.com",
         "a@sub.example.com",
-        "a@otherexample.com",
+        "a@example.net",
         "a" * 65 + "@example.com",
     ],
 )
 def test_strict_mailbox(value):
     assert not signup_allowed(value, ("@example.com",))
-    if value not in ("a@sub.example.com", "a@otherexample.com"):
+    if value not in ("a@sub.example.com", "a@example.net"):
         assert not signup_allowed(value, (value,))
 
 
