@@ -123,7 +123,7 @@ def uses_review_action(data: dict) -> bool:
 
 def is_pr_workflow(data: dict) -> bool:
     events = data.get("on") or {}
-    return events == "pull_request" if isinstance(events, str) else "pull_request" in events
+    return events == "pull_request" or (isinstance(events, (list, dict)) and "pull_request" in events)
 
 
 # The secrets context, not a property such as needs.scan.outputs.secrets-found or
@@ -243,14 +243,72 @@ def github_token_referenced(document) -> bool:
     )
 
 
+LOCAL_RUNNERS = ("ubuntu-latest", "ubuntu-24.04")
+EXTERNAL_RUNNERS = ("ubuntu-22.04", "ubuntu-20.04")
+
+
+# Refresh with docker buildx imagetools inspect <tag>. Review the publisher and
+# Linux amd64/arm64 manifests, then update the index digest and launch snapshots together.
+RUNTIME_IMAGES = {
+    "ubuntu-22.04": "ghcr.io/catthehacker/ubuntu:act-22.04@sha256:0e32bd8aad68cf9eb9685d7ee2827e593c1e484290d3fa78b4fdf1909083698c",
+    "ubuntu-20.04": "ghcr.io/catthehacker/ubuntu:act-20.04@sha256:48f10e978f6cc7b4034a6958fe03de2dad322502d4792033457586ba08cbea12",
+    "gitleaks-8.30.1": "docker.io/zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f",
+}
+
+
+def runtime_image(key: str, context: str) -> str:
+    image = RUNTIME_IMAGES.get(key, "")
+    if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image):
+        raise Blocked(f"{context}: no reviewed image digest for {key}")
+    return image
+
+
+def _validate_runner(jid: str, job: dict) -> None:
+    strategy = job.get("strategy", {})
+    if not isinstance(strategy, dict):
+        raise Blocked(f"{jid}: expected a strategy mapping")
+    matrix = strategy.get("matrix", {})
+    if not isinstance(matrix, dict):
+        raise Blocked(f"{jid}: expected a static matrix mapping")
+    for axis, values in matrix.items():
+        if not isinstance(axis, str) or not isinstance(values, list) or not values:
+            raise Blocked(f"{jid}: expected a nonempty static list for matrix axis {axis}")
+        if axis in ("include", "exclude") and not all(isinstance(v, dict) for v in values):
+            raise Blocked(f"{jid}: expected mappings in matrix {axis}")
+
+    runner = job.get("runs-on")
+    if isinstance(runner, list) and len(runner) == 1:
+        runner = job["runs-on"] = runner[0]
+    if not isinstance(runner, str):
+        raise Blocked(f"{jid}: unsupported runner, expected one Ubuntu label")
+
+    labels = [runner]
+    if match := re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", runner):
+        axis = match[1]
+        labels = list(matrix.get(axis, []))
+        for entry in matrix.get("include", []):
+            if axis in entry or axis not in matrix:
+                labels.append(entry.get(axis))
+    if not labels or any(label not in (*LOCAL_RUNNERS, *EXTERNAL_RUNNERS) for label in labels):
+        raise Blocked(f"{jid}: unsupported runner {runner}")
+    # act receives both external platform mappings on every invocation.
+    for label in EXTERNAL_RUNNERS:
+        runtime_image(label, jid)
+
+
 def plan(text: str, available_secrets: set[str], variables: dict[str, str]) -> tuple[dict, list[str]]:
     """Reject unsupported execution instead of silently dropping mandatory checks."""
-    data = workflow(text)
+    try:
+        data = workflow(text)
+    except yaml.YAMLError as exc:
+        raise Blocked("Invalid workflow: malformed YAML") from exc
     if not is_pr_workflow(data):
         raise Blocked("Only pull_request CI workflows are supported; deployment workflows are excluded")
     result = copy.deepcopy(data)
     notes = []
     for jid, job in result["jobs"].items():
+        if not isinstance(jid, str) or not isinstance(job, dict):
+            raise Blocked(f"{jid}: expected a named job mapping")
         condition = str(job.get("if", ""))
         var_condition = re.fullmatch(r"\s*(?:\$\{\{\s*)?vars\.(\w+)\s*==\s*'true'\s*(?:\}\})?\s*", condition)
         if var_condition and variables.get(var_condition[1]) != "true":
@@ -260,17 +318,16 @@ def plan(text: str, available_secrets: set[str], variables: dict[str, str]) -> t
             raise Blocked(f"{jid}: reusable workflow requires a local adapter")
         if job.get("environment"):
             raise Blocked(f"{jid}: deployment environments require GitHub approval semantics")
-        runners = str(job.get("runs-on", ""))
-        if "matrix." in runners:
-            matrix = job.get("strategy", {}).get("matrix", {})
-            if any("macos" in str(v).lower() or "windows" in str(v).lower() for v in matrix.values()):
-                raise Blocked(f"{jid}: macOS/Windows matrix cannot execute in Linux Docker")
-        elif "ubuntu" not in runners:
-            raise Blocked(f"{jid}: unsupported runner {runners}")
+        _validate_runner(jid, job)
         permissions = job.get("permissions", data.get("permissions", {}))
         if isinstance(permissions, dict) and permissions.get("id-token") == "write":
             raise Blocked(f"{jid}: GitHub OIDC is unavailable locally")
-        for step in job.get("steps", []):
+        steps = job.get("steps", [])
+        if not isinstance(steps, list):
+            raise Blocked(f"{jid}: expected a list of steps")
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("uses", ""), str):
+                raise Blocked(f"{jid}: expected a step mapping with a string action reference")
             uses = step.get("uses", "")
             if is_review_action(uses):
                 raise Blocked(
@@ -280,6 +337,8 @@ def plan(text: str, available_secrets: set[str], variables: dict[str, str]) -> t
                 raise Blocked("CodeQL requires a separately configured local adapter and applicable license")
             if uses.startswith("actions/checkout@"):
                 checkout = step.get("with", {})
+                if not isinstance(checkout, dict):
+                    raise Blocked(f"{jid}: expected a checkout input mapping")
                 if any(
                     checkout.get(k)
                     for k in ("repository", "ref", "path", "submodules", "lfs", "sparse-checkout")
@@ -288,14 +347,18 @@ def plan(text: str, available_secrets: set[str], variables: dict[str, str]) -> t
             if uses.startswith("gitleaks/gitleaks-action@"):
                 # Its wrapper fetches GitHub metadata and may require an org license.
                 # Run the same pinned open-source scanner against local full history.
-                version = step.get("env", {}).get("GITLEAKS_VERSION", "8.30.1")
-                if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-                    raise Blocked("Gitleaks requires an explicit numeric version")
+                env = step.get("env", {})
+                if not isinstance(env, dict):
+                    raise Blocked(f"{jid}: expected a Gitleaks environment mapping")
+                version = env.get("GITLEAKS_VERSION", "8.30.1")
+                if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+                    raise Blocked(f"{jid}: Gitleaks requires an explicit numeric version")
+                image = runtime_image(f"gitleaks-{version}", jid)
                 step.clear()
                 step.update(
                     {
                         "name": "Gitleaks (local full-history adapter)",
-                        "run": f'docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v{version} git /repo --redact --no-banner',
+                        "run": f'docker run --rm -v "$PWD:/repo:ro" {image} git /repo --redact --no-banner',
                     }
                 )
                 notes.append(f"{jid}: Gitleaks v{version} scans full history locally; no GitHub API token")
@@ -312,7 +375,7 @@ def plan(text: str, available_secrets: set[str], variables: dict[str, str]) -> t
             and "GITHUB_TOKEN" not in configured
         ):
             raise Blocked(f"{jid}: enable GitHub authentication in repository settings for github.token")
-        if job.get("runs-on") in {"ubuntu-latest", "ubuntu-24.04"} and not job.get("container"):
+        if job.get("runs-on") in LOCAL_RUNNERS and not job.get("container"):
             setup = {
                 "name": "Prepare local runner workspace",
                 "run": 'sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" /var/run/act\nsudo chgrp "$(id -g)" /var/run/docker.sock\nsudo chmod g+rw /var/run/docker.sock',

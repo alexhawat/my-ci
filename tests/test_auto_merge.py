@@ -43,6 +43,8 @@ def node(number=1, *, label="execution-files", checks=None, total=None, **fields
         "headRefName": f"plan-{number}",
         "headRefOid": HEAD,
         "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
         "labels": {"nodes": [{"name": label}] if label else []},
         "commits": {
             "nodes": [
