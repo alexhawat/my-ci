@@ -926,3 +926,21 @@ __all__ = [
     "track_pass",
     "tree_of_commit",
 ]
+
+
+def review(sha, state="APPROVED", kind="User"):
+    return {"state": state, "commit_id": sha, "user": {"type": kind, "login": "reviewer", "id": 9}}
+
+
+def reviews(github, sha):
+    from unittest.mock import AsyncMock
+
+    github.pages = AsyncMock(return_value=[review(sha)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if path.endswith("/collaborators/reviewer/permission"):
+            return {"permission": "write", "user": {"id": 9}}
+        return await original(method, path, **kwargs)
+
+    github.request = request

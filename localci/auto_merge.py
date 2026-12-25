@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from localci.github import CHECK_NAME, GitHub, GitHubError
 from localci.log_context import log_context
+from localci.patch_approval import approval_refusal
 
 log = logging.getLogger(__name__)
 
@@ -408,6 +409,8 @@ class AutoMerger:
         if not refusal and config["path_prefix"]:
             files = await self.github.pages(f"repos/{name}/pulls/{number}/files", max_pages=30)
             refusal = path_refusal(files, config["path_prefix"])
+        if not refusal:
+            refusal = await approval_refusal(self.store, self.github, name, pr)
         if refusal:
             return self.refuse(name, decision, refusal)
         try:
