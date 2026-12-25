@@ -29,6 +29,7 @@ from typing import Any
 import httpx
 
 from localci.auto_merge import (
+    ADMIN_WARNING,
     MERGE_ALLOWED,
     WRITE_PERMISSIONS,
     delete_merged_branch,
@@ -161,6 +162,7 @@ class Pass:
     routed: set[int] = field(default_factory=set)
     # Per lane, the pull requests ``track`` found green in this pass, in candidate order.
     green: dict[str, list[dict]] = field(default_factory=dict)
+    base_fixes: set[int] = field(default_factory=set)
     # Merge requests sent whose outcome is not read yet, by number (see ``merge_pr``).
     merge_requests: dict[str, dict] = field(default_factory=dict)
     # Green promotion pull requests of lanes with ``promote.auto_merge``, with their lane.
@@ -337,6 +339,8 @@ class LaneEngine:
         repository, prs = await self.github.lane_candidates(name)
         current = Pass(name, repository, prs, lanes, config=config, runs_here=runs_here)
         permission = repository.get("viewerPermission") or "NONE"
+        if permission == "ADMIN":
+            self.log_once(name, 0, ADMIN_WARNING, warning=True)
         if permission not in WRITE_PERMISSIONS:
             message = MISSING_PERMISSION.format(repo=name, permission=permission)
             self.log_once(name, 0, message, warning=True)
@@ -799,6 +803,8 @@ class LaneEngine:
             await self.set_state(name, number, "green", "checks passed; automatic merging is off")
         elif state == "green" and not promotion:
             current.green.setdefault(lane["id"], []).append(pr)
+            if row["kind"] == "base-fix":
+                current.base_fixes.add(number)
         elif state == "green" and lane["promote"]["auto_merge"]:
             current.green_promotions.append((lane, pr))
         self.log_once(name, number, f"{state}: {reason}")
@@ -1358,12 +1364,17 @@ class LaneEngine:
             outcome = await push(outcome)
         await finished(outcome)
 
-    def hourly_rule_current(self, name: str, lane: dict) -> bool:
+    def lane_rule_current(self, current: Pass, lane: dict) -> bool:
         """A long-running proposal must not outlive the operator's permission."""
         try:
-            repo = self.store.repo(name)
+            repo = self.store.repo(current.repo)
             config = json.loads(repo["config"])
-            return lane in repo_lanes(config) and bool(repo["enabled"] or config.get("watch_only"))
+            return (
+                config == current.config
+                and bool(repo["enabled"]) == current.runs_here
+                and lane in repo_lanes(config)
+                and bool(repo["enabled"] or config.get("watch_only"))
+            )
         except (KeyError, ValueError):
             return False
 
@@ -1373,7 +1384,7 @@ class LaneEngine:
         assert outcome.patch is not None
         assert self.fixer is not None
         if lane.get("hourly_dependabot") and not await asyncio.to_thread(
-            self.hourly_rule_current, current.repo, lane
+            self.lane_rule_current, current, lane
         ):
             return Outcome("refused", "Dependabot settings changed during repair")
         # The summary was redacted when read; agent text is redacted again on its way out.
@@ -1671,6 +1682,59 @@ class LaneEngine:
         for lane, pr in current.green_promotions:
             await self.merge_pr(current, lane, pr, promotion=True)
 
+    async def refresh_refusal(
+        self, current: Pass, lane: dict, pr: dict, *, promotion: bool, method: str
+    ) -> str | None:
+        """GitHub pins only the head SHA. Recheck all other conditions after the act step."""
+        name, number = current.repo, pr["number"]
+        repository, candidates = await self.github.lane_candidates(name)
+        fresh = next((item for item in candidates if item["number"] == number), None)
+        if not fresh:
+            return "pull request no longer listed as open"
+        if repository.get("viewerPermission") == "ADMIN":
+            self.log_once(name, 0, ADMIN_WARNING, warning=True)
+        if repository.get("viewerPermission") not in WRITE_PERMISSIONS:
+            return "GitHub no longer confirms write permission"
+        if (repository.get("defaultBranchRef") or {}).get("name") != current.default_branch():
+            return "repository default branch changed"
+        for key in ("headRefName", "headRefOid", "baseRefName", "baseRefOid", "labels"):
+            if not fresh.get(key) or fresh[key] != pr.get(key):
+                return f"pull request {key} changed or unavailable"
+        if not await asyncio.to_thread(self.lane_rule_current, current, lane):
+            return "lane settings changed"
+        if lane.get("hourly_dependabot") and not lane["dependabot_auto_merge"]:
+            return "Dependabot automatic merging is off"
+        if not promotion and number not in current.syncs and number not in current.base_fixes:
+            if not any(matches(fresh, rule) for rule in lane["match"]):
+                return "no longer matches the lane"
+        local = None
+        if current.runs_here:
+            local = local_refusal(
+                await self.latest_run(name, number),
+                head=fresh["headRefOid"],
+                base=fresh["baseRefOid"],
+                review=bool(current.config.get("review")),
+                threshold=current.config.get("review_failure_threshold") or "major",
+            )
+        if promotion:
+            return promotion_refusal(
+                fresh,
+                lane,
+                target=pr["baseRefName"],
+                repo=name,
+                repository=repository,
+                local=local,
+                require_my_ci=current.runs_here,
+            )
+        return lane_refusal(
+            fresh,
+            {**lane, "merge": {**lane["merge"], "method": method}},
+            repo=name,
+            repository=repository,
+            local=local,
+            require_my_ci=current.runs_here,
+        )
+
     async def merge_pr(self, current: Pass, lane: dict, pr: dict, *, promotion: bool = False) -> bool:
         """Merge one green pull request at the head the gate passed. It counts as merged
         only when GitHub reads it back as merged into the staging branch. Returns whether
@@ -1680,32 +1744,19 @@ class LaneEngine:
         A ``promotion`` is merged into its target branch with the promotion's method, and
         its head branch is left to ``promote``, which deletes it after the sync-back."""
         name, number = current.repo, pr["number"]
-        if lane.get("hourly_dependabot"):
-            # GitHub's merge API binds only the head SHA. Recheck the base, permissions,
-            # review and check rollup immediately before requesting the merge.
-            repository, candidates = await self.github.lane_candidates(name)
-            fresh = next((item for item in candidates if item["number"] == number), None)
-            if (
-                not lane["dependabot_auto_merge"]
-                or not await asyncio.to_thread(self.hourly_rule_current, name, lane)
-                or repository.get("viewerPermission") not in WRITE_PERMISSIONS
-                or not fresh
-                or any(fresh.get(key) != pr.get(key) for key in ("headRefName", "headRefOid", "baseRefOid"))
-                or not any(matches(fresh, rule) for rule in lane["match"])
-                or lane_refusal(
-                    fresh, lane, repo=name, repository=repository, require_my_ci=current.runs_here
-                )
-            ):
-                await self.set_state(
-                    name, number, "waiting", "Dependabot merge conditions changed; checking next hour"
-                )
-                return False
         staging = (pr.get("baseRefName") or "") if promotion else lane["staging_branch"]
         # A sync pull request is always merged with a merge commit (spec §10.5) and its
         # snapshot branch is left to ``promote``.
         sync = number in current.syncs
         method = "merge" if sync else lane["promote" if promotion else "merge"]["method"]
         head = pr.get("headRefOid") or ""
+        try:
+            refusal = await self.refresh_refusal(current, lane, pr, promotion=promotion, method=method)
+        except (RuntimeError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+            refusal = f"could not refresh merge conditions ({type(exc).__name__})"
+        if refusal:
+            await self.set_state(name, number, "waiting", refusal)
+            return False
         decision = {"pr": number, "title": pr.get("title") or "", "head": head, "merged": False}
         current.decisions.setdefault(lane["id"], []).append(decision)
         current.merge_requests[str(number)] = {"head": head, "lane": lane["id"], "at": time.time()}

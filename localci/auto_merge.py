@@ -29,6 +29,10 @@ log = logging.getLogger(__name__)
 DEFAULT_LABEL = "execution-files"
 DEFAULT_INTERVAL = 60
 PASSING = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+ADMIN_WARNING = (
+    "GitHub reports ADMIN access, which may bypass branch protections. "
+    "Use the Write role or disable administrator bypass in repository rules."
+)
 WRITE_PERMISSIONS = {"ADMIN", "MAINTAIN", "WRITE"}
 # The repository field that says whether GitHub allows each merge method.
 MERGE_ALLOWED = {
@@ -233,6 +237,14 @@ def head_refusal(
         return "GitHub has not worked out whether it can merge yet (UNKNOWN); retrying next interval"
     if mergeable != "MERGEABLE":
         return f"GitHub reports it {mergeable}"
+    status = pr.get("mergeStateStatus")
+    if status not in ("CLEAN", "HAS_HOOKS"):
+        return f"GitHub merge state is {status or 'unknown'}; waiting for CLEAN or HAS_HOOKS"
+    # GitHub returns null when no review is required. An absent field proves nothing.
+    if "reviewDecision" not in pr:
+        return "GitHub omitted the review decision"
+    if pr["reviewDecision"] not in (None, "APPROVED"):
+        return f"GitHub review decision is {pr['reviewDecision']}; waiting for approval"
     return None
 
 
@@ -325,6 +337,8 @@ class AutoMerger:
         name = repo["name"]
         repository, prs = await self.github.auto_merge_candidates(name)
         permission = repository.get("viewerPermission") or "NONE"
+        if permission == "ADMIN":
+            self.log_once(name, 0, "", ADMIN_WARNING, warning=True)
         if permission not in WRITE_PERMISSIONS:
             message = (
                 f"not merged: {MISSING_PERMISSION.format(repo=name)} GitHub reports {permission} access."

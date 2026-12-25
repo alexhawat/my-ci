@@ -62,6 +62,8 @@ def staged(number, *, checks=None, total=None, sha=None, labels=(), **fields):
     sha = sha or head(number)
     contexts = [check()] if checks is None else checks
     # A routed pull request's base commit is the staging branch's tip (plan 0003 reads it).
+    fields.setdefault("mergeStateStatus", "CLEAN")
+    fields.setdefault("reviewDecision", None)
     fields.setdefault("baseRefOid", STAGING_TIP)
     value = node(number, base=STAGING, labels=labels, **{"headRefOid": sha, **fields})
     if "commits" not in fields:

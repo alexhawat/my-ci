@@ -305,10 +305,7 @@ def lane_refusal(
         return "only Dependabot pull requests qualify"
     if any(outcome == "NEUTRAL" for _, outcome in outcomes):
         return "waiting for a conclusive check result"
-    if pr.get("mergeStateStatus") != "CLEAN" or pr.get("reviewDecision") in (
-        "CHANGES_REQUESTED",
-        "REVIEW_REQUIRED",
-    ):
+    if pr.get("mergeStateStatus") != "CLEAN":
         return "waiting for GitHub to confirm a clean merge and review state"
     return None
 
