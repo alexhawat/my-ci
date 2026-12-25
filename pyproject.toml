@@ -21,7 +21,13 @@ dependencies = [
 myci = "localci.setup.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=1", "ruff>=0.17.7", "pyright>=1.1"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1",
+    "ruff>=0.17.7",
+    "pyright>=1.1",
+    "pytest-cov>=7.1.0",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -42,3 +48,11 @@ ignore = ["E501", "B008", "ASYNC240"]
 [tool.pyright]
 include = ["localci"]
 typeCheckingMode = "basic"
+
+[tool.coverage.run]
+source = ["localci"]
+
+[tool.coverage.report]
+show_missing = true
+precision = 2
+fail_under = 91
