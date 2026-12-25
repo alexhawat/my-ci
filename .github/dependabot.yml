@@ -6,6 +6,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: test
     schedule:
       interval: weekly
     # Skip releases younger than a week: most malicious releases are pulled
@@ -19,6 +20,7 @@ updates:
   # `uv`, not `pip`: the uv updater re-resolves uv.lock in the same pull request.
   - package-ecosystem: uv
     directory: /
+    target-branch: test
     schedule:
       interval: weekly
     # Skip releases younger than a week: most malicious releases are pulled
@@ -31,6 +33,7 @@ updates:
 
   - package-ecosystem: docker
     directory: /
+    target-branch: test
     ignore:
       # Revisit Python 3.15 when the service needs it.
       - dependency-name: python
