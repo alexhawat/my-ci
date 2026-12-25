@@ -735,6 +735,8 @@ class Docker:
 
     async def __call__(self, *args, **kwargs):
         self.calls.append((args, kwargs))
+        if args[:2] == ("docker", "inspect"):
+            return 0, "none false 0"
         if args[:2] == ("docker", "create"):
             path = Path(args[args.index("--env-file") + 1])
             self.env_path, self.env_file = path, path.read_text()
@@ -764,7 +766,6 @@ def opencode_run(tmp_path, docker, env=None):
 
 FORBIDDEN = (
     "--privileged",
-    "--network",
     "--net",
     "-v",
     "--volume",
@@ -790,22 +791,24 @@ def test_the_container_is_created_like_the_reviews_and_without_privilege(tmp_pat
     assert "example.invalid/review:test" in create
     assert create[create.index("--model") + 1] == "openai/gpt-test"
     assert PROMPT in create
+    assert [arg for arg in create if arg.startswith("--network")] == ["--network=none"]
     for arg in create:
         assert arg.split("=", 1)[0] not in FORBIDDEN, arg
         assert "docker.sock" not in arg
         assert REVIEW_VALUE not in arg
 
 
-def test_the_env_file_holds_review_credentials_only_and_is_removed(tmp_path):
+def test_the_env_file_holds_only_a_relay_placeholder_and_is_removed(tmp_path):
     docker = Docker()
     _, (work, control) = opencode_run(
         tmp_path, docker, env={**REVIEW, "ANTHROPIC_API_KEY": "anthropic-FAKE-0003"}
     )
     assert docker.env_file is not None and docker.env_path is not None
     lines = dict(line.split("=", 1) for line in docker.env_file.splitlines())
-    assert lines["OPENAI_API_KEY"] == REVIEW_VALUE
-    assert lines["ANTHROPIC_API_KEY"] == "anthropic-FAKE-0003"
-    assert all(key in REVIEW or key == "ANTHROPIC_API_KEY" or key.startswith("OPENCODE_") for key in lines)
+    assert lines["OPENAI_API_KEY"] == "worker-relay"
+    assert REVIEW_VALUE not in docker.env_file
+    assert "ANTHROPIC_API_KEY" not in lines
+    assert all(key in REVIEW or key.startswith("OPENCODE_") for key in lines)
     assert FAKE_TOKEN not in docker.env_file and CI_VALUE not in docker.env_file
     assert work not in docker.env_path.parents and control not in docker.env_path.parents
     assert not docker.env_path.exists()
@@ -815,7 +818,7 @@ def test_the_container_runs_under_the_wall_clock_limit_and_is_always_removed(tmp
     docker = Docker()
     opencode_run(tmp_path, docker)
     [(start, kwargs)] = [call for call in docker.calls if call[0][:2] == ("docker", "start")]
-    assert start == ("docker", "start", "-a", "localci-lane-fix-abc")
+    assert start == ("docker", "start", "-ai", "localci-lane-fix-abc")
     assert kwargs.get("max_seconds") == 1200
     assert docker.calls[-1][0] == ("docker", "rm", "-fv", "localci-lane-fix-abc")
 
