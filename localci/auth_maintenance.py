@@ -75,6 +75,12 @@ def prune_auth_tables(store) -> None:
         "DELETE FROM auth_login_attempts WHERE locked_until IS NOT NULL AND locked_until < ?",
         (now,),
     )
+    store.execute(
+        """DELETE FROM auth_signup_attempts WHERE COALESCE(reserved_until,0)<=? AND
+        (resets_at<=? OR rowid IN (SELECT rowid FROM auth_signup_attempts
+        ORDER BY rowid DESC LIMIT -1 OFFSET ?))""",
+        (now, now, LOGIN_ATTEMPTS_ROW_CAP),
+    )
     store.execute("DELETE FROM auth_pending_signups WHERE used = 1 OR expires_at < ?", (now,))
     _evict_login_attempts_over_cap(store, cap=LOGIN_ATTEMPTS_ROW_CAP)
     store.execute(

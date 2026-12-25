@@ -24,7 +24,7 @@ from localci.auth_session import (
     new_oauth_state,
     session_from_request,
 )
-from localci.auth_signup import SIGNUP_GLOBAL_KEY, signup_allowed, signup_lock_key
+from localci.auth_signup import signup_allowed, signup_mailbox
 from localci.auth_tokens import hash_signup_token
 
 INVALID_CREDENTIALS = "Invalid credentials"
@@ -220,48 +220,37 @@ def register_auth_routes(app, service: AuthService) -> None:
             return HTMLResponse(_signup_html(service, notice=SIGNUP_ACK))
         return HTMLResponse(_signup_html(service, error=error.replace("+", " ")))
 
+    def _send_signup(email: str) -> None:
+        config = service.config
+        mailer = service.mailer
+        if mailer is None:
+            return
+        raw_token = service.store.reserve_signup(
+            email, config, eligible=signup_allowed(email, config.signup_allowlist)
+        )
+        if raw_token is None:
+            return
+        sent = False
+        try:
+            verify_link = f"{config.public_base_url}/auth/signup/verify?token={quote(raw_token, safe='')}"
+            mailer.send_verification(SignupMailMessage(to=email, link=verify_link))
+            sent = True
+        except (OSError, smtplib.SMTPException):
+            _logger.warning("Signup verification email could not be sent")
+        finally:
+            service.store.finish_signup_delivery(email, raw_token, config, sent=sent)
+
     @router.post("/auth/signup")
-    async def signup(request: Request, email: str = Form(...)):
+    async def signup(request: Request):
         config = service.config
         if not (config.local_auth and config.signup_enabled):
             raise HTTPException(404)
-        lock_key = signup_lock_key(email)
-        throttled = service.store.is_locked(
-            lock_key,
-            max_failures=config.max_login_failures,
-            lockout_seconds=config.login_lockout_seconds,
-        ) or service.store.signup_global_capped(
-            SIGNUP_GLOBAL_KEY,
-            max_per_window=config.signup_max_per_window,
-            window_seconds=config.signup_window_seconds,
-        )
-        eligible = (
-            not throttled
-            and signup_allowed(email, config.signup_allowlist)
-            and service.store.user_by_email(email) is None
-            and service.mailer is not None
-        )
-        mailer = service.mailer
-        if eligible and mailer is not None:
-            raw_token = service.store.queue_signup_verification(
-                email,
-                ttl_seconds=config.signup_token_ttl_seconds,
-            )
-            verify_link = f"{config.public_base_url}/auth/signup/verify?token={quote(raw_token, safe='')}"
-            message = SignupMailMessage(to=email.strip().casefold(), link=verify_link)
-            try:
-                await asyncio.to_thread(mailer.send_verification, message)
-            except (OSError, smtplib.SMTPException):
-                _logger.warning("Signup verification email could not be sent")
-            service.store.record_signup_global(
-                SIGNUP_GLOBAL_KEY,
-                window_seconds=config.signup_window_seconds,
-            )
-        elif not throttled:
-            service.store.record_signup_global(
-                SIGNUP_GLOBAL_KEY,
-                window_seconds=config.signup_window_seconds,
-            )
+        async with request.form() as form:
+            values = form.getlist("email")
+            if len(values) == 1 and isinstance(values[0], str):
+                mailbox = signup_mailbox(values[0])
+                if mailbox is not None:
+                    await asyncio.to_thread(_send_signup, mailbox)
         return _signup_ack()
 
     @router.get("/auth/signup/verify", response_class=HTMLResponse)
@@ -272,7 +261,11 @@ def register_auth_routes(app, service: AuthService) -> None:
         if not token:
             return HTMLResponse(_signup_verify_fail_html(), status_code=400)
         email = service.store.peek_pending_signup(hash_signup_token(token))
-        if email is None or service.store.user_by_email(email) is not None:
+        if (
+            email is None
+            or not signup_allowed(email, config.signup_allowlist)
+            or service.store.user_by_email(email) is not None
+        ):
             return HTMLResponse(_signup_verify_fail_html(), status_code=400)
         csrf_token = secrets.token_urlsafe(24)
         body = _signup_verify_form_html(token=token, csrf_token=csrf_token, email=email)
@@ -311,13 +304,16 @@ def register_auth_routes(app, service: AuthService) -> None:
         ):
             return fail
         email = service.store.consume_pending_signup(hash_signup_token(token))
-        if email is None or service.store.user_by_email(email) is not None:
+        if (
+            email is None
+            or not signup_allowed(email, config.signup_allowlist)
+            or service.store.user_by_email(email) is not None
+        ):
             return fail
         try:
             user = service.store.create_local_user(email, password)
         except ValueError:
             return fail
-        service.store.clear_login_failures(signup_lock_key(email))
         session = service.store.create_session(user.id, ttl=config.session_max_age)
         response = RedirectResponse("/", status_code=303)
         apply_session_cookies(response, config, session)
