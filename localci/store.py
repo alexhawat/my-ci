@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -1607,6 +1608,63 @@ class Store:
     def lane_attempts(self, repo: str) -> list[dict]:
         """Every attempt on the repository's lane pull requests, oldest first."""
         return self.rows("SELECT * FROM lane_attempts WHERE repo=? ORDER BY started,id", (repo,))
+
+    def reserve_lane_attempt(
+        self, attempt: str, repo: str, number: int, lane: dict, kind: str, head: str, klass: str, checks: str
+    ) -> bool:
+        """Serialize daily admission and the durable charge, including other workers."""
+        ceiling = Decimal(str(lane["fix"]["max_usd_per_attempt"]))
+        daily = Decimal(str(lane["fix"]["daily_usd"]))
+        if not ceiling.is_finite() or not daily.is_finite() or ceiling <= 0:
+            return False
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            rows = db.execute(
+                "SELECT cost_usd FROM lane_attempts WHERE repo=? AND lane=? AND started>=?",
+                (repo, lane["id"], now // 86400 * 86400),
+            )
+            # Convert individual dollar amounts before summing to avoid SQLite REAL drift.
+            if sum((Decimal(str(row[0])) for row in rows), ceiling) > daily:
+                return False
+            return (
+                db.execute(
+                    """INSERT INTO lane_attempts(id,repo,number,lane,kind,head_before,klass,checks,outcome,cost_usd,started)
+                VALUES(?,?,?,?,?,?,?,?,'running',?,?) ON CONFLICT(id) DO NOTHING""",
+                    (attempt, repo, number, lane["id"], kind, head, klass, checks, float(ceiling), now),
+                ).rowcount
+                == 1
+            )
+
+    def finish_lane_attempt(
+        self,
+        attempt: str,
+        outcome: str,
+        summary: str,
+        head: str,
+        number: int | None,
+        charge: float | None,
+        *,
+        expired: bool = False,
+    ) -> bool:
+        """Only one completion or recovery wins. Unknown usage keeps the reservation."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                """UPDATE lane_attempts SET outcome=?,summary=?,
+                head_after=CASE WHEN ?!='' OR ?='head-moved' THEN ? ELSE head_after END,
+                cost_usd=CASE WHEN ? BETWEEN 0 AND cost_usd THEN ? ELSE cost_usd END,
+                finished=?,number=COALESCE(?,number)
+                WHERE id=? AND outcome='running' AND finished IS NULL""",
+                (outcome, summary, head, outcome, head, charge, charge, time.time(), number, attempt),
+            ).rowcount
+            if changed and expired:
+                db.execute(
+                    """UPDATE lane_prs SET fix_attempts=fix_attempts+1 WHERE (repo,number) IN
+                    (SELECT repo,number FROM lane_attempts WHERE id=? AND kind='fix')""",
+                    (attempt,),
+                )
+            return bool(changed)
 
     def lane_spent_since(self, repo: str, lane: str, since: float) -> float:
         """What the lane's attempts started at or after ``since`` were charged, in dollars:
