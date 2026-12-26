@@ -212,6 +212,10 @@ PROTECTED_FILES = (
     "*.dockerfile",
     "containerfile*",
     "compose.y*ml",
+    "compose.*.y*ml",
+    "*.dockerignore",
+    "eslint.config.*",
+    ".eslintrc*",
     "package.json",
     "package-lock.json",
     "yarn.lock",
@@ -246,7 +250,9 @@ PROTECTED_FILES = (
 
 
 def protected_path(path: str, prefixes: list[str]) -> str | None:
-    prefix = denied_prefix(path, [".github/workflows/", ".github/actions/", ".mergecraft/", *prefixes])
+    prefix = denied_prefix(
+        path, [".github/workflows/", ".github/actions/", ".github/scripts/", "ci/", ".mergecraft/", *prefixes]
+    )
     if prefix:
         return prefix
     *dirs, name = path.casefold().split("/")

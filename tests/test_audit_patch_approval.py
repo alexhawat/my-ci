@@ -36,6 +36,11 @@ from tests.test_lane_patch_guard import delete, fix_lane, head_tree, refusal, wr
         "pkg/package.json",
         "pkg/conftest.py",
         "pkg/Dockerfile.dev",
+        "compose.lightweight.yaml",
+        "pkg/.dockerignore",
+        "pkg/eslint.config.mjs",
+        ".github/scripts/sdk_review.py",
+        "ci/backup.yml",
         "pkg/pyproject.toml",
     ],
 )
