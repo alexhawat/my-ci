@@ -31,6 +31,7 @@ from typing import Literal
 
 import httpx
 
+from localci.agent_sandbox import selected_key
 from localci.github import GitHubError
 from localci.lane_agent import PROMPT as PROMPT
 from localci.lane_agent import EngineResult as EngineResult
@@ -173,6 +174,97 @@ def path_forms(path: str) -> set[str]:
     return {path, shown, shown.replace("\t", "").replace("\n", "")}
 
 
+# Configuration can add protected prefixes, never remove these paths. Match
+# build metadata by basename so workspace packages get the same protection.
+PROTECTED_FILES = (
+    "action.yml",
+    "action.yaml",
+    "makefile*",
+    "build.sh",
+    "build.ps1",
+    "build.bat",
+    "build.py",
+    "test.sh",
+    "test.ps1",
+    "test.bat",
+    "runtests.py",
+    "justfile",
+    "taskfile.y*ml",
+    "meson.build",
+    "build.ninja",
+    "docker-compose*.y*ml",
+    "pipfile*",
+    "poetry.lock",
+    "hatch.toml",
+    "jest.setup.*",
+    "vitest.setup.*",
+    "setuptests.*",
+    "karma.conf.*",
+    ".mocharc*",
+    ".pre-commit-config.yaml",
+    "sitecustomize.py",
+    "usercustomize.py",
+    "gnumakefile",
+    "*.mk",
+    "cmakelists.txt",
+    "*.cmake",
+    "dockerfile*",
+    "*.dockerfile",
+    "containerfile*",
+    "compose.y*ml",
+    "compose.*.y*ml",
+    "*.dockerignore",
+    "eslint.config.*",
+    ".eslintrc*",
+    "package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    ".npmrc",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements*.txt",
+    "uv.lock",
+    "conftest.py",
+    "pytest.ini",
+    ".pytest.ini",
+    "tox.ini",
+    "noxfile.py",
+    "jest.config.*",
+    "vitest.config.*",
+    "playwright.config.*",
+    "babel.config.*",
+    "cargo.toml",
+    "build.rs",
+    "build.gradle*",
+    "settings.gradle*",
+    "pom.xml",
+    "rakefile",
+    "gemfile",
+    "go.mod",
+    "build.bazel",
+    "build",
+    ".mergecraft.*",
+)
+
+
+def protected_path(path: str, prefixes: list[str]) -> str | None:
+    prefix = denied_prefix(
+        path, [".github/workflows/", ".github/actions/", ".github/scripts/", "ci/", ".mergecraft/", *prefixes]
+    )
+    if prefix:
+        return prefix
+    *dirs, name = path.casefold().split("/")
+    if (
+        ".mergecraft" in dirs
+        or ".husky" in dirs
+        or any(fnmatch.fnmatchcase(name, pattern) for pattern in PROTECTED_FILES)
+    ):
+        return path
+    return None
+
+
 def patch_refusal(
     changes: list[Change],
     lane: dict,
@@ -213,13 +305,21 @@ def patch_refusal(
         if old is not None and old[0] != change.mode:
             return f"refused {change.path}: its mode would change from {old[0]} to {change.mode}"
     for change in changes:
-        prefix = denied_prefix(change.path, fix["deny_paths"])
+        prefix = protected_path(change.path, fix["deny_paths"])
         if prefix is not None:
             return f"refused {change.path}: it is under the denied path {prefix}"
     for change in changes:
-        emptied = change.action == "write" and not change.data and change.path in head_tree
+        emptied = change.action == "write" and not change.data.strip() and change.path in head_tree
         if (change.action == "delete" or emptied) and is_test(change.path):
             return f"refused {change.path}: it deletes or empties a test file"
+        if change.path in head_tree and is_test(change.path):
+            return f"refused {change.path}: an agent cannot rewrite an existing test"
+    # The checkout represents renames as delete/write pairs. An exact copy
+    # leaves no deletion, so check the source by its trusted Git blob id too.
+    written_ids = {blob_id(c.data) for c in changes if c.action == "write"}
+    for path, (_, oid) in head_tree.items():
+        if oid in written_ids and protected_path(path, fix["deny_paths"]):
+            return "refused: a file copies a protected path"
     if len(changes) > fix["max_files"]:
         return f"refused: {len(changes)} files changed; the lane allows at most {fix['max_files']}"
     written = sum(len(change.data) for change in changes if change.action == "write")
@@ -295,7 +395,7 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
     run and the checkout's own ``.git`` is never read. Links are reported as links (mode
     ``120000``, the target as content), never followed. Every file is hashed as it is read;
     only a changed one's content is kept. More changed paths or content than any lane
-    allows raises :class:`PatchRefused` at once. A submodule is not reported as deleted."""
+    allows raises :class:`PatchRefused` at once. Omitted links and submodules are not reported as deleted."""
     seen: set[str] = set()
     changes: list[Change] = []
     content = 0
@@ -327,7 +427,7 @@ def collect_changes(work: Path, manifest: dict[str, tuple[str, str]]) -> list[Ch
     changes += [
         Change(path, "delete", mode)
         for path, (mode, _) in manifest.items()
-        if path not in seen and mode != "160000"
+        if path not in seen and mode not in ("120000", "160000")
     ]
     return sorted(changes, key=lambda change: change.path)
 
@@ -388,32 +488,27 @@ def tree_entries(listing: bytes) -> dict[str, tuple[str, str]]:
 
 def copy_blob(source, size: int, target: Path, mode: str) -> str:
     """Write the next ``size`` bytes of ``source`` (``git cat-file --batch``'s output) to
-    the new file ``target`` exactly, or as a link for mode ``120000``; the blob id of them."""
+    the new file ``target`` exactly; the blob id of them."""
     digest = hashlib.sha1(b"blob %d\0" % size)
-    if mode == "120000":
-        data = source.read(size)
-        digest.update(data)
-        os.symlink(data, target)
-    else:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            remaining = size
-            while remaining:
-                chunk = source.read(min(remaining, 65536))
-                if not chunk:
-                    raise RuntimeError("git ended a blob early")
-                digest.update(chunk)
-                handle.write(chunk)
-                remaining -= len(chunk)
-        target.chmod(0o755 if mode == "100755" else 0o644)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        remaining = size
+        while remaining:
+            chunk = source.read(min(remaining, 65536))
+            if not chunk:
+                raise RuntimeError("git ended a blob early")
+            digest.update(chunk)
+            handle.write(chunk)
+            remaining -= len(chunk)
+    target.chmod(0o755 if mode == "100755" else 0o644)
     source.read(1)  # The newline after each object.
     return digest.hexdigest()
 
 
 def materialise(work: Path, tree: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """Write every file and link of ``tree`` into ``work`` byte for byte, as git stores it:
+    """Write every regular file of ``tree`` into ``work`` byte for byte, as git stores it:
     no line-ending, ``ident``, encoding or filter conversion, whatever the tree's
-    ``.gitattributes`` say. Submodules are recorded, not written; a path that is not plain
+    ``.gitattributes`` say. Submodules and symlinks are recorded, not written; a path that is not plain
     is left out. The tree as written: path → ``(mode, blob id of the bytes written)``."""
     written: dict[str, tuple[str, str]] = {}
     with subprocess.Popen(
@@ -425,10 +520,10 @@ def materialise(work: Path, tree: dict[str, tuple[str, str]]) -> dict[str, tuple
     ) as proc:
         assert proc.stdin is not None and proc.stdout is not None
         for path, (mode, sha) in sorted(tree.items()):
-            if mode == "160000":
+            if mode in ("120000", "160000"):
                 written[path] = (mode, sha)
                 continue
-            if mode not in ("100644", "100755", "120000") or unsafe_path(path, tree):
+            if mode not in ("100644", "100755") or unsafe_path(path, tree):
                 continue
             directory = real_directory(work, path)
             if directory is None:
@@ -643,6 +738,7 @@ async def push_staging_fix(
     message: str,
     title: str,
     body: str,
+    on_commit: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[str, dict]:
     """Push ``patch`` as one commit on the staging branch's ``tip`` onto the new branch
     ``branch``, and open a pull request from it into the staging branch: the commit and the
@@ -655,6 +751,8 @@ async def push_staging_fix(
         raise HeadMoved(f"the staging branch {staging} moved before the push; nothing was pushed")
     tree = await write_tree(github, repo, patch, tip)
     commit = await github.create_commit(repo, message, tree, [tip])
+    if on_commit is not None:
+        await on_commit(commit)
     await github.create_branch(repo, branch, commit)
     try:
         pull = await github.open_pull(repo, head=branch, base=staging, title=title, body=body)
@@ -772,7 +870,7 @@ class Fixer:
 
     ``root`` is ``$LOCALCI_DATA``: an attempt works under ``lanes/<attempt id>/``, and only
     its ``agent.log`` stays. ``secrets(repo, scope)`` reads a repository's stored
-    credentials: the container gets the ``review`` scope only, and both scopes are
+    credentials: the worker selects one review key for inference and both scopes are
     redacted from everything kept. ``token()`` is the host's GitHub token, used for nothing
     but fetching the head into the work directory."""
 
@@ -797,7 +895,7 @@ class Fixer:
         self.ready = ready
 
     def credentials(self, repo: str) -> dict[str, str]:
-        """What the fix container may hold: the repository's review-scope credentials."""
+        """Review-scope candidates for worker-side model selection."""
         return self.secrets(repo, "review")
 
     def redaction(self, repo: str) -> list[str]:
@@ -875,7 +973,7 @@ class Fixer:
                 container=f"localci-lane-fix-{attempt}",
             )
             try:
-                result = await self.engine.run(work, control, out, limits, env=env)
+                result = await self.engine.run(work, control, out, limits, env=selected_key(model, env))
             except TimeoutError:
                 return Outcome("error", f"the fix agent did not finish within {FIX_SECONDS // 60} minutes")
             except WorkTooLarge as exc:

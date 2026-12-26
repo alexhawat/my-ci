@@ -1,12 +1,13 @@
 import asyncio
-import fcntl
 import json
 import os
 import re
+import shutil
 import sqlite3
+import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,8 @@ ACTIVE = ("queued", "running")
 NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
+WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
 EDITOR_AUDIT_RETENTION_DAYS = 180
@@ -88,12 +90,50 @@ def save_lane_pauses(db: sqlite3.Connection, repo: str, value: dict[str, dict]):
     )
 
 
+class _Writer:
+    def __init__(self, path: Path):
+        # Only the lock holder may use the connection, including commit and shutdown.
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.users = 0
+
+
+_writers: dict[tuple[int, Path], _Writer] = {}
+_registry_lock = threading.RLock()
+
+
+def _schema(db: sqlite3.Connection, script: str):
+    # executescript would implicitly commit the migration and release its write lock.
+    for statement in script.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        self._key = os.getpid(), path.resolve()
+        with _registry_lock:
+            if self._key not in _writers:
+                _writers[self._key] = _Writer(self._key[1])
+            self._writer = _writers[self._key]
+            self._writer.users += 1
+            self._closed = False
+        try:
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
+        self._missing_pr_observations: set[str] = set()
+
+    def _initialize(self):
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            path = self.path
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise RuntimeError("Database is newer than this my-ci release")
@@ -102,9 +142,16 @@ class Store:
                 if not backup.exists():
                     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     os.close(fd)
-                    with sqlite3.connect(backup) as target:
-                        db.backup(target)
-            db.executescript("""
+                    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as target:
+                        source.backup(target)
+            _schema(
+                db,
+                """
+                CREATE TABLE IF NOT EXISTS auth_signup_attempts (
+                    address_hash TEXT PRIMARY KEY, attempts INTEGER NOT NULL, resets_at REAL NOT NULL,
+                    reservation TEXT UNIQUE, reserved_until REAL
+                );
+                CREATE INDEX IF NOT EXISTS signup_reserved_until ON auth_signup_attempts(reserved_until);
                 CREATE TABLE IF NOT EXISTS repos (
                     name TEXT PRIMARY KEY, data TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
                     config TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT ''
@@ -139,6 +186,9 @@ class Store:
                     publish_error TEXT NOT NULL DEFAULT '', published INTEGER NOT NULL DEFAULT 0,
                     end_reason TEXT NOT NULL DEFAULT '',
                     UNIQUE(repo, pr, head, base, attempt)
+                );
+                CREATE TABLE IF NOT EXISTS orphaned_revisions (
+                    repo TEXT NOT NULL, pr INTEGER NOT NULL, since REAL NOT NULL, PRIMARY KEY(repo,pr)
                 );
                 CREATE TABLE IF NOT EXISTS revision_attempts (
                     repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL,
@@ -225,7 +275,8 @@ class Store:
                     result TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS editor_audit_repo ON editor_audit(repo, id);
-            """)
+            """,
+            )
             if "paused" not in {r[1] for r in db.execute("PRAGMA table_info(lane_promotions)")}:
                 # Whether the promotion's reason is why it paused its lane (shown only while paused).
                 db.execute("ALTER TABLE lane_promotions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
@@ -260,7 +311,9 @@ class Store:
                     "OR message LIKE '%Controller stopped during execution; retry this run%')"
                 )
             if version < SCHEMA_VERSION:
-                db.executescript("""
+                _schema(
+                    db,
+                    """
                     CREATE TABLE IF NOT EXISTS agent_tokens (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
@@ -281,9 +334,12 @@ class Store:
                         detail TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS agent_token_audit_token ON agent_token_audit(token_id, id);
-                """)
+                """,
+                )
             if version < 9:
-                db.executescript("""
+                _schema(
+                    db,
+                    """
                     CREATE TABLE IF NOT EXISTS auth_users (
                         id TEXT PRIMARY KEY,
                         email TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -309,9 +365,12 @@ class Store:
                         failures INTEGER NOT NULL,
                         locked_until REAL
                     );
-                """)
+                """,
+                )
             if version < 10:
-                db.executescript("""
+                _schema(
+                    db,
+                    """
                     CREATE TABLE IF NOT EXISTS auth_pending_signups (
                         email TEXT NOT NULL COLLATE NOCASE PRIMARY KEY,
                         token_hash TEXT NOT NULL UNIQUE,
@@ -320,7 +379,38 @@ class Store:
                         used INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS auth_pending_token ON auth_pending_signups(token_hash);
-                """)
+                """,
+                )
+            if version < 14:
+                if "provider_id" not in {row[1] for row in db.execute("PRAGMA table_info(auth_users)")}:
+                    # Rebuild to drop the unique constraint on mutable GitHub logins.
+                    _schema(
+                        db,
+                        """
+                        CREATE TABLE auth_users_v14 (
+                            id TEXT PRIMARY KEY,
+                            email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                            password_hash TEXT NOT NULL DEFAULT '',
+                            github_login TEXT,
+                            provider TEXT NOT NULL,
+                            created REAL NOT NULL,
+                            provider_id INTEGER CHECK(provider_id IS NULL OR
+                                (typeof(provider_id)='integer' AND provider_id>0)),
+                            UNIQUE(provider,provider_id)
+                        );
+                        INSERT INTO auth_users_v14(id,email,password_hash,github_login,provider,created)
+                            SELECT id,email,password_hash,github_login,provider,created FROM auth_users;
+                        DROP TABLE auth_users;
+                        ALTER TABLE auth_users_v14 RENAME TO auth_users;
+                        DELETE FROM auth_sessions WHERE user_id IN
+                            (SELECT id FROM auth_users WHERE provider='github');
+                    """,
+                    )
+                db.execute("DROP TABLE IF EXISTS auth_oauth_states")
+                db.execute("""CREATE TABLE auth_oauth_states (
+                    state TEXT PRIMARY KEY, created REAL NOT NULL,
+                    challenge TEXT NOT NULL, next_path TEXT NOT NULL
+                )""")
             if version == 5:
                 # Agent tokens issued before id-prefixed format use PBKDF2 over the full
                 # secret; revoke them so operators create new mci_<id>.<secret> tokens.
@@ -337,47 +427,54 @@ class Store:
                         attempts=MAX(revision_attempts.attempts,excluded.attempts)"""
                 )
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        # Keep the WAL open between short-lived request connections. Otherwise SQLite
-        # checkpoints and removes it after every log batch, amplifying writes on CoW disks.
-        # This connection holds no transaction and is never used for application queries.
-        self._journal_connection = sqlite3.connect(path, timeout=30, check_same_thread=False)
-        self._journal_connection.execute("PRAGMA journal_mode=WAL")
-        # A single incomplete paginated result is not proof that a PR disappeared.
-        self._missing_pr_observations: set[str] = set()
+
+    def __del__(self):
+        if not getattr(self, "_closed", True):
+            # A live context holds self, so finalization cannot race our
+            # own writes. Do not wait on a different Store's active writer.
+            self._release()
 
     def close(self):
-        self._journal_connection.close()
+        """Permanently close this handle. Other stores keep their shared writer."""
+        with self._writer.lock:
+            self._release()
+
+    def _release(self):
+        with _registry_lock:
+            if not self._closed:
+                self._closed = True
+                self._writer.users -= 1
+                if not self._writer.users:
+                    del _writers[self._key]
+                    self._writer.db.close()
 
     @contextmanager
     def writer(self):
-        # All controller/worker processes share one admission lock. SQLite busy
-        # retries alone can starve a writer behind continuous scan-log commits.
-        fd = os.open(self.path.with_suffix(self.path.suffix + ".writer.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-        with os.fdopen(fd, "a") as lock:
-            deadline = time.monotonic() + 120
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("my-ci database writer did not become available") from None
-                    time.sleep(0.02)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        # Coordinate filesystem initialization across processes as well.
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
 
     @contextmanager
     def connect(self, *, write: bool = True):
-        with self.writer() if write else nullcontext():
-            db = sqlite3.connect(self.path, timeout=30)
-            db.row_factory = sqlite3.Row
-            try:
-                with db:
-                    yield db
-            finally:
-                db.close()
+        if self._closed:
+            raise sqlite3.ProgrammingError("Store closed")
+        if self._key[0] != os.getpid():
+            raise sqlite3.ProgrammingError("Open a new Store in this process")
+        if not write:
+            with closing(sqlite3.connect(self.path, timeout=30)) as db:
+                db.row_factory = sqlite3.Row
+                yield db
+            return
+        if not self._writer.lock.acquire(timeout=30):
+            raise TimeoutError("my-ci database writer did not become available")
+        try:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Store closed")
+            with self._writer.db as db:
+                yield db
+        finally:
+            self._writer.lock.release()
 
     def rows(self, sql: str, args: tuple = (), *, readonly: bool | None = None) -> list[dict[str, Any]]:
         # WAL reader lock races can return SQLITE_PROTOCOL despite busy_timeout.
@@ -391,7 +488,7 @@ class Store:
         attempt = 0
         while True:
             try:
-                with self.connect(write=False) as db:
+                with self.connect(write=not readonly) as db:
                     return [dict(r) for r in db.execute(sql, args)]
             except sqlite3.OperationalError as exc:
                 if (
@@ -410,10 +507,137 @@ class Store:
         with self.connect() as db:
             db.execute(sql, args)
 
+    def prune_history(self, now: float, cutoff: float) -> tuple[list[str], dict[str, float]]:
+        """Commit linked history before releasing any corresponding files."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "DELETE FROM run_usage WHERE created<? AND NOT EXISTS (SELECT 1 FROM runs WHERE id=run_id AND state IN ('queued','running'))",
+                (now - 90 * 86400,),
+            )
+            # Publication retries end at the retention age. Delete unpublished
+            # terminal runs in the same transaction as their events.
+            expired = [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM runs WHERE finished<? AND state NOT IN ('queued','running')", (cutoff,)
+                )
+            ]
+            for table in ("run_events", "resource_samples", "legacy_log_events", "legacy_log_imports"):
+                db.executemany(f"DELETE FROM {table} WHERE run_id=?", ((rid,) for rid in expired))
+            db.executemany("DELETE FROM runs WHERE id=?", ((rid,) for rid in expired))
+            db.execute(
+                """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
+                SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number
+            )""",
+                (cutoff,),
+            )
+
+            # A missing snapshot alone is not evidence that a PR closed. Start
+            # a fresh grace period only after all live references disappear.
+            live = """SELECT repo,number FROM prs UNION SELECT repo,pr FROM runs
+                UNION SELECT repo,number FROM lane_prs WHERE state NOT IN ('merged','released')
+                UNION SELECT repo,number FROM pr_execution WHERE paused=1"""
+            db.execute(f"DELETE FROM orphaned_revisions WHERE (repo,pr) IN ({live})")
+            db.execute(
+                f"""INSERT OR IGNORE INTO orphaned_revisions
+                SELECT DISTINCT repo,pr,? FROM revision_attempts WHERE (repo,pr) NOT IN ({live})""",
+                (now,),
+            )
+            grace = now - 90 * 86400
+            db.execute(
+                """DELETE FROM revision_attempts WHERE (repo,pr) IN (
+                SELECT repo,pr FROM orphaned_revisions WHERE since<?)""",
+                (grace,),
+            )
+            db.execute("DELETE FROM orphaned_revisions WHERE since<?", (grace,))
+
+            # Runs embed the selected override version. Preserve the high water
+            # mark even if the latest version has been disabled.
+            db.execute(
+                """WITH used AS (
+                SELECT runs.repo,w.key AS path,json_extract(w.value,'$.version') AS version
+                FROM runs,json_each(runs.config,'$.workflow_overrides') w
+                WHERE w.type='object' AND json_extract(w.value,'$.version') IS NOT NULL
+                UNION SELECT repo,path,max(version) FROM workflow_versions GROUP BY repo,path
+            ) DELETE FROM workflow_versions WHERE active=0 AND created<?
+                AND (repo,path,version) NOT IN used""",
+                (now - WORKFLOW_HISTORY_SECONDS,),
+            )
+
+            finished = dict(db.execute("SELECT id,finished FROM lane_attempts WHERE finished IS NOT NULL"))
+            # Adopt legacy agent provenance before dropping historical evidence.
+            db.execute(
+                """INSERT OR IGNORE INTO settings(key,value)
+                SELECT 'agent_head:'||lower(repo)||':'||number||':'||head_after,'1'
+                FROM lane_attempts WHERE finished<? AND kind IN ('fix','base-fix') AND head_after!=''""",
+                (cutoff,),
+            )
+            db.execute(
+                """DELETE FROM lane_attempts AS a WHERE finished<?
+                AND NOT (kind IN ('fix','base-fix') AND outcome='pushed' AND head_after='')
+                AND NOT EXISTS(SELECT 1 FROM prs WHERE repo=a.repo AND number=a.number)
+                AND NOT EXISTS(SELECT 1 FROM runs WHERE repo=a.repo AND pr=a.number)
+                AND NOT EXISTS(SELECT 1 FROM lane_prs WHERE repo=a.repo AND number=a.number
+                    AND state NOT IN ('released','merged'))
+                AND NOT EXISTS(SELECT 1 FROM lane_attempts b WHERE b.repo=a.repo AND b.number=a.number
+                    AND b.finished IS NULL)""",
+                (cutoff,),
+            )
+            # Merged inclusion lists still deduplicate the next promotion.
+            db.execute(
+                """DELETE FROM lane_promotions AS p WHERE finished<? AND created<?
+                AND state!='open' AND paused=0
+                AND NOT EXISTS(SELECT 1 FROM prs WHERE repo=p.repo AND number=p.number)
+                AND NOT EXISTS(SELECT 1 FROM lane_prs WHERE repo=p.repo AND number=p.number
+                    AND state NOT IN ('released','merged'))
+                AND NOT (state='merged' AND EXISTS(
+                    SELECT 1 FROM json_each(p.included) i JOIN lane_prs l
+                    ON l.repo=p.repo AND l.lane=p.lane AND l.number=i.value))""",
+                (cutoff, cutoff),
+            )
+            return expired, finished
+
+    def reclaim_space(self):
+        """Best effort, only for small idle databases with substantial free pages."""
+        with self.connect() as db:
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            size = pages * db.execute("PRAGMA page_size").fetchone()[0]
+            free = db.execute("PRAGMA freelist_count").fetchone()[0]
+            if (
+                size > 128 * 1024**2
+                or free < max(64, pages // 4)
+                or db.execute("SELECT 1 FROM runs WHERE state IN ('running','queued') LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM lane_attempts WHERE finished IS NULL LIMIT 1").fetchone()
+                or shutil.disk_usage(self.path.parent).free < 3 * size + 64 * 1024**2
+            ):
+                return
+            timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+            db.execute("PRAGMA busy_timeout=0")
+            try:
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    return
+                db.execute("VACUUM")
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                db.execute(f"PRAGMA busy_timeout={timeout}")
+
+    @contextmanager
+    def _telemetry(self):
+        # Only high-volume logs and usage samples may lose recent data on a
+        # power failure. Commit before restoring FULL under the same writer lock.
+        with self.connect() as db:
+            db.execute("PRAGMA synchronous=NORMAL")
+            try:
+                with db:
+                    yield db
+            finally:
+                db.execute("PRAGMA synchronous=FULL")
+
     def append_events(self, rows: list[tuple]):
         if not rows:
             return
-        with self.connect() as db:
+        with self._telemetry() as db:
             db.executemany(
                 "INSERT INTO run_events(run_id,timestamp,phase,job,level,message) VALUES(?,?,?,?,?,?)",
                 rows,
@@ -434,6 +658,10 @@ class Store:
             db.executemany(
                 "INSERT INTO prs(repo,number,data) VALUES(?,?,?)",
                 [(repo, pr["number"], json.dumps(pr)) for pr in prs],
+            )
+            db.execute(
+                "DELETE FROM orphaned_revisions WHERE repo=? AND pr IN (SELECT number FROM prs WHERE repo=?)",
+                (repo, repo),
             )
             db.execute(
                 "DELETE FROM backup_ci WHERE repo=? AND number NOT IN (SELECT number FROM prs WHERE repo=?)",
@@ -758,6 +986,7 @@ class Store:
                     "UPDATE runs SET state='blocked',message=?,finished=?,end_reason='awaiting_approval' WHERE id=?",
                     (hold, now, rid),
                 )
+            db.execute("DELETE FROM orphaned_revisions WHERE repo=? AND pr=?", key[:2])
             billed = 0 if recovery or resuming or hold else 1
             db.execute(
                 "INSERT INTO revision_attempts(repo,pr,head,base,attempts,recoveries,approved,resumes) "
@@ -1407,7 +1636,7 @@ class Store:
             return version
 
     def usage_sample(self, rid: str, timestamp: float, cpu_percent: float, memory: int, interval: float):
-        with self.connect() as db:
+        with self._telemetry() as db:
             db.execute("INSERT INTO resource_samples VALUES(?,?,?,?)", (rid, timestamp, cpu_percent, memory))
             db.execute(
                 """UPDATE run_usage SET cpu_seconds=cpu_seconds+?,peak_memory_bytes=MAX(peak_memory_bytes,?),
@@ -1441,5 +1670,5 @@ class Store:
                 self.request_cancel(run["id"], "pr_inactive", "PR changed, closed, or became a draft")
 
     def backup(self, destination: Path):
-        with self.connect(write=False) as source, sqlite3.connect(destination) as target:
+        with self.connect(write=False) as source, closing(sqlite3.connect(destination)) as target:
             source.backup(target)

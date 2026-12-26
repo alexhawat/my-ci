@@ -26,6 +26,7 @@ dev = [
     "pytest-asyncio>=1",
     "ruff>=0.17.7",
     "pyright>=1.1",
+    "pytest-cov>=7.1.0",
     "pytest-xdist>=3.9.0",
 ]
 
@@ -48,3 +49,11 @@ ignore = ["E501", "B008", "ASYNC240"]
 [tool.pyright]
 include = ["localci"]
 typeCheckingMode = "basic"
+
+[tool.coverage.run]
+source = ["localci"]
+
+[tool.coverage.report]
+show_missing = true
+precision = 2
+fail_under = 91

@@ -193,7 +193,7 @@ async def test_trusted_path_policy_controls_the_review_lane(
 
     def secrets(repo, scope):
         scopes.append(scope)
-        return {"KEY": "synthetic-review-key"} if scope == "review" else {}
+        return {"OPENAI_API_KEY": "synthetic-review-key"} if scope == "review" else {}
 
     runner = Runner(store, GitHub(token), tmp_path / "data", secrets)
     created_reviews = []
@@ -393,7 +393,9 @@ async def test_operator_ceiling_reaches_review_container_without_trusting_head(
     token = tmp_path / "token"
     token.write_text("fixture-token")
     store = Store(tmp_path / "data/db")
-    runner = Runner(store, GitHub(token), tmp_path / "data", lambda _, scope: {"KEY": "synthetic-review-key"})
+    runner = Runner(
+        store, GitHub(token), tmp_path / "data", lambda _, scope: {"OPENAI_API_KEY": "synthetic-review-key"}
+    )
     observed = {}
 
     async def command(*args, **kwargs):

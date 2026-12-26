@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
+from localci.auth_config import AuthConfig
 from localci.auth_maintenance import maybe_prune_auth
+from localci.auth_signup import SIGNUP_GLOBAL_KEY, signup_lock_key
 from localci.auth_tokens import hash_signup_token, new_signup_token
 
 _hasher = PasswordHasher()
@@ -62,20 +64,45 @@ class AuthStore:
         self._after_auth_write()
         return AuthUser(user_id, normalized, None, "local")
 
-    def upsert_github_user(self, login: str, email: str | None) -> AuthUser:
-        login_key = login.strip()
-        rows = self.store.rows("SELECT * FROM auth_users WHERE github_login=? COLLATE NOCASE", (login_key,))
-        if rows:
-            row = rows[0]
-            return AuthUser(row["id"], row["email"], row["github_login"], row["provider"])
-        user_id = uuid.uuid4().hex
-        normalized = (email or f"{login_key}@users.noreply.github.com").strip().casefold()
-        created = time.time()
+    def relink_github_user(self, user_id: str, github_id: int) -> None:
+        """Offline only. The operator must independently verify both IDs."""
+        if type(github_id) is not int or not 0 < github_id < 2**63:
+            raise ValueError("Invalid GitHub ID")
         try:
-            self.store.execute(
-                "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
-                (user_id, normalized, "", login_key, "github", created),
-            )
+            with self.store.connect() as db:
+                changed = db.execute(
+                    "UPDATE auth_users SET provider_id=? WHERE id=? AND provider='github' AND provider_id IS NULL",
+                    (github_id, user_id),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError("Expected an unlinked GitHub user")
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("GitHub ID already linked") from exc
+
+    def upsert_github_user(self, github_id: int, login: str, email: str | None) -> AuthUser:
+        if type(github_id) is not int or not 0 < github_id < 2**63:
+            raise ValueError("Invalid GitHub ID")
+        login_key = login.strip()
+        normalized = (email or f"{github_id}@users.noreply.github.com").strip().casefold()
+        try:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT id,email FROM auth_users WHERE provider='github' AND provider_id=?", (github_id,)
+                ).fetchone()
+                if row:
+                    db.execute("UPDATE auth_users SET github_login=? WHERE id=?", (login_key, row["id"]))
+                    return AuthUser(row["id"], row["email"], login_key, "github")
+                if db.execute(
+                    "SELECT 1 FROM auth_users WHERE provider='github' AND provider_id IS NULL AND github_login=? COLLATE NOCASE",
+                    (login_key,),
+                ).fetchone():
+                    raise ValueError("Legacy GitHub login requires operator verification")
+                user_id = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO auth_users(id,email,github_login,provider,created,provider_id) VALUES(?,?,?,?,?,?)",
+                    (user_id, normalized, login_key, "github", time.time(), github_id),
+                )
         except sqlite3.IntegrityError as exc:
             raise ValueError("That GitHub identity conflicts with an existing account") from exc
         return AuthUser(user_id, normalized, login_key, "github")
@@ -146,18 +173,73 @@ class AuthStore:
     def delete_session(self, session_id: str) -> None:
         self.store.execute("DELETE FROM auth_sessions WHERE id=?", (session_id,))
 
-    def queue_signup_verification(self, email: str, *, ttl_seconds: int) -> str:
-        normalized = email.strip().casefold()
-        raw_token = new_signup_token()
+    def reserve_signup(self, email: str, config: AuthConfig, *, eligible: bool) -> str | None:
+        """Count a valid mailbox attempt and claim capacity before leaving the transaction."""
+        maybe_prune_auth(self.store)
+        key = signup_lock_key(email)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = db.execute(
+                "SELECT attempts,resets_at,reserved_until FROM auth_signup_attempts WHERE address_hash=?",
+                (key,),
+            ).fetchone()
+            if row and row["resets_at"] > now:
+                if row["attempts"] >= config.max_login_failures:
+                    return None
+                attempts, resets_at = row["attempts"] + 1, row["resets_at"]
+            else:
+                attempts, resets_at = 1, now + config.login_lockout_seconds
+            db.execute(
+                """INSERT INTO auth_signup_attempts(address_hash,attempts,resets_at) VALUES(?,?,?)
+                ON CONFLICT(address_hash) DO UPDATE SET attempts=excluded.attempts,resets_at=excluded.resets_at""",
+                (key, attempts, resets_at),
+            )
+            if not eligible or (row and (row["reserved_until"] or 0) > now):
+                return None
+            if db.execute("SELECT 1 FROM auth_users WHERE email=?", (email,)).fetchone():
+                return None
+            used = db.execute(
+                "SELECT failures FROM auth_login_attempts WHERE key=? AND locked_until>?",
+                (SIGNUP_GLOBAL_KEY, now),
+            ).fetchone()
+            active = db.execute(
+                "SELECT count(*) FROM auth_signup_attempts WHERE reserved_until>?", (now,)
+            ).fetchone()[0]
+            if active + (used[0] if used else 0) >= config.signup_max_per_window:
+                return None
+            raw_token = new_signup_token()
+            # A crashed sender holds a slot for at most one quota window.
+            db.execute(
+                "UPDATE auth_signup_attempts SET reservation=?,reserved_until=? WHERE address_hash=?",
+                (hash_signup_token(raw_token), now + config.signup_window_seconds, key),
+            )
+            return raw_token
+
+    def finish_signup_delivery(self, email: str, raw_token: str, config: AuthConfig, *, sent: bool) -> None:
+        """Only the current reservation can publish a token and charge for it, once."""
         token_hash = hash_signup_token(raw_token)
-        now = time.time()
-        self.store.execute("DELETE FROM auth_pending_signups WHERE email=?", (normalized,))
-        self.store.execute(
-            "INSERT INTO auth_pending_signups(email,token_hash,created,expires_at,used) VALUES(?,?,?,?,0)",
-            (normalized, token_hash, now, now + ttl_seconds),
-        )
-        self._after_auth_write()
-        return raw_token
+        with self.store.connect() as db:
+            now = time.time()
+            released = db.execute(
+                """UPDATE auth_signup_attempts SET reservation=NULL,reserved_until=NULL
+                WHERE address_hash=? AND reservation=? AND reserved_until>?""",
+                (signup_lock_key(email), token_hash, now),
+            )
+            if not sent or not released.rowcount:
+                return
+            db.execute(
+                """INSERT OR REPLACE INTO auth_pending_signups(email,token_hash,created,expires_at,used)
+                VALUES(?,?,?,?,0)""",
+                (email, token_hash, now, now + config.signup_token_ttl_seconds),
+            )
+            db.execute(
+                """INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,1,?)
+                ON CONFLICT(key) DO UPDATE SET
+                    failures=CASE WHEN locked_until>? THEN failures+1 ELSE 1 END,
+                    locked_until=CASE WHEN locked_until>? THEN locked_until ELSE excluded.locked_until END""",
+                (SIGNUP_GLOBAL_KEY, now + config.signup_window_seconds, now, now),
+            )
 
     def peek_pending_signup(self, token_hash: str) -> str | None:
         rows = self.store.rows(
@@ -193,88 +275,48 @@ class AuthStore:
 
         prune_auth_tables(self.store)
 
-    def save_oauth_state(self, state: str) -> None:
-        self.store.execute("INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", (state, time.time()))
-        self._after_auth_write()
-
-    def consume_oauth_state(self, state: str, *, max_age: int = 600) -> bool:
-        rows = self.store.rows("SELECT created FROM auth_oauth_states WHERE state=?", (state,))
-        if not rows:
-            return False
-        self.store.execute("DELETE FROM auth_oauth_states WHERE state=?", (state,))
-        return time.time() - rows[0]["created"] <= max_age
-
-    def record_login_failure(self, key: str) -> int:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        if not rows:
-            self.store.execute(
-                "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
-                (key, 1, None),
-            )
-            self._after_auth_write()
-            return 1
-        failures = rows[0]["failures"] + 1
-        locked_until = rows[0]["locked_until"]
+    def save_oauth_state(self, state: str, challenge: str, next_path: str) -> None:
         self.store.execute(
-            "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
-            (failures, locked_until, key),
+            "INSERT INTO auth_oauth_states(state,created,challenge,next_path) VALUES(?,?,?,?)",
+            (state, time.time(), challenge, next_path),
         )
         self._after_auth_write()
-        return failures
 
-    def clear_login_failures(self, key: str) -> None:
-        self.store.execute("DELETE FROM auth_login_attempts WHERE key=?", (key,))
+    def consume_oauth_state(self, state: str, challenge: str, max_age: int) -> str | None:
+        with self.store.connect() as db:
+            row = db.execute(
+                "DELETE FROM auth_oauth_states WHERE state=? AND challenge=? RETURNING created,next_path",
+                (state, challenge),
+            ).fetchone()
+            if row and 0 <= time.time() - row["created"] < max_age:
+                return row["next_path"]
+            return None
 
-    def is_locked(self, key: str, *, max_failures: int, lockout_seconds: int) -> bool:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        if not rows:
-            return False
-        locked_until = rows[0]["locked_until"]
-        now = time.time()
-        if locked_until and locked_until > now:
-            return True
-        if locked_until and locked_until <= now:
-            self.store.execute(
-                "UPDATE auth_login_attempts SET failures=0, locked_until=NULL WHERE key=?", (key,)
+    def reserve_login(self, key: str, config: AuthConfig) -> float | None:
+        """Charge in-flight checks as failures so concurrent requests cannot bypass the cap."""
+        maybe_prune_auth(self.store)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = db.execute(
+                "SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,)
+            ).fetchone()
+            # For source keys locked_until is the window expiry, even below threshold.
+            attempts, expiry = 0, now + config.login_lockout_seconds
+            if row and row["locked_until"] > now:
+                attempts, expiry = row["failures"], row["locked_until"]
+            if attempts >= config.max_login_failures:
+                return None
+            db.execute(
+                """INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET failures=excluded.failures, locked_until=excluded.locked_until""",
+                (key, attempts + 1, expiry),
             )
-            return False
-        if rows[0]["failures"] >= max_failures:
-            until = now + lockout_seconds
-            self.store.execute("UPDATE auth_login_attempts SET locked_until=? WHERE key=?", (until, key))
-            return True
-        return False
+            return expiry
 
-    def signup_global_capped(self, key: str, *, max_per_window: int, window_seconds: int) -> bool:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        if not rows:
-            return False
-        now = time.time()
-        locked_until = rows[0]["locked_until"]
-        if locked_until and locked_until <= now:
-            self.store.execute("DELETE FROM auth_login_attempts WHERE key=?", (key,))
-            return False
-        return rows[0]["failures"] >= max_per_window
-
-    def record_signup_global(self, key: str, *, window_seconds: int) -> None:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        now = time.time()
-        if not rows:
-            self.store.execute(
-                "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
-                (key, 1, now + window_seconds),
-            )
-            return
-        locked_until = rows[0]["locked_until"]
-        if locked_until and locked_until <= now:
-            self.store.execute(
-                "UPDATE auth_login_attempts SET failures=1, locked_until=? WHERE key=?",
-                (now + window_seconds, key),
-            )
-            return
-        failures = rows[0]["failures"] + 1
-        until = locked_until if locked_until else now + window_seconds
+    def refund_login(self, key: str, expiry: float) -> None:
+        """A valid password refunds only its own slot in the original window."""
         self.store.execute(
-            "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
-            (failures, until, key),
+            "UPDATE auth_login_attempts SET failures=failures-1 WHERE key=? AND locked_until=? AND failures>0",
+            (key, expiry),
         )
-        self._after_auth_write()

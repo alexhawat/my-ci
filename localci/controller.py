@@ -21,7 +21,7 @@ from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
-from localci.runner import Runner, redaction_values
+from localci.runner import Runner, discard_credentials, redaction_values
 from localci.store import PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,7 @@ class Controller:
         self.poll_error = self.capacity_error = ""
         # Finalization failures by run id, with the time they happened.
         self.run_errors: dict[str, tuple[str, float]] = {}
+        self.next_reclaim = 0.0
         self.last_poll = 0.0
         self.last_discovery = 0.0
         self.last_dashboard_pr_sync = float("-inf")
@@ -483,43 +484,27 @@ class Controller:
                 await asyncio.wait_for(self.wake.wait(), 60)
 
     def prune(self):
-        self.store.execute("DELETE FROM run_usage WHERE created<?", (time.time() - 90 * 86400,))
-        cutoff = time.time() - 14 * 86400
-        # Transient publication failures are retried for the full retention period,
-        # then abandoned explicitly so an unpublished run cannot be retained forever.
-        self.store.execute(
-            """UPDATE runs SET published=1,publish_error=CASE WHEN publish_error=''
-            THEN 'Publication abandoned at retention age'
-            ELSE publish_error||'; publication abandoned at retention age' END
-            WHERE finished<? AND published=0 AND state NOT IN ('queued','running')""",
-            (cutoff,),
-        )
-        for run in self.store.rows("SELECT id FROM runs WHERE finished<? AND published=1", (cutoff,)):
-            (self.root / "logs" / f"{run['id']}.log").unlink(missing_ok=True)
-            shutil.rmtree(self.root / "artifacts" / run["id"], ignore_errors=True)
-            self.store.execute("DELETE FROM run_events WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM resource_samples WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM runs WHERE id=?", (run["id"],))
-            self.store.execute("DELETE FROM legacy_log_events WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM legacy_log_imports WHERE run_id=?", (run["id"],))
-            self.publish_retries.pop(run["id"], None)
-            self.publish_backoff.pop(run["id"], None)
-        # A lane fix attempt's files (its agent log) go with the same 14-day rule; what a
-        # finished attempt held only while it ran goes at once.
+        now = time.time()
+        cutoff = now - 14 * 86400
+        expired, finished = self.store.prune_history(now, cutoff)
+        for rid in expired:
+            self.publish_retries.pop(rid, None)
+            self.publish_backoff.pop(rid, None)
+            (self.root / "logs" / f"{rid}.log").unlink(missing_ok=True)
+            shutil.rmtree(self.root / "artifacts" / rid, ignore_errors=True)
         for directory in attempt_directories(self.root):
-            found = self.store.rows("SELECT finished FROM lane_attempts WHERE id=?", (directory.name,))
-            if not found or found[0]["finished"] is None:
+            if directory.name not in finished:
                 continue
-            if found[0]["finished"] < cutoff:
+            if finished[directory.name] < cutoff:
                 shutil.rmtree(directory, ignore_errors=True)
             else:
                 remove_scratch(directory)
-        self.store.execute(
-            """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
-                SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number
-            )""",
-            (cutoff,),
-        )
+        if now >= self.next_reclaim:
+            self.next_reclaim = now + 86400
+            try:
+                self.store.reclaim_space()
+            except (OSError, sqlite3.Error):
+                log.warning("Database compaction deferred", exc_info=True)
 
     async def index_legacy_logs(self):
         while True:
@@ -534,6 +519,14 @@ class Controller:
 
     async def worker(self):
         # Only the exclusive worker service may recover runs and manage containers.
+        def discard_work():
+            work = self.root / "work"
+            for directory in work.glob("*"):
+                if directory.is_dir() and not directory.is_symlink():
+                    discard_credentials(directory)
+            shutil.rmtree(work, ignore_errors=True)
+
+        await asyncio.to_thread(discard_work)
         await asyncio.to_thread(self.store.reconcile_results)
         await asyncio.to_thread(reconcile_legacy_reviews, self.store, self.root)
         runner = Runner(self.store, self.github, self.root, self.secrets)
@@ -544,19 +537,10 @@ class Controller:
         info = json.loads(output)
         self.capacity = {"cpus": info["NCPU"], "memory_gb": int(info["MemTotal"] / 2**30)}
         log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "ps", "-aq", "--filter", "label=localci.worker=true", stdout=asyncio.subprocess.PIPE
-        )
-        output, _ = await proc.communicate()
-        for name in output.decode().split():
-            await runner.cleanup(name)
-        # Lane fix containers carry the same label; a fix waits for this (``Fixer.ready``).
+        await runner.cleanup_networks(startup=True)
         self.containers_swept.set()
-        await runner.cleanup_networks()  # Per-run networks whose containers are already gone.
         self.deployment, self.update_unavailable = await updater.detect()
         await updater.reconcile(self.store)  # The helper that replaced the previous worker.
-        # A crash cannot leave decrypted CI/provider credentials in the data volume.
-        await asyncio.to_thread(shutil.rmtree, self.root / "work", ignore_errors=True)
         for row in await asyncio.to_thread(self.store.rows, "SELECT id FROM runs WHERE state='running'"):
             await asyncio.to_thread(
                 partial(
@@ -608,10 +592,10 @@ class Controller:
                         self.run_errors[rid] = (f"Run {rid[:8]} finalization failed: {exc}", time.time())
                     del active[task]
                 await asyncio.to_thread(self.expire_run_errors)
-                if not active and time.monotonic() - swept > NETWORK_SWEEP_SECONDS and sweep.done():
-                    # Networks whose removal lost a race with a slow container teardown. In the
-                    # background: a slow Docker daemon must not delay claiming the next run.
-                    # Removal only succeeds for networks no container is attached to.
+                if time.monotonic() - swept > NETWORK_SWEEP_SECONDS and sweep.done():
+                    # Check leases in the background so Docker cannot delay new claims.
+                    if sweep.exception() is not None:
+                        log.warning("Previous worker resource sweep failed")
                     swept = time.monotonic()
                     sweep = asyncio.create_task(
                         Runner(self.store, self.github, self.root, self.secrets).cleanup_networks()
@@ -656,4 +640,4 @@ class Controller:
             sweep.cancel()
             for task in active:
                 task.cancel()
-            await asyncio.gather(*active, return_exceptions=True)
+            await asyncio.gather(sweep, *active, return_exceptions=True)

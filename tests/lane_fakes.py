@@ -35,12 +35,12 @@ from tests.test_lane_router import (
     add_repo,
     check,
     lane,
-    node,
     repository,
 )
 from tests.test_lane_router import (
     make_engine as router_engine,
 )
+from tests.test_lane_router import node as router_node
 
 BASE_MAIN = "b" * 40
 MERGE_SHA = "d" * 40
@@ -55,6 +55,13 @@ def head(number: int) -> str:
 
 def status(context="my-ci", state="SUCCESS"):
     return {"__typename": "StatusContext", "context": context, "state": state}
+
+
+def node(number=1, **fields):
+    """The router's PR with a confirmed GitHub merge state for lane tracking."""
+    fields.setdefault("mergeStateStatus", "CLEAN")
+    fields.setdefault("reviewDecision", None)
+    return router_node(number, **fields)
 
 
 def staged(number, *, checks=None, total=None, sha=None, labels=(), **fields):
@@ -919,3 +926,21 @@ __all__ = [
     "track_pass",
     "tree_of_commit",
 ]
+
+
+def review(sha, state="APPROVED", kind="User"):
+    return {"state": state, "commit_id": sha, "user": {"type": kind, "login": "reviewer", "id": 9}}
+
+
+def reviews(github, sha):
+    from unittest.mock import AsyncMock
+
+    github.pages = AsyncMock(return_value=[review(sha)])
+    original = github.request
+
+    async def request(method, path, **kwargs):
+        if path.endswith("/collaborators/reviewer/permission"):
+            return {"permission": "write", "user": {"id": 9}}
+        return await original(method, path, **kwargs)
+
+    github.request = request

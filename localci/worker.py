@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from localci import github_status
+from localci.agent_sandbox import fallback_models
 from localci.auto_merge import AutoMerger
 from localci.controller import Controller
 from localci.lane_agent import OpenCodeEngine, run_command
@@ -53,6 +54,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
         if stop is None:
             retain_logs(root, "worker")
         log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
+        fallback_models()  # Validate worker configuration before starting any tasks.
         controller = Controller(root)
         # No fix runs yet: remove what a crashed one left, its decrypted env file included.
         await asyncio.to_thread(sweep_attempts, root)
@@ -108,7 +110,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
 
 def lane_fixer(controller: Controller) -> Fixer:
     """The lane fix agent: a container from the review image, the review's share of the
-    host (2 CPUs, 4 GB), the repository's review credentials and nothing else."""
+    host (2 CPUs, 4 GB), and inference through the worker's provider relay."""
     engine = OpenCodeEngine(
         run_command, image=os.environ.get("LOCALCI_REVIEW_IMAGE", ""), cpus=2, memory_gb=4
     )

@@ -94,9 +94,15 @@ jobs:
         run: uvx zizmor==1.32.0 --offline --config .github/zizmor.yml .github/
 
   python:
-    name: CI (python)
+    name: CI (python ${{ matrix.python }})
     needs: [changes]
     if: needs.changes.outputs.python == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.12"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -132,9 +138,10 @@ jobs:
         run: uv run pyright
       - name: Test
         if: steps.detect.outputs.present == 'true'
-        run: uv run pytest -n auto -q
+        run: uv run pytest -n auto -q --cov --cov-report=term-missing
 
       - name: Test the hosted SDK reviewer
+        if: matrix.python == '3.12'
         run: |
           uv venv --seed --python 3.12 "${RUNNER_TEMP}/review-sdk"
           "${RUNNER_TEMP}/review-sdk/bin/pip" install --disable-pip-version-check \
@@ -199,11 +206,12 @@ jobs:
             node --test "${tests[@]}"
           fi
 
-      - name: Test dashboard in Chromium
+      - name: Lint dashboard and test in Chromium
         if: steps.detect.outputs.present == 'true'
         working-directory: tests/browser
         run: |
           npm ci --ignore-scripts
+          npm run lint
           npx --no-install playwright install --with-deps chromium
           npm test
 

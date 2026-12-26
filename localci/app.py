@@ -44,6 +44,7 @@ from localci.policy import (
     valid_workflow_path,
     workflow,
 )
+from localci.request_limits import RequestLimits
 from localci.review_pipeline import pipeline_v2, validate_stored_pipeline
 from localci.store import DASHBOARD_LATEST_RUNS
 
@@ -176,6 +177,8 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             details = [{"loc": error["loc"], "msg": error["msg"]} for error in exc.errors()]
             return JSONResponse({"detail": details}, status_code=422)
         return await request_validation_exception_handler(request, exc)
+
+    app.add_middleware(RequestLimits, token_store=token_store)
 
     @app.middleware("http")
     async def access(request: Request, call_next):

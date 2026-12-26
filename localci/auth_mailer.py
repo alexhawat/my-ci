@@ -80,15 +80,15 @@ class SmtpSignupMailer(SignupMailer):
         if self.port == 465 and not self.starttls:
             context = ssl.create_default_context()
             with smtplib.SMTP_SSL(self.host, self.port, timeout=timeout, context=context) as client:
-                self._deliver(client, email)
+                self._deliver(client, email, message.to)
             return
         with smtplib.SMTP(self.host, self.port, timeout=timeout) as client:
             if self.starttls:
                 context = ssl.create_default_context()
                 client.starttls(context=context)
-            self._deliver(client, email)
+            self._deliver(client, email, message.to)
 
-    def _deliver(self, client: smtplib.SMTP, email: EmailMessage) -> None:
+    def _deliver(self, client: smtplib.SMTP, email: EmailMessage, recipient: str) -> None:
         if self.username:
             client.login(self.username, self.password)
-        client.send_message(email)
+        client.send_message(email, to_addrs=[recipient])

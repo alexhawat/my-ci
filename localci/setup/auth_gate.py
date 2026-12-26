@@ -7,6 +7,7 @@ import sys
 from importlib.util import find_spec
 from pathlib import Path
 
+from localci.auth_config import valid_github_allowlist
 from localci.setup.env_file import write_private_env_file
 
 TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -45,7 +46,8 @@ def dashboard_auth_ready(checkout_root: Path) -> bool:
         return False
     github_id = env.get("MYCI_GITHUB_CLIENT_ID", "").strip()
     github_secret = env.get("MYCI_GITHUB_CLIENT_SECRET", "").strip()
-    github_oauth = bool(github_id and github_secret and env.get("MYCI_GITHUB_ALLOWLIST", "").strip())
+    entries = tuple(part.strip() for part in env.get("MYCI_GITHUB_ALLOWLIST", "").split(","))
+    github_oauth = bool(github_id and github_secret and valid_github_allowlist(entries))
     local_on = env.get("MYCI_LOCAL_AUTH_ENABLED", "").strip().lower() in TRUTHY
     local_admin = env.get("MYCI_ADMIN_EMAIL", "").strip() and env.get("MYCI_ADMIN_PASSWORD", "").strip()
     return bool(github_oauth or (local_on and local_admin))
@@ -134,7 +136,7 @@ def offer_dashboard_login(
             updates["MYCI_GITHUB_CLIENT_ID"] = prompt("GitHub OAuth client ID", github_id, yes=False)
             updates["MYCI_GITHUB_CLIENT_SECRET"] = prompt("GitHub OAuth client secret", "", yes=False)
             updates["MYCI_GITHUB_ALLOWLIST"] = prompt(
-                "GitHub allowlist (comma-separated logins or org:NAME)",
+                "GitHub allowlist (comma-separated id:NUMBER or org:NAME)",
                 allowlist,
                 yes=False,
             )
@@ -142,6 +144,10 @@ def offer_dashboard_login(
             updates["MYCI_LOCAL_AUTH_ENABLED"] = "true"
             updates["MYCI_ADMIN_EMAIL"] = prompt("Admin email", admin_email, yes=False)
             updates["MYCI_ADMIN_PASSWORD"] = prompt("Admin password", "", yes=False)
+    if "MYCI_GITHUB_CLIENT_ID" in updates and not valid_github_allowlist(
+        tuple(part.strip() for part in updates.get("MYCI_GITHUB_ALLOWLIST", "").split(","))
+    ):
+        raise SystemExit("Set MYCI_GITHUB_ALLOWLIST to verified id:NUMBER or org:NAME entries.")
     append_env_lines(checkout_root, updates, dry_run=dry_run)
     if dry_run:
         return False

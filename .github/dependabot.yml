@@ -5,8 +5,8 @@ version: 2
 # reviewer's API key, so they are gated by CI only (see mergecraft.yml).
 updates:
   - package-ecosystem: github-actions
-    directory: /
     target-branch: test
+    directory: /
     schedule:
       interval: weekly
     # Skip releases younger than a week: most malicious releases are pulled
@@ -19,8 +19,8 @@ updates:
 
   # `uv`, not `pip`: the uv updater re-resolves uv.lock in the same pull request.
   - package-ecosystem: uv
-    directory: /
     target-branch: test
+    directory: /
     schedule:
       interval: weekly
     # Skip releases younger than a week: most malicious releases are pulled
@@ -32,8 +32,8 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: docker
-    directory: /
     target-branch: test
+    directory: /
     ignore:
       # Revisit Python 3.15 when the service needs it.
       - dependency-name: python
@@ -44,3 +44,24 @@ updates:
     # within days.
     cooldown:
       default-days: 7
+
+  - package-ecosystem: npm
+    directory: /tests/browser
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      browser:
+        update-types: [minor, patch]
+
+  # Keep review-sdk.txt hash-locked using the compile command in its header.
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      review-sdk:
+        update-types: [minor, patch]

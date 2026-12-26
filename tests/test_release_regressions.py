@@ -148,9 +148,12 @@ jobs:
 def test_container_inputs_are_pinned_and_nested_secrets_are_ignored():
     root = Path(__file__).parents[1]
     for name in ("Dockerfile", "Dockerfile.worker", "Dockerfile.jobs"):
+        stages = set()
         for line in (root / name).read_text().splitlines():
             if line.startswith("FROM ") and "${BASE_IMAGE}" not in line:
-                assert "@sha256:" in line
+                assert "@sha256:" in line or line.split()[1] in stages
+                if " AS " in line:
+                    stages.add(line.split()[-1])
     jobs = (root / "Dockerfile.jobs").read_text()
     # Chrome comes from the signed apt repository, never a moving direct download.
     assert "_current_" not in jobs and "/linux/direct/" not in jobs

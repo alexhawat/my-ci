@@ -5,6 +5,7 @@ import functools
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import posixpath
 import re
@@ -22,10 +23,13 @@ from pathlib import Path
 import yaml
 
 from localci import ci_report
+from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
     DEPENDABOT_SKIP,
+    EXTERNAL_RUNNERS,
+    LOCAL_RUNNERS,
     SKIP_PATHS_SKIP,
     Blocked,
     dependabot_pr,
@@ -33,6 +37,7 @@ from localci.policy import (
     github_token_referenced,
     is_local_workflow,
     plan,
+    runtime_image,
     secret_references,
     take_review_skip_globs,
     workflow_files,
@@ -49,6 +54,8 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
+from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
+from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
@@ -655,6 +662,15 @@ def duration(seconds: float) -> str:
     return "1 minute" if seconds == 60 else f"{seconds // 60} minutes"
 
 
+def discard_credentials(work: Path):
+    # Remove small secret inputs before walking a potentially large checkout.
+    try:
+        (work / "review-env").unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger(__name__).warning("Could not unlink review environment before bulk cleanup")
+    shutil.rmtree(work / "ci-secrets", ignore_errors=True)
+
+
 class Runner:
     def __init__(self, store: Store, github: GitHub, root: Path, secret_reader):
         self.store, self.github, self.root, self.secret_reader = store, github, root, secret_reader
@@ -775,6 +791,7 @@ class Runner:
         quiet: bool = False,
         stdin_file: Path | None = None,
         stdout_file: Path | None = None,
+        relay: ReviewRelay | None = None,
     ) -> tuple[int, str]:
         """Run a command; ``honor_cancel=False`` is for bounded cleanup that must run anyway.
 
@@ -799,7 +816,7 @@ class Runner:
         if honor_cancel:
             await asyncio.to_thread(self.cancelled)
         captured = capture or output is not None
-        if not captured and stdout_file is None:
+        if not captured and stdout_file is None and relay is None:
             stderr = asyncio.subprocess.STDOUT
         else:
             stderr = asyncio.subprocess.DEVNULL if quiet else asyncio.subprocess.PIPE
@@ -810,7 +827,8 @@ class Runner:
                 *args,
                 cwd=cwd,
                 env=env,
-                stdin=stdin,
+                stdin=asyncio.subprocess.PIPE if relay else stdin,
+                limit=MAX_FRAME if relay else 65536,
                 stdout=stdout,
                 stderr=stderr,
                 start_new_session=True,
@@ -891,7 +909,11 @@ class Runner:
             await flush()
 
         readers = []
-        if proc.stdout:
+        if relay:
+            assert proc.stdout and proc.stdin and proc.stderr
+            readers.append(asyncio.create_task(relay.serve(proc.stdout, proc.stdin)))
+            readers.append(asyncio.create_task(log_lines(proc.stderr)))
+        elif proc.stdout:
             readers.append(asyncio.create_task(collect(proc.stdout) if captured else log_lines(proc.stdout)))
         if (captured or stdout_file is not None) and proc.stderr:
             readers.append(asyncio.create_task(log_lines(proc.stderr)))
@@ -1021,25 +1043,35 @@ class Runner:
             except (tarfile.TarError, OSError) as exc:
                 await asyncio.to_thread(self.log, f"Could not copy CI artifacts: {exc}\n")
 
-    async def _quiet_docker(self, *args: str) -> str:
+    async def _quiet_docker(self, *args: str) -> str | None:
+        """Return stdout only on success. Never copy daemon diagnostics into logs."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
             )
-        except OSError:
-            return ""
-        try:
-            output, _ = await asyncio.wait_for(proc.communicate(), 30)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            return ""
-        return output.decode(errors="replace")
+            try:
+                output, _ = await asyncio.wait_for(proc.communicate(), 5)
+            except (TimeoutError, asyncio.CancelledError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.communicate(), 2)
+                raise
+        except (OSError, TimeoutError):
+            return None
+        return output.decode(errors="replace") if proc.returncode == 0 else None
 
-    async def cleanup(self, name: str):
-        """Remove a run container (idempotent). Never the run network: _finalize
-        removes it once the run is finished and the CI worker attached to it is gone."""
-        await self._quiet_docker("rm", "-fv", name)
+    async def cleanup(self, name: str) -> bool:
+        """Docker rm can race a lane's earlier cleanup. Confirm absence on failure."""
+        for delay in (0, 0.25):
+            await asyncio.sleep(delay)
+            if await self._quiet_docker("rm", "-fv", name) is not None:
+                return True
+            selector = f"id={name}" if re.fullmatch("[a-f0-9]{64}", name) else f"name=^/{re.escape(name)}$"
+            if await self._quiet_docker("ps", "-aq", "--filter", selector) == "":
+                return True
+        logging.getLogger(__name__).warning("Container removal pending for %.20s", name)
+        return False
 
     async def remove_network(self, name: str):
         """Remove a per-run network, waiting briefly for its last container to detach.
@@ -1053,14 +1085,57 @@ class Runner:
             listing = await self._quiet_docker(
                 "network", "ls", "--filter", f"name={name}", "--format", "{{.Name}}"
             )
-            if name not in listing.split():
+            if listing is not None and name not in listing.split():
                 return
 
-    async def cleanup_networks(self):
-        """Remove every leftover per-run network (for startup sweeps); in-use ones are kept."""
-        listing = await self._quiet_docker("network", "ls", "-q", "--filter", "label=localci.worker=true")
-        for network in listing.split():
-            await self._quiet_docker("network", "rm", network)
+    async def cleanup_networks(self, *, startup: bool = False):
+        """Sweep containers before networks, using immutable IDs from labeled inventory.
+
+        At startup the exclusive worker has not admitted any runs or lane fixes.
+        Otherwise consult leases *after* inventory so newly claimed work stays safe.
+        """
+        log = logging.getLogger(__name__)
+        try:
+            async with asyncio.timeout(45):
+                for network in (False, True):
+                    command = ("network", "ls") if network else ("ps", "-a")
+                    field = "{{.Name}}" if network else "{{.Names}}"
+                    listing = await self._quiet_docker(
+                        *command,
+                        "--no-trunc",
+                        "--filter",
+                        "label=localci.worker=true",
+                        "--format",
+                        "{{.ID}} " + field,
+                    )
+                    if listing is None:
+                        log.warning("Worker resource inventory unavailable")
+                        continue
+                    for line in listing.splitlines():
+                        fields = line.split()
+                        if len(fields) != 2 or not re.fullmatch("[a-f0-9]{64}", fields[0]):
+                            continue
+                        identifier, name = fields
+                        if match := re.fullmatch(r"localci-run-([a-f0-9]{32})(-review)?", name):
+                            if network and match[2]:
+                                continue
+                            query = "SELECT state IN ('running','queued') AS active FROM runs WHERE id=?"
+                        elif not network and (
+                            match := re.fullmatch(r"localci-lane-fix-([a-f0-9]{32})", name)
+                        ):
+                            query = "SELECT finished IS NULL AS active FROM lane_attempts WHERE id=?"
+                        else:
+                            continue
+                        rows = await asyncio.to_thread(self.store.rows, query, (match[1],))
+                        if not rows or (not startup and rows[0]["active"]):
+                            continue
+                        if network:
+                            if await self._quiet_docker("network", "rm", identifier) is None:
+                                log.warning("Network removal pending for %.12s", identifier)
+                        else:
+                            await self.cleanup(identifier)
+        except TimeoutError:
+            log.warning("Worker resource sweep timed out")
 
     def step(self, name: str, state: str, message: str = "", **details):
         with self._write_lock:
@@ -1554,10 +1629,10 @@ class Runner:
                             str(config.get("job_parallelism", 1)),
                             "--rm",
                         ]
-                        for label in ("ubuntu-latest", "ubuntu-24.04"):
+                        for label in LOCAL_RUNNERS:
                             args += ["-P", f"{label}={job_image}"]
-                        for version in ("22.04", "20.04"):
-                            args += ["-P", f"ubuntu-{version}=ghcr.io/catthehacker/ubuntu:act-{version}"]
+                        for label in EXTERNAL_RUNNERS:
+                            args += ["-P", f"{label}={runtime_image(label, filename)}"]
                         # Only this workflow's secrets are present in the worker, and only
                         # while its act invocation runs; removed before the next starts.
                         ci_secret_dir.mkdir(mode=0o700, exist_ok=True)
@@ -1663,6 +1738,24 @@ class Runner:
                             Path(__file__).with_name("review_bootstrap.py"),
                             review_control / "review-bootstrap.py",
                         )
+                        credentials = effective.provider_env or {}
+                        docker_env_file(credentials)  # Reject malformed input before selecting credentials.
+                        try:
+                            relay = ReviewRelay(
+                                effective.config, credentials, pipeline=bool(config.get("review_pipeline"))
+                            )
+                        except ValueError as exc:
+                            blockers.append(str(exc))
+                            await asyncio.to_thread(self.step, "mergeCraft", "blocked", blockers[-1])
+                            return
+                        shutil.copyfile(
+                            Path(__file__).with_name("agent_sandbox_bridge.py"), review_control / "bridge.py"
+                        )
+                        shutil.copyfile(
+                            Path(__file__).with_name("runtime_users_opencode.py"), review_control / "opencode"
+                        )
+                        (review_control / "opencode").chmod(0o755)
+                        (review_control / "endpoints.json").write_text(json.dumps(relay.endpoints()))
                         (review_control / "review-config.yaml").write_text(yaml.safe_dump(effective.config))
                         # The exact bytes of the diff (non-UTF-8 hunks included); git's
                         # warnings (e.g. the rename limit) go to the run log, not the patch.
@@ -1676,9 +1769,7 @@ class Runner:
                         review_timeout = config.get("review_timeout", 3000)
                         (work / "review-env").write_text(
                             docker_env_file(
-                                review_environment(
-                                    effective.provider_env or {}, review_timeout, token_ceiling
-                                )
+                                review_environment(relay.environment, review_timeout, token_ceiling)
                             ),
                             encoding="utf-8",
                         )
@@ -1705,10 +1796,9 @@ class Runner:
                             review_name,
                             "--label",
                             "localci.worker=true",
-                            # No --network: Docker's default bridge gives the outbound access
-                            # to the model provider it needs. The per-run network would also
-                            # reach the privileged CI worker running PR code; user-defined
-                            # bridges are isolated from the default bridge.
+                            *NETWORK_POLICY,
+                            "--interactive",
+                            "--user=mergecraft",
                             f"--memory={review_memory}g",
                             f"--cpus={review_cpus}",
                             "--pids-limit=1024",
@@ -1719,6 +1809,10 @@ class Runner:
                             "--entrypoint",
                             "python",
                             os.environ["LOCALCI_REVIEW_IMAGE"],
+                            "-I",
+                            "/control/bridge.py",
+                            "python",
+                            "-I",
                             "/control/review-bootstrap.py",
                             "review",
                             "--diff",
@@ -1729,7 +1823,26 @@ class Runner:
                             "--json",
                             "/tmp/review.json",
                         )
-                        await self.command("docker", "cp", str(review_dir) + "/.", f"{review_name}:/review")
+                        (work / "review-env").unlink(missing_ok=True)
+                        _, isolation = await self.command(
+                            "docker",
+                            "inspect",
+                            "--format",
+                            INSPECT,
+                            review_name,
+                            capture=True,
+                            max_seconds=15,
+                        )
+                        if isolation.strip() != ISOLATED:
+                            raise RuntimeError("Could not verify review isolation")
+                        archive = work / "review.tar"
+                        await asyncio.to_thread(pack_review, review_dir, archive)
+                        await self.command("docker", "cp", "-a", "-", f"{review_name}:/", stdin_file=archive)
+                        archive.unlink()
+                        review_control.chmod(0o755)
+                        for item in review_control.iterdir():
+                            if item.name != "opencode":
+                                item.chmod(0o644)
                         await self.command("docker", "cp", str(review_control), f"{review_name}:/control")
                         _, review_image_id = await self.command(
                             "docker",
@@ -1742,7 +1855,14 @@ class Runner:
                         )
                         review_started = time.monotonic()
                         code, _ = await self.command(
-                            "docker", "start", "-a", review_name, check=False, max_seconds=review_timeout + 60
+                            "docker",
+                            "start",
+                            "-a",
+                            "-i",
+                            review_name,
+                            relay=relay,
+                            check=False,
+                            max_seconds=review_timeout + 60,
                         )
                         (artifact_dir / "mergecraft-runtime.json").write_text(
                             json.dumps(
@@ -1892,7 +2012,13 @@ class Runner:
                         if step["name"] in names and step["state"] in ("queued", "running"):
                             await asyncio.to_thread(self.step, step["name"], "error", message)
                 finally:
-                    await self.cleanup(name if lane == "ci" else review_name)
+                    try:
+                        if lane == "review":
+                            (work / "review-env").unlink(missing_ok=True)
+                        else:
+                            await asyncio.to_thread(shutil.rmtree, ci_secret_dir, ignore_errors=True)
+                    finally:
+                        await self.cleanup(name if lane == "ci" else review_name)
 
             review_task = asyncio.create_task(
                 guarded("review", ["mergeCraft"] if run_review else [], review_phase)
@@ -1967,11 +2093,8 @@ class Runner:
         run finalisation always complete, and a cancellation arriving meanwhile is
         re-raised afterwards instead of being swallowed.
 
-        Order: containers, metrics, the decrypted work directory, the run's final
-        state, and only then the network, whose removal may wait for slow
-        teardown: a graceful stop's grace period must not expire with
-        credentials on disk or the run still marked running. When the run is
-        being interrupted the network is left to the worker's startup sweep.
+        Discard credentials before bulk deletion and Docker teardown. Leave
+        networks for the next sweep when interrupted.
         """
         interrupted: asyncio.CancelledError | None = None
 
@@ -1999,11 +2122,20 @@ class Runner:
                 metrics.cancel()
                 await asyncio.gather(metrics, return_exceptions=True)
 
+        try:
+            await complete(discard_credentials, work)
+        except OSError:
+            logging.getLogger(__name__).warning("Could not remove credentials before bulk cleanup")
+        try:
+            await complete(shutil.rmtree, work, ignore_errors=True)
+        except OSError:
+            logging.getLogger(__name__).warning("Could not remove run directory")
         await attempt(asyncio.to_thread, self.log, f"\n{state.upper()}: {message}\n")
         for container in containers:
             await attempt(self.cleanup, container)
         await attempt(stop_metrics)
-        await complete(shutil.rmtree, work, ignore_errors=True)
+        if os.getenv("LOCALCI_DASHBOARD_UID"):
+            await attempt(asyncio.to_thread, share_outputs, self.root / "artifacts" / rid)
         try:
             await complete(self.store.finish, rid, state, message, reason=reason)
             # Once the CI worker container is gone: the network is named after it,

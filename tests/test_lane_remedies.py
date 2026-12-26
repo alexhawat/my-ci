@@ -33,6 +33,8 @@ from tests.lane_fakes import (
     refactor_lane,
     refactor_pr,
     repository,
+    review,
+    reviews,
     rows,
     seed,
     staged,
@@ -468,7 +470,12 @@ def test_an_update_github_applies_later_is_read_back_on_the_next_pass_and_keeps_
     assert (row["head_after"], row["finished"]) == (new_head(1), None)
     assert state(store, 1) == ("fixing", UPDATING)
     github.set_checks(1, [check()])
+    reviews(github, head(1))
     once(engine)
+    once(engine)
+    assert github.writes() == [update(1, head(1))]
+    assert "human" in rows(store)[1]["reason"]
+    github.pages.return_value = [review(new_head(1))]
     once(engine)
     row = rows(store)[1]
     assert (row["state"], row["fix_attempts"]) == ("merged", 1)

@@ -120,10 +120,10 @@ async def test_a_deletion_uses_sha_null_and_needs_no_blob():
 
 async def test_a_new_executable_file_keeps_its_mode():
     github = FixGitHub([red()])
-    await push(github, accepted(write("tools/build.sh", b"#!/bin/sh\n", mode="100755")))
+    await push(github, accepted(write("tools/greet.sh", b"#!/bin/sh\n", mode="100755")))
     [tree_request] = [r for r in github.requests if r[1].endswith("/git/trees")]
     assert tree_request[2]["tree"] == [
-        {"path": "tools/build.sh", "mode": "100755", "type": "blob", "sha": blob_sha(b"#!/bin/sh\n")}
+        {"path": "tools/greet.sh", "mode": "100755", "type": "blob", "sha": blob_sha(b"#!/bin/sh\n")}
     ]
 
 
