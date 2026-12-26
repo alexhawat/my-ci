@@ -10,6 +10,7 @@ from localci.github import GitHub, GitHubError
 from localci.policy import Blocked, plan
 from localci.runner import Runner
 from localci.store import Store
+from tests.run_limits_fixtures import archive
 
 
 @pytest.mark.parametrize("review", ["error", "blocked", "failure", "success"])
@@ -121,7 +122,7 @@ async def test_worker_token_opt_in_file_redaction_and_review_isolation(tmp_path,
                 '{"event":"verdict","protocol_version":"1","outcome":"passed","exit_code":0}\n{"event":"run_finished","protocol_version":"1","exit_code":0}\n'
             )
         if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
-            Path(args[3]).write_text('{"findings":[]}')
+            kwargs["stdout_file"].write_bytes(archive({"review.json": (b'{"findings":[]}')}))
         return 0, ""
 
     runner.command = command
