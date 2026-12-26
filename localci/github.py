@@ -350,7 +350,7 @@ class GitHub:
         self._client: httpx.AsyncClient | None = None
         self._users = 0
         self._cache: dict[tuple[bytes, str], tuple[str, bytes]] = {}
-        self._refusals: dict[tuple[str, int, str], tuple[float, bool, bool]] = {}
+        self._refusals: dict[tuple[str, int, str], tuple[float, float, bool, bool]] = {}
         self._limited: dict[bytes, float] = {}
 
     @asynccontextmanager
@@ -640,17 +640,21 @@ class GitHub:
             "errors": errors,
         }
 
-    async def merge(self, repo: str, number: int, sha: str, method: str):
+    async def merge(self, repo: str, number: int, sha: str, method: str, *, interactive: bool = False):
         """Merge as the authenticated user. ``sha`` binds the merge to the head commit the
         operator saw: GitHub refuses with HTTP 409 when the PR has moved on."""
         key = repo, number, sha
         path = f"repos/{repo}/pulls/{number}/merge"
-        until, behind, retryable = self._refusals.get(key, (0, False, False))
-        remaining = until - time.monotonic()
+        # A human can correct missing checks or approvals without changing the
+        # commit. Only the server's own Retry-After also binds manual retries.
+        until, server_until, behind, retryable = self._refusals.get(key, (0, 0, False, False))
+        remaining = (server_until if interactive else until) - time.monotonic()
         if remaining > 0:
             raise GitHubError(405, "PUT", path, remaining, behind=behind, retryable=retryable)
         try:
-            return await self.request("PUT", path, json={"sha": sha, "merge_method": method})
+            result = await self.request("PUT", path, json={"sha": sha, "merge_method": method})
+            self._refusals.pop(key, None)
+            return result
         except GitHubError as exc:
             # Explicit retry requests go through the next fresh policy pass.
             # Preserve behind refusals so sync can finish rebuilding its branch.
@@ -658,7 +662,7 @@ class GitHub:
                 now = time.monotonic()
                 self._refusals = {k: v for k, v in self._refusals.items() if v[0] > now}
                 delay = max(0 if exc.retryable else 300, exc.retry_after or 0)
-                self._refusals[key] = (now + delay, exc.behind, exc.retryable)
+                self._refusals[key] = (now + delay, now + (exc.retry_after or 0), exc.behind, exc.retryable)
             raise
 
     async def auto_merge_candidates(self, repo: str, *, max_pages: int = 20) -> tuple[dict, list[dict]]:

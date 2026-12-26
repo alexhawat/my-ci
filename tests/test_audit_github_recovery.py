@@ -211,3 +211,24 @@ async def test_transport_never_follows_redirects(feed):
     with pytest.raises(GitHubError, match="302"):
         await github.request("GET", "repos/o/r")
     assert [str(r.url) for r in requests] == ["https://api.github.com/repos/o/r"]
+
+
+@pytest.mark.parametrize("wait", [False, True])
+async def test_manual_retry_obeys_only_server_wait(feed, wait):
+    github, responses, requests, _, _ = feed
+    responses.extend(
+        [
+            httpx.Response(405, headers={"Retry-After": "60"} if wait else {}),
+            httpx.Response(200, json={"merged": True}),
+        ]
+    )
+    args = ("o/r", 1, "a" * 40, "squash")
+    with pytest.raises(GitHubError):
+        await github.merge(*args)
+    if wait:
+        with pytest.raises(GitHubError):
+            await github.merge(*args, interactive=True)
+        assert len(requests) == 1
+    else:
+        assert (await github.merge(*args, interactive=True))["merged"]
+        assert len(requests) == 2
