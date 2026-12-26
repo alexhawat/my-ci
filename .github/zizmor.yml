@@ -8,3 +8,6 @@ rules:
       # pinned by commit SHA and runs with push and shell disabled, and fork
       # pull requests receive no secret (same-repo guard).
       - mergecraft.yml
+      # Enforces that only branch `test` may merge into `main`; no checkout and
+      # no elevated permissions — only reads pull_request metadata in `run:`.
+      - merge-source.yml

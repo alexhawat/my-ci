@@ -23,6 +23,7 @@ from pathlib import Path
 import yaml
 
 from localci import ci_report
+from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
@@ -53,6 +54,8 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
+from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
+from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
@@ -788,6 +791,7 @@ class Runner:
         quiet: bool = False,
         stdin_file: Path | None = None,
         stdout_file: Path | None = None,
+        relay: ReviewRelay | None = None,
     ) -> tuple[int, str]:
         """Run a command; ``honor_cancel=False`` is for bounded cleanup that must run anyway.
 
@@ -812,7 +816,7 @@ class Runner:
         if honor_cancel:
             await asyncio.to_thread(self.cancelled)
         captured = capture or output is not None
-        if not captured and stdout_file is None:
+        if not captured and stdout_file is None and relay is None:
             stderr = asyncio.subprocess.STDOUT
         else:
             stderr = asyncio.subprocess.DEVNULL if quiet else asyncio.subprocess.PIPE
@@ -823,7 +827,8 @@ class Runner:
                 *args,
                 cwd=cwd,
                 env=env,
-                stdin=stdin,
+                stdin=asyncio.subprocess.PIPE if relay else stdin,
+                limit=MAX_FRAME if relay else 65536,
                 stdout=stdout,
                 stderr=stderr,
                 start_new_session=True,
@@ -904,7 +909,11 @@ class Runner:
             await flush()
 
         readers = []
-        if proc.stdout:
+        if relay:
+            assert proc.stdout and proc.stdin and proc.stderr
+            readers.append(asyncio.create_task(relay.serve(proc.stdout, proc.stdin)))
+            readers.append(asyncio.create_task(log_lines(proc.stderr)))
+        elif proc.stdout:
             readers.append(asyncio.create_task(collect(proc.stdout) if captured else log_lines(proc.stdout)))
         if (captured or stdout_file is not None) and proc.stderr:
             readers.append(asyncio.create_task(log_lines(proc.stderr)))
@@ -1729,6 +1738,24 @@ class Runner:
                             Path(__file__).with_name("review_bootstrap.py"),
                             review_control / "review-bootstrap.py",
                         )
+                        credentials = effective.provider_env or {}
+                        docker_env_file(credentials)  # Reject malformed input before selecting credentials.
+                        try:
+                            relay = ReviewRelay(
+                                effective.config, credentials, pipeline=bool(config.get("review_pipeline"))
+                            )
+                        except ValueError as exc:
+                            blockers.append(str(exc))
+                            await asyncio.to_thread(self.step, "mergeCraft", "blocked", blockers[-1])
+                            return
+                        shutil.copyfile(
+                            Path(__file__).with_name("agent_sandbox_bridge.py"), review_control / "bridge.py"
+                        )
+                        shutil.copyfile(
+                            Path(__file__).with_name("runtime_users_opencode.py"), review_control / "opencode"
+                        )
+                        (review_control / "opencode").chmod(0o755)
+                        (review_control / "endpoints.json").write_text(json.dumps(relay.endpoints()))
                         (review_control / "review-config.yaml").write_text(yaml.safe_dump(effective.config))
                         # The exact bytes of the diff (non-UTF-8 hunks included); git's
                         # warnings (e.g. the rename limit) go to the run log, not the patch.
@@ -1742,9 +1769,7 @@ class Runner:
                         review_timeout = config.get("review_timeout", 3000)
                         (work / "review-env").write_text(
                             docker_env_file(
-                                review_environment(
-                                    effective.provider_env or {}, review_timeout, token_ceiling
-                                )
+                                review_environment(relay.environment, review_timeout, token_ceiling)
                             ),
                             encoding="utf-8",
                         )
@@ -1771,10 +1796,9 @@ class Runner:
                             review_name,
                             "--label",
                             "localci.worker=true",
-                            # No --network: Docker's default bridge gives the outbound access
-                            # to the model provider it needs. The per-run network would also
-                            # reach the privileged CI worker running PR code; user-defined
-                            # bridges are isolated from the default bridge.
+                            *NETWORK_POLICY,
+                            "--interactive",
+                            "--user=mergecraft",
                             f"--memory={review_memory}g",
                             f"--cpus={review_cpus}",
                             "--pids-limit=1024",
@@ -1785,6 +1809,10 @@ class Runner:
                             "--entrypoint",
                             "python",
                             os.environ["LOCALCI_REVIEW_IMAGE"],
+                            "-I",
+                            "/control/bridge.py",
+                            "python",
+                            "-I",
                             "/control/review-bootstrap.py",
                             "review",
                             "--diff",
@@ -1796,7 +1824,25 @@ class Runner:
                             "/tmp/review.json",
                         )
                         (work / "review-env").unlink(missing_ok=True)
-                        await self.command("docker", "cp", str(review_dir) + "/.", f"{review_name}:/review")
+                        _, isolation = await self.command(
+                            "docker",
+                            "inspect",
+                            "--format",
+                            INSPECT,
+                            review_name,
+                            capture=True,
+                            max_seconds=15,
+                        )
+                        if isolation.strip() != ISOLATED:
+                            raise RuntimeError("Could not verify review isolation")
+                        archive = work / "review.tar"
+                        await asyncio.to_thread(pack_review, review_dir, archive)
+                        await self.command("docker", "cp", "-a", "-", f"{review_name}:/", stdin_file=archive)
+                        archive.unlink()
+                        review_control.chmod(0o755)
+                        for item in review_control.iterdir():
+                            if item.name != "opencode":
+                                item.chmod(0o644)
                         await self.command("docker", "cp", str(review_control), f"{review_name}:/control")
                         _, review_image_id = await self.command(
                             "docker",
@@ -1809,7 +1855,14 @@ class Runner:
                         )
                         review_started = time.monotonic()
                         code, _ = await self.command(
-                            "docker", "start", "-a", review_name, check=False, max_seconds=review_timeout + 60
+                            "docker",
+                            "start",
+                            "-a",
+                            "-i",
+                            review_name,
+                            relay=relay,
+                            check=False,
+                            max_seconds=review_timeout + 60,
                         )
                         (artifact_dir / "mergecraft-runtime.json").write_text(
                             json.dumps(
@@ -2081,6 +2134,8 @@ class Runner:
         for container in containers:
             await attempt(self.cleanup, container)
         await attempt(stop_metrics)
+        if os.getenv("LOCALCI_DASHBOARD_UID"):
+            await attempt(asyncio.to_thread, share_outputs, self.root / "artifacts" / rid)
         try:
             await complete(self.store.finish, rid, state, message, reason=reason)
             # Once the CI worker container is gone: the network is named after it,

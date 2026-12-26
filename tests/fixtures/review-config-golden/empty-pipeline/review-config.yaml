@@ -20,6 +20,8 @@ modeInstructions:
     analyzer results. Retain all required verification and report coverage gaps honestly.
     Finish with a concise written review explaining scope, evidence, findings and
     remaining uncertainty.'
+models:
+- openai/gpt-5
 prApproveEnabled: false
 push: disabled
 shell: disabled

@@ -85,7 +85,7 @@ def auth_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
-    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat,fixture-user")
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "id:42")
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
     controller = app.state.controller
@@ -227,7 +227,7 @@ async def test_github_identity_requires_verified_email(monkeypatch):
     user_response = type(
         "R",
         (),
-        {"raise_for_status": lambda self: None, "json": lambda self: {"login": "octocat"}},
+        {"raise_for_status": lambda self: None, "json": lambda self: {"id": 42, "login": "octocat"}},
     )()
     emails_response = type(
         "R",
@@ -262,9 +262,8 @@ async def test_github_identity_requires_verified_email(monkeypatch):
 @pytest.mark.asyncio
 async def test_github_identity_http_error_maps_to_sign_in_failure(auth_env, monkeypatch):
     http, controller = auth_env
-    controller.store.execute(
-        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", ("state-2", time.time())
-    )
+    start = http.get("/auth/github", follow_redirects=False)
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
     provider = http.app.state.auth.github
     monkeypatch.setattr(provider, "exchange", AsyncMock(return_value="access"))
     monkeypatch.setattr(
@@ -272,7 +271,7 @@ async def test_github_identity_http_error_maps_to_sign_in_failure(auth_env, monk
         "identity",
         AsyncMock(side_effect=httpx.HTTPStatusError("403", request=None, response=None)),
     )
-    response = http.get("/auth/github/callback?code=good&state=state-2", follow_redirects=False)
+    response = http.get(f"/auth/github/callback?code=good&state={state}", follow_redirects=False)
     assert response.status_code == 302
     assert "GitHub+sign-in+failed" in response.headers["location"]
 
@@ -299,7 +298,7 @@ async def test_github_allowlist_blocks_login():
         login_lockout_seconds=60,
         **_auth_config_smtp_defaults(),
     )
-    assert not await provider.allowed(config, "token", "bob")
+    assert not await provider.allowed(config, "token", 42)
 
 
 def test_agent_bearer_without_dashboard_session(auth_env):
@@ -345,9 +344,8 @@ def test_seed_admin_from_env(tmp_path, monkeypatch):
 
 def test_github_oauth_flow_mocked(auth_env, monkeypatch):
     http, controller = auth_env
-    controller.store.execute(
-        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", ("state-1", time.time())
-    )
+    start = http.get("/auth/github", follow_redirects=False)
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
     from localci.auth_providers import OAuthIdentity
 
     provider = http.app.state.auth.github
@@ -355,10 +353,14 @@ def test_github_oauth_flow_mocked(auth_env, monkeypatch):
     monkeypatch.setattr(
         provider,
         "identity",
-        AsyncMock(return_value=OAuthIdentity(login="octocat", email="octocat@users.noreply.github.com")),
+        AsyncMock(
+            return_value=OAuthIdentity(
+                github_id=42, login="octocat", email="octocat@users.noreply.github.com"
+            )
+        ),
     )
     monkeypatch.setattr(provider, "allowed", AsyncMock(return_value=True))
-    response = http.get("/auth/github/callback?code=good&state=state-1", follow_redirects=False)
+    response = http.get(f"/auth/github/callback?code=good&state={state}", follow_redirects=False)
     assert response.status_code in {302, 303}
     assert SESSION_COOKIE in response.cookies
     assert http.get("/api/state", headers=auth_headers(http)).status_code == 200
@@ -404,7 +406,7 @@ def test_login_lockout_ignores_forwarding_headers(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
-    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "id:42")
     monkeypatch.setenv("MYCI_LOGIN_MAX_FAILURES", "2")
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
     app = create_app(tmp_path, background=False)
@@ -474,7 +476,7 @@ async def test_github_org_allowlist_checks_membership():
         **_auth_config_smtp_defaults(),
     )
     provider._member_of = AsyncMock(return_value=True)
-    assert await provider.allowed(config, "token", "someone")
+    assert await provider.allowed(config, "token", 42)
 
 
 def test_github_upsert_email_conflict(auth_env):
@@ -488,7 +490,7 @@ def test_github_upsert_email_conflict(auth_env):
 
     auth_store = AuthStore(store)
     with pytest.raises(ValueError, match="conflicts"):
-        auth_store.upsert_github_user("octocat", "taken@example.com")
+        auth_store.upsert_github_user(42, "octocat", "taken@example.com")
 
 
 @pytest.fixture
@@ -500,7 +502,7 @@ def signup_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_SIGNUP_ALLOWLIST", "newuser@example.com,@example.com,admin@example.com")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
-    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "id:42")
     for key, value in _SIGNUP_SMTP_ENV.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("LOCALCI_TAILSCALE_LOGIN", raising=False)
@@ -729,7 +731,7 @@ def test_signup_global_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_SIGNUP_MAX_PER_WINDOW", "2")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("MYCI_GITHUB_CLIENT_SECRET", secrets.token_urlsafe(18))
-    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "octocat")
+    monkeypatch.setenv("MYCI_GITHUB_ALLOWLIST", "id:42")
     for key, value in _SIGNUP_SMTP_ENV.items():
         monkeypatch.setenv(key, value)
     app = create_app(tmp_path, background=False)
@@ -834,7 +836,7 @@ def test_auth_tables_pruned(tmp_path, monkeypatch):
         ("old", 1, now - 60),
     )
     store.execute(
-        "INSERT INTO auth_oauth_states(state,created) VALUES(?,?)",
+        "INSERT INTO auth_oauth_states(state,created,challenge,next_path) VALUES(?,?,'fixture','/')",
         ("stale", now - 7200),
     )
     store.execute(
