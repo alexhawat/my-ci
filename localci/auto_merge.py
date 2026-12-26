@@ -21,7 +21,7 @@ from typing import Literal, NamedTuple
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from localci.github import CHECK_NAME, GitHub, GitHubError
+from localci.github import CHECK_NAME, GitHub, GitHubError, github_session
 from localci.log_context import log_context
 from localci.patch_approval import approval_refusal
 
@@ -264,6 +264,8 @@ def path_refusal(files: list[dict], prefix: str) -> str | None:
 
 
 def merge_error(exc: GitHubError, repo: str) -> str:
+    if exc.status == 403 and exc.retry_after is not None:
+        return "GitHub rate limited the merge. Checking again after the cooldown."
     return {
         403: f"GitHub refused the merge (HTTP 403): {MISSING_PERMISSION.format(repo=repo)}",
         404: f"GitHub could not find the pull request (HTTP 404); {MISSING_PERMISSION.format(repo=repo)}",
@@ -311,6 +313,10 @@ class AutoMerger:
         return True
 
     async def run_once(self):
+        async with github_session(self.github):
+            await self._run_once()
+
+    async def _run_once(self):
         for repo in await asyncio.to_thread(self.store.watched_repos):
             config = repo_auto_merge(json.loads(repo["config"]))
             if not config["enabled"]:
@@ -416,7 +422,7 @@ class AutoMerger:
         try:
             await self.github.merge(name, number, head, config["method"])
         except GitHubError as exc:
-            if exc.status in (403, 404):
+            if exc.status in (403, 404) and exc.retry_after is None:
                 decision["permission"] = True
             return self.refuse(name, decision, merge_error(exc, name), warning=True)
         except (RuntimeError, httpx.HTTPError, OSError) as exc:

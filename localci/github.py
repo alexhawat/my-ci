@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import hashlib
 import json
+import random
 import re
 import time
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -335,10 +338,32 @@ def app_jwt(app_id: str, private_key: str) -> str:
     return signing + "." + encode(key.sign(signing.encode(), padding.PKCS1v15(), hashes.SHA256()))
 
 
+def github_session(github):
+    """Allow alternative transports that manage their own lifetime."""
+    return github.session() if isinstance(github, GitHub) else nullcontext()
+
+
 class GitHub:
     def __init__(self, token_path: Path, app_credentials=None):
         self.token_path = token_path
         self.app_credentials = app_credentials
+        self._client: httpx.AsyncClient | None = None
+        self._users = 0
+        self._cache: dict[tuple[bytes, str], tuple[str, bytes]] = {}
+        self._refusals: dict[tuple[str, int, str], tuple[float, float, bool, bool]] = {}
+        self._limited: dict[bytes, float] = {}
+
+    @asynccontextmanager
+    async def session(self):
+        """Share a lazy pool across nested and concurrent operations on this event loop."""
+        self._users += 1
+        try:
+            yield
+        finally:
+            self._users -= 1
+            if not self._users and self._client is not None:
+                client, self._client = self._client, None
+                await client.aclose()
 
     def token(self) -> str:
         token = self.token_path.read_text().strip()
@@ -347,30 +372,101 @@ class GitHub:
         return token
 
     async def request(self, method: str, path: str, *, credential: str | None = None, **kwargs) -> Any:
-        async with httpx.AsyncClient(
-            base_url="https://api.github.com/",
-            headers={
-                "Authorization": f"Bearer {credential or self.token()}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            timeout=40,
-        ) as client:
-            response = await client.request(method, path, **kwargs)
-            if response.status_code >= 400:
-                # Do not include request headers, repository payloads, or arbitrary server text;
-                # the text only decides whether a refused merge may be tried again, or was
-                # refused for being behind its base.
+        # Treat caller input as a relative API resource only. Check before HTTPX
+        # normalizes dot segments, then verify the actual destination before sending.
+        resource = unquote(path.partition("?")[0])
+        if (
+            not resource
+            or resource.startswith("/")
+            or ":" in resource.split("/", 1)[0]
+            or "\\" in resource
+            or "#" in path
+            or any(part in (".", "..") for part in resource.split("/"))
+            or any(ord(char) < 32 for char in resource)
+        ):
+            raise ValueError("Invalid GitHub API resource")
+        token = credential or self.token()
+        identity = hashlib.sha256(token.encode()).digest()
+        remaining = self._limited.get(identity, 0) - time.monotonic()
+        if remaining > 0:
+            raise GitHubError(429, method, path, remaining)
+        headers = {
+            **kwargs.pop("headers", {}),
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        async with self.session():
+            if self._client is None:
+                self._client = httpx.AsyncClient(base_url="https://api.github.com/", timeout=40)
+            client = self._client
+            request = client.build_request(method, path, headers=headers, **kwargs)
+            if (
+                request.url.scheme != "https"
+                or request.url.netloc != b"api.github.com"
+                or request.url.userinfo
+            ):
+                raise ValueError("Invalid GitHub API origin")
+            key = identity, str(request.url)
+            cached = self._cache.get(key) if method == "GET" else None
+            if cached:
+                request.headers["If-None-Match"] = cached[0]
+            # Only reads may replay here. Writes must return to the caller for
+            # reconciliation and a new authorization, even on a lost response.
+            read = method == "GET" or (
+                method == "POST"
+                and path == "graphql"
+                and kwargs.get("json", {}).get("query", "").lstrip().startswith("query")
+            )
+            for attempt in range(3):
+                response = await client.send(request, follow_redirects=False)
+                status = response.status_code
+                if status == 304:
+                    if not cached:
+                        raise RuntimeError("GitHub returned 304 without a cached response")
+                    return json.loads(cached[1])
+                if 200 <= status < 300:
+                    result = response.json() if response.content else None
+                    if method == "GET":
+                        self._cache.pop(key, None)
+                        etag = response.headers.get("etag")
+                        if etag and 0 < len(response.content) <= 256_000:
+                            if len(self._cache) >= 128:
+                                self._cache.pop(next(iter(self._cache)))
+                            self._cache[key] = etag, response.content
+                    return result
+
                 message = error_message(response)
+                wait = retry_after(response.headers)
+                if status == 429 or (
+                    status == 403
+                    and (
+                        wait is not None
+                        or response.headers.get("x-ratelimit-remaining") == "0"
+                        or "rate limit" in message.casefold()
+                        or "abuse detection" in message.casefold()
+                    )
+                ):
+                    delay = (wait if wait is not None else 60 * 2**attempt) + random.uniform(0.1, 1)
+                    now = time.monotonic()
+                    self._limited = {k: v for k, v in self._limited.items() if v > now}
+                    until = max(now + delay, self._limited.get(identity, 0))
+                    self._limited[identity] = until
+                    if read and attempt < 2 and until - now <= 125:
+                        await asyncio.sleep(until - now)
+                        # Another in-flight request may have extended the cooldown.
+                        if self._limited.get(identity, 0) <= until:
+                            self._limited.pop(identity, None)
+                            continue
+                    wait = wait if wait is not None else delay
                 raise GitHubError(
-                    response.status_code,
+                    status,
                     method,
                     path,
-                    retry_after(response.headers),
-                    retryable=response.status_code == 405 and RETRY_MERGE in message,
-                    behind=response.status_code in (405, 422) and NOT_UP_TO_DATE in message.casefold(),
+                    wait,
+                    retryable=status == 405 and RETRY_MERGE in message,
+                    behind=status in (405, 422) and NOT_UP_TO_DATE in message.casefold(),
                 )
-            return response.json() if response.content else None
 
     async def pages(self, path: str, *, max_pages: int = 100, truncate: bool = False) -> list:
         """Fetch every page. A caller that acts on the complete list (stale-run
@@ -378,13 +474,14 @@ class GitHub:
         hitting the cap is an error unless the caller opts into truncation."""
         result = []
         separator = "&" if "?" in path else "?"
-        for page in range(1, max_pages + 1):
-            values = await self.request("GET", f"{path}{separator}per_page=100&page={page}")
-            if not isinstance(values, list):
-                raise RuntimeError("GitHub returned an invalid page")
-            result.extend(values)
-            if len(values) < 100:
-                return result
+        async with github_session(self):
+            for page in range(1, max_pages + 1):
+                values = await self.request("GET", f"{path}{separator}per_page=100&page={page}")
+                if not isinstance(values, list):
+                    raise RuntimeError("GitHub returned an invalid page")
+                result.extend(values)
+                if len(values) < 100:
+                    return result
         if truncate:
             return result
         # Exactly max_pages full pages is a complete list; only a further item is an overflow.
@@ -399,20 +496,27 @@ class GitHub:
             raise RuntimeError("GitHub GraphQL query failed")
         return result["data"]
 
-    async def pull_request_checks(self, repo: str, *, max_pages: int = 4) -> dict:
+    async def pull_request_checks(self, repo: str, *, max_pages: int = 100) -> dict:
         """GitHub's own view of a repository's open PRs: checks and statuses on each
         head commit, mergeability, and the merge methods the repository allows."""
         owner, name = repo.split("/", 1)
         prs, cursor, repository = [], None, {}
-        for _ in range(max_pages):
-            data = await self.graphql(PR_CHECKS_QUERY, {"owner": owner, "name": name, "cursor": cursor})
-            repository = data.get("repository") or {}
-            page = repository.get("pullRequests") or {}
-            prs.extend(page.get("nodes") or [])
-            info = page.get("pageInfo") or {}
-            if not info.get("hasNextPage"):
-                break
-            cursor = info.get("endCursor")
+        async with self.session():
+            for _ in range(max_pages):
+                data = await self.graphql(PR_CHECKS_QUERY, {"owner": owner, "name": name, "cursor": cursor})
+                repository = data.get("repository") or {}
+                page = repository.get("pullRequests") or {}
+                prs.extend(page.get("nodes") or [])
+                info = page.get("pageInfo") or {}
+                if not isinstance(page.get("nodes"), list) or not isinstance(info.get("hasNextPage"), bool):
+                    raise RuntimeError("Invalid GitHub checks page; refusing a partial result")
+                if not info["hasNextPage"]:
+                    break
+                if not info.get("endCursor") or cursor == info["endCursor"]:
+                    raise RuntimeError("Invalid GitHub checks cursor; refusing a partial result")
+                cursor = info["endCursor"]
+            else:
+                raise RuntimeError("GitHub checks pagination exceeded limit; refusing a partial result")
         methods = [
             method
             for method, key in (
@@ -536,12 +640,30 @@ class GitHub:
             "errors": errors,
         }
 
-    async def merge(self, repo: str, number: int, sha: str, method: str):
+    async def merge(self, repo: str, number: int, sha: str, method: str, *, interactive: bool = False):
         """Merge as the authenticated user. ``sha`` binds the merge to the head commit the
         operator saw: GitHub refuses with HTTP 409 when the PR has moved on."""
-        return await self.request(
-            "PUT", f"repos/{repo}/pulls/{number}/merge", json={"sha": sha, "merge_method": method}
-        )
+        key = repo, number, sha
+        path = f"repos/{repo}/pulls/{number}/merge"
+        # A human can correct missing checks or approvals without changing the
+        # commit. Only the server's own Retry-After also binds manual retries.
+        until, server_until, behind, retryable = self._refusals.get(key, (0, 0, False, False))
+        remaining = (server_until if interactive else until) - time.monotonic()
+        if remaining > 0:
+            raise GitHubError(405, "PUT", path, remaining, behind=behind, retryable=retryable)
+        try:
+            result = await self.request("PUT", path, json={"sha": sha, "merge_method": method})
+            self._refusals.pop(key, None)
+            return result
+        except GitHubError as exc:
+            # Explicit retry requests go through the next fresh policy pass.
+            # Preserve behind refusals so sync can finish rebuilding its branch.
+            if exc.status == 405 and (not exc.retryable or exc.retry_after):
+                now = time.monotonic()
+                self._refusals = {k: v for k, v in self._refusals.items() if v[0] > now}
+                delay = max(0 if exc.retryable else 300, exc.retry_after or 0)
+                self._refusals[key] = (now + delay, now + (exc.retry_after or 0), exc.behind, exc.retryable)
+            raise
 
     async def auto_merge_candidates(self, repo: str, *, max_pages: int = 20) -> tuple[dict, list[dict]]:
         """The repository (permission, merge methods, default branch and its tip) and every
