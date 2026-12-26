@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import html
 import logging
@@ -10,6 +11,7 @@ import secrets
 import smtplib
 from urllib.parse import quote
 
+import anyio
 import httpx
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -34,8 +36,10 @@ OAUTH_NEXT_COOKIE = "myci_oauth_next"
 _logger = logging.getLogger(__name__)
 
 
-def _local_lock_key(email: str) -> str:
-    return f"local:{email.strip().casefold()}"
+def _local_lock_key(request: Request) -> str:
+    # Only the ASGI server may resolve a trusted proxy. Never read forwarding headers here.
+    host = request.client.host if request.client else "unknown"
+    return "source:" + hashlib.sha256(host.encode()).hexdigest()
 
 
 def _login_html(
@@ -194,6 +198,8 @@ def _signup_verify_fail_html() -> str:
 
 def register_auth_routes(app, service: AuthService) -> None:
     router = APIRouter()
+    # Real, dummy and signup hashes share a budget of two 64 MiB Argon2 jobs.
+    password_slots = anyio.CapacityLimiter(2)
     github = service.github
     secure = service.config.secure_cookies
 
@@ -311,7 +317,9 @@ def register_auth_routes(app, service: AuthService) -> None:
         ):
             return fail
         try:
-            user = service.store.create_local_user(email, password)
+            user = await anyio.to_thread.run_sync(
+                service.store.create_local_user, email, password, limiter=password_slots
+            )
         except ValueError:
             return fail
         session = service.store.create_session(user.id, ttl=config.session_max_age)
@@ -371,18 +379,16 @@ def register_auth_routes(app, service: AuthService) -> None:
     ):
         if not service.config.local_auth:
             raise HTTPException(404)
-        lock_key = _local_lock_key(email)
-        if service.store.is_locked(
-            lock_key,
-            max_failures=service.config.max_login_failures,
-            lockout_seconds=service.config.login_lockout_seconds,
-        ):
+        lock_key = _local_lock_key(request)
+        expiry = await asyncio.to_thread(service.store.reserve_login, lock_key, service.config)
+        if expiry is None:
             return RedirectResponse("/auth/login?error=Too+many+attempts", status_code=303)
-        user = service.store.verify_local_password(email, password)
+        user = await anyio.to_thread.run_sync(
+            service.store.verify_local_password, email, password, limiter=password_slots
+        )
         if user is None:
-            service.store.record_login_failure(lock_key)
             return RedirectResponse("/auth/login?error=" + quote(INVALID_CREDENTIALS), status_code=303)
-        service.store.clear_login_failures(lock_key)
+        await asyncio.to_thread(service.store.refund_login, lock_key, expiry)
         session = service.store.create_session(user.id, ttl=service.config.session_max_age)
         target = safe_redirect_path(next)
         response = RedirectResponse(target, status_code=303)

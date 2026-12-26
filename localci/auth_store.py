@@ -261,42 +261,31 @@ class AuthStore:
         self.store.execute("DELETE FROM auth_oauth_states WHERE state=?", (state,))
         return time.time() - rows[0]["created"] <= max_age
 
-    def record_login_failure(self, key: str) -> int:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        if not rows:
-            self.store.execute(
-                "INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)",
-                (key, 1, None),
+    def reserve_login(self, key: str, config: AuthConfig) -> float | None:
+        """Charge in-flight checks as failures so concurrent requests cannot bypass the cap."""
+        maybe_prune_auth(self.store)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = db.execute(
+                "SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,)
+            ).fetchone()
+            # For source keys locked_until is the window expiry, even below threshold.
+            attempts, expiry = 0, now + config.login_lockout_seconds
+            if row and row["locked_until"] > now:
+                attempts, expiry = row["failures"], row["locked_until"]
+            if attempts >= config.max_login_failures:
+                return None
+            db.execute(
+                """INSERT INTO auth_login_attempts(key,failures,locked_until) VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET failures=excluded.failures, locked_until=excluded.locked_until""",
+                (key, attempts + 1, expiry),
             )
-            self._after_auth_write()
-            return 1
-        failures = rows[0]["failures"] + 1
-        locked_until = rows[0]["locked_until"]
+            return expiry
+
+    def refund_login(self, key: str, expiry: float) -> None:
+        """A valid password refunds only its own slot in the original window."""
         self.store.execute(
-            "UPDATE auth_login_attempts SET failures=?, locked_until=? WHERE key=?",
-            (failures, locked_until, key),
+            "UPDATE auth_login_attempts SET failures=failures-1 WHERE key=? AND locked_until=? AND failures>0",
+            (key, expiry),
         )
-        self._after_auth_write()
-        return failures
-
-    def clear_login_failures(self, key: str) -> None:
-        self.store.execute("DELETE FROM auth_login_attempts WHERE key=?", (key,))
-
-    def is_locked(self, key: str, *, max_failures: int, lockout_seconds: int) -> bool:
-        rows = self.store.rows("SELECT failures,locked_until FROM auth_login_attempts WHERE key=?", (key,))
-        if not rows:
-            return False
-        locked_until = rows[0]["locked_until"]
-        now = time.time()
-        if locked_until and locked_until > now:
-            return True
-        if locked_until and locked_until <= now:
-            self.store.execute(
-                "UPDATE auth_login_attempts SET failures=0, locked_until=NULL WHERE key=?", (key,)
-            )
-            return False
-        if rows[0]["failures"] >= max_failures:
-            until = now + lockout_seconds
-            self.store.execute("UPDATE auth_login_attempts SET locked_until=? WHERE key=?", (until, key))
-            return True
-        return False

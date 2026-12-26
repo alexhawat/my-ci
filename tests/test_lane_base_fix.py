@@ -224,7 +224,14 @@ def test_the_fix_pr_is_gated_and_merged_like_a_routed_pr(tmp_path):
     case = BaseCase(tmp_path)
     case.run(2)
     commit = rows(case.store)[100]["head"]
+    from tests.lane_fakes import review, reviews
+
     case.github.set_checks(100, [check()])
+    reviews(case.github, commit)
+    case.github.pages.return_value = []
+    case.run()
+    assert not case.github.merges()
+    case.github.pages.return_value = [review(commit)]
     case.run()
     merges = [r for r in case.github.requests if r[0] == "PUT" and r[1].endswith("/merge")]
     assert merges[0][:2] == ("PUT", "repos/o/r/pulls/100/merge")
