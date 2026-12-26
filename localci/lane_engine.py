@@ -77,6 +77,7 @@ from localci.lanes import (
     unsafe_head,
 )
 from localci.log_context import log_context
+from localci.patch_approval import approval_refusal, remember
 from localci.runner import redact
 
 log = logging.getLogger(__name__)
@@ -1088,6 +1089,7 @@ class LaneEngine:
                 name,
                 outcome.patch,
                 tip=tip,
+                on_commit=lambda commit: self.attempt_made(name, 0, attempt, commit),
                 staging=staging,
                 branch=f"lane-fix/{lane['id']}-{attempt[:8]}",
                 message=redact(commit_message(lane["id"], outcome.summary, attempt), secrets),
@@ -1101,6 +1103,7 @@ class LaneEngine:
         number = pull.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
             return Outcome("error", "GitHub returned no pull request for the fix", head_after=commit)
+        await asyncio.to_thread(remember, self.store, name, number, commit)
         return Outcome("pushed", outcome.summary, head_after=commit, number=number)
 
     async def base_fix_finished(self, name: str, lane: dict, attempt: str, outcome: Outcome):
@@ -1401,7 +1404,7 @@ class LaneEngine:
                 message=message,
                 default=current.default_branch(),
                 lanes=current.lane_branches(),
-                on_commit=lambda commit: self.attempt_made(attempt, commit),
+                on_commit=lambda commit: self.attempt_made(current.repo, number, attempt, commit),
             )
         except HeadMoved as exc:
             return Outcome("head-moved", str(exc))
@@ -1432,9 +1435,10 @@ class LaneEngine:
         )
         self.log_once(name, number, f"fix attempt {attempt} ended {outcome.outcome}: {outcome.summary}")
 
-    async def attempt_made(self, attempt: str, commit: str):
+    async def attempt_made(self, repo: str, number: int, attempt: str, commit: str):
         """Record the commit a running fix attempt is about to move a branch to, so that
         the head is known as my-ci's even if the answer to the move is lost."""
+        await asyncio.to_thread(remember, self.store, repo, number, commit)
         await asyncio.to_thread(
             self.store.execute,
             "UPDATE lane_attempts SET head_after=? WHERE id=? AND outcome='running'",
@@ -1716,6 +1720,8 @@ class LaneEngine:
                 review=bool(current.config.get("review")),
                 threshold=current.config.get("review_failure_threshold") or "major",
             )
+        if refusal := await approval_refusal(self.store, self.github, name, fresh):
+            return refusal
         if promotion:
             return promotion_refusal(
                 fresh,

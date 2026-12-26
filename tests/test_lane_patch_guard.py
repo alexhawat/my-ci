@@ -65,7 +65,7 @@ def test_an_ordinary_change_set_is_accepted():
     changes = [
         write("src/app.py", b"import os\n\nVALUE = 2\n"),
         write("src/new_module.py", b"def f():\n    return 1\n"),
-        write("tools/build.sh", b"#!/bin/sh\n", mode="100755"),  # a new executable file
+        write("tools/greet.sh", b"#!/bin/sh\n", mode="100755"),  # a new executable file
         delete("README.md"),
         write("tests/test_b.py", b"def test_b():\n    assert 1\n"),  # a new test file
     ]
@@ -219,8 +219,10 @@ def test_a_workflow_file_is_refused_under_the_default_deny_list():
     assert refusal([write(".github/workflows/x.yml", b"on: push\n")]) == denied(".github/workflows/x.yml")
 
 
-def test_a_workflow_file_is_accepted_once_the_lane_removes_that_prefix():
-    assert refusal([write(".github/workflows/x.yml", b"on: push\n")], fix_lane(deny_paths=[])) is None
+def test_a_workflow_file_is_refused_even_when_the_lane_removes_that_prefix():
+    assert refusal([write(".github/workflows/x.yml", b"on: push\n")], fix_lane(deny_paths=[])) == denied(
+        ".github/workflows/x.yml"
+    )
 
 
 def test_deleting_a_workflow_file_is_refused():
@@ -287,8 +289,8 @@ def test_every_test_pattern_counts(path):
     assert refusal([delete(path)], tree=tree) == f"refused {path}: it deletes or empties a test file"
 
 
-def test_editing_a_test_is_accepted():
-    assert refusal([write("tests/test_a.py", b"def test_a():\n    assert 1 == 1\n")]) is None
+def test_replacing_an_existing_test_is_refused():
+    assert refusal([write("tests/test_a.py", b"def test_a():\n    assert 1 == 1\n")]) is not None
 
 
 # ---------------------------------------------------------------- rule 6: limits
