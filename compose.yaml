@@ -1,8 +1,36 @@
 name: localci
 services:
+  # Upgrade with both services stopped and a verified /data backup. Compose
+  # up migrates the existing database and key in place. To refresh a rotated
+  # 0600 host token, recreate runtime-init, app and worker together.
+  runtime-init:
+    image: localci-executor:1
+    pull_policy: never
+    network_mode: none
+    command: ["python", "-m", "localci.runtime_users_init"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    volumes:
+      - localci-data:/data
+      - dashboard-token:/dashboard
+      - type: bind
+        source: ./runtime/github-token
+        target: /run/secrets/github-token
+        read_only: true
+        bind:
+          create_host_path: false
   app:
+    depends_on:
+      runtime-init:
+        condition: service_completed_successfully
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     image: localci-controller:1
-    build: .
+    build:
+      context: .
+      target: dashboard
     restart: unless-stopped
     init: true
     ports:
@@ -41,12 +69,7 @@ services:
       MYCI_LOGIN_LOCKOUT_SECONDS: ${MYCI_LOGIN_LOCKOUT_SECONDS:-900}
     volumes:
       - localci-data:/data
-      - type: bind
-        source: ./runtime/github-token
-        target: /run/secrets/github-token
-        read_only: true
-        bind:
-          create_host_path: false
+      - dashboard-token:/run/secrets:ro
       # The app mounts the editor volume first. Its image has no /run/editor, so the
       # volume stays empty; the editor image's /run/editor owner (mergecraft, 0750) is
       # copied into it when the editor mounts, whichever container mounts it first.
@@ -62,15 +85,21 @@ services:
       timeout: 5s
       retries: 3
   worker:
+    depends_on:
+      runtime-init:
+        condition: service_completed_successfully
     stop_grace_period: 2m
     image: localci-executor:1
-    build: .
+    build:
+      context: .
+      target: executor
     command: ["python", "-m", "localci.worker"]
     restart: unless-stopped
     init: true
     environment:
       LOCALCI_URL: ${LOCALCI_URL:-http://localhost:8787}
       LOCALCI_HOST_LABEL: ${LOCALCI_HOST_LABEL:-local worker}
+      LOCALCI_DASHBOARD_UID: "10002"
       LOCALCI_REVIEW_IMAGE: localci-review:1
       LOCALCI_NESTED_DNS: ${LOCALCI_NESTED_DNS:-}
       LOCALCI_NESTED_BIP: ${LOCALCI_NESTED_BIP:-}
@@ -150,5 +179,6 @@ services:
       dockerfile: Dockerfile.jobs-lightweight
     profiles: [build]
 volumes:
+  dashboard-token:
   localci-data:
   editor-run:
