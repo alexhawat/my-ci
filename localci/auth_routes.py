@@ -61,7 +61,7 @@ def _login_html(
         github_block = (
             f'<form method="get" action="/auth/github">'
             f'<input type="hidden" name="next" value="{next_value}">'
-            '<button type="submit" class="button primary" style="width:100%">Sign in with GitHub</button>'
+            '<button type="submit" class="button primary github-login">Sign in with GitHub</button>'
             "</form>"
         )
     local_block = ""
@@ -70,7 +70,7 @@ def _login_html(
         <form method="post" action="/auth/login" class="panel">
           <input type="hidden" name="next" value="{next_value}">
           <label>Email<input type="email" name="email" autocomplete="username" required></label>
-          <label style="display:block;margin-top:14px">Password
+          <label class="password-field">Password
             <input type="password" name="password" autocomplete="current-password" required></label>
           <div class="actions">
             <button type="submit" class="button primary">Sign in</button>
@@ -90,13 +90,7 @@ def _login_html(
   <title>{title} · my-ci</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/shell.css">
-  <style>
-    body {{display:grid;place-items:center;padding:24px}}
-    main {{max-width:420px;width:100%;margin:0}}
-    h1 {{font-size:28px;margin:6px 0 18px}}
-    label {{display:block;margin-top:10px}}
-    .panel {{margin-top:18px}}
-  </style>
+  <link rel="stylesheet" href="/static/auth.css">
 </head>
 <body>
   <main>
@@ -123,13 +117,7 @@ def _signup_html(service: AuthService, *, notice: str = "", error: str = "") -> 
   <title>Create account · my-ci</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/shell.css">
-  <style>
-    body {{display:grid;place-items:center;padding:24px}}
-    main {{max-width:420px;width:100%;margin:0}}
-    h1 {{font-size:28px;margin:6px 0 18px}}
-    label {{display:block;margin-top:10px}}
-    .panel {{margin-top:18px}}
-  </style>
+  <link rel="stylesheet" href="/static/auth.css">
 </head>
 <body>
   <main>
@@ -160,6 +148,7 @@ def _signup_verify_form_html(*, token: str, csrf_token: str, email: str) -> str:
   <title>Choose a password · my-ci</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/shell.css">
+  <link rel="stylesheet" href="/static/auth.css">
 </head>
 <body>
   <main>
@@ -169,7 +158,7 @@ def _signup_verify_form_html(*, token: str, csrf_token: str, email: str) -> str:
       <input type="hidden" name="token" value="{token_value}">
       <input type="hidden" name="csrf_token" value="{csrf_value}">
       <label>Password<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
-      <label style="display:block;margin-top:14px">Confirm password
+      <label class="password-field">Confirm password
         <input type="password" name="password_confirm" autocomplete="new-password" minlength="8" required></label>
       <div class="actions">
         <button type="submit" class="button primary">Create account</button>
@@ -187,6 +176,7 @@ def _signup_verify_fail_html() -> str:
   <meta charset="utf-8">
   <title>Confirm signup · my-ci</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/auth.css">
 </head>
 <body>
   <main>
@@ -418,10 +408,8 @@ def register_auth_routes(app, service: AuthService) -> None:
 
     @router.post("/auth/logout")
     async def logout(request: Request):
-        session = session_from_request(request, service.config, service.store)
+        service.store.delete_session(request.state.auth_session.id)
         response = RedirectResponse("/auth/login", status_code=303)
-        if session:
-            service.store.delete_session(session.id)
         clear_session_cookies(response, secure=secure)
         return response
 

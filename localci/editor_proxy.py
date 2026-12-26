@@ -18,15 +18,17 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 SOCKET_NAME = "friend.sock"
 TOKEN_NAME = "token"
@@ -54,7 +56,10 @@ COMPUTE_ROUTES = {
 }
 
 STAGE_ID = re.compile(r"^[a-z][a-z-]{0,30}$")
-STATIC_PATH = re.compile(r"^[A-Za-z0-9_./-]{1,200}$")
+STATIC_PATH = re.compile(
+    r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:js|mjs|css|svg|png|ico|woff2?)"
+)
+FRAME_PREFIX = "_frame/"
 SANDBOX = re.compile(r"(?i)(^|;)\s*sandbox\b[^;]*")
 
 DETAIL_MISSING = "The editor socket is not there"
@@ -170,12 +175,29 @@ class EditorProxy:
         timeout: float | None = None,
     ):
         self.directory = Path(directory)
+        self._frames: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self.clock = clock
         self.timeout = TIMEOUT_SECONDS if timeout is None else timeout
         self._state: dict | None = None
         self._state_at = 0.0
         self._token: str | None = None
         self._token_key: tuple[int, int] | None = None
+
+    def frame_redirect(self, session_id: str) -> RedirectResponse:
+        # The opaque sandbox omits cookies for relative imports. Give this load
+        # a short-lived asset-only URL, never the dashboard session credential.
+        key = secrets.token_urlsafe(32)
+        self._frames[key] = (self.clock() + 60, session_id)
+        if len(self._frames) > 1024:
+            self._frames.popitem(last=False)
+        return RedirectResponse(f"{STATIC_PREFIX}/{FRAME_PREFIX}{key}/hosted.html")
+
+    def frame_session_id(self, path: str) -> str | None:
+        key, _, asset = path.removeprefix(FRAME_PREFIX).partition("/")
+        grant = self._frames.get(key)
+        if grant is None or grant[0] <= self.clock() or not _valid_static_path(asset):
+            return None
+        return grant[1]
 
     @property
     def socket_path(self) -> Path:
@@ -342,8 +364,10 @@ class EditorProxy:
 
 
 def _valid_static_path(path: str) -> bool:
-    return bool(STATIC_PATH.fullmatch(path)) and all(
-        segment not in {"", ".", ".."} for segment in path.split("/")
+    return (
+        len(path) <= 200
+        and not path.startswith(("api/", FRAME_PREFIX))
+        and (path == "hosted.html" or bool(STATIC_PATH.fullmatch(path)))
     )
 
 
@@ -464,6 +488,20 @@ def register_editor_proxy(app, controller, proxy: EditorProxy) -> None:
 
     @router.api_route(f"{STATIC_PREFIX}/{{path:path}}", methods=["GET", "HEAD"])
     async def static(path: str, request: Request):
+        # Reject encoded separators and aliases before any socket probe.
+        if request.scope.get("raw_path") != f"{STATIC_PREFIX}/{path}".encode():
+            return _refusal(404, "not-found", "Not Found")
+        if path.startswith(FRAME_PREFIX):
+            if not getattr(request.state, "editor_frame", False):
+                return _refusal(404, "not-found", "Not Found")
+            path = path.removeprefix(FRAME_PREFIX).partition("/")[2]
+        elif (
+            path == "hosted.html"
+            and request.method == "GET"
+            and request.headers.get("sec-fetch-dest") == "iframe"
+            and getattr(request.state, "auth_session", None)
+        ):
+            return proxy.frame_redirect(request.state.auth_session.id)
         if not _valid_static_path(path):
             return _refusal(404, "not-found", "Not Found")
         refusal = await unavailable()
