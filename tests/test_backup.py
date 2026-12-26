@@ -152,11 +152,17 @@ def test_wal_rows_not_yet_in_the_main_file_are_backed_up_read_only(tmp_path):
 
 
 def test_backup_never_migrates_an_older_database(tmp_path):
-    root = data_root(tmp_path)
+    # Build a legacy database directly. A current Store sets WAL mode, in
+    # which even SQLite's read-only connection can create -wal and -shm.
+    # The separate live WAL test exercises uncheckpointed data.
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "encryption.key").write_bytes(Fernet.generate_key())
     database = root / "localci.db"
-    # As if the database was written by an older release and this is a newer tool.
     older = sqlite3.connect(database)
     try:
+        older.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+        older.execute("INSERT INTO settings VALUES ('legacy', 'preserved')")
         older.execute("PRAGMA user_version=1")
         older.commit()
     finally:
@@ -172,6 +178,7 @@ def test_backup_never_migrates_an_older_database(tmp_path):
         connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert connection.execute("SELECT * FROM settings").fetchall() == [("legacy", "preserved")]
         finally:
             connection.close()
 

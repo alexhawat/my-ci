@@ -846,9 +846,9 @@ async def test_two_concurrent_real_requests_are_limited_to_one(tmp_path, monkeyp
             release.set()
             first_response = await first
             second_response = await second
-    assert sorted([first_response.status_code, second_response.status_code]) == [200, 429]
-    rows = harness.controller.store.editor_audit("o/r")
-    assert sorted(row["result"] for row in rows) == ["ok", "refused:rate-limited"]
+        assert sorted([first_response.status_code, second_response.status_code]) == [200, 429]
+        rows = harness.controller.store.editor_audit("o/r")
+        assert sorted(row["result"] for row in rows) == ["ok", "refused:rate-limited"]
 
 
 def test_a_repository_without_a_provider_credential_reports_it_before_a_run(editor):
