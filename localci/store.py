@@ -20,7 +20,7 @@ ACTIVE = ("queued", "running")
 NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
