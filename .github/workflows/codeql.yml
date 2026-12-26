@@ -1,8 +1,5 @@
 # CodeQL code scanning. Free for public repositories.
-#
-# Runs on `pull_request`, so a fork PR gets a read-only token: its analysis
-# runs but cannot upload results. The language list is detected per ref, so
-# the workflow works before and after the application code lands on main.
+# Keep the matrix in sync with required checks in protect-main.json.
 name: CodeQL
 
 on:
@@ -20,32 +17,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  detect:
-    name: CodeQL (detect languages)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      languages: ${{ steps.languages.outputs.languages }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: List languages present on this ref
-        id: languages
-        run: |
-          set -euo pipefail
-          languages='"actions"'
-          if [ -n "$(git ls-files '*.py' | head -n 1)" ]; then
-            languages="${languages},\"python\""
-          fi
-          if [ -n "$(git ls-files '*.js' '*.mjs' '*.ts' | head -n 1)" ]; then
-            languages="${languages},\"javascript-typescript\""
-          fi
-          echo "languages=[${languages}]" >> "${GITHUB_OUTPUT}"
-
   analyze:
     name: CodeQL (${{ matrix.language }})
-    needs: detect
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -54,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ${{ fromJSON(needs.detect.outputs.languages) }}
+        language: [actions, python, javascript-typescript]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
