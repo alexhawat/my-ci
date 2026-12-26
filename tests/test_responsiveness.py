@@ -76,7 +76,6 @@ def test_log_batch_preserves_all_job_results_redaction_and_events(tmp_path):
 
 
 def test_independent_process_writers_serialize_without_sqlite_busy(tmp_path):
-    import os
     import subprocess
     from pathlib import Path
 
@@ -121,7 +120,7 @@ store.close()
             _, error = process.communicate(timeout=20)
             assert process.returncode == 0, error
         assert store.rows("SELECT count(*) AS n FROM run_events")[0]["n"] == 1600
-        assert os.stat(path.with_suffix(".db.writer.lock")).st_mode & 0o777 == 0o600
+        assert not path.with_suffix(".db.writer.lock").exists()
     finally:
         for process in processes:
             if process.poll() is None:

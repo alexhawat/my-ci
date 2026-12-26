@@ -1,4 +1,4 @@
-OPENAI_API_KEY=synthetic-review-key
+OPENAI_API_KEY=worker-relay
 LOCALCI_PROFILE_PATH=/tmp/mergecraft-profile.jsonl
 MERGECRAFT_NONINTERACTIVE=1
 MERGECRAFT_ENV=/dev/null
