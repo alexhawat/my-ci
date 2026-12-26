@@ -20,7 +20,7 @@ ACTIVE = ("queued", "running")
 NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
@@ -381,6 +381,36 @@ class Store:
                     CREATE INDEX IF NOT EXISTS auth_pending_token ON auth_pending_signups(token_hash);
                 """,
                 )
+            if version < 14:
+                if "provider_id" not in {row[1] for row in db.execute("PRAGMA table_info(auth_users)")}:
+                    # Rebuild to drop the unique constraint on mutable GitHub logins.
+                    _schema(
+                        db,
+                        """
+                        CREATE TABLE auth_users_v14 (
+                            id TEXT PRIMARY KEY,
+                            email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                            password_hash TEXT NOT NULL DEFAULT '',
+                            github_login TEXT,
+                            provider TEXT NOT NULL,
+                            created REAL NOT NULL,
+                            provider_id INTEGER CHECK(provider_id IS NULL OR
+                                (typeof(provider_id)='integer' AND provider_id>0)),
+                            UNIQUE(provider,provider_id)
+                        );
+                        INSERT INTO auth_users_v14(id,email,password_hash,github_login,provider,created)
+                            SELECT id,email,password_hash,github_login,provider,created FROM auth_users;
+                        DROP TABLE auth_users;
+                        ALTER TABLE auth_users_v14 RENAME TO auth_users;
+                        DELETE FROM auth_sessions WHERE user_id IN
+                            (SELECT id FROM auth_users WHERE provider='github');
+                    """,
+                    )
+                db.execute("DROP TABLE IF EXISTS auth_oauth_states")
+                db.execute("""CREATE TABLE auth_oauth_states (
+                    state TEXT PRIMARY KEY, created REAL NOT NULL,
+                    challenge TEXT NOT NULL, next_path TEXT NOT NULL
+                )""")
             if version == 5:
                 # Agent tokens issued before id-prefixed format use PBKDF2 over the full
                 # secret; revoke them so operators create new mci_<id>.<secret> tokens.
