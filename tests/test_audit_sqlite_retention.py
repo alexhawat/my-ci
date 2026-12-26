@@ -71,6 +71,8 @@ def test_shared_writer_restart_and_busy(tmp_path):
         assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
         assert 0 < db.execute("PRAGMA busy_timeout").fetchone()[0] <= 30000
     s.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="Store closed"):
+        s.rows("SELECT 1")
     with other.connect() as shared:
         assert shared is db
         shared.execute("PRAGMA busy_timeout=1")

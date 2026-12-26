@@ -406,6 +406,7 @@ class Store:
             self._release()
 
     def close(self):
+        """Permanently close this handle. Other stores keep their shared writer."""
         with self._writer.lock:
             self._release()
 
@@ -427,7 +428,9 @@ class Store:
 
     @contextmanager
     def connect(self, *, write: bool = True):
-        if self._closed or self._key[0] != os.getpid():
+        if self._closed:
+            raise sqlite3.ProgrammingError("Store closed")
+        if self._key[0] != os.getpid():
             raise sqlite3.ProgrammingError("Open a new Store in this process")
         if not write:
             with closing(sqlite3.connect(self.path, timeout=30)) as db:

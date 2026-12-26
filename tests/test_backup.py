@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / "backup.py"
 
 def data_root(tmp_path: Path) -> Path:
     root = tmp_path / "data"
-    Store(root / "localci.db").save_settings({"max_parallel_runs": 1})
+    with closing(Store(root / "localci.db")) as store:
+        store.save_settings({"max_parallel_runs": 1})
+    assert not (root / "localci.db-wal").exists()
+    assert not (root / "localci.db-shm").exists()
     (root / "encryption.key").write_bytes(Fernet.generate_key())
     return root
 
