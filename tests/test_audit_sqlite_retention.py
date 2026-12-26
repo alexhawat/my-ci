@@ -68,7 +68,7 @@ def test_shared_writer_restart_and_busy(tmp_path):
     other = Store(path)
     with s.connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert 0 < db.execute("PRAGMA busy_timeout").fetchone()[0] <= 30000
     s.close()
     with pytest.raises(sqlite3.ProgrammingError, match="Store closed"):
@@ -222,3 +222,63 @@ def test_revision_grace_resets_on_reappearance_across_restart(tmp_path, monkeypa
     c.prune()
     assert c.store.rows("SELECT attempts FROM revision_attempts") == [{"attempts": 3}]
     c.store.close()
+
+
+def test_short_write_completes_during_continuous_log_commits(tmp_path):
+    path = tmp_path / "store.db"
+    s = Store(path)
+    script = """
+import sys
+from pathlib import Path
+from localci.store import Store
+s = Store(Path(sys.argv[1]))
+for i in range(500000):
+    s.append_events([("busy",i,"ci","job","info","sample")])
+    if i == 10:
+        print("writing", flush=True)
+    if i % 20 == 0 and s.rows("SELECT key FROM settings WHERE key='short'"):
+        break
+else:
+    raise RuntimeError("no concurrent write observed")
+s.close()
+"""
+    writer = subprocess.Popen([sys.executable, "-c", script, str(path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert writer.stdout.readline().strip() == "writing"
+        s.execute("INSERT INTO settings VALUES('short','1')")
+        assert writer.wait(timeout=15) == 0
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+        writer.wait()
+        s.close()
+
+
+def test_only_telemetry_uses_normal_and_restores_full_after_rollback(tmp_path):
+    s = Store(tmp_path / "store.db")
+    with pytest.raises(ValueError):
+        with s._telemetry() as db:
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
+            db.execute("INSERT INTO settings VALUES('rollback','1')")
+            raise ValueError
+    with s.connect() as db:
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert not db.execute("SELECT key FROM settings WHERE key='rollback'").fetchall()
+    s.close()
+
+
+def test_inactive_workflow_history_ignores_missing_version_and_keeps_boundary(tmp_path):
+    s = Store(tmp_path / "store.db")
+    now = 200 * DAY
+    s.execute(
+        "INSERT INTO runs(id,repo,pr,head,base,attempt,state,created,snapshot,config) VALUES('live','o/r',2,'a','b',1,'running',0,'{}',?)",
+        ('{"workflow_overrides":{"wf":{}}}',),
+    )
+    for version, age in enumerate((91, 90, 89, 120), 1):
+        s.execute(
+            "INSERT INTO workflow_versions VALUES('o/r','wf',?,'content','ref',?,0)",
+            (version, now - age * DAY),
+        )
+    s.prune_history(now, now - 14 * DAY)
+    assert {r["version"] for r in s.rows("SELECT version FROM workflow_versions")} == {2, 3, 4}
+    s.close()

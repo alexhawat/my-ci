@@ -21,6 +21,7 @@ NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
 SCHEMA_VERSION = 13
+WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
 EDITOR_AUDIT_RETENTION_DAYS = 180
@@ -130,9 +131,7 @@ class Store:
     def _initialize(self):
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            # NORMAL syncs on checkpoint. A power loss can lose recent commits,
-            # while ordinary process crashes still recover from the WAL.
-            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             path = self.path
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -529,10 +528,11 @@ class Store:
                 """WITH used AS (
                 SELECT runs.repo,w.key AS path,json_extract(w.value,'$.version') AS version
                 FROM runs,json_each(runs.config,'$.workflow_overrides') w
+                WHERE w.type='object' AND json_extract(w.value,'$.version') IS NOT NULL
                 UNION SELECT repo,path,max(version) FROM workflow_versions GROUP BY repo,path
             ) DELETE FROM workflow_versions WHERE active=0 AND created<?
                 AND (repo,path,version) NOT IN used""",
-                (cutoff,),
+                (now - WORKFLOW_HISTORY_SECONDS,),
             )
 
             finished = dict(db.execute("SELECT id,finished FROM lane_attempts WHERE finished IS NOT NULL"))
@@ -592,10 +592,22 @@ class Store:
             finally:
                 db.execute(f"PRAGMA busy_timeout={timeout}")
 
+    @contextmanager
+    def _telemetry(self):
+        # Only high-volume logs and usage samples may lose recent data on a
+        # power failure. Commit before restoring FULL under the same writer lock.
+        with self.connect() as db:
+            db.execute("PRAGMA synchronous=NORMAL")
+            try:
+                with db:
+                    yield db
+            finally:
+                db.execute("PRAGMA synchronous=FULL")
+
     def append_events(self, rows: list[tuple]):
         if not rows:
             return
-        with self.connect() as db:
+        with self._telemetry() as db:
             db.executemany(
                 "INSERT INTO run_events(run_id,timestamp,phase,job,level,message) VALUES(?,?,?,?,?,?)",
                 rows,
@@ -1594,7 +1606,7 @@ class Store:
             return version
 
     def usage_sample(self, rid: str, timestamp: float, cpu_percent: float, memory: int, interval: float):
-        with self.connect() as db:
+        with self._telemetry() as db:
             db.execute("INSERT INTO resource_samples VALUES(?,?,?,?)", (rid, timestamp, cpu_percent, memory))
             db.execute(
                 """UPDATE run_usage SET cpu_seconds=cpu_seconds+?,peak_memory_bytes=MAX(peak_memory_bytes,?),
