@@ -36,6 +36,9 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           { "context": "CI gate", "integration_id": 15368 },
+          { "context": "CodeQL (actions)", "integration_id": 15368 },
+          { "context": "CodeQL (python)", "integration_id": 15368 },
+          { "context": "CodeQL (javascript-typescript)", "integration_id": 15368 },
           { "context": "mergeCraft review", "integration_id": 15368 }
         ]
       }
