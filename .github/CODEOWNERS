@@ -1,3 +1,3 @@
-# Every path is owned by the repository owner. The "protect-main" ruleset
-# (.github/rulesets/protect-main.json) is what makes this binding.
+# The versioned protect-main ruleset makes code owner review optional and
+# requires zero approvals. Administrators can bypass it via pull requests.
 * @alexhawat
