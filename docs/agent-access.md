@@ -106,11 +106,6 @@ Tools: `list_repos`, `list_runs`, `get_run`, `get_review`, `get_queue`, `rerun`,
 
 Replace the URL and token placeholder; never commit real tokens.
 
-## Operations
-
-- **Rotate:** create a new token, update clients, revoke the old token.
-- **Audit:** `agent_token_audit` holds token id, timestamp, action, path and detail, pruned by default after 30 days or 10,000 rows. A review-pipeline save also writes `editor_audit` (actor `agent:<token id>`, action `save-review`, the changed key/reviewer names and the result, never a value); those rows are kept 180 days. A scope denial writes only the agent audit row.
-- **Disable add-on:** turns off API and MCP immediately (404 for agents); existing dashboard access unchanged.
 ## Audit records
 
 Authenticated REST requests record the route and action, for example `read` on
@@ -138,3 +133,9 @@ services:
 Extra Compose files prevent dashboard self-update. Remove the override and
 recreate services with stock Compose to restore defaults. Lowering a limit
 can permanently prune history on the next insert. Back up before changing it.
+
+## Operations
+
+- **Rotate:** create a new token, update clients, revoke the old token.
+- **Audit:** `agent_token_audit` holds token id, timestamp, action, path and detail, pruned by default after 30 days or 10,000 rows. A review-pipeline save also writes `editor_audit` (actor `agent:<token id>`, action `save-review`, the changed key/reviewer names and the result, never a value); those rows are kept 180 days. A scope denial writes only the agent audit row.
+- **Disable add-on:** turns off API and MCP immediately (404 for agents); existing dashboard access unchanged.

@@ -20,8 +20,9 @@ test "$status" -eq 1
 ```
 
 The previous README named three Node files. The [CI workflow](../../.github/workflows/ci.yml)
-uses the same glob as above (23 files, 189 passing tests at verification).
-The focused Python selection passed 249 tests. The seven historical test plans
+uses the same glob as above. Both the Node and focused Python commands should
+discover tests and finish with no failures. Counts change as the suites grow.
+The seven historical test plans
 now link tracked test sources in place of 29 private paths. Both the
 [API](../../localci/editor_api.py) and [browser](../../localci/static/editor-shell.mjs)
 declare editor contract 2. Verify an installed image separately using the label
@@ -79,7 +80,10 @@ PY
 
 This parses Markdown links and rendered HTML anchors. It checks paths and
 heading fragments locally. Remote availability and GitHub settings need
-separate verification. Fetch the baseline history if using a shallow clone.
+separate verification. The bookmark comparison needs the pre-migration README at
+commit `d752d10f7a141ca19babd793813af58d704f38f4`. In a shallow clone, run
+`git fetch --unshallow origin main` before the check. A missing baseline
+means the comparison could not run.
 
 ```sh
 uv run --with markdown-it-py python - <<'PY'
@@ -103,7 +107,7 @@ def parse(text):
     return headings, links
 
 pages = {p.resolve():parse(p.read_text()) for p in [*Path(".").glob("*.md"), *Path("docs").rglob("*.md")]}
-old = subprocess.check_output(["git","show","d752d10:README.md"], text=True)
+old = subprocess.check_output(["git","show","d752d10f7a141ca19babd793813af58d704f38f4:README.md"], text=True)
 assert parse(old)[0] <= pages[Path("README.md").resolve()][0]
 count = 0
 for page, (_, links) in pages.items():
