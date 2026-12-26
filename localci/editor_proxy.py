@@ -56,9 +56,8 @@ COMPUTE_ROUTES = {
 }
 
 STAGE_ID = re.compile(r"^[a-z][a-z-]{0,30}$")
-STATIC_PATH = re.compile(
-    r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:js|mjs|css|svg|png|ico|woff2?)"
-)
+ASSET_PART = re.compile(r"[A-Za-z0-9_-]+")
+ASSET_EXTENSIONS = {"js", "mjs", "css", "svg", "png", "ico", "woff", "woff2"}
 FRAME_PREFIX = "_frame/"
 SANDBOX = re.compile(r"(?i)(^|;)\s*sandbox\b[^;]*")
 
@@ -364,10 +363,16 @@ class EditorProxy:
 
 
 def _valid_static_path(path: str) -> bool:
+    if path == "hosted.html":
+        return True
+    if len(path) > 200 or path.startswith(("api/", FRAME_PREFIX)):
+        return False
+    *folders, filename = path.split("/")
+    stem, dot, extension = filename.rpartition(".")
     return (
-        len(path) <= 200
-        and not path.startswith(("api/", FRAME_PREFIX))
-        and (path == "hosted.html" or bool(STATIC_PATH.fullmatch(path)))
+        bool(dot)
+        and extension in ASSET_EXTENSIONS
+        and all(ASSET_PART.fullmatch(part) for part in (*folders, *stem.split(".")))
     )
 
 

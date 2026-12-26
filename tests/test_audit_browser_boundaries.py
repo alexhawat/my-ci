@@ -48,6 +48,23 @@ def test_editor_asset_paths(tmp_path, monkeypatch):
         assert h.http.get(STATIC + "hosted.html", headers=headers).status_code == 200
 
 
+def test_nested_editor_asset_names():
+    from localci.editor_proxy import _valid_static_path
+
+    assert _valid_static_path("vendor/motion.mini.mjs")
+    assert _valid_static_path("pages/hosted-pipeline.js")
+    for path in [
+        "x/" * 99 + "a.js",
+        "dir.name/file.js",
+        "a/.js",
+        "a/..js",
+        "hosted.html.js/other.js",
+        "api/meta.js",
+        "a.js/../b.css",
+    ]:
+        assert not _valid_static_path(path)
+
+
 def test_frame_expiry_and_eviction(tmp_path):
     from localci.editor_proxy import EditorProxy
 
