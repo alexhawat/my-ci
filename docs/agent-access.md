@@ -8,7 +8,7 @@ Programmatic access lets automation and LLM clients read my-ci state and perform
 |-------|---------|
 | Network | **Tailnet only.** Expose the dashboard with `tailscale serve` (or equivalent private ingress). Do not use Tailscale Funnel or a public reverse proxy without the same identity guarantees. |
 | Authentication | **Bearer tokens** you create in the dashboard (`mci_<id>.<secret>`). Only an HMAC of the secret is stored; the plaintext is shown once at creation. Tokens created before the id-prefixed format was introduced are revoked on upgrade—create new ones. |
-| Authorization | **Scopes:** `read`, `write-config` (repo enable/review, and the stored review settings and reviewer pipeline), `write-runs` (retry a run, promote a lane, retry a lane's parked pull request). Each request is audit-logged with token id, path, and action. |
+| Authorization | **Scopes:** `read`, `write-config` (repo enable/review, and the stored review settings and reviewer pipeline), `write-runs` (retry a run, promote a lane, retry a lane's parked pull request). See [audit records](#audit-records) for transport-specific detail. |
 | Secrets | Tokens never set, replace, delete or read a secret value, open a pull request, or start a review. Agent responses exclude secret material; a credential name can appear, its value never does. A key the pipeline needs but the store lacks is entered in the mergeCraft tab. |
 | Revocation | Revoke a token in the dashboard; agents receive **401** on the next call. |
 
@@ -109,5 +109,32 @@ Replace the URL and token placeholder; never commit real tokens.
 ## Operations
 
 - **Rotate:** create a new token, update clients, revoke the old token.
-- **Audit:** `agent_token_audit` holds token id, timestamp, action, path and detail, pruned after 30 days or 10,000 rows. A review-pipeline save also writes `editor_audit` (actor `agent:<token id>`, action `save-review`, the changed key/reviewer names and the result, never a value); those rows are kept 180 days. A scope denial writes only the agent audit row.
+- **Audit:** `agent_token_audit` holds token id, timestamp, action, path and detail, pruned by default after 30 days or 10,000 rows. A review-pipeline save also writes `editor_audit` (actor `agent:<token id>`, action `save-review`, the changed key/reviewer names and the result, never a value); those rows are kept 180 days. A scope denial writes only the agent audit row.
 - **Disable add-on:** turns off API and MCP immediately (404 for agents); existing dashboard access unchanged.
+## Audit records
+
+Authenticated REST requests record the route and action, for example `read` on
+`/api/agent/v1/repos`, or `write` with a detail such as `retry`. Denials can
+record `denied`. An authenticated MCP request records one `auth` row with
+detail `mcp` and the request path (currently `/agent/mcp/` for the mounted
+endpoint, historically `/`). This records authentication only. It cannot
+identify a tool or prove it succeeded. Anonymous failures increment a counter
+and can trigger rate-limited warnings without consuming token history.
+
+Each insert applies the age and row limits independently. Nonpositive integers
+disable that limit. Disabling both allows unbounded growth. To change the
+defaults, set these variables in the dashboard process. Stock Compose does
+not forward them from `.env` alone. For a manually managed installation,
+put the following in `compose.override.yaml` and recreate `app`.
+
+```yaml
+services:
+  app:
+    environment:
+      LOCALCI_AGENT_AUDIT_RETENTION_DAYS: "30"
+      LOCALCI_AGENT_AUDIT_MAX_ROWS: "10000"
+```
+
+Extra Compose files prevent dashboard self-update. Remove the override and
+recreate services with stock Compose to restore defaults. Lowering a limit
+can permanently prune history on the next insert. Back up before changing it.
