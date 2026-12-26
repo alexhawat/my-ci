@@ -1,9 +1,9 @@
-LOCALCI_REVIEW_KEY_0_0=synthetic-review-key
-OPENAI_API_KEY=synthetic-review-key
-LOCALCI_REVIEW_KEY_0_1=synthetic-review-key
-ANTHROPIC_API_KEY=synthetic-review-key
-LOCALCI_REVIEW_KEY_1_0=synthetic-review-key
-LOCALCI_REVIEW_KEY_1_1=synthetic-review-key
+LOCALCI_REVIEW_KEY_0_0=worker-relay
+OPENAI_API_KEY=worker-relay
+LOCALCI_REVIEW_KEY_0_1=worker-relay
+ANTHROPIC_API_KEY=worker-relay
+LOCALCI_REVIEW_KEY_1_0=worker-relay
+LOCALCI_REVIEW_KEY_1_1=worker-relay
 LOCALCI_PROFILE_PATH=/tmp/mergecraft-profile.jsonl
 MERGECRAFT_NONINTERACTIVE=1
 MERGECRAFT_ENV=/dev/null

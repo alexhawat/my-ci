@@ -68,7 +68,18 @@ class ServiceFormatter(logging.Formatter):
 class PrivateLogHandler(RotatingFileHandler):
     def _open(self):
         def opener(path, flags):
-            return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+            fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+            try:
+                # The root executor also rotates these logs. Share only with the
+                # dashboard account and preserve private mode across rotations.
+                if uid := os.getenv("LOCALCI_DASHBOARD_UID"):
+                    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+                        raise OSError("Expected private service log")
+                    os.fchown(fd, int(uid), -1)
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
 
         return open(self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors, opener=opener)
 

@@ -81,7 +81,7 @@ async def test_worker_token_opt_in_file_redaction_and_review_isolation(tmp_path,
         store,
         GitHub(token),
         tmp_path / "data",
-        lambda _, scope: {"PROVIDER_KEY": "provider-value"} if scope == "review" else {},
+        lambda _, scope: {"OPENAI_API_KEY": "provider-value"} if scope == "review" else {},
     )
     seen = {"ci": False, "review": False}
 
@@ -112,8 +112,10 @@ async def test_worker_token_opt_in_file_redaction_and_review_isolation(tmp_path,
             runner.log(token.read_text())
         if args[:2] == ("docker", "create"):
             content = Path(args[args.index("--env-file") + 1]).read_text()
-            assert "provider-value" in content and token.read_text() not in content
+            assert "provider-value" not in content and token.read_text() not in content
             seen["review"] = True
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         if args[:3] == ("docker", "start", "-a"):
             runner.log(
                 '{"event":"verdict","protocol_version":"1","outcome":"passed","exit_code":0}\n{"event":"run_finished","protocol_version":"1","exit_code":0}\n'

@@ -33,7 +33,7 @@ async def test_phases_overlap_keep_secrets_and_results_independent(tmp_path, mon
     token.write_text("fixture-github-token")
     store = Store(tmp_path / "data/db")
     runner = Runner(
-        store, GitHub(token), tmp_path / "data", lambda _, scope: {"KEY": f"{scope}-private-value"}
+        store, GitHub(token), tmp_path / "data", lambda _, scope: {"OPENAI_API_KEY": f"{scope}-private-value"}
     )
     started = {k: asyncio.Event() for k in ("ci", "review")}
     release = {k: asyncio.Event() for k in ("ci", "review")}
@@ -57,7 +57,7 @@ async def test_phases_overlap_keep_secrets_and_results_independent(tmp_path, mon
             }
             if kind == "review":
                 env_path = Path(args[args.index("--env-file") + 1])
-                assert "review-private-value" in env_path.read_text()
+                assert "review-private-value" not in env_path.read_text()
                 assert "ci-private-value" not in env_path.read_text()
                 assert env_path.parent.name != "control"
                 assert "--privileged" not in args and "-v" not in args
@@ -65,6 +65,8 @@ async def test_phases_overlap_keep_secrets_and_results_independent(tmp_path, mon
             # Check the entire directory transferred to CI, not just secrets.
             text = "".join(p.read_text() for p in Path(args[2]).rglob("*") if p.is_file())
             assert "review-private-value" not in text
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         kind = "ci" if "act" in args else "review" if args[:3] == ("docker", "start", "-a") else None
         if kind:
             started[kind].set()
@@ -190,7 +192,7 @@ async def test_controller_cancellation_stops_both_phases_and_finalizes_queue(tmp
     token = tmp_path / "token"
     token.write_text("fixture-token")
     store = Store(tmp_path / "data/db")
-    runner = Runner(store, GitHub(token), tmp_path / "data", lambda *_: {"KEY": "fixture-key"})
+    runner = Runner(store, GitHub(token), tmp_path / "data", lambda *_: {"OPENAI_API_KEY": "fixture-key"})
     started = {kind: asyncio.Event() for kind in ("ci", "review")}
     stopped = set()
 
@@ -204,6 +206,8 @@ async def test_controller_cancellation_stops_both_phases_and_finalizes_queue(tmp
                     "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]\n",
                 )
             return 0, "{}"
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         kind = "ci" if "act" in args else "review" if args[:3] == ("docker", "start", "-a") else None
         if kind:
             started[kind].set()
@@ -265,7 +269,7 @@ async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expe
         store,
         GitHub(token),
         tmp_path / "data",
-        lambda *_: {} if review == "credentials" else {"KEY": "fixture-value"},
+        lambda *_: {} if review == "credentials" else {"OPENAI_API_KEY": "fixture-value"},
     )
     ci_started = False
 
@@ -280,6 +284,8 @@ async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expe
                     "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]",
                 )
             return 0, "{}"
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         if args[:3] == ("docker", "start", "-a"):
             if review == "exception":
                 raise RuntimeError("Review failed to start")
