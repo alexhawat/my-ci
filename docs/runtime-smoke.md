@@ -1,0 +1,54 @@
+# Scheduled runtime smoke
+
+The weekly schedule (Monday 03:37 UTC) checks the scheduled SHA on main only.
+It has no manual, push or PR trigger. No deployment, database migration,
+release overlay or required PR check changes. **Pending operator activation.**
+A queued job, missing runner, timeout, missing credential or failed stage
+leaves runtime coverage unverified.
+
+## Provision before use
+
+1. Protect main and review changes to the workflow, build inputs and scripts.
+   Use an independent provisioner to verify the queued job ID with GitHub,
+   including repository, scheduled event, workflow path, main ref, trusted SHA,
+   run ID and attempt. Only then register a one-job runner with no default
+   labels and the single label `runtime-smoke-<run ID>-<attempt>`. A label is
+   public and **does not authenticate a job**. Before executing any steps,
+   enforce an independent runner admission check against GitHub's actual job
+   assignment for that runner. Reject any other job ID, PR, ref or unverifiable
+   assignment and destroy the VM. Never trust values supplied by the job
+   itself. Keep provisioner credentials outside the runner. If the admission
+   check is unavailable, leave the pool offline. Never use standing runners.
+2. Launch one clean ephemeral Linux x64 VM per job, with a matching
+   self-hosted runner, Bash, GNU timeout, Docker Engine on the local socket,
+   BuildKit, Compose v2 and Sysbox registered as `sysbox-runc`. Allow privileged
+   Docker-in-Docker. Reserve enough disk for the jobs image and its tarball.
+   Provide public dependency and image access, block internal services and
+   cloud metadata, and keep production networks, caches, tokens and model keys
+   off the VM. Never share the daemon. Destroy the VM and disks independently
+   on completion, cancellation or loss of the runner, even after a hard kill.
+3. Restrict the `runtime-smoke` GitHub environment to the protected main branch
+   and configure its secret `RUNTIME_SMOKE_TOKEN` only there. Use a short-lived,
+   read-only public access token from a separate test account with no private
+   access or write privileges. The authenticated jobs expose it to third-party
+   actions as described in [TESTING.md](../TESTING.md). Rotate on expiry and
+   revoke on suspected exposure. Keep runner debug logging off.
+
+## Verify and recover
+
+The script requires a fresh workspace without a runtime directory. It builds
+the executor, worker and jobs images from compose.yaml, saves the jobs tarball,
+checks act and boots nested Docker in privileged and Sysbox modes. Each smoke
+runs in a separate worker with a 15-minute limit. Parallel and Sysbox use
+synthetic credentials and an empty token bind. Only smoke.py and
+smoke_artifacts.py receive the test token on stdin. The script removes its
+Compose project, volumes, labeled worker containers and networks and temporary
+files. The VM teardown covers image layers, build caches and interrupted cleanup.
+
+For the first scheduled run, record the Actions run link, commit, successful
+nested probes, PASS lines for all four scripts and cleanup, and VM disposal
+confirmation. Keep only the stage report in Actions logs. Raw child output can
+contain credentials and is discarded. Investigate failures with synthetic
+fixtures on a new isolated VM. To roll back, disable the schedule, drain and
+destroy the pool and revoke the test credential. The manual procedures in
+TESTING.md remain available.
