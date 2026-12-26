@@ -445,6 +445,25 @@ async def reconcile(store):
         if (await docker("kill", name))[0]:
             return
         exit_code, timed_out = None, True
+    elif (
+        status.get("Status") != "exited"
+        or not status.get("StartedAt")
+        or str(status["StartedAt"]).startswith("0001-01-01")
+    ):
+        # A timed-out docker run can leave a created container with exit code zero.
+        # Never force-remove it if the daemon started it after the inspection.
+        if (await docker("rm", name))[0]:
+            return
+        save(
+            store,
+            {
+                **state,
+                "state": "failed",
+                "finished": time.time(),
+                "error": "The update helper did not start or complete normally.",
+            },
+        )
+        return
     else:
         exit_code, timed_out = status.get("ExitCode"), False
     _, log = await docker("logs", "--tail", "200", name)

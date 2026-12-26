@@ -119,6 +119,37 @@ async def test_start_records_the_helper_or_why_it_could_not_start(tmp_path, monk
     assert calls[0][:4] == ("run", "-d", "--name", state["helper"])
 
 
+@pytest.mark.parametrize("status", ["created", "exited"])
+async def test_timed_out_launch_cannot_report_success_without_start(tmp_path, monkeypatch, status):
+    store = Store(tmp_path / "localci.db")
+    monkeypatch.setenv("LOCALCI_VERSION", "b" * 40)
+    updater.save(store, {"state": "requested", "from": "b" * 40, "release": RELEASE})
+    removals = []
+
+    async def docker(*args):
+        if args[0] == "run":
+            return 124, "Docker command timed out"
+        if args[0] == "inspect":
+            return 0, json.dumps(
+                {"Running": False, "Status": status, "StartedAt": "0001-01-01T00:00:00Z", "ExitCode": 0}
+            )
+        assert args == ("rm", running["helper"])
+        removals.append(args)
+        return (1, "container is running") if len(removals) == 1 else (0, "")
+
+    monkeypatch.setattr(updater, "docker", docker)
+    await updater.start(store, updater.deployment(inspect())[0], "")
+    running = updater.load(store)
+    assert running["state"] == "running"
+    await updater.reconcile(store)
+    assert updater.load(store) == running
+    await updater.reconcile(store)
+    result = updater.load(store)
+    assert result["state"] == "failed" and "to" not in result
+    assert "did not start" in result["error"]
+    store.close()
+
+
 async def test_reconcile_records_the_helper_outcome_and_removes_it(tmp_path, monkeypatch):
     store = Store(tmp_path / "localci.db")
     results = {}
@@ -140,7 +171,12 @@ async def test_reconcile_records_the_helper_outcome_and_removes_it(tmp_path, mon
     assert updater.load(store) == running and not removed
 
     results.update(
-        inspect=(0, json.dumps({"Running": False, "ExitCode": 0})),
+        inspect=(
+            0,
+            json.dumps(
+                {"Status": "exited", "StartedAt": "2026-01-01T00:00:00Z", "Running": False, "ExitCode": 0}
+            ),
+        ),
         log=f"localci-update: {'a' * 40} {'c' * 40}\nUpdated to {'c' * 40}.\n",
     )
     await updater.reconcile(store)
@@ -150,7 +186,12 @@ async def test_reconcile_records_the_helper_outcome_and_removes_it(tmp_path, mon
 
     updater.save(store, running)
     results.update(
-        inspect=(0, json.dumps({"Running": False, "ExitCode": 3})),
+        inspect=(
+            0,
+            json.dumps(
+                {"Status": "exited", "StartedAt": "2026-01-01T00:00:00Z", "Running": False, "ExitCode": 3}
+            ),
+        ),
         log="The deployment checkout has uncommitted changes to tracked files.\n",
     )
     await updater.reconcile(store)
