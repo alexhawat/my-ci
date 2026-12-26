@@ -14,7 +14,8 @@ import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
 import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
 import * as prLinks from './pr-link.mjs';
-import {requestErrorMessage} from './request-error.mjs';
+import {createDashboardApi} from './dashboard-api.mjs';
+import {createPoller} from './polling.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
@@ -48,7 +49,7 @@ const defaultRunSort = {key:'created', direction:'desc'};
 const historySort = {...defaultRunSort}, overviewSort = {...defaultRunSort};
 const selectedRuns = new Set();
 let selectionAction = '';
-let loading = false, currentView = 'overview', workflowChoices = [], workflowsLoaded = false, editor = null;
+let currentView = 'overview', workflowChoices = [], workflowsLoaded = false, editor = null;
 const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
 const date = t => t ? new Date(t*1000).toLocaleString(undefined, {dateStyle:'short',timeStyle:'medium'}) : '—';
@@ -65,13 +66,28 @@ let mergeTarget=null, mergeInFlight=false;
 let prSynced = 0, prSort = 'updated', prDirection = 'desc';
 function notice(message) {if($('settings').open){$('settings-error').textContent=message;if(message)$('settings-error').scrollIntoView({block:'nearest'});} $('notice').innerHTML=prLinks.linkPRReferences(message); $('notice').hidden=!message;}
 function csrfToken(){const match=document.cookie.match(/(?:^|; )myci_csrf=([^;]+)/);return match?decodeURIComponent(match[1]):'';}
-async function api(path, options={}) {
-  const headers={'Content-Type':'application/json',...options.headers};
-  const method=(options.method||'GET').toUpperCase();
-  if(method!=='GET'&&method!=='HEAD'){const token=csrfToken();if(token)headers['X-CSRF-Token']=token;}
-  const response=await fetch('/api'+path,{credentials:'same-origin',...options,headers});
-  if(!response.ok) {const body=await response.json().catch(()=>({})); const error=new Error(requestErrorMessage(body,response.status)); error.status=response.status; error.detail=body.detail; error.code=body.code; error.body=body; throw error;}
-  return response.headers.get('content-type')?.includes('json')?response.json():response.text();
+const client = createDashboardApi({csrfToken, onExpire: endSession});
+const {api} = client;
+async function endSession() {
+  client.stop();
+  dashboardPoll.stop();
+  updatePoll.stop();
+  const confirmation = $('confirm-action');
+  if (confirmation.open) {
+    // Cancel the previous action before reusing its modal for the draft warning.
+    await new Promise(resolve => {
+      confirmation.addEventListener('close', resolve, {once:true});
+      confirmation.close('cancel');
+    });
+  }
+  if (mergecraftData.shell?.dirty || pendingRunLimit !== null ||
+      (editor && $('workflow-yaml').value !== editor.content) ||
+      ($('settings').open && (savingRepo || changedGroups().length))) {
+    notice('Session ended. Copy your changes before signing in again.');
+    if (!await confirmAction('Discard changes and sign in', 'Your session ended. Leaving this tab will discard unsaved changes.')) return;
+    mergecraftDirty(false);
+  }
+  location.assign('/auth/login');
 }
 function renderCurrentList() {
   if (currentView === 'overview') {
@@ -111,11 +127,11 @@ async function view(name, repo = null) {
   renderCurrentList();
   if (name === 'preferences') renderPreferences();
   if (name === 'logs') await loadLogs({reloadRuns:true});
-  if (name === 'prs') await loadPRs();
-  if (name === 'lanes') await loadLanes();
+  if (name === 'prs') return loadPRs();
+  if (name === 'lanes') return loadLanes();
   if (name === 'mergecraft') await loadMergecraft(repo);
   if (name === 'execution') await loadExecution();
-  if (name === 'analytics') await loadAnalytics();
+  if (name === 'analytics') return loadAnalytics();
 }
 let prRefreshFailed = false;
 async function loadPRs() {
@@ -130,7 +146,14 @@ async function loadPRs() {
     prSynced=data.last_poll;
     $('pr-errors').textContent=[...(data.errors||[]).map(r=>`${r.name}: sync failed; the list may be incomplete. ${r.error}`),...(data.github_errors||[]).map(r=>`${r.name}: GitHub checks unavailable. ${r.error}`)].join(' · ');
     filterPRs();
-  } catch(e) {if(request===prRequest && mode===prMode){prRefreshFailed=true;filterPRs();$('pr-errors').textContent=e.message;$('pr-summary').textContent='Unable to load PRs';}}
+  } catch (error) {
+    if (request !== prRequest || mode !== prMode) return;
+    prRefreshFailed = true;
+    filterPRs();
+    $('pr-errors').textContent = error.message;
+    $('pr-summary').textContent = 'Unable to load PRs';
+    return false;
+  }
 }
 // ------------------------------------------------------------------ Lanes
 // The worker applies every lane request at its next pass, so a control never reports
@@ -153,7 +176,10 @@ async function loadLanes() {
     // the first read after the POST.
     for (const [key, item] of lanePending) if (item.seq !== undefined && item.seq < request) lanePending.delete(key);
   } catch (error) {
-    if (request === lanesRequest) lanesError = error.message;
+    if (request !== lanesRequest) return;
+    lanesError = error.message;
+    if (currentView === 'lanes') renderLanes();
+    return false;
   }
   if (currentView === 'lanes') renderLanes();
 }
@@ -1262,7 +1288,7 @@ function render() {
   $('worker-state').textContent = health == null ? 'Unknown' : health ? 'Online' : 'Offline';
   $('worker-state').parentElement.dataset.state = health == null ? 'unknown' : health ? 'online' : 'offline';
   $('enabled').textContent=enabled.length; $('discovered').textContent=`${state.repos.length} repositories available${watched.length?` · ${watched.length} watched`:''}`;
-  $('queue').textContent=`${state.queue.running} running · ${state.queue.queued} queued`;
+  $('queue').textContent = state.queue ? `${state.queue.running} running · ${state.queue.queued} queued` : 'Waiting for queue';
   renderRunLimit();
   $('pass').textContent=done.length?Math.round(done.filter(r=>r.state==='success').length/done.length*100)+'%':'—';
   $('disk').textContent=state.disk_free == null ? '—' : Math.floor(state.disk_free/2**30)+' GiB';
@@ -1280,29 +1306,21 @@ function render() {
   else if(workerError){if($('notice').textContent===workerError)$('notice').hidden=true;workerError='';}
   $('worker-notice').hidden=!state.worker || state.worker.online;
 }
-async function refresh({shellOnly = false} = {}) {
-  if (loading) return;
-  loading = true;
-  try {
-    const revision = executionRevision, connectionsAtStart = connectionsRevision, pauseAtStart = prPauseRevision;
-    const next = await api('/state');
-    // A snapshot taken before Pause or Resume could offer the previous action again.
-    if (pauseAtStart !== prPauseRevision) return;
-    // A poll started before a successful save can carry the previous limit.
-    if (revision !== executionRevision) next.execution = state.execution;
-    if (connectionsAtStart !== connectionsRevision) next.integrations = state.integrations;
-    state = next;
-    render();
-    if (shellOnly) return;
-    if (selectedRun && $('run-detail').open) await refreshRun();
-    if (currentView === 'analytics') await loadAnalytics();
-    if (currentView === 'prs' && prMode === 'open') await loadPRs();
-    if (currentView === 'lanes') await loadLanes();
-  } catch (error) {
-    notice(error.message);
-  } finally {
-    loading = false;
-  }
+async function readDashboard(shellOnly) {
+  const revision = executionRevision, connectionsAtStart = connectionsRevision, pauseAtStart = prPauseRevision;
+  const next = await api('/state');
+  // A snapshot taken before Pause or Resume could offer the previous action again.
+  if (pauseAtStart !== prPauseRevision) return;
+  // A poll started before a successful save can carry the previous limit.
+  if (revision !== executionRevision) next.execution = state.execution;
+  if (connectionsAtStart !== connectionsRevision) next.integrations = state.integrations;
+  state = next;
+  render();
+  if (shellOnly) return;
+  if (selectedRun && $('run-detail').open) await refreshRun();
+  if (currentView === 'analytics') return loadAnalytics();
+  if (currentView === 'prs' && prMode === 'open') return loadPRs();
+  if (currentView === 'lanes') return loadLanes();
 }
 function variableRows(values) {
   $('variable-rows').innerHTML=''; for(const [name,value] of Object.entries(values)) addVariable(name,value);
@@ -1549,17 +1567,25 @@ async function loadExecution() {
     if(live()) {$('execution-result').textContent=error.message;executionCapacity=null;capacityPlan();}
   }
 }
-let updateTimer=null;
+let updateActive = false;
+const updatePoll = createPoller(readUpdate, {
+  // A brief disconnect is expected during a restart. Retry once at normal cadence.
+  firstRetry: 5000,
+  visible: !document.hidden,
+  enabled: () => currentView === 'execution' && updateActive,
+  onError(message) {
+    $('update-status').textContent = 'Waiting for my-ci to respond: ' + message;
+    $('update-now').disabled = true;
+  },
+});
+function loadUpdate() {
+  updateActive = true;
+  return updatePoll.refresh();
+}
 const shortSha = sha => sha ? sha.slice(0,7) : 'unknown';
-async function loadUpdate() {
-  clearTimeout(updateTimer); updateTimer=null;
-  let data;
-  try {data=await api('/update');}
-  catch(error) {
-    $('update-status').textContent=`Waiting for my-ci to respond: ${error.message}`; $('update-now').disabled=true;
-    if(currentView==='execution') updateTimer=setTimeout(loadUpdate,5000);
-    return;
-  }
+async function readUpdate() {
+  if (currentView !== 'execution') return;
+  const data = await api('/update');
   const u=data.update||{}, latest=data.latest||{}, active=['requested','running'].includes(u.state);
   const current=data.current?`<code>${esc(shortSha(data.current))}</code>`:'an unrecorded build';
   const upstream=latest.sha?`<a href="${esc(latest.url)}" target="_blank" rel="noreferrer"><code>${esc(shortSha(latest.sha))}</code></a> ${esc(latest.message)} · ${date(latest.date)}`:esc(latest.error||'unknown');
@@ -1577,7 +1603,7 @@ async function loadUpdate() {
   $('update-now').textContent=upToDate?'Up to date':'Update to latest';
   $('update-cancel').hidden=u.state!=='requested';
   $('update-log-box').hidden=!u.log; $('update-log').textContent=u.log||'';
-  if(active&&currentView==='execution') updateTimer=setTimeout(loadUpdate,5000);
+  updateActive = active;
 }
 let executionRevision = 0, pendingRunLimit = null;
 function renderRunLimit() {
@@ -1656,7 +1682,9 @@ async function loadAnalytics() {
     $('analytics-content').hidden=false;
     $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'} · UTC day buckets`;
   } catch(error) {
-    if(live()) $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
+    if (!live()) return;
+    $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
+    return false;
   }
 }
 $('analytics-measure').addEventListener('change',renderDailyUsage);
@@ -1804,11 +1832,7 @@ $('logs-copy').addEventListener('click', async () => {
   const request = logsRequest, path = logDownloadPath;
   if (!path) return;
   try {
-    const readLog = async () => {
-      const response = await fetch(path);
-      if (!response.ok) throw new Error(`Request failed (${response.status})`);
-      return response.text();
-    };
+    const readLog = () => api(path.slice('/api'.length));
     if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
       await navigator.clipboard.write([new ClipboardItem({'text/plain':readLog().then(
         value => new Blob([value], {type:'text/plain'})
@@ -2647,21 +2671,23 @@ async function applyRoute({initial = false, restore = false} = {}) {
     history.replaceState({...history.state}, '', routeHref('overview'));
   }
   if (!run && $('run-detail').open) $('run-detail').close();
+  let viewResult;
   const change = currentView !== name || initial || (name === 'mergecraft' && repo !== mergecraftData.routeRepo);
   if (change) {
     if (restore && name === 'prs' && saved?.prMode) {
       prMode = saved.prMode; updatePRMode();
     }
     if (restore && name === 'analytics' && saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
-    await view(name, repo);
+    viewResult = await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
   }
   if (run) {
     if (!$('run-detail').open || selectedRun !== run) await openRun(run);
-    return;
+    return viewResult;
   }
   if (restore && saved) restoreContext(saved);
   else if (!initial) { $('heading').focus({preventScroll:true}); window.scrollTo(0,0); }
+  return viewResult;
 }
 async function navigate(name,run = null,invoker) {
   if (!Object.hasOwn(destinations,name)) return;
@@ -2750,13 +2776,34 @@ $('logout-dashboard')?.addEventListener('click', async () => {
   const headers = {};
   const token = csrfToken();
   if (token) headers['X-CSRF-Token'] = token;
-  await fetch('/auth/logout', {method: 'POST', credentials: 'same-origin', headers});
-  location.href = '/auth/login';
+  try {
+    const response = await fetch('/auth/logout', {method:'POST', credentials:'same-origin', headers});
+    if (client.stopped) return;
+    if (!response.ok && response.status !== 401) throw new Error('Sign out failed (' + response.status + ')');
+    await endSession();
+  } catch (error) { notice(error.message); }
 });
-setInterval(refresh,5000);
-try {
-  // Fetch shell data once before applying destination-specific filters.
-  prepareView(routeFrom(location.search).view);
-  await refresh({shellOnly:true});
-  await applyRoute({initial:true,restore:true});
-} catch (error) { notice(error.message); }
+
+let initialRoute = true;
+const dashboardPoll = createPoller(async () => {
+  const result = await readDashboard(initialRoute);
+  if (initialRoute && !client.stopped) {
+    initialRoute = false;
+    return applyRoute({initial:true,restore:true});
+  }
+  return result;
+}, {
+  visible: !document.hidden,
+  onError: notice,
+  onRecovery(message) {
+    if ($('notice').textContent === message) $('notice').hidden = true;
+    if ($('settings-error').textContent === message) $('settings-error').textContent = '';
+  },
+});
+function refresh() { return dashboardPoll.refresh(); }
+document.addEventListener('visibilitychange', () => {
+  dashboardPoll.setVisible(!document.hidden);
+  updatePoll.setVisible(!document.hidden);
+});
+prepareView(routeFrom(location.search).view);
+await refresh();
