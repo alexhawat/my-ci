@@ -10,6 +10,7 @@ from localci.github import GitHub
 from localci.reporting import reports
 from localci.runner import Runner
 from localci.store import Store
+from tests.run_limits_fixtures import archive
 
 
 @pytest.mark.parametrize("first", ["ci", "review"])
@@ -115,10 +116,12 @@ async def test_phases_overlap_keep_secrets_and_results_independent(tmp_path, mon
                 if failed in ("nonblocking", "ci_nonblocking")
                 else []
             )
-            Path(args[3]).write_text(json.dumps({"findings": findings, "source": "review"}))
+            kwargs["stdout_file"].write_bytes(
+                archive({"review.json": (json.dumps({"findings": findings, "source": "review"})).encode()})
+            )
         if args[:2] == ("docker", "cp") and args[2].endswith(":/artifacts/."):
             # An untrusted CI artifact must never replace the review result.
-            (Path(args[3]) / "mergecraft.json").write_text('{"source":"ci"}')
+            kwargs["stdout_file"].write_bytes(archive({"mergecraft.json": b'{"source":"ci"}'}))
         return 0, ""
 
     runner.command = command
@@ -306,7 +309,7 @@ async def test_ci_requires_successful_review(tmp_path, monkeypatch, review, expe
                 )
             return code, ""
         if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
-            Path(args[3]).write_text('{"findings":[]}')
+            kwargs["stdout_file"].write_bytes(archive({"review.json": (b'{"findings":[]}')}))
         if args[:2] == ("docker", "run"):
             ci_started = True
             steps = json.loads(store.rows("SELECT steps FROM runs WHERE id=?", (rid,))[0]["steps"])

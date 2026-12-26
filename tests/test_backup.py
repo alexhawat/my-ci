@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import sqlite3
 import subprocess
@@ -26,9 +27,22 @@ def data_root(tmp_path: Path) -> Path:
     return root
 
 
+def key_file(root: Path) -> Path:
+    key = root.parent / "external"
+    if not key.exists():
+        key.write_bytes(Fernet.generate_key())
+        key.chmod(0o600)
+    return key
+
+
+def decrypted(path: Path):
+    key = path.parents[2] / "external"
+    return tarfile.open(fileobj=io.BytesIO(Fernet(key.read_bytes()).decrypt(path.read_bytes())))
+
+
 def run(root: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(SCRIPT)],
+        [sys.executable, str(SCRIPT), "--key-file", str(key_file(root))],
         env={**os.environ, "LOCALCI_DATA": str(root)},
         capture_output=True,
         text=True,
@@ -43,7 +57,7 @@ def test_backup_writes_complete_private_archive(tmp_path):
     assert path.parent == root / "backups"
     assert path.stat().st_mode & 0o777 == 0o600
     assert os.listdir(root / "backups") == [path.name]
-    with tarfile.open(path) as archive:
+    with decrypted(path) as archive:
         assert set(archive.getnames()) == {"localci.db", "encryption.key"}
         archive.extractall(tmp_path / "restored", filter="data")
     assert Store(tmp_path / "restored" / "localci.db").settings()["max_parallel_runs"] == 1
@@ -73,7 +87,7 @@ def test_failed_write_leaves_no_archive(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tarfile.TarFile, "add", add)
     with pytest.raises(OSError, match="fixture write failure"):
-        backup.create_backup(root)
+        backup.create_backup(root, key_file(root))
     assert os.listdir(root / "backups") == []
 
 
@@ -86,10 +100,10 @@ def test_same_second_backup_is_refused_without_replacing_the_first(tmp_path, mon
             return cls(2030, 1, 2, 3, 4, 5, tzinfo=tz)
 
     monkeypatch.setattr(backup, "datetime", Frozen)
-    first = backup.create_backup(root)
+    first = backup.create_backup(root, key_file(root))
     original = first.read_bytes()
     with pytest.raises(RuntimeError, match="already exists"):
-        backup.create_backup(root)
+        backup.create_backup(root, key_file(root))
     assert first.read_bytes() == original
     assert not list((root / "backups").glob(".*.partial"))
 
@@ -98,11 +112,14 @@ def test_stale_partial_holding_the_key_is_removed_but_a_recent_one_is_left(tmp_p
     root = data_root(tmp_path)
     backups = root / "backups"
     backups.mkdir(mode=0o700)
-    stale, recent = backups / ".old.tar.gz.partial", backups / ".new.tar.gz.partial"
+    stale, recent = (
+        backups / ".localci-20250101T000000Z.tar.gz.abcdefgh.partial",
+        backups / ".localci-20250102T000000Z.tar.gz.abcdefgh.partial",
+    )
     for path in (stale, recent):
         path.write_bytes(b"partial")
     os.utime(stale, (1, 1))
-    backup.create_backup(root)
+    backup.create_backup(root, key_file(root))
     assert not stale.exists() and recent.exists()  # A recent one may be a concurrent backup.
 
 
@@ -114,12 +131,12 @@ def test_volume_without_hard_links_fails_clearly_and_leaves_nothing(tmp_path, mo
 
     monkeypatch.setattr(backup.os, "link", unsupported)
     with pytest.raises(RuntimeError, match="hard links"):
-        backup.create_backup(root)
+        backup.create_backup(root, key_file(root))
     assert not list((root / "backups").iterdir())
 
 
 def restored_database(path: Path, tmp_path: Path) -> Path:
-    with tarfile.open(path) as archive:
+    with decrypted(path) as archive:
         archive.extractall(tmp_path / "restored", filter="data")
     return tmp_path / "restored" / "localci.db"
 
@@ -140,7 +157,7 @@ def test_wal_rows_not_yet_in_the_main_file_are_backed_up_read_only(tmp_path):
         assert (root / "localci.db-wal").stat().st_size > 0
         main_file = database.read_bytes()
         assert b"CREATE TABLE items" not in main_file  # Only in the WAL so far.
-        path = backup.create_backup(root)
+        path = backup.create_backup(root, key_file(root))
         assert database.read_bytes() == main_file  # No checkpoint or write by the backup.
         live.execute("INSERT INTO items VALUES ('after')")
         live.commit()
@@ -197,5 +214,5 @@ def test_backup_tool_does_not_import_the_store(tmp_path):
 
 def test_database_path_is_quoted_in_the_read_only_uri(tmp_path):
     root = data_root(tmp_path / "odd?name#dir %41")
-    path = backup.create_backup(root)
+    path = backup.create_backup(root, key_file(root))
     assert Store(restored_database(path, tmp_path)).settings()["max_parallel_runs"] == 1

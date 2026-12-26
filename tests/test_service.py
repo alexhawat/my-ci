@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -20,6 +19,7 @@ from localci.github import GitHub, app_jwt
 from localci.policy import Blocked, eligible, is_pr_workflow, plan, review_state, workflow
 from localci.runner import Runner, redact
 from localci.store import SCHEMA_VERSION, Store
+from tests.run_limits_fixtures import archive
 
 
 def pr(head="a" * 40, base="b" * 40):
@@ -115,22 +115,19 @@ def test_backup_archive_restores_encrypted_credentials(tmp_path):
     encrypted = controller.cipher.encrypt(b"test-only-provider").decode()
     controller.store.execute("INSERT INTO secrets VALUES(?,?,?)", ("owner/repo", "review:API_KEY", encrypted))
     script = Path(__file__).resolve().parents[1] / "backup.py"
+    key = tmp_path / "external"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    command = [sys.executable, str(script), "--key-file", str(key)]
     archive_path = Path(
         subprocess.check_output(
-            [sys.executable, str(script)], env={**os.environ, "LOCALCI_DATA": str(controller.root)}, text=True
+            command, env={**os.environ, "LOCALCI_DATA": str(controller.root)}, text=True
         ).strip()
     )
     assert archive_path.stat().st_mode & 0o777 == 0o600
     restored = tmp_path / "restored"
-    restored.mkdir()
-    with tarfile.open(archive_path) as archive:
-        assert set(archive.getnames()) == {"localci.db", "encryption.key"}
-        archive.extractall(restored, filter="data")
-    rows = Store(restored / "localci.db").rows("SELECT ciphertext FROM secrets")
-    assert (
-        Fernet((restored / "encryption.key").read_bytes()).decrypt(rows[0]["ciphertext"].encode())
-        == b"test-only-provider"
-    )
+    subprocess.run([*command, "--restore", archive_path, "--destination", restored], check=True)
+    assert Controller(restored).secrets("owner/repo", "review") == {"API_KEY": "test-only-provider"}
 
 
 def test_synthetic_ci_plan_keeps_full_checks():
@@ -312,7 +309,7 @@ async def test_review_credentials_are_only_given_to_fresh_outer_container(tmp_pa
                 '{"event":"verdict","protocol_version":"1","outcome":"passed","exit_code":0}\n{"event":"run_finished","protocol_version":"1","exit_code":0}\n'
             )
         if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
-            Path(args[3]).write_text('{"findings":[]}')
+            kwargs["stdout_file"].write_bytes(archive({"review.json": (b'{"findings":[]}')}))
         return 0, ""
 
     async def cleanup(name):
