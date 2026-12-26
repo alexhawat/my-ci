@@ -76,14 +76,14 @@ def test_log_batch_preserves_all_job_results_redaction_and_events(tmp_path):
 
 
 def test_independent_process_writers_serialize_without_sqlite_busy(tmp_path):
+    import select
     import subprocess
     from pathlib import Path
 
     path = tmp_path / "ci.db"
     store = Store(path)
-    gate = tmp_path / "go"
     script = """
-import sqlite3, sys, time
+import sqlite3, sys
 from pathlib import Path
 from localci.store import Store
 store = Store(Path(sys.argv[1]))
@@ -93,19 +93,19 @@ def short_timeout(*args, **kwargs):
     return original(*args, **kwargs)
 sqlite3.connect = short_timeout
 print('ready', flush=True)
-while not Path(sys.argv[2]).exists():
-    time.sleep(0.01)
+assert sys.stdin.readline() == "go\\n"
+print("writing", flush=True)
 for batch in range(20):
     with store.connect() as db:
         db.executemany('INSERT INTO run_events(run_id,timestamp,phase,job,level,message) VALUES(?,?,?,?,?,?)',
-            [(sys.argv[3], batch, 'ci', 'scan', 'info', str(i)) for i in range(20)])
-        time.sleep(0.02)
+            [(sys.argv[2], batch, 'ci', 'scan', 'info', str(i)) for i in range(20)])
 store.close()
 """
     processes = [
         subprocess.Popen(
-            [sys.executable, "-c", script, str(path), str(gate), str(index)],
+            [sys.executable, "-c", script, str(path), str(index)],
             env={"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -114,8 +114,16 @@ store.close()
     ]
     try:
         for process in processes:
+            assert select.select([process.stdout], [], [], 10)[0], "writer did not start"
             assert process.stdout.readline().strip() == "ready"
-        gate.touch()
+        # Hold the write transaction until every peer has reached its insert.
+        with store.writer():
+            for process in processes:
+                process.stdin.write("go\n")
+                process.stdin.flush()
+            for process in processes:
+                assert select.select([process.stdout], [], [], 10)[0], "writer did not proceed"
+                assert process.stdout.readline().strip() == "writing"
         for process in processes:
             _, error = process.communicate(timeout=20)
             assert process.returncode == 0, error
@@ -127,6 +135,42 @@ store.close()
                 process.kill()
             process.wait(timeout=5)
         store.close()
+
+
+class CommandGate:
+    """A real child announces startup, then waits for the parent to release stdin."""
+
+    start = "import sys, select\nprint('ready', flush=True)\n"
+    wait = (
+        "if not select.select([sys.stdin], [], [], 15)[0]: sys.exit('release timed out')\n"
+        "if sys.stdin.read(1) != 'x': sys.exit('missing release')\n"
+    )
+
+    script = start + wait
+
+    def __init__(self, monkeypatch):
+        self.ready = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+
+        async def gated(*args, **kwargs):
+            if len(args) < 3 or not args[2].startswith(self.start):
+                return await spawn(*args, **kwargs)
+            kwargs["stdin"] = asyncio.subprocess.PIPE
+            self.process = await spawn(*args, **kwargs)
+            try:
+                assert await asyncio.wait_for(self.process.stdout.readline(), 10) == b"ready\n"
+            except BaseException:
+                if self.process.returncode is None:
+                    self.process.kill()
+                await self.process.wait()
+                raise
+            self.ready.set()
+            return self.process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", gated)
+
+    def release(self):
+        self.process.stdin.write(b"x")
 
 
 async def test_sparse_live_output_flushes_before_command_finishes(tmp_path, monkeypatch):
@@ -145,19 +189,20 @@ async def test_sparse_live_output_flushes_before_command_finishes(tmp_path, monk
         loop.call_soon_threadsafe(flushed.set)
 
     monkeypatch.setattr(runner, "log", recorded)
-    task = asyncio.create_task(
-        runner.command(
-            sys.executable,
-            "-c",
-            'import time; print("[ci/job] first", flush=True); time.sleep(2); print("last")',
-        )
-    )
+    gate = CommandGate(monkeypatch)
+    script = gate.start + "print('[ci/job] first', flush=True)\n" + gate.wait
+    task = asyncio.create_task(runner.command(sys.executable, "-c", script + "print('last')"))
     try:
-        await asyncio.wait_for(flushed.wait(), 1.5)
+        await asyncio.wait_for(flushed.wait(), 10)
         assert c.store.rows("SELECT id FROM run_events WHERE run_id=?", (rid,))
+        assert gate.process.returncode is None
         assert not task.done()
+        gate.release()
+        await asyncio.wait_for(task, 10)
     finally:
-        await task
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     rows = c.store.rows("SELECT message FROM run_events WHERE run_id=? ORDER BY id", (rid,))
     assert [row["message"] for row in rows] == ["first", "last"]
     c.store.close()
