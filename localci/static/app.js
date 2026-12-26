@@ -1568,6 +1568,7 @@ async function loadExecution() {
   }
 }
 let updateActive = false;
+let pendingRelease;
 const updatePoll = createPoller(readUpdate, {
   // A brief disconnect is expected during a restart. Retry once at normal cadence.
   firstRetry: 5000,
@@ -1588,9 +1589,9 @@ async function readUpdate() {
   const data = await api('/update');
   const u=data.update||{}, latest=data.latest||{}, active=['requested','running'].includes(u.state);
   const current=data.current?`<code>${esc(shortSha(data.current))}</code>`:'an unrecorded build';
-  const upstream=latest.sha?`<a href="${esc(latest.url)}" target="_blank" rel="noreferrer"><code>${esc(shortSha(latest.sha))}</code></a> ${esc(latest.message)} · ${date(latest.date)}`:esc(latest.error||'unknown');
+  const upstream=latest.sha?`<a href="${esc(latest.url)}" target="_blank" rel="noreferrer"><code>${esc(shortSha(latest.sha))}</code></a> ${esc(latest.tag)} · ${date(latest.date)}`:esc(latest.error||'unknown');
   const upToDate=Boolean(data.current&&latest.sha&&data.current===latest.sha);
-  $('update-versions').innerHTML=`Running ${current}. Latest on ${esc(latest.repo||'upstream')}@${esc(latest.branch||'main')}: ${upstream}.${upToDate?' This deployment is up to date.':''}`;
+  $('update-versions').innerHTML=`Running ${current}. Latest release from ${esc(latest.repo||'upstream')}: ${upstream}.${upToDate?' This deployment is up to date.':''}`;
   const status={
     requested:`Update requested ${date(u.requested)}. New runs are paused until it finishes; waiting for ${data.active_runs} active run${data.active_runs===1?'':'s'} to finish.`,
     running:`Updating since ${date(u.started)}: pulling, rebuilding and restarting my-ci. The dashboard disconnects for about a minute.`,
@@ -1599,8 +1600,10 @@ async function readUpdate() {
     cancelled:`Update cancelled ${date(u.finished)}.`,
   }[u.state];
   $('update-status').innerHTML=[status,data.unavailable&&!active?esc(data.unavailable):''].filter(Boolean).join(' ');
-  $('update-now').disabled=active||Boolean(data.unavailable)||upToDate;
-  $('update-now').textContent=upToDate?'Up to date':'Update to latest';
+  const {repo,tag,sha,dashboard,executor}=latest;
+  pendingRelease=repo&&tag&&sha&&dashboard&&executor?{repo,tag,sha,dashboard,executor,from:data.current}:null;
+  $('update-now').disabled=active||Boolean(data.unavailable)||upToDate||!pendingRelease;
+  $('update-now').textContent=upToDate?'Up to date':'Update to release';
   $('update-cancel').hidden=u.state!=='requested';
   $('update-log-box').hidden=!u.log; $('update-log').textContent=u.log||'';
   updateActive = active;
@@ -2067,8 +2070,9 @@ $('all-runs').addEventListener('click', async event => {
 });
 $('execution-form').addEventListener('input',capacityPlan);
 $('update-now').addEventListener('click',async()=>{
-  if(!await confirmAction('Update my-ci','New runs pause and active runs finish before the dashboard and worker rebuild and restart at the latest upstream commit.')) return;
-  try {await api('/update',{method:'POST'}); notice('');} catch(error) {notice(error.message);}
+  const release=pendingRelease;
+  if(!release||!await confirmAction('Update my-ci',`Install ${release.repo} ${release.tag} at commit ${release.sha}? New runs pause until the dashboard and worker restart. Verify your backup first.`)) return;
+  try {await api('/update',{method:'POST',body:JSON.stringify(release)}); notice('');} catch(error) {notice(error.message);}
   await loadUpdate();
 });
 $('update-cancel').addEventListener('click',async()=>{

@@ -36,6 +36,13 @@ REVIEW_IMAGE_TIMEOUT = 5.0
 REVIEW_IMAGE_REFRESH_SECONDS = 30.0
 
 
+def worker_instance() -> str:
+    """Bind the health record to this container, including restarts of the same ID."""
+    stat = Path("/proc/1/stat")
+    started = stat.read_text().rsplit(")", 1)[1].split()[19] if stat.exists() else ""
+    return f"{os.environ.get('HOSTNAME', '')}:{started}"
+
+
 class Controller:
     def __init__(self, root: Path):
         self.root = root
@@ -119,7 +126,7 @@ class Controller:
                 "heartbeat": 0,
             }
         )
-        status["online"] = bool(status.get("heartbeat") and time.time() - status["heartbeat"] < 30)
+        status["online"] = bool(status.get("heartbeat") and 0 <= time.time() - status["heartbeat"] < 30)
         return status
 
     def notify(self, *, discover=False):
@@ -143,27 +150,19 @@ class Controller:
         ``editor_state()`` learns that the image predates hosted mode (spec §5.3).
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker",
+            code, output = await updater.docker(
                 "image",
                 "inspect",
                 "--format",
                 '{{.Id}} {{index .Config.Labels "org.my-ci.editor-contract"}}',
                 ref,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                max_seconds=REVIEW_IMAGE_TIMEOUT,
             )
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout=REVIEW_IMAGE_TIMEOUT)
-        except TimeoutError:
-            # A wedged daemon must not hold the heartbeat: stop the probe and reap it.
-            proc.kill()
-            await proc.wait()
-            return None
         except OSError:
             return None
-        if proc.returncode != 0:
+        if code:
             return None
-        image_id, _, label = output.decode(errors="replace").strip().partition(" ")
+        image_id, _, label = output.strip().partition(" ")
         label = label.strip()
         return {
             "id": image_id,
@@ -190,38 +189,38 @@ class Controller:
         if record is not None:
             self.review_image = record
 
-    async def heartbeat(self):
-        seen = {}
-        while True:
-            rows = await asyncio.to_thread(
-                self.store.rows, "SELECT key,value FROM settings WHERE key IN ('worker_wake','worker_sync')"
-            )
-            for row in rows:
-                if seen.get(row["key"]) != row["value"]:
-                    seen[row["key"]] = row["value"]
-                    if row["key"] == "worker_sync":
-                        self.last_discovery = 0
-                    self.wake.set()
-            await self.refresh_review_image()
-            await asyncio.to_thread(
-                self.store.execute,
-                "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (
-                    json.dumps(
-                        {
-                            "login": self.login,
-                            "error": self.error,
-                            "last_poll": self.last_poll,
-                            "capacity": self.capacity,
-                            "version": updater.version(),
-                            "update_unavailable": self.update_unavailable,
-                            "review_image": self.review_image,
-                            "heartbeat": time.time(),
-                        }
-                    ),
+    async def heartbeat(self, seen):
+        """Publish progress only after completing a scheduler pass."""
+        rows = await asyncio.to_thread(
+            self.store.rows, "SELECT key,value FROM settings WHERE key IN ('worker_wake','worker_sync')"
+        )
+        for row in rows:
+            if seen.get(row["key"]) != row["value"]:
+                seen[row["key"]] = row["value"]
+                if row["key"] == "worker_sync":
+                    self.last_discovery = 0
+                self.wake.set()
+        await self.refresh_review_image()
+        await asyncio.to_thread(
+            self.store.execute,
+            "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (
+                json.dumps(
+                    {
+                        "login": self.login,
+                        "error": self.error,
+                        "last_poll": self.last_poll,
+                        "capacity": self.capacity,
+                        "version": updater.version(),
+                        "update_unavailable": self.update_unavailable,
+                        "update_protocol": 1,
+                        "review_image": self.review_image,
+                        "heartbeat": time.time(),
+                        "instance": worker_instance(),
+                    }
                 ),
-            )
-            await asyncio.sleep(2)
+            ),
+        )
 
     def secrets(self, repo: str, scope: str) -> dict[str, str]:
         return {
@@ -545,10 +544,10 @@ class Controller:
         await asyncio.to_thread(self.store.reconcile_results)
         await asyncio.to_thread(reconcile_legacy_reviews, self.store, self.root)
         runner = Runner(self.store, self.github, self.root, self.secrets)
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "info", "--format", "{{json .}}", stdout=asyncio.subprocess.PIPE
-        )
-        output, _ = await proc.communicate()
+        # Allow a cold daemon the worker health check's startup grace period.
+        code, output = await updater.docker("info", "--format", "{{json .}}", max_seconds=30)
+        if code:
+            raise RuntimeError("Could not read Docker capacity")
         info = json.loads(output)
         self.capacity = {"cpus": info["NCPU"], "memory_gb": int(info["MemTotal"] / 2**30)}
         log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
@@ -590,6 +589,7 @@ class Controller:
         await self.publish()
 
     async def schedule(self):
+        seen = {}
         active = {}
         swept = checked = time.monotonic()
         sweep: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -656,6 +656,7 @@ class Controller:
                     if unfit
                     else ""
                 )
+                await self.heartbeat(seen)
                 await asyncio.sleep(1)
         finally:
             sweep.cancel()
