@@ -259,25 +259,15 @@ A workflow in which no job ran is reported as skipped and named in the run summa
 
 ### Updating from the dashboard
 
-**Execution settings → my-ci version** shows the commit the running images were built from and the latest commit on `alexhawat/my-ci@main`. **Update to latest** does what you would otherwise do by hand. New runs pause, and active runs finish first; an update that has not started yet can be cancelled. Then the execution worker starts a short-lived helper container from its own image. The helper:
+**Execution settings → my-ci version** compares the running revision with the latest published stable GitHub release. Verify a current backup before updating. Confirm the full commit shown in the dialog. The server checks the repository, tag, source SHA, running revision and both GHCR image digests again before queuing. New runs pause while active runs finish. You can cancel until the helper starts.
 
-1. fast-forwards the deployment's git checkout to the upstream branch;
-2. rebuilds the `app` and `worker` images with `LOCALCI_VERSION` set to the new commit;
-3. recreates both services.
+Self-update requires the standard Compose file and image names, a clean tracked checkout, public HTTPS Git and GHCR access, and a release produced by the protected release workflow. Missing release metadata disables the button. The detached helper uses the configured repository independently of the checkout remote. It checks the release tag against the confirmed commit, verifies both images by digest and revision, and requires a fast-forward with the same database schema version. Use the offline upgrade procedure for schema changes or custom Compose overlays.
 
-The dashboard is unavailable for about a minute. The new worker records the result and the helper's log, which the panel shows. Runs resume after the update, and also after a failed one.
-
-The update needs:
-
-- a Compose deployment from a git checkout, with every Compose file inside the project directory;
-- an `origin` remote the host can fetch without a prompt;
-- no uncommitted changes to tracked files. Untracked files such as `.env` and `runtime/` are left alone.
-
-Git runs as the checkout's owner. The update fast-forwards only; a checkout with local commits is refused rather than merged. It rebuilds only the dashboard and execution worker images. When a release changes `Dockerfile.worker`, `Dockerfile.jobs` or the review build, rebuild those by hand as in the quick start; the release notes say when. Images built by hand show an unrecorded version until the first dashboard update, unless built with `--build-arg LOCALCI_VERSION=$(git rev-parse HEAD)`.
+The helper recreates the dashboard and worker with their runtime initializer, waits for both health checks and checks the running image IDs. The dashboard is temporarily unavailable. On failure it attempts to restore the previous checkout and running image IDs and repeats the health checks. If recovery fails, inspect the helper log and recover manually from your verified backup before resuming work. Self-update does not restore data or rebuild the CI worker, jobs or review images.
 
 This release moves the pinned mergeCraft revision to one with hosted mode, so after updating run `bash scripts/build_review.sh` and then `docker compose --profile mergecraft up -d editor`. Until then the mergeCraft tab says the review image is older than the editor, and reviews keep running on the old image.
 
-- `LOCALCI_UPDATE_REPO` and `LOCALCI_UPDATE_BRANCH` (optional): the repository whose latest commit is shown, default `alexhawat/my-ci`, and the branch to fetch from `origin`, default `main`.
+- `LOCALCI_UPDATE_REPO` selects a trusted GitHub repository, default `alexhawat/my-ci`. Its executor receives Docker access. The old `LOCALCI_UPDATE_BRANCH` setting has no effect.
 - `LOCALCI_SELF_UPDATE=0` turns the button off.
 
 ### Agent access (API + MCP)

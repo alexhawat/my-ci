@@ -61,7 +61,8 @@ async def test_worker_receives_dashboard_sync_and_publishes_status(tmp_path):
     worker.capacity = {"cpus": 32, "memory_gb": 125}
     worker.last_discovery = 123
     dashboard.notify(discover=True)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         for _ in range(100):
             if dashboard.status()["online"]:
@@ -295,7 +296,8 @@ async def test_the_heartbeat_reports_the_review_image_contract_label(tmp_path, m
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
 
     async def wait_for_image(image_id: str) -> dict:
         for _ in range(500):
@@ -363,7 +365,8 @@ async def test_a_hung_review_image_probe_does_not_stall_the_heartbeat(tmp_path, 
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         first = await asyncio.wait_for(
             _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
@@ -416,7 +419,8 @@ async def test_a_failed_review_image_probe_keeps_the_last_label(tmp_path, monkey
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         first = await asyncio.wait_for(
             _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
@@ -453,7 +457,8 @@ async def test_a_first_failed_review_image_probe_reports_no_image(tmp_path, monk
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         status = await asyncio.wait_for(_status_until(dashboard, lambda status: "review_image" in status), 5)
         assert status["review_image"] is None
@@ -488,7 +493,8 @@ async def test_a_long_refresh_interval_keeps_one_probe_across_heartbeat_passes(t
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         first = await asyncio.wait_for(
             _status_until(dashboard, lambda status: status.get("review_image", {}).get("id") == image["id"]),
@@ -538,7 +544,8 @@ async def test_a_changed_review_image_ref_is_inspected_at_once_and_a_failure_is_
     monkeypatch.setenv("LOCALCI_REVIEW_IMAGE", "localci-review:1")
     worker = Controller(tmp_path)
     dashboard = Controller(tmp_path)
-    task = asyncio.create_task(worker.heartbeat())
+    worker.capacity = worker.capacity or {"cpus": 8, "memory_gb": 16}
+    task = asyncio.create_task(worker.schedule())
     try:
         first = await asyncio.wait_for(
             _status_until(

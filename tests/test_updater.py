@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import time
 from unittest.mock import AsyncMock
@@ -15,6 +14,19 @@ from localci.app import create_app
 from localci.store import Store
 
 DIRECTORY = "/srv/my-ci"
+RELEASE = {
+    "repo": "example/project",
+    "tag": "v1.2.3",
+    "sha": "c" * 40,
+    "dashboard": "sha256:" + "d" * 64,
+    "executor": "sha256:" + "e" * 64,
+}
+CONFIRM = {**RELEASE, "from": "a" * 40}
+
+
+@pytest.fixture(autouse=True)
+def trusted_repository(monkeypatch):
+    monkeypatch.setenv("LOCALCI_UPDATE_REPO", RELEASE["repo"])
 
 
 def inspect(**labels):
@@ -51,7 +63,7 @@ def test_deployment_comes_from_the_worker_compose_labels(monkeypatch):
 
 def test_helper_runs_outside_the_compose_project_with_the_checkout_at_its_host_path():
     target, _ = updater.deployment(inspect())
-    args = updater.helper_command(target, "myci-update-1", "main", "a" * 40)
+    args = updater.helper_command(target, "myci-update-1", RELEASE, "a" * 40)
     assert args[:6] == ["docker", "run", "-d", "--name", "myci-update-1", "--label"]
     assert not any(a.startswith("com.docker.compose") for a in args)
     assert f"{DIRECTORY}:{DIRECTORY}" in args and "/run/docker.sock:/var/run/docker.sock" in args
@@ -59,8 +71,8 @@ def test_helper_runs_outside_the_compose_project_with_the_checkout_at_its_host_p
     assert env["LOCALCI_COMPOSE"] == (
         f"docker compose --project-name myci --project-directory {DIRECTORY} -f {DIRECTORY}/compose.yaml"
     )
-    assert env["LOCALCI_RUNNING_VERSION"] == "a" * 40 and env["LOCALCI_SERVICES"] == "app worker"
-    assert args[-5:] == ["--entrypoint", "sh", target["image"], "-c", updater.SCRIPT]
+    assert env["LOCALCI_RUNNING_VERSION"] == "a" * 40 and json.loads(env["LOCALCI_RELEASE"]) == RELEASE
+    assert args[-5:] == ["--entrypoint", "python", target["image"], "-I", "/app/localci/updater.py"]
 
 
 def test_a_pending_or_running_update_stops_new_runs():
@@ -97,6 +109,9 @@ async def test_start_records_the_helper_or_why_it_could_not_start(tmp_path, monk
     assert updater.load(store)["error"] == "Self-update needs Compose."
     assert not calls
     updater.save(store, {"state": "requested", "requested": 1.0})
+    await updater.start(store, updater.deployment(inspect())[0], "")
+    assert updater.load(store)["state"] == "failed" and not calls
+    updater.save(store, {"state": "requested", "from": "b" * 40, "release": RELEASE})
     monkeypatch.setenv("LOCALCI_VERSION", "b" * 40)
     await updater.start(store, updater.deployment(inspect())[0], "")
     state = updater.load(store)
@@ -156,9 +171,11 @@ def client(tmp_path, monkeypatch):
     controller = app.state.controller
     controller.github.request = AsyncMock(
         return_value={
-            "sha": "c" * 40,
-            "html_url": "https://github.com/alexhawat/my-ci/commit/" + "c" * 40,
-            "commit": {"message": "Latest change\n\nBody", "committer": {"date": "2026-11-20T10:00:00Z"}},
+            "tag_name": "v1.2.3",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-11-20T10:00:00Z",
+            "body": f"- ghcr.io/example/project/dashboard@{RELEASE['dashboard']}\n- ghcr.io/example/project/executor@{RELEASE['executor']}\nSource commit {RELEASE['sha']}",
         }
     )
     with TestClient(
@@ -170,7 +187,16 @@ def client(tmp_path, monkeypatch):
 def worker_online(controller, unavailable=""):
     controller.store.execute(
         "INSERT INTO settings VALUES('worker_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (json.dumps({"heartbeat": time.time(), "version": "a" * 40, "update_unavailable": unavailable}),),
+        (
+            json.dumps(
+                {
+                    "heartbeat": time.time(),
+                    "version": "a" * 40,
+                    "update_unavailable": unavailable,
+                    "update_protocol": 1,
+                }
+            ),
+        ),
     )
 
 
@@ -178,8 +204,8 @@ def test_update_api_reports_versions_and_guards_the_request(client):
     http, controller = client
     data = http.get("/api/update").json()
     assert data["current"] == "a" * 40
-    assert data["latest"]["sha"] == "c" * 40 and data["latest"]["message"] == "Latest change"
-    assert data["latest"]["repo"] == "alexhawat/my-ci" and data["latest"]["branch"] == "main"
+    assert data["latest"]["sha"] == "c" * 40 and data["latest"]["tag"] == "v1.2.3"
+    assert data["latest"]["repo"] == "example/project"
     assert data["unavailable"] == "The execution worker is offline."
     assert http.post("/api/update").status_code == 400
 
@@ -187,55 +213,22 @@ def test_update_api_reports_versions_and_guards_the_request(client):
     assert "Docker Compose" in http.post("/api/update").json()["detail"]
 
     worker_online(controller)
-    response = http.post("/api/update")
+    assert http.post("/api/update").status_code == 400
+    for field in CONFIRM:
+        assert http.post("/api/update", json={**CONFIRM, field: "f" * 40}).status_code == 409
+    response = http.post("/api/update", json=CONFIRM)
     assert response.status_code == 200
     state = response.json()["update"]
     assert state["state"] == "requested" and state["requested_by"] == "owner@example.com"
     assert state["from"] == "a" * 40
-    assert http.post("/api/update").status_code == 409
+    assert state["release"] == RELEASE
+    assert http.post("/api/update", json=CONFIRM).status_code == 409
     assert http.delete("/api/update").json()["update"]["state"] == "cancelled"
     assert http.delete("/api/update").status_code == 409
     assert http.post("/api/update", headers={"Origin": "https://evil.test"}).status_code == 403
-    # The latest commit is cached instead of fetched on every poll.
+    calls = controller.github.request.await_count
     http.get("/api/update")
-    assert controller.github.request.await_count == 1
-
-
-@pytest.mark.skipif(
-    os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("setpriv"),
-    reason="the helper script needs root and setpriv, as in its container",
-)
-def test_helper_script_fast_forwards_and_rebuilds(tmp_path):
-    def git(*args, cwd):
-        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
-
-    upstream, checkout = tmp_path / "upstream", tmp_path / "checkout"
-    upstream.mkdir()
-    git("init", "-q", "-b", "main", cwd=upstream)
-    for args in (("config", "user.email", "ci@example.com"), ("config", "user.name", "CI")):
-        git(*args, cwd=upstream)
-    (upstream / "file").write_text("one\n")
-    git("add", "file", cwd=upstream)
-    git("commit", "-qm", "one", cwd=upstream)
-    git("clone", "-q", str(upstream), str(checkout), cwd=tmp_path)
-    (upstream / "file").write_text("two\n")
-    git("commit", "-qam", "two", cwd=upstream)
-    env = {
-        **os.environ,
-        "LOCALCI_CHECKOUT": str(checkout),
-        "LOCALCI_UPDATE_BRANCH": "main",
-        "LOCALCI_RUNNING_VERSION": "",
-        "LOCALCI_COMPOSE": "echo compose",
-        "LOCALCI_SERVICES": "app worker",
-    }
-    result = subprocess.run(["sh", "-c", updater.SCRIPT], env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert (checkout / "file").read_text() == "two\n"
-    assert "compose build --build-arg LOCALCI_VERSION=" in result.stdout
-    assert "compose up -d --no-build app worker" in result.stdout
-    (checkout / "file").write_text("local edit\n")
-    result = subprocess.run(["sh", "-c", updater.SCRIPT], env=env, capture_output=True, text=True)
-    assert result.returncode == 3 and "uncommitted changes" in result.stderr
+    assert controller.github.request.await_count == calls
 
 
 def _fake_compose(path):
@@ -266,12 +259,6 @@ def _run_editor_block(tmp_path, *, addon_exit: int, editor_exit: int):
     return result, log.read_text() if log.exists() else ""
 
 
-def test_the_helper_script_ends_with_the_guarded_editor_block():
-    assert updater.EDITOR_BLOCK.strip() in updater.SCRIPT
-    assert updater.SCRIPT.rstrip().endswith(updater.EDITOR_BLOCK.strip())
-    assert updater.SERVICES == ("app", "worker")
-
-
 def test_the_editor_block_starts_the_editor_when_the_add_on_is_on(tmp_path):
     result, log = _run_editor_block(tmp_path, addon_exit=0, editor_exit=0)
     assert result.returncode == 0
@@ -300,3 +287,14 @@ def test_a_failure_to_start_the_editor_does_not_fail_the_update(tmp_path):
     assert result.returncode == 0
     assert "--profile mergecraft up -d --no-build editor" in log
     assert "editor" in (result.stderr + result.stdout).lower()
+
+
+def test_moved_release_requires_a_new_confirmation(client):
+    http, controller = client
+    worker_online(controller)
+    assert http.get("/api/update").json()["latest"]["sha"] == CONFIRM["sha"]
+    data = controller.github.request.return_value
+    data["body"] = data["body"].replace(CONFIRM["sha"], "b" * 40)
+    assert http.post("/api/update", json=CONFIRM).status_code == 409
+    assert updater.load(controller.store) == {}
+    controller.github.request.assert_awaited_with("GET", "repos/example/project/releases/latest")
