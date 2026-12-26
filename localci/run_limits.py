@@ -9,6 +9,10 @@ from pathlib import Path
 DISK_FLOOR = 1024**3
 
 
+class ArchiveTooLarge(RuntimeError):
+    """The worker exceeded the transfer limit for this archive."""
+
+
 def has_space(path: Path, size: int = 0) -> bool:
     return shutil.disk_usage(path).free >= DISK_FLOOR + size
 

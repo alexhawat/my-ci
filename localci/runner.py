@@ -53,7 +53,7 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
-from localci.run_limits import ArtifactBudget, has_space, write_archive
+from localci.run_limits import ArchiveTooLarge, ArtifactBudget, has_space, write_archive
 from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
 from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
@@ -913,7 +913,7 @@ class Runner:
             while chunk := await stream.read(65536):
                 remaining -= len(chunk)
                 if remaining < 0:
-                    raise RuntimeError("CI artifact archive byte limit exceeded")
+                    raise ArchiveTooLarge("CI artifact archive byte limit exceeded")
                 await _archive_io(write_archive, path, chunk)
 
         readers = []
@@ -1063,16 +1063,20 @@ class Runner:
 
         with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".localci-") as directory:
             path = Path(directory) / "report.tar"
-            code, _ = await self.command(
-                "docker",
-                "cp",
-                f"{name}:/tmp/{filename}",
-                "-",
-                check=False,
-                quiet=True,
-                stdout_file=path,
-                stdout_limit=limit + 65536,
-            )
+            try:
+                code, _ = await self.command(
+                    "docker",
+                    "cp",
+                    f"{name}:/tmp/{filename}",
+                    "-",
+                    check=False,
+                    quiet=True,
+                    stdout_file=path,
+                    stdout_limit=limit + 65536,
+                )
+            except ArchiveTooLarge:
+                # A rejected optional export must not invalidate the primary report.
+                return None
             if code or not path.exists():
                 return None
             return await _archive_io(publish, path)

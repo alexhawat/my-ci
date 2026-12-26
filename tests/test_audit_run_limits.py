@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from localci.controller import Controller
+from localci.run_limits import ArchiveTooLarge
 from tests.run_limits_fixtures import archive
-from tests.test_runner_regressions import log_runner
+from tests.test_runner_regressions import ReviewFlow, log_runner
 
 
 @pytest.mark.parametrize("sysbox", [False, True])
@@ -45,7 +46,7 @@ async def test_job_budgets(tmp_path, monkeypatch, sysbox, limit):
 async def test_wire_limit(tmp_path):
     runner = log_runner(tmp_path)
     output = tmp_path / "archive"
-    with pytest.raises(RuntimeError, match="archive"):
+    with pytest.raises(ArchiveTooLarge, match="archive"):
         await asyncio.wait_for(
             runner.command(
                 sys.executable,
@@ -137,7 +138,7 @@ async def test_real_pipe_budget_across_jobs(tmp_path, monkeypatch, sysbox):
     runner.artifacts.wire_left = len(payload) * 2 - 1
     await runner.copy_artifacts_from_worker("worker", dest, sysbox)
     assert (dest / "proof").read_bytes() == b"ok"
-    with pytest.raises(RuntimeError, match="archive"):
+    with pytest.raises(ArchiveTooLarge, match="archive"):
         await runner.copy_artifacts_from_worker("worker", dest, sysbox)
     assert not list(tmp_path.glob(".localci-*"))
 
@@ -169,3 +170,23 @@ async def test_review_tar_bounds(tmp_path, entries):
     else:
         assert data is None and not dest.exists()
     assert not list(tmp_path.glob(".localci-*"))
+
+
+async def test_oversized_optional_export_keeps_review(tmp_path, monkeypatch):
+    flow = ReviewFlow(tmp_path, monkeypatch)
+    rejected = []
+
+    async def command(*args, **kwargs):
+        if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/mergecraft-metrics.json"):
+            rejected.append(kwargs["stdout_file"])
+            rejected[0].write_bytes(b"partial")
+            raise ArchiveTooLarge("archive limit")
+        return await flow.command(*args, **kwargs)
+
+    flow.runner.command = command
+    row = await flow.execute()
+    reports = flow.runner.root / "artifacts" / flow.rid
+    assert row["state"] == "success"
+    assert (reports / "mergecraft.json").is_file()
+    assert not (reports / "mergecraft-metrics.json").exists()
+    assert len(rejected) == 1 and not rejected[0].exists()
