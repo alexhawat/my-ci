@@ -362,9 +362,10 @@ def test_static_is_read_only(tmp_path, monkeypatch):
         assert forwarded(harness.stub) == []
 
 
-def test_static_needs_no_session_but_still_checks_tailscale(tmp_path, monkeypatch):
+def test_static_requires_session_and_still_checks_tailscale(tmp_path, monkeypatch):
     with editor_app(tmp_path, monkeypatch, auth=True, tailscale=None) as harness:
-        assert harness.http.get("/mergecraft/static/hosted.html").status_code == 200
+        assert harness.http.get("/mergecraft/static/hosted.html").status_code == 401
+        assert harness.stub.requests == []
     with editor_app(tmp_path, monkeypatch, auth=True, tailscale=LOGIN) as harness:
         denied = harness.http.get(
             "/mergecraft/static/hosted.html", headers={"Tailscale-User-Login": "attacker"}
