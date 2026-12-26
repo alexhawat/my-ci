@@ -1,6 +1,6 @@
 # mergeCraft PR review — hardened reference workflow.
 #
-# Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6 (action pinned to v0.1.0a9).
+# Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6.
 # Local changes: the Action pin, the primary Claude reviewer and OpenAI
 # Agents SDK fallback, CI_JOB_PREFIX, job-level skips for Dependabot,
 # and a gate that fails closed when a review produced no result.
@@ -347,6 +347,9 @@ jobs:
             text="${DISPATCH_PROMPT:-Review the current pull request.}"
           else
             text="Review pull request #${PR_NUMBER}. First call the mergecraft MCP tool mergecraft_checkout_pr (the checkout_pr tool on the mergecraft MCP server — already configured). Do NOT install, request, or wait for any GitHub plugin. For base-side file reads use origin/${BASE_REF}:path, not bare branch names. If prior mergeCraft threads are resolved and the latest commits address them, submit approved:true with a short summary. Focus on correctness, security, regressions, missing tests, and maintainability. Leave concise, actionable comments only for issues that should be addressed before merge."
+            # Native Read is invisible to coverage. The MCP tool credits only
+            # returned ranges, including when shell and push are disabled.
+            text="${text} Immediately after checkout, use mergecraft_read_diff to read the full PR diff. Follow every nextOffset as offset until absent, including on re-review. Native Read does not count for changed-line coverage."
             # The action runs with `shell: disabled`, so the reviewer cannot run
             # lint/typecheck/tests itself. Hand it the CI outcome instead — and the
             # check_suite id, because no MCP tool can discover one.
@@ -380,7 +383,7 @@ jobs:
         # Pin to a full-length commit SHA. Many orgs enforce Actions SHA pinning,
         # which rejects a branch ref at action-resolution time — before the step
         # runs. Keep this SHA equal to any other place you pin mergeCraft.
-        uses: alexhawat/mergeCraft@7b8a11383ac8aa9752c6d37978a07aa1a3a80b7a # v0.1.0a9
+        uses: alexhawat/mergeCraft@c63574a2e92b8f4692b9b1a956d940f99bc1babb # read_diff, image b68a714f
         with:
           prompt: ${{ steps.prompt.outputs.text }}
           # Must stay BELOW the job's timeout-minutes: when GitHub kills the job
@@ -416,7 +419,7 @@ jobs:
           # `uses:` line above, so it learns the pin only from here — omit it and
           # the run records an empty Action pin and cannot report a pin/image
           # mismatch. Keep it equal to the `uses:` ref.
-          MERGECRAFT_ACTION_SHA: 7b8a11383ac8aa9752c6d37978a07aa1a3a80b7a
+          MERGECRAFT_ACTION_SHA: c63574a2e92b8f4692b9b1a956d940f99bc1babb
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
       - name: mergeCraft review incomplete (non-fatal)
@@ -608,6 +611,23 @@ jobs:
           fi
           echo "reviewer=claude" >> "${GITHUB_OUTPUT}"
           echo "mergeCraft approval: structural gate passed (no blockers in the typed Finding list)."
+
+      # A fresh approval must include the orchestrator's same-head coverage.
+      # Keep the packet out of the environment. Preserve JSON types so a
+      # missing field or the string "true" cannot stand in for boolean true.
+      - name: Require observed changes for Claude approval
+        id: coverage
+        if: steps.gate.outputs.reviewer == 'claude'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEWED_HEAD_SHA: ${{ fromJSON(steps.mergecraft.outputs.evidence_packet).reviewed_head_sha }}
+          COMPLETE: ${{ toJSON(fromJSON(steps.mergecraft.outputs.evidence_packet).coverage.complete) }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HEAD_SHA}" || "${REVIEWED_HEAD_SHA}" != "${HEAD_SHA}" || "${COMPLETE}" != true ]]; then
+            echo "::error::Missing or incomplete changed-line coverage for this PR head."
+            exit 1
+          fi
 
   review:
     name: mergeCraft review
