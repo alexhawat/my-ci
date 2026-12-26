@@ -77,3 +77,6 @@ RUN --network=none python /opt/localci/test_opencode_fallback.py
 
 COPY patches/test_review_pipeline_image.py /opt/localci/test_review_pipeline_image.py
 RUN --network=none python /opt/localci/test_review_pipeline_image.py
+
+RUN test "$(id -u mergecraft):$(id -g mergecraft)" = 10001:10001 && test -x /usr/local/bin/opencode
+USER mergecraft

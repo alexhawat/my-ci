@@ -287,7 +287,7 @@ async def test_review_credentials_are_only_given_to_fresh_outer_container(tmp_pa
         store,
         GitHub(token),
         tmp_path / "data",
-        lambda _, scope: {"CI_SECRET": "ci-value"} if scope == "ci" else {"PROVIDER_KEY": "review-value"},
+        lambda _, scope: {"CI_SECRET": "ci-value"} if scope == "ci" else {"OPENAI_API_KEY": "review-value"},
     )
     calls = []
 
@@ -301,10 +301,12 @@ async def test_review_credentials_are_only_given_to_fresh_outer_container(tmp_pa
             return 0, "diff --git a/a b/a\n"
         if args[:2] == ("docker", "create"):
             content = Path(args[args.index("--env-file") + 1]).read_text()
-            assert "review-value" in content
+            assert "review-value" not in content
             assert "ci-value" not in content and "control-plane-token" not in content
             assert "--privileged" not in args and "-v" not in args
             assert Path(args[args.index("--env-file") + 1]).parent.name != "control"
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         if args[:3] == ("docker", "start", "-a"):
             runner.log(
                 '{"event":"verdict","protocol_version":"1","outcome":"passed","exit_code":0}\n{"event":"run_finished","protocol_version":"1","exit_code":0}\n'

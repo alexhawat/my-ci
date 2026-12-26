@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -40,47 +39,12 @@ def test_review_does_not_export_invalid_or_linked_evidence(tmp_path):
     assert not (tmp_path / "mergecraft-evidence.json").exists()
 
 
-def test_ownership_handoff_does_not_follow_repository_symlinks(tmp_path, monkeypatch):
-    source, outside = tmp_path / "source", tmp_path / "outside"
-    source.mkdir()
-    outside.mkdir()
-    (outside / "untouched").write_text("outside copied source")
-    (source / "directory-link").symlink_to(outside, target_is_directory=True)
-    (source / "file-link").symlink_to(outside / "untouched")
-    (source / "file").write_text("source")
-    chown = Mock()
-    monkeypatch.setattr(review_bootstrap.os, "chown", chown)
-    review_bootstrap.handoff_tree(source, 10001, 10001)
-    paths = {call.args[0] for call in chown.call_args_list}
-    assert paths == {source, source / "directory-link", source / "file-link", source / "file"}
-    assert all(call.kwargs == {"follow_symlinks": False} for call in chown.call_args_list)
-    with pytest.raises(RuntimeError):
-        review_bootstrap.handoff_tree(source / "directory-link", 10001, 10001)
-
-
-def test_bootstrap_drops_privileges_before_review_creates_runtime_files(monkeypatch):
-    events = []
-    account = SimpleNamespace(pw_uid=10001, pw_gid=10001, pw_dir="/home/mergecraft", pw_name="mergecraft")
+def test_bootstrap_refuses_privileged_start(monkeypatch):
+    account = SimpleNamespace(pw_uid=10001, pw_gid=10001)
     monkeypatch.setattr(review_bootstrap.pwd, "getpwnam", lambda _: account)
-    monkeypatch.setattr(review_bootstrap.os, "getuid", Mock(side_effect=[0, 10001]))
-    monkeypatch.setattr(review_bootstrap.os, "getgid", lambda: 10001)
-    monkeypatch.setattr(review_bootstrap, "handoff_tree", lambda *args: events.append(("own", *args)))
-    for method in ("setgroups", "setgid", "setuid", "umask"):
-        monkeypatch.setattr(
-            review_bootstrap.os, method, lambda value, method=method: events.append((method, value))
-        )
-    monkeypatch.setattr(review_bootstrap.os, "environ", {})
-    review_bootstrap.prepare()
-    assert events == [
-        ("own", Path("/review"), 10001, 10001),
-        ("own", Path("/control"), 10001, 10001),
-        ("setgroups", []),
-        ("setgid", 10001),
-        ("setuid", 10001),
-        ("umask", 0o077),
-    ]
-    assert review_bootstrap.os.environ["HOME"] == "/home/mergecraft"
-    assert review_bootstrap.os.environ["TMPDIR"] == "/tmp"
+    monkeypatch.setattr(review_bootstrap.os, "getuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="runtime account"):
+        review_bootstrap.prepare()
 
 
 def test_bootstrap_refuses_root_runtime_account(monkeypatch):
@@ -101,7 +65,7 @@ async def test_review_launch_uses_bootstrap_and_missing_artifact_keeps_original_
         store,
         GitHub(token),
         tmp_path / "data",
-        lambda _, scope: {"KEY": "fixture-value"} if scope == "review" else {},
+        lambda _, scope: {"OPENAI_API_KEY": "fixture-value"} if scope == "review" else {},
     )
     calls = []
 
@@ -130,6 +94,8 @@ async def test_review_launch_uses_bootstrap_and_missing_artifact_keeps_original_
             assert config["shell"] == config["push"] == "disabled"
             assert config["prApproveEnabled"] is False
 
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         if args[:3] == ("docker", "start", "-a"):
             for event in ("verdict", "run_finished"):
                 runner.log(
