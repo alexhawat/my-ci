@@ -3,8 +3,32 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
+
+
+def valid_github_allowlist(entries: tuple[str, ...]) -> bool:
+    return bool(entries) and all(
+        re.fullmatch(r"org:[A-Za-z0-9][A-Za-z0-9-]*", entry)
+        or (re.fullmatch(r"id:[1-9][0-9]{0,18}", entry) and int(entry[3:]) < 2**63)
+        for entry in entries
+    )
+
+
+def validate_oauth_base(base_url: str) -> None:
+    parsed = urlparse(base_url)
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.port == 0
+        or not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:]+\])(?::[0-9]+)?", parsed.netloc)
+        or not re.fullmatch(r"(?:/[a-zA-Z0-9._~-]+)*", parsed.path)
+        or any(part in (".", "..") for part in parsed.path.split("/"))
+        or any(c in base_url for c in "?#;")
+        or any(ord(c) <= 32 for c in base_url)
+    ):
+        raise RuntimeError("LOCALCI_URL must be an HTTP(S) origin with an optional path prefix")
 
 
 def _truthy(name: str) -> bool:
@@ -65,8 +89,12 @@ def load_auth_config(base_url: str) -> AuthConfig | None:
     if bool(client_id) ^ bool(client_secret):
         raise RuntimeError("Set both MYCI_GITHUB_CLIENT_ID and MYCI_GITHUB_CLIENT_SECRET or neither")
     allowlist = _split_csv("MYCI_GITHUB_ALLOWLIST")
-    if client_id and client_secret and not allowlist:
-        raise RuntimeError("MYCI_GITHUB_ALLOWLIST is required when GitHub OAuth credentials are set")
+    if client_id:
+        if not valid_github_allowlist(allowlist):
+            raise RuntimeError(
+                "MYCI_GITHUB_ALLOWLIST requires id:NUMBER or org:NAME. Replace logins with independently verified IDs and relink legacy users before sign-in."
+            )
+        validate_oauth_base(base_url)
     local_auth = _truthy("MYCI_LOCAL_AUTH_ENABLED")
     signup_enabled = _truthy("MYCI_SIGNUP_ENABLED")
     signup_allowlist = _split_csv("MYCI_SIGNUP_ALLOWLIST")
