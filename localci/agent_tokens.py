@@ -9,6 +9,8 @@ import json
 import os
 import re
 import secrets
+import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -47,6 +49,13 @@ class AgentTokenStore:
     def __init__(self, store, pepper: bytes):
         self.store = store
         self.pepper = pepper
+        self.anonymous_denials = 0
+        self._denial_lock = threading.Lock()
+
+    def count_anonymous_denial(self) -> None:
+        """Keep untrusted traffic out of durable history and its eviction budget."""
+        with self._denial_lock:
+            self.anonymous_denials = min(self.anonymous_denials + 1, sys.maxsize)
 
     def create(self, name: str, scopes: list[str], *, expires_days: int | None = None) -> tuple[str, dict]:
         unknown = set(scopes) - VALID_SCOPES
