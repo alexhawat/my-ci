@@ -526,11 +526,11 @@ def test_yesterdays_spending_does_not_count(tmp_path):
     assert len(case.stub.calls) == 1
 
 
-def test_spending_just_under_the_daily_budget_still_allows_a_fix(tmp_path):
+def test_spending_just_under_the_daily_budget_holds_a_larger_fix(tmp_path):
     case = Case(tmp_path)
     seed_attempt(case.store, number=9, cost=9.99, started=time.time() - 1, finished=time.time())
     case.run()
-    assert len(case.stub.calls) == 1
+    assert not case.stub.calls
 
 
 def test_another_lanes_spending_does_not_count(tmp_path):
@@ -757,7 +757,7 @@ def opencode_run(tmp_path, docker, env=None):
     for path in (work, control, out):
         path.mkdir()
     engine = OpenCodeEngine(docker, image="example.invalid/review:test", cpus=2, memory_gb=4)
-    limits = Limits(seconds=1200, usd=2.0, model="openai/gpt-test", container="localci-lane-fix-abc")
+    limits = Limits(seconds=1200, usd=2.0, model="openai/gpt-5", container="localci-lane-fix-abc")
     return asyncio.run(engine.run(work, control, out, limits, env=REVIEW if env is None else env)), (
         work,
         control,
@@ -789,7 +789,7 @@ def test_the_container_is_created_like_the_reviews_and_without_privilege(tmp_pat
     assert create[create.index("--label") + 1] == "localci.worker=true"
     assert create[create.index("--name") + 1] == "localci-lane-fix-abc"
     assert "example.invalid/review:test" in create
-    assert create[create.index("--model") + 1] == "openai/gpt-test"
+    assert create[create.index("--model") + 1] == "openai/gpt-5"
     assert PROMPT in create
     assert [arg for arg in create if arg.startswith("--network")] == ["--network=none"]
     for arg in create:
