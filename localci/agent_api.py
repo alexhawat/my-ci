@@ -13,9 +13,6 @@ from localci.agent_tokens import AgentTokenStore, AuditAction, VerifiedToken
 
 MOUNT = "/api/agent/v1"
 EDITOR_MOUNT = f"{MOUNT}/editor"
-# The two body-carrying editor routes refuse a request larger than this (D9).
-MAX_AGENT_BODY_BYTES = 1024 * 1024
-BODY_TOO_LARGE = "The request body is larger than 1 MiB"
 
 
 class AgentRepoPatch(BaseModel):
@@ -27,6 +24,24 @@ def _bearer(authorization: Annotated[str | None, Header()] = None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Bearer token required")
     return authorization[7:].strip()
+
+
+async def audit_oversized_agent_request(request: Request, token_store: AgentTokenStore) -> None:
+    """Preserve authenticated editor audit events when the parser never runs."""
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        return
+    token = await token_store.verify_async(_bearer(authorization))
+    if token is None:
+        return
+    path = request.url.path
+    editor_repo = rf"{EDITOR_MOUNT}/repos/[^/]+/[^/]+"
+    if request.method == "PUT" and re.fullmatch(editor_repo + "/review", path):
+        token_store.audit(token.id, "write", path, "review pipeline")
+    elif request.method == "POST" and re.fullmatch(editor_repo + "/effective", path):
+        token_store.audit(token.id, "read", path)
+    else:
+        token_store.audit(token.id, "denied", path, "request too large")
 
 
 def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> None:
@@ -48,11 +63,6 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
     # Imported here, not at module import: ``localci.app`` imports this module before its
     # own ``RepoConfig`` exists, and the editor API reads that class at import time.
     from localci.editor_api import EditorError, render_editor_error
-
-    async def refuse_large_body(request: Request) -> None:
-        """Refuse a request body over 1 MiB on the two body-carrying routes (D9)."""
-        if len(await request.body()) > MAX_AGENT_BODY_BYTES:
-            raise EditorError(413, "too-large", BODY_TOO_LARGE)
 
     @router.get("/editor")
     async def editor_status(
@@ -102,7 +112,6 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
         token: VerifiedToken = Depends(require_token),
     ):
         audit(token, request, "read")
-        await refuse_large_body(request)
         return await svc.effective_review(f"{owner}/{repo}", payload)
 
     @router.put("/editor/repos/{owner}/{repo}/review")
@@ -115,7 +124,6 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
         token: VerifiedToken = Depends(require_token),
     ):
         audit(token, request, "write", "review pipeline")
-        await refuse_large_body(request)
         return svc.set_review_pipeline(f"{owner}/{repo}", payload)
 
     @router.get("/repos")

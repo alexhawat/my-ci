@@ -56,13 +56,18 @@ def test_the_editor_gets_nothing_but_its_own_volume():
 
 def test_only_the_app_mounts_the_editor_run_volume_read_only():
     services = compose()["services"]
-    assert "editor-run:/run/editor:ro" in services["app"]["volumes"]
-    mounters = [
-        name
-        for name, service in services.items()
-        if any(volume.split(":")[0] == "editor-run" for volume in service.get("volumes", []))
-    ]
-    assert sorted(mounters) == ["app", "editor"]
+    mounters = []
+    for name, service in services.items():
+        for volume in service.get("volumes", []):
+            if isinstance(volume, str):
+                source, target, *options = volume.split(":")
+                read_only = "ro" in options
+            else:
+                source, target = volume["source"], volume["target"]
+                read_only = volume.get("read_only", False)
+            if source == "editor-run":
+                mounters.append((name, target, read_only))
+    assert sorted(mounters) == [("app", "/run/editor", True), ("editor", "/run/editor", False)]
     assert "editor-run" in compose()["volumes"]
 
 
