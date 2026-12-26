@@ -1,8 +1,7 @@
-import base64
-import hashlib
 import secrets
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -68,7 +67,7 @@ def test_callback_origin(oauth, monkeypatch):
             assert flag in cookie
 
 
-def test_binding(oauth):
+def test_binding(oauth, monkeypatch):
     path, calls, _ = oauth
     app = create_app(path, background=False)
     with browser(app) as first:
@@ -78,15 +77,18 @@ def test_binding(oauth):
         assert SESSION_COOKIE not in finish(second, one).cookies
         assert SESSION_COOKIE not in finish(first, two).cookies
         assert not calls
-        fresh = start(first)
+        # RFC 7636 Appendix B gives an independent verifier/challenge pair.
+        sample = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        with monkeypatch.context() as patch:
+            patch.setattr("localci.auth_routes.secrets", SimpleNamespace(token_urlsafe=lambda size: sample))
+            fresh = start(first)
         cookies = dict(first.cookies)
         response = finish(first, fresh)
         assert SESSION_COOKIE in response.cookies
         assert response.headers["location"] == "/runs"
         assert "Max-Age=0" in response.headers["set-cookie"]
-        verifier = calls[0]["code_verifier"]
-        digest = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        assert fresh["code_challenge"] == [digest]
+        assert calls[0]["code_verifier"] == sample == cookies["myci_oauth_verifier"]
+        assert fresh["code_challenge"] == ["E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"]
         assert fresh["code_challenge_method"] == ["S256"]
         first.cookies = cookies
         assert SESSION_COOKIE not in finish(first, fresh).cookies
