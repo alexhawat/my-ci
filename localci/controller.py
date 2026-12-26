@@ -544,7 +544,8 @@ class Controller:
         await asyncio.to_thread(self.store.reconcile_results)
         await asyncio.to_thread(reconcile_legacy_reviews, self.store, self.root)
         runner = Runner(self.store, self.github, self.root, self.secrets)
-        code, output = await updater.docker("info", "--format", "{{json .}}")
+        # Allow a cold daemon the worker health check's startup grace period.
+        code, output = await updater.docker("info", "--format", "{{json .}}", max_seconds=30)
         if code:
             raise RuntimeError("Could not read Docker capacity")
         info = json.loads(output)

@@ -96,7 +96,8 @@ async def test_start_records_the_helper_or_why_it_could_not_start(tmp_path, monk
     store = Store(tmp_path / "localci.db")
     calls = []
 
-    async def docker(*args):
+    async def docker(*args, max_seconds):
+        assert max_seconds == 15
         calls.append(args)
         return 0, "container-id\n"
 
@@ -126,8 +127,9 @@ async def test_timed_out_launch_cannot_report_success_without_start(tmp_path, mo
     updater.save(store, {"state": "requested", "from": "b" * 40, "release": RELEASE})
     removals = []
 
-    async def docker(*args):
+    async def docker(*args, max_seconds=None):
         if args[0] == "run":
+            assert max_seconds == 15
             return 124, "Docker command timed out"
         if args[0] == "inspect":
             return 0, json.dumps(

@@ -415,7 +415,7 @@ async def start(store, target: dict | None, reason: str):
     running = {**state, "state": "running", "started": time.time(), "helper": name}
     if not transition(store, ("requested",), running, state):
         return
-    code, output = await docker(*helper_command(target, name, candidate, version())[1:])
+    code, output = await docker(*helper_command(target, name, candidate, version())[1:], max_seconds=15)
     if code and code != 124:
         save(
             store,

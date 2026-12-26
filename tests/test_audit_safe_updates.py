@@ -38,6 +38,18 @@ def test_release_requires_matching_source_and_image_identities(monkeypatch):
         updater.upstream()
 
 
+async def test_capacity_probe_allows_a_cold_daemon_but_still_times_out(tmp_path, monkeypatch):
+    controller = Controller(tmp_path)
+    probe = AsyncMock(return_value=(124, "Docker command timed out"))
+    monkeypatch.setattr(updater, "docker", probe)
+    try:
+        with pytest.raises(RuntimeError, match="Could not read Docker capacity"):
+            await controller.worker()
+        probe.assert_awaited_once_with("info", "--format", "{{json .}}", max_seconds=30)
+    finally:
+        controller.store.close()
+
+
 async def test_hung_docker_is_reaped(monkeypatch):
     proc = AsyncMock()
     pipe = asyncio.Event()
