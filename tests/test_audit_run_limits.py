@@ -91,7 +91,7 @@ async def test_claim_recovers(tmp_path, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await controller.schedule()
     claim.assert_called_once()
-    assert "disk" in errors[0] and not errors[1]
+    assert errors == ["Low disk space. Free worker storage before starting new runs.", ""]
 
 
 async def test_large_snapshot_and_secrets_leave_loop_free(tmp_path, monkeypatch):

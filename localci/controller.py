@@ -633,9 +633,9 @@ class Controller:
                     if not run:
                         break
                     active[asyncio.create_task(self.execute_run(run))] = {**settings, "run": run}
-                # Recomputed every pass, so it clears as soon as the queued run fits or leaves.
+                # Recheck on each pass so the warning clears when capacity recovers.
                 self.capacity_error = (
-                    "Low disk space; free worker storage to resume queued runs"
+                    "Low disk space. Free worker storage before starting new runs."
                     if low_disk
                     else "Queued run does not fit configured host capacity; reduce CPU/memory limits "
                     "or free an active run"
