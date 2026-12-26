@@ -1,6 +1,5 @@
 """Agent history must survive unauthenticated traffic across both transports."""
 
-import sys
 from unittest.mock import patch
 
 import pytest
@@ -48,14 +47,16 @@ def test_anonymous_traffic_cannot_displace_history(access, path, caplog):
     client, _, tokens, raw, token_id = access
     assert client.get(REST, headers=agent_headers(raw)).status_code == 200
     assert tokens.revoke(token_id)
-    for credential in (raw, None, "fixture-secret", "fixture-other"):
-        headers = agent_headers(credential) if credential else {}
+    for credential in (f"Bearer {raw}", None, "Bearer fixture-secret", "Basic fixture-other", "Bearer "):
+        headers = {"Authorization": credential} if credential else {}
         response = client.request("GET" if path == REST else "POST", path, headers=headers)
         assert response.status_code == 401
         if credential:
-            assert credential not in response.text + caplog.text
+            assert all(
+                value not in response.text + caplog.text for value in (raw, "fixture-secret", "fixture-other")
+            )
     assert history(tokens) == [(token_id, "read", REST, "")]
-    assert tokens.anonymous_denials == 4
+    assert tokens.anonymous_denials == 5
 
 
 @pytest.mark.parametrize("path", [REST, MCP])
@@ -95,10 +96,18 @@ def test_age_expiry_without_row_cap(access, monkeypatch):
     assert history(tokens) == [(token_id, "read", "/2", ""), (token_id, "read", "/86402", "")]
 
 
-def test_anonymous_counter_saturates_across_transports(access):
+def test_denial_warning_is_rate_limited_across_transports(access, caplog):
     client, _, tokens, _, _ = access
-    tokens.anonymous_denials = sys.maxsize - 1
-    assert client.get(REST).status_code == 401
-    assert client.post(MCP).status_code == 401
-    assert tokens.anonymous_denials == sys.maxsize
+    with patch("localci.agent_tokens.time") as clock:
+        clock.monotonic.return_value = 10
+        assert client.get(REST).status_code == 401
+        clock.monotonic.return_value = 69
+        assert client.post(MCP).status_code == 401
+        clock.monotonic.return_value = 70
+        assert client.get(REST).status_code == 401
+    assert tokens.anonymous_denials == 3
+    assert [r.message for r in caplog.records if r.name == "localci.agent_tokens"] == [
+        "Anonymous agent access denied (1 since startup)",
+        "Anonymous agent access denied (3 since startup)",
+    ]
     assert history(tokens) == []

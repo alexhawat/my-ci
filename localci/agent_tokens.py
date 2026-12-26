@@ -6,11 +6,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
-import sys
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -50,12 +49,19 @@ class AgentTokenStore:
         self.store = store
         self.pepper = pepper
         self.anonymous_denials = 0
-        self._denial_lock = threading.Lock()
+        self._next_denial_warning = 0.0
 
     def count_anonymous_denial(self) -> None:
         """Keep untrusted traffic out of durable history and its eviction budget."""
-        with self._denial_lock:
-            self.anonymous_denials = min(self.anonymous_denials + 1, sys.maxsize)
+        # REST and MCP call synchronously on the dashboard event loop.
+        # Log the first denial and at most one aggregate per minute.
+        self.anonymous_denials += 1
+        now = time.monotonic()
+        if now >= self._next_denial_warning:
+            self._next_denial_warning = now + 60
+            logging.getLogger(__name__).warning(
+                "Anonymous agent access denied (%d since startup)", self.anonymous_denials
+            )
 
     def create(self, name: str, scopes: list[str], *, expires_days: int | None = None) -> tuple[str, dict]:
         unknown = set(scopes) - VALID_SCOPES
