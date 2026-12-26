@@ -11,6 +11,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -27,6 +28,7 @@ from localci.runner import (
     worker_runtime,
 )
 from localci.store import Store
+from tests.test_responsiveness import CommandGate
 from tests.test_service import pr
 
 REAL_REMOVE_NETWORK = Runner.remove_network  # Captured before the conftest stub applies.
@@ -103,15 +105,20 @@ async def test_secret_straddling_the_limit_or_a_read_boundary(tmp_path):
     assert all(SECRET[i:] not in text and SECRET[:-i] not in text for i in range(1, len(SECRET) - 3))
 
 
-async def test_oversized_line_spanning_many_reads_is_never_logged(tmp_path):
+async def emit_chunks(runner, monkeypatch, *chunks):
+    """Control read boundaries independently of pipe buffering and scheduler speed."""
+    stream = AsyncMock(spec=asyncio.StreamReader)
+    stream.read.side_effect = [*(chunk.encode() for chunk in chunks), b""]
+    process = SimpleNamespace(stdout=stream, stderr=None, returncode=0, pid=None)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(os, "killpg", lambda *_: None)
+    monkeypatch.setattr("localci.runner.time", Clock())
+    await runner.command("fixture")
+
+
+async def test_oversized_line_spanning_many_reads_is_never_logged(tmp_path, monkeypatch):
     runner = log_runner(tmp_path, [SECRET])
-    script = (
-        "import sys, time\n"
-        "for _ in range(6):\n"
-        "    sys.stdout.write('z' * 60000); sys.stdout.flush(); time.sleep(0.05)\n"
-        f"sys.stdout.write('{SECRET}tail\\nafter\\n')\n"
-    )
-    await emit(runner, script)
+    await emit_chunks(runner, monkeypatch, *(["z" * 60000] * 6), f"{SECRET}tail\nafter\n")
     text = runner.log_path.read_text()
     assert logged_lines(runner) == ["[oversized output line omitted]", "after"]
     assert "zzz" not in text and "tail" not in text and "TVALUE" not in text
@@ -1049,7 +1056,7 @@ def test_partial_base64_scan_is_linear_on_huge_lines_and_logs():
     assert time.monotonic() - started < 3
 
 
-async def test_flush_keeps_back_trailing_base64_lines(tmp_path):
+async def test_flush_keeps_back_trailing_base64_lines(tmp_path, monkeypatch):
     secret = "fixture-12by"
     runner = log_runner(tmp_path, [secret])
     batches = []
@@ -1062,13 +1069,9 @@ async def test_flush_keeps_back_trailing_base64_lines(tmp_path):
     runner.log = log
     lines = block(b"x" * 40 + secret.encode() + b"y" * 40, 64)
     padding = "p" * 99 + ".\n"
-    filler = padding * (65536 // len(padding) + 1)
-    script = (
-        "import sys, time\n"
-        f"sys.stdout.write({filler + lines[0]!r}); sys.stdout.flush(); time.sleep(0.1)\n"
-        f"sys.stdout.write({''.join(lines[1:])!r} + 'done.\\n')\n"
+    await emit_chunks(
+        runner, monkeypatch, padding * 600, padding * 56 + lines[0], "".join(lines[1:]) + "done.\n"
     )
-    await emit(runner, script)
     assert len(batches) >= 2  # Output was flushed in more than one batch...
     assert not any(batch.endswith(lines[0]) for batch in batches)  # ...never between the lines.
     text = runner.log_path.read_text()
@@ -1076,7 +1079,7 @@ async def test_flush_keeps_back_trailing_base64_lines(tmp_path):
     assert logged_lines(runner)[-1] == "done."
 
 
-async def test_size_flush_does_not_hold_back_ordinary_output(tmp_path):
+async def test_size_flush_does_not_hold_back_ordinary_output(tmp_path, monkeypatch):
     runner = log_runner(tmp_path)
     batches = []
     original = runner.log
@@ -1088,13 +1091,7 @@ async def test_size_flush_does_not_hold_back_ordinary_output(tmp_path):
     runner.log = log
     ordinary = "[CI/test]   | Running 42 tests\n"
     padding = "p" * 99 + ".\n"
-    filler = padding * (65536 // len(padding) + 1)
-    script = (
-        "import sys, time\n"
-        f"sys.stdout.write({filler + ordinary!r}); sys.stdout.flush(); time.sleep(0.1)\n"
-        "sys.stdout.write('next line\\n')\n"
-    )
-    await emit(runner, script)
+    await emit_chunks(runner, monkeypatch, padding * 600, padding * 56 + ordinary, "next line\n")
     assert any(batch.endswith(ordinary) for batch in batches)
 
 
@@ -1837,42 +1834,47 @@ class Clock:
     """The ``time`` module as the runner sees it, with a monotonic clock the test moves forward."""
 
     def __init__(self):
+        self.origin = time.monotonic()
         self.elapsed = 0
 
     def __getattr__(self, name):
         return getattr(time, name)
 
     def monotonic(self):
-        return time.monotonic() + self.elapsed
+        return self.origin + self.elapsed
 
 
-def run_for(runner, monkeypatch, seconds):
-    """Make the runner's next command appear to have been running for ``seconds``."""
-    clock, cancelled, calls = Clock(), runner.cancelled, 0
+def run_for(runner, monkeypatch, seconds, *, finish=False):
+    """Advance the runner clock only once the real child is waiting on stdin."""
+    gate = CommandGate(monkeypatch)
+    clock = Clock()
+    cancelled = runner.cancelled
+    loop = asyncio.get_running_loop()
 
     def advance():
-        nonlocal calls
-        calls += 1
-        # Called once before the command starts, then on every poll while it runs.
-        if calls == 2:
-            clock.elapsed += seconds
-        cancelled()
+        if gate.ready.is_set() and not clock.elapsed:
+            clock.elapsed = seconds
+            cancelled()
+            if finish:
+                loop.call_soon_threadsafe(gate.release)
+        else:
+            cancelled()
 
     monkeypatch.setattr("localci.runner.time", clock)
     monkeypatch.setattr(runner, "cancelled", advance)
-    return clock
+    return gate
 
 
 def workflow_flow(tmp_path, monkeypatch, seconds):
     """A run whose workflow command is a real process that appears to take ``seconds``."""
     flow = ReviewFlow(tmp_path, monkeypatch)
     finished = tmp_path / "workflow-finished"
-    script = f"import pathlib,time; time.sleep(1); pathlib.Path({str(finished)!r}).touch()"
+    gate = run_for(flow.runner, monkeypatch, seconds, finish=True)
 
     async def command(*args, **kwargs):
         if "act" not in args:
             return await ReviewFlow.command(flow, *args, **kwargs)
-        run_for(flow.runner, monkeypatch, seconds)
+        script = gate.script + f"import pathlib; pathlib.Path({str(finished)!r}).touch()"
         result = await Runner.command(flow.runner, sys.executable, "-c", script, **kwargs)
         flow.runner.completed_jobs = 1
         return result
@@ -1919,6 +1921,9 @@ async def test_a_run_that_ends_after_its_deadline_does_not_blame_a_step(tmp_path
 async def test_other_commands_keep_their_own_limit_and_name_it(tmp_path, monkeypatch, limit, shown):
     runner = log_runner(tmp_path)
     runner.deadline = time.monotonic() + 7200
-    run_for(runner, monkeypatch, 3601)
-    with pytest.raises(TimeoutError, match=f"^sleep timed out after {shown} during Setup$"):
-        await runner.command("sleep", "30", **limit)
+    gate = run_for(runner, monkeypatch, 3601)
+    with pytest.raises(
+        TimeoutError, match=f"^{re.escape(sys.executable)} timed out after {shown} during Setup$"
+    ):
+        await asyncio.wait_for(runner.command(sys.executable, "-c", gate.script, **limit), 10)
+    assert gate.process.returncode == -9
