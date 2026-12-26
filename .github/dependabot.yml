@@ -41,3 +41,24 @@ updates:
     # within days.
     cooldown:
       default-days: 7
+
+  - package-ecosystem: npm
+    directory: /tests/browser
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      browser:
+        update-types: [minor, patch]
+
+  # Keep review-sdk.txt hash-locked using the compile command in its header.
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      review-sdk:
+        update-types: [minor, patch]
