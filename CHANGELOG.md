@@ -1,0 +1,17 @@
+# Changelog
+
+## v0.2.0
+
+Unpublished. Wait for the OAuth migration and recovery checks on combined main before the first tag. First release candidate with separate dashboard and executor images and a digest-pinned Compose overlay.
+
+### Upgrade
+
+Stop app and worker, preserve the previous checkout and images and verify an offline backup before starting runtime-init. See [release operations](docs/releases.md).
+
+### Data compatibility
+
+The planned schema 14 migration requires id:NUMBER for individual OAuth allowlist entries (org:NAME remains supported) and verified recovery for legacy login-only identities. Startup may migrate SQLite tables and change data ownership for the non-root dashboard. Preserve the entire data volume including keys. Downgrading in place is unsupported.
+
+### Rollback
+
+Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.
