@@ -129,6 +129,12 @@ See [verification](docs/reference/verification.md) for focused checks.
 
 ## CI and review of this repository
 
+Target `test` with feature PRs. After the integration checks pass, open a PR
+from this repository’s `test` branch to `main`. The [merge source check](.github/workflows/merge-source.yml)
+rejects other sources. The [promotion checks](.github/workflows/ci.yml)
+add Chromium and dependency review. [Hosted review](.github/workflows/mergecraft.yml)
+runs on PRs to `main`.
+
 Check [repository policy](docs/repository-security.md) against live GitHub settings.
 The [runtime smoke runner](docs/runtime-smoke.md), hosted review credentials and
 [release publication](docs/releases.md) require operator setup. Workflow files alone

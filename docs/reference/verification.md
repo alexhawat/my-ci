@@ -13,7 +13,10 @@ MYCI_SETUP_TARGET=local MYCI_SETUP_URL=https://ci.example.com MYCI_TAILSCALE_LOG
 node --check localci/static/app.js
 node --test tests/*.mjs
 uv run pytest -q tests/test_audit_{merge_gate,patch_approval,signup,audit_retention,safe_updates}.py tests/test_auth.py tests/test_updater.py tests/test_editor_state.py tests/test_review_image_pin.py tests/test_public_release.py
-! git grep -n -F '.ignore'local -- docs/test-plans
+# Only grep status 1 means no private paths were found.
+status=0
+git grep -n -E '[.]ignorelocal/' -- docs/test-plans || status=$?
+test "$status" -eq 1
 ```
 
 The previous README named three Node files. The [CI workflow](../../.github/workflows/ci.yml)
