@@ -150,32 +150,19 @@ class Controller:
         ``editor_state()`` learns that the image predates hosted mode (spec §5.3).
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker",
+            code, output = await updater.docker(
                 "image",
                 "inspect",
                 "--format",
                 '{{.Id}} {{index .Config.Labels "org.my-ci.editor-contract"}}',
                 ref,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                max_seconds=REVIEW_IMAGE_TIMEOUT,
             )
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout=REVIEW_IMAGE_TIMEOUT)
-        except (TimeoutError, asyncio.CancelledError) as exc:
-            # A wedged daemon must not hold the heartbeat: stop the probe and reap it.
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            return None
         except OSError:
             return None
-        if proc.returncode != 0:
+        if code:
             return None
-        image_id, _, label = output.decode(errors="replace").strip().partition(" ")
+        image_id, _, label = output.strip().partition(" ")
         label = label.strip()
         return {
             "id": image_id,

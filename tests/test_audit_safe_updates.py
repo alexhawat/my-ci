@@ -40,11 +40,12 @@ def test_release_requires_matching_source_and_image_identities(monkeypatch):
 
 async def test_hung_docker_is_reaped(monkeypatch):
     proc = AsyncMock()
-    proc.communicate = asyncio.Event().wait
+    pipe = asyncio.Event()
+    proc.communicate = pipe.wait
     proc.pid = 123456
     killed = []
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (killed.append(pid), pipe.set()))
     monkeypatch.setattr(updater, "DOCKER_TIMEOUT", 0.01)
     assert (await asyncio.wait_for(updater.docker("info"), 1))[0] != 0
     assert killed == [proc.pid]
@@ -216,3 +217,31 @@ esac
         )
     if failure == "health":
         assert "Restored previous" in result.stdout
+
+
+async def test_image_probe_reaps_inherited_pipe(tmp_path, monkeypatch):
+    # The CLI exits first. Its child keeps stdout open until group cleanup.
+    spawned = []
+    original = asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kwargs):
+        assert args[:3] == ("docker", "image", "inspect")
+        assert kwargs["start_new_session"]
+        proc = await original(
+            sys.executable,
+            "-c",
+            "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(15)'])",
+            **kwargs,
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr("localci.controller.REVIEW_IMAGE_TIMEOUT", 0.5)
+    controller = Controller(tmp_path)
+    try:
+        assert await asyncio.wait_for(controller.read_review_image("fixture"), 5) is None
+        assert spawned[0].returncode is not None
+        assert spawned[0].stdout.at_eof() and spawned[0].stderr.at_eof()
+    finally:
+        controller.store.close()

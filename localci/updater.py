@@ -344,7 +344,7 @@ def helper_command(target: dict, name: str, candidate: dict, running: str) -> li
     ]
 
 
-async def docker(*args: str) -> tuple[int, str]:
+async def docker(*args: str, max_seconds: float | None = None) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         "docker",
         *args,
@@ -352,12 +352,20 @@ async def docker(*args: str) -> tuple[int, str]:
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    # Keep draining while killing the group. A descendant can inherit the
+    # pipes even after the Docker CLI itself has exited.
+    drain = asyncio.create_task(proc.communicate())
     try:
-        output, error = await asyncio.wait_for(proc.communicate(), DOCKER_TIMEOUT)
+        output, error = await asyncio.wait_for(
+            asyncio.shield(drain), max_seconds if max_seconds is not None else DOCKER_TIMEOUT
+        )
     except (TimeoutError, asyncio.CancelledError) as exc:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
+        with suppress(TimeoutError, OSError):
+            await asyncio.wait_for(drain, 2)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), 2)
         if isinstance(exc, asyncio.CancelledError):
             raise
         return 124, "Docker command timed out"

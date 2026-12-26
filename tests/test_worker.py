@@ -224,6 +224,7 @@ class _FakeProcess:
     """
 
     def __init__(self, output: bytes = b"", *, returncode: int = 0, hang: asyncio.Event | None = None):
+        self.pid = 123456
         self._output = output
         self._hang = hang
         self.returncode = returncode
@@ -357,6 +358,7 @@ async def test_a_hung_review_image_probe_does_not_stall_the_heartbeat(tmp_path, 
             return process
         return _FakeProcess(b"")
 
+    monkeypatch.setattr("localci.updater.os.killpg", lambda pid, sig: hung[-1].kill())
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     # The fix introduces both constants. On the current code they are unused, so the second
     # pass hangs and the bounded waits below are what fail the test instead of the suite.
