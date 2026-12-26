@@ -6,7 +6,7 @@
     "lint": "cd ../.. && eslint --config tests/browser/eslint.config.mjs localci/static/*.js localci/static/*.mjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.66.1",
     "eslint": "10.17.0",
     "globals": "17.15.1"
   }
