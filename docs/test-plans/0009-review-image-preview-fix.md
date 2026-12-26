@@ -1,5 +1,8 @@
 # Test plan — review image preview fix and draft notes
 
+Historical results below describe the original build. For the current contract, see
+[tests/test_review_startup.py](../../tests/test_review_startup.py) and run the [project checks](../../README.md#development).
+
 **Plan:** 0009 · **Spec:** my-ci spec §9 (preview), §10 (image bump) · **Owner:** `test-creator`
 
 This is the contract-to-test map for the W1 red suite. The tests read files and call the
@@ -69,8 +72,7 @@ notes use two distinct Critical rows whose text contains the tokens `DRALPHA9384
 ## W1.4 baseline failures and characterisations
 
 Red run with `uv run pytest -q --runxfail tests/test_review_image_pin.py
-tests/test_review_startup.py tests/test_review_evidence.py tests/test_reporting.py`
-(log `.ignorelocal/evidence/0009-review-image-preview-fix-wave-plan/w1-red-runxfail.txt`):
+tests/test_review_startup.py tests/test_review_evidence.py tests/test_reporting.py`:
 **10 failed, 132 passed**. The ten expected-failure tests:
 
 - `test_review_image_pin.py::test_the_revision_is_one_value_in_the_four_places` (green after W2)
@@ -113,4 +115,3 @@ suite does not touch the browser tests.
 | W2.R | image build `wv0009-w2` (log `w2-build.txt`) | `REVIEW_IMAGE=wv0009-w2 bash scripts/build_review.sh` | exit 0; 23 PASS lines; contract label 2; revision `31aec597…` |
 | W2.R | `git diff d65d5b0 -- patches/test_*.py` | file diff | only `1.23.0` → `1.24.0` in `patches/test_review_config.py` |
 | W3.R | W1.2 + W1.3 markers removed from `tests/test_review_startup.py` and `tests/test_reporting.py` | `uv run pytest -q tests/test_review_startup.py tests/test_review_evidence.py tests/test_reporting.py` | 133 passed; no `green after W` markers remain |
-
