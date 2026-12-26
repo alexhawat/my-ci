@@ -1,7 +1,7 @@
 # Versioned releases
 
 v0.2.0 is an unpublished candidate. Before the first tag, land and verify the
-OAuth migration on combined main. Confirm schema 14, configure the GitHub
+OAuth migration on combined main. Confirm schema 15 and [encrypted backup recovery](../README.md#backup-and-recovery), configure the GitHub
 allowlist with verified id:NUMBER or org:NAME entries and rehearse recovery of legacy login-only
 accounts with a separate administrator. Never infer ownership from a reused
 login. A release must wait if these checks or the rollback rehearsal fail.

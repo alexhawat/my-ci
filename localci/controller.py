@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from cryptography.fernet import Fernet
 
-from localci import backup_ci, updater
+from localci import backup_ci, key_backups, updater
 from localci.github import GitHub
 from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
 from localci.lane_fix import attempt_directories, remove_scratch
@@ -43,12 +43,26 @@ class Controller:
         self.store = Store(root / "localci.db")
         self.github = GitHub(Path(os.environ.get("LOCALCI_TOKEN_FILE", "/run/secrets/github-token")))
         key = root / "encryption.key"
-        with self.store.writer():
-            if not key.exists():
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not os.path.lexists(key):
+                if (
+                    db.execute(
+                        "SELECT 1 FROM secrets UNION ALL SELECT 1 FROM agent_tokens LIMIT 1"
+                    ).fetchone()
+                    or db.execute("SELECT 1 FROM sqlite_master WHERE name='credential_key'").fetchone()
+                ):
+                    raise RuntimeError("Restore the missing encryption.key before restarting")
                 fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as f:
                     f.write(Fernet.generate_key())
-        self.cipher = Fernet(key.read_bytes())
+                    f.flush()
+                    os.fsync(f.fileno())
+            master = key_backups.read_key(key)
+            key_backups.check_credentials(db, master, migrate=True)
+        self.cipher = key_backups.cipher(master)
+        self.agent_pepper = key_backups.derive(master, b"agent-auth")
+        self.legacy_pepper = master[:32]
         self.github.app_credentials = lambda: self.secrets("__github_app__", "app")
         self.capacity: dict = {}
         self.login = ""

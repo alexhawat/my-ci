@@ -13,7 +13,6 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Literal
 
 from mcp.server.auth.provider import AccessToken
@@ -45,7 +44,8 @@ def hash_agent_secret(secret: str, pepper: bytes) -> str:
 
 
 class AgentTokenStore:
-    def __init__(self, store, pepper: bytes):
+    def __init__(self, store, pepper: bytes, legacy_pepper: bytes | None = None):
+        self.legacy_pepper = legacy_pepper
         self.store = store
         self.pepper = pepper
         self.anonymous_denials = 0
@@ -74,7 +74,7 @@ class AgentTokenStore:
         token_id = uuid.uuid4().hex
         secret = secrets.token_urlsafe(32)
         raw = f"mci_{token_id}.{secret}"
-        token_hash = hash_agent_secret(secret, self.pepper)
+        token_hash = "v1:" + hash_agent_secret(secret, self.pepper)
         created = time.time()
         expires_at = created + expires_days * 86400 if expires_days else None
         self.store.execute(
@@ -124,9 +124,25 @@ class AgentTokenStore:
         row = rows[0]
         if row["expires_at"] and row["expires_at"] < time.time():
             return None
-        if not hmac.compare_digest(hash_agent_secret(secret, self.pepper), row["token_hash"]):
+        stored = row["token_hash"]
+        current = "v1:" + hash_agent_secret(secret, self.pepper)
+        if stored.startswith("v1:"):
+            if not hmac.compare_digest(current, stored):
+                return None
+        elif not self.legacy_pepper or not hmac.compare_digest(
+            hash_agent_secret(secret, self.legacy_pepper), stored
+        ):
             return None
-        self.store.execute("UPDATE agent_tokens SET last_used_at=? WHERE id=?", (time.time(), token_id))
+        # The plaintext secret exists only at verification. Upgrade atomically
+        # and recheck revocation, expiry and any concurrent upgrade.
+        now = time.time()
+        if not self.store.rows(
+            """UPDATE agent_tokens SET token_hash=?, last_used_at=?
+               WHERE id=? AND token_hash IN (?,?) AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at>=?) RETURNING id""",
+            (current, now, token_id, stored, current, now),
+        ):
+            return None
         return VerifiedToken(row["id"], row["name"], frozenset(json.loads(row["scopes"])))
 
     async def verify_async(self, raw: str) -> VerifiedToken | None:
@@ -189,5 +205,4 @@ class AgentTokenVerifier:
 
 
 def token_store_from_controller(controller) -> AgentTokenStore:
-    pepper = Path(controller.root / "encryption.key").read_bytes()[:32]
-    return AgentTokenStore(controller.store, pepper)
+    return AgentTokenStore(controller.store, controller.agent_pepper, controller.legacy_pepper)

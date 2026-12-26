@@ -10,7 +10,9 @@ Stop app and worker, preserve the previous checkout and images and verify an off
 
 ### Data compatibility
 
-The planned schema 14 migration requires id:NUMBER for individual OAuth allowlist entries (org:NAME remains supported) and verified recovery for legacy login-only identities. Startup may migrate SQLite tables and change data ownership for the non-root dashboard. Preserve the entire data volume including keys. Downgrading in place is unsupported.
+The schema 14 migration requires id:NUMBER for individual OAuth allowlist entries (org:NAME remains supported) and verified recovery for legacy login-only identities. Startup may migrate SQLite tables and change data ownership for the non-root dashboard. Preserve the entire data volume including keys. Downgrading in place is unsupported.
+
+Schema 15 separates credential and agent token keys. Backups now require an independent private key file. Rehearse [encrypted backup recovery](README.md#backup-and-recovery) before upgrading.
 
 ### Rollback
 
