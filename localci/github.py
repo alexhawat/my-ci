@@ -71,7 +71,8 @@ query($owner: String!, $name: String!, $cursor: String) {
 
 
 # What the auto-merge gate (localci.auto_merge) and the lanes (localci.lane_engine) read
-# for each open PR: one read per repository per pass serves both.
+# for each open PR. Each loop fetches its own pages, including fresh lane rechecks.
+# Conditional GET caching does not apply to these GraphQL POSTs.
 AUTO_MERGE_QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -681,7 +682,7 @@ class GitHub:
             cursor = info.get("endCursor")
         raise RuntimeError(f"More than {max_pages * 50} open pull requests; refusing a partial list")
 
-    # The lanes read the same pull requests as auto-merge, in the same single request.
+    # Share the query implementation only. Each call issues a separate request per page.
     lane_candidates = auto_merge_candidates
 
     async def retarget(self, repo: str, number: int, base: str) -> str:

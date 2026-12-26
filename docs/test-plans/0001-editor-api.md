@@ -1,6 +1,9 @@
 # Test plan — the editor API, one review-config function and the audit trail (plan 0001)
 
-**Plan:** `.ignorelocal/waves/0001-editor-api-wave-plan.md` · **Spec:** §2, §3 (without
+Historical results below describe the original build. For the current contract, see
+[tests/test_editor_contract.py](../../tests/test_editor_contract.py) and run the [project checks](../../README.md#development).
+
+**Plan:** 0001 · **Spec:** §2, §3 (without
 §3.2 and `try`), §4 · **Friend spec:** §3.1, §3.2 · **Owner:** `test-creator` · **Baseline:**
 `d5a547e` (`SCHEMA_VERSION` 12).
 
@@ -99,8 +102,7 @@ Amendment (escalation receiver, after W2): W1.2 asserted `allowFallback is True`
 so that assertion quietly changed what a run writes. It now asserts `is False`,
 `::test_allow_fallback_is_true_only_when_a_chain_has_a_backup` pins both halves, and
 `two-chains-without-backups` is recorded byte for byte from a `d5a547e` worktree (the other 12
-cases re-recorded identically there); baseline proof and both runs are in
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w1-amend-allowfallback.txt`.
+cases re-recorded identically there).
 
 Re-record (only from a deliberate contract change recorded in the plan):
 
@@ -152,8 +154,7 @@ implementation: the base text, settings and pipeline are the constants of
 `tests/editor_support.py`, the config is what `configure_pipeline` produces today plus the
 forced settings, and the two revisions are D6's canonical-JSON hashes computed independently
 (`a4ff1559f95837bf` for the stored settings, `c3b1cdadbfd1fc9a` after the save). W4.2
-re-recorded all six answers through the live API from the synthetic repository with
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-2-record.py`; every file is byte-identical
+re-recorded all six answers through the live API from the synthetic repository using the recorded fixtures; every file is byte-identical
 to the committed one, so no fixture changed and no ambiguity was found. These files are the
 source of record: mergeCraft copies `my-ci/` byte for byte to
 `tests/friend/hosted/contract/my-ci/` in its own checkout (friend spec §3.2), which the
@@ -207,8 +208,7 @@ tests/test_review_golden.py` → **45 passed** (`test_effective_review.py` 28, `
 `tests/test_review_policy.py`, `tests/test_review_permissions.py`,
 `tests/test_settings_and_sources.py` → **120 passed**. Project gates: ruff and format clean,
 `pyright -p pyproject.toml` 0 errors. Full `uv run pytest -q` → **2194 passed, 1 skipped, 100
-xfailed** (the W3/W4 cases). Evidence:
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w2-r.txt`.
+xfailed** (the W3/W4 cases).
 
 The `allowFallback` amendment above is unchanged by this wave; the code follows the assertion
 (`5fd2964`).
@@ -227,8 +227,7 @@ dashboard contracts, unedited — `tests/test_review_golden.py`, `tests/test_eff
 `uv run pytest -q` → **2259 passed, 1 skipped, 34 xfailed, 1 xpassed**. The one xpass is
 `test_editor_api.py::test_a_write_with_the_wrong_origin_is_403`: its last assertion reads the
 new `Store.editor_audit`, which exists from W3, and the `403` is the existing middleware's, so it
-passes on its own merits and stays counted under the W4 marker for W4.R to remove. Evidence:
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w3-r.txt`. W4 markers (`test_editor_api.py`,
+passes on its own merits and stays counted under the W4 marker for W4.R to remove. W4 markers (`test_editor_api.py`,
 `test_editor_contract.py`) remain for their own `Wn.R`.
 
 ## W4.R reconciliation (2026-12-08)
@@ -243,9 +242,7 @@ all clean: `uv run ruff check .` (0), `uv run ruff format --check .` (195 files)
 `uv run pyright -p pyproject.toml` (0 errors), `uv run pytest -q` → **2294 passed, 1 skipped,
 0 xfailed** (the skip is `tests/test_updater.py:204`, root-only and pre-existing),
 `node --check localci/static/app.js` (ok), `node --test tests/*.mjs` → **93 pass 0 fail**,
-`npm --prefix tests/browser test` → **164 passed**. Evidence:
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-r.txt`,
-`.ignorelocal/evidence/0001-editor-api-wave-plan/w4-2-fixtures.txt`.
+`npm --prefix tests/browser test` → **164 passed**.
 
 ## WV escalation amendments (2026-12-08)
 
@@ -265,7 +262,6 @@ these five changes were made; every other assertion is as written in W1.
 - `::test_an_operator_can_remove_the_last_reviewer` loads, saves a pipeline, loads again, saves
   `[]`: `200`, stored `[]`, and the `review_pipeline` + `reviewer` audit pair.
 
-Red run and the executor's expectations: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f1-red.txt`.
 
 WV finding F4: D10 covers "any other failure", but the load route awaits `branch_tip` outside
 the file-read `try`, so a GitHub error there escapes as a bare 500. Added (tests only, red)
@@ -274,13 +270,11 @@ the file-read `try`, so a GitHub error there escapes as a bare 500. Added (tests
 `GET /repos/o/r` answers `200`, `baseText: null`, `base.branch == "main"`,
 `base.present is False`, a non-empty `base.error`, and `editor_load("o/r")["present"] is False`
 (today the exception propagates out of the route at `editor_api.py:236`). `base.commit` is left
-to the implementation. Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w4-f4-red.txt`.
+to the implementation.
 
 ## PR #103 review round 1 amendments (2026-12-08)
 
 Two mergeCraft review follow-ups confirmed by the operator, tests only (red on `767df27`).
-The executor's expectations and the red output are in
-`.ignorelocal/evidence/0001-editor-api-wave-plan/pr103-red.txt`.
 
 | Contract | Test | Invocation | Observable |
 |----------|------|------------|------------|
@@ -300,7 +294,7 @@ weaken the revision check for the eight review keys.
 Command: `uv run pytest -q tests/test_review_golden.py tests/test_effective_review.py
 tests/test_editor_model.py tests/test_editor_store.py tests/test_editor_api.py
 tests/test_editor_contract.py` → **18 passed, 127 xfailed, 0 xpassed, 0 errors** in 2.9 s.
-Evidence: `.ignorelocal/evidence/0001-editor-api-wave-plan/w1-red.txt`. With the W2 amendment
+With the W2 amendment
 (the `allowFallback` case and its golden case, above) the same command reports **20 passed,
 128 xfailed, 0 xpassed, 0 errors**.
 

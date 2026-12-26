@@ -63,7 +63,7 @@ docker compose --profile mergecraft up -d editor
 docker compose exec -T app python -m localci.editor_proxy --state
 ```
 
-The label must be the contract number the base image printed (`1` for this release), and the state must be `{"state": "ready"}` once the editor is up. Then send one compute request through the proxy and confirm it reaches the hosted app's answer:
+The label must be the contract number the base image printed (`2` for this release), and the state must be `{"state": "ready"}` once the editor is up. Then send one compute request through the proxy and confirm it reaches the hosted app's answer:
 
 ```sh
 docker compose exec -T app python - <<'PYX'

@@ -1,5 +1,8 @@
 # Test plan — pipeline v2 and native slot credentials (plan 0006)
 
+Historical results below describe the original build. For the current contract, see
+[patches/test_review_pipeline_image.py](../../patches/test_review_pipeline_image.py) and run the [project checks](../../README.md#development).
+
 One reader (`localci/review_pipeline.py:pipeline_v2`) carries the stored pipeline, and
 one function (`localci/review_config.py:effective_review_config`) decides what a run
 writes. The tests below pin those contracts; the live image gates (build, `credentialEnv`
@@ -21,7 +24,7 @@ visibility) are recorded as not run in this execution.
 | Dialog expresses only shape 1 (D12) | `tests/test_pipeline.mjs` (`isV1Expressible`, payload omission), `tests/test_editor_list.mjs`, `tests/browser/repositories.spec.cjs` | Node + browser | Hidden controls, omitted save keys. |
 | Preview/try unknown until 0007 (D11) | `tests/test_editor_shell.mjs` | Node | `unknown-type`. |
 | Image pin and patch removal (D7/W4.1) | `tests/test_review_image_pin.py` | File reads + `git diff` | Deleted files absent, two tests still run, live-budget test unchanged. |
-| Image rewrite (D8) | `patches/test_review_pipeline_image.py` | In-image script | Native bound roster, per-position keys, retry, hard error, one charge per attempt. Assertion map: `.ignorelocal/evidence/0006-pipeline-v2/w1-d8-table.md`. |
+| Image rewrite (D8) | `patches/test_review_pipeline_image.py` | In-image script | Native bound roster, per-position keys, retry, hard error, one charge per attempt. |
 
 Characterisations that stayed unedited: `tests/test_review_policy.py`,
 `tests/test_review_permissions.py` (existing tests), `tests/test_review_evidence.py`,
