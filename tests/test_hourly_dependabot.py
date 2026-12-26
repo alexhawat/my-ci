@@ -5,7 +5,18 @@ import json
 import pytest
 
 from localci.lanes import LaneConfig
-from tests.lane_fakes import REPO, LaneGitHub, check, deps_lane, make_store, rows, run_pass, staged
+from tests.lane_fakes import (
+    REPO,
+    LaneGitHub,
+    check,
+    deps_lane,
+    make_store,
+    review,
+    reviews,
+    rows,
+    run_pass,
+    staged,
+)
 from tests.test_lane_fix import Case
 
 
@@ -91,7 +102,7 @@ def test_hourly_rule_rejects_bypasses(invalid):
         LaneConfig.model_validate({**hourly(), **invalid})
 
 
-def test_single_failed_check_fixed_and_only_new_green_commit_merged(tmp_path):
+def test_single_failed_check_fixed_and_only_human_approved_green_commit_merged(tmp_path):
     case = Case(tmp_path)
     config = json.loads(case.store.repo(REPO)["config"])
     config["lanes"] = [hourly(fix={"enabled": True})]
@@ -107,7 +118,14 @@ def test_single_failed_check_fixed_and_only_new_green_commit_merged(tmp_path):
     assert not case.github.merges()
     case.github.set_checks(1, [check("lint")])
     case.github.pr(REPO, 1)["mergeStateStatus"] = "CLEAN"
+    reviews(case.github, commit)
+    case.github.pages.return_value = []
     case.engine.wall_clock = lambda: 7300
+    case.run()
+    assert not case.github.merges()
+    assert "human" in rows(case.store)[1]["reason"]
+    case.github.pages.return_value = [review(commit)]
+    case.engine.wall_clock = lambda: 10900
     case.run()
     [merge] = case.github.merges()
     assert merge[2]["sha"] == commit

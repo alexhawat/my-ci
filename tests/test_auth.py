@@ -398,7 +398,7 @@ def test_login_rejects_open_redirect(auth_env):
     assert response.headers["location"] == "/"
 
 
-def test_login_lockout_keys_on_email(tmp_path, monkeypatch):
+def test_login_lockout_ignores_forwarding_headers(tmp_path, monkeypatch):
     monkeypatch.setenv("MYCI_AUTH_ENABLED", "1")
     monkeypatch.setenv("MYCI_SESSION_SECRET", secrets.token_urlsafe(24))
     monkeypatch.setenv("MYCI_LOCAL_AUTH_ENABLED", "1")
@@ -786,7 +786,7 @@ def test_signup_flood_does_not_clear_admin_login_lock(signup_env, monkeypatch):
     for index in range(40):
         _signup_post(http, f"noise{index}@example.org")
     assert controller.store.rows(
-        "SELECT key FROM auth_login_attempts WHERE key=?", ("local:admin@example.com",)
+        "SELECT key FROM auth_login_attempts WHERE key LIKE 'source:%' AND failures=5"
     )
     still = http.post(
         "/auth/login",

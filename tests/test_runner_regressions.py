@@ -460,6 +460,8 @@ async def test_cleanup_removes_container_and_network_and_tolerates_missing_docke
         seen.append(args)
 
         class Proc:
+            returncode = 0
+
             async def communicate(self):
                 return (b"net1\nnet2\n" if args[1:3] == ("network", "ls") else b""), b""
 
@@ -473,9 +475,26 @@ async def test_cleanup_removes_container_and_network_and_tolerates_missing_docke
         ("docker", "rm", "-fv", "localci-run-fixture"),
         ("docker", "network", "rm", "localci-run-fixture"),
         ("docker", "network", "ls", "--filter", "name=localci-run-fixture", "--format", "{{.Name}}"),
-        ("docker", "network", "ls", "-q", "--filter", "label=localci.worker=true"),
-        ("docker", "network", "rm", "net1"),
-        ("docker", "network", "rm", "net2"),
+        (
+            "docker",
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            "label=localci.worker=true",
+            "--format",
+            "{{.ID}} {{.Names}}",
+        ),
+        (
+            "docker",
+            "network",
+            "ls",
+            "--no-trunc",
+            "--filter",
+            "label=localci.worker=true",
+            "--format",
+            "{{.ID}} {{.Name}}",
+        ),
     ]
 
     async def missing(*args, **kwargs):

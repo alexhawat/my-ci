@@ -2,9 +2,12 @@
   "name": "my-ci-dashboard-browser-tests",
   "private": true,
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "lint": "cd ../.. && eslint --config tests/browser/eslint.config.mjs localci/static/*.js localci/static/*.mjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1"
+    "@playwright/test": "1.65.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.1"
   }
 }

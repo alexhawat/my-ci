@@ -550,7 +550,12 @@ def test_a_fixing_pr_with_no_attempt_in_flight_is_judged_again(tmp_path, attempt
     seed(store, 1, state="fixing", reason=FIXING)
     github = LaneGitHub([staged(1)])
     engine_pass(store, github, before=lambda: open_attempt(store, 1, **attempt))
-    assert state(store, 1) == ("merged", "merged into dep_test")
+    if "finished" in attempt:
+        # A recorded push without a resulting head is ambiguous.
+        assert state(store, 1) == ("waiting", "could not verify agent provenance and human approval")
+        assert not github.merges()
+    else:
+        assert state(store, 1) == ("merged", "merged into dep_test")
 
 
 def test_an_attempt_left_open_by_an_earlier_worker_is_not_in_flight(tmp_path):

@@ -380,13 +380,15 @@ class GitHub:
         separator = "&" if "?" in path else "?"
         for page in range(1, max_pages + 1):
             values = await self.request("GET", f"{path}{separator}per_page=100&page={page}")
+            if not isinstance(values, list):
+                raise RuntimeError("GitHub returned an invalid page")
             result.extend(values)
             if len(values) < 100:
                 return result
         if truncate:
             return result
         # Exactly max_pages full pages is a complete list; only a further item is an overflow.
-        if not await self.request("GET", f"{path}{separator}per_page=1&page={max_pages * 100 + 1}"):
+        if await self.request("GET", f"{path}{separator}per_page=1&page={max_pages * 100 + 1}") == []:
             return result
         raise RuntimeError(f"GitHub pagination exceeded {max_pages} pages; refusing a partial result")
 
