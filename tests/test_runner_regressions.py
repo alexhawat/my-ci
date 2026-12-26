@@ -22,7 +22,6 @@ from localci.runner import (
     Runner,
     nested_dns_arguments,
     nested_network_arguments,
-    read_export,
     redact,
     remove_agent_configuration,
     worker_runtime,
@@ -137,7 +136,7 @@ def test_multiline_secret_and_each_of_its_lines_are_redacted(tmp_path):
     secret = "line1-secret\r\nline2-secret"
     assert clean(f"value={secret}", [secret]) == "value=[redacted]"
     runner = log_runner(tmp_path, [secret])
-    runner.log(f"raw {secret}\nonly line1-secret here\nand line2-secret there\n")
+    runner.log("raw line1-secret\r\nline2-secret\nonly line1-secret here\nand line2-secret there\n")
     text = runner.log_path.read_text()
     assert "line1-secret" not in text and "line2-secret" not in text
     assert text.count("[redacted]") == 3
@@ -403,12 +402,16 @@ class ReviewFlow:
                 )
         if args[:2] == ("docker", "cp") and ":/tmp/" in args[2]:
             name = args[2].rsplit("/", 1)[1]
-            target = Path(args[3])
+            target = kwargs["stdout_file"].with_suffix(".fixture")
             export = self.exports.get(name)
             if callable(export):
                 export(target)
             elif name == "review.json":
                 target.write_text(self.review_json)
+            else:
+                return 1, ""
+            with tarfile.open(kwargs["stdout_file"], "w") as bundle:
+                bundle.add(target, arcname=name)
         return 0, ""
 
     async def execute(self, config=None):
@@ -554,25 +557,6 @@ async def test_review_tree_given_to_the_reviewer_has_no_agent_configuration(tmp_
     assert row["state"] == "success", row["message"]
     assert "src/app.py" in flow.reviewed
     assert not any("agents.md" in p.lower() or "claude" in p.lower() for p in flow.reviewed)
-
-
-def test_read_export_accepts_only_bounded_regular_files(tmp_path):
-    regular = tmp_path / "regular.json"
-    regular.write_text("{}")
-    assert read_export(regular, 10) == b"{}"
-    assert read_export(regular, 1) is None and not regular.exists()
-    target = tmp_path / "outside.txt"
-    target.write_text("outside-secret")
-    link = tmp_path / "link.json"
-    link.symlink_to(target)
-    assert read_export(link, 1000) is None and not link.is_symlink() and target.exists()
-    fifo = tmp_path / "fifo.json"
-    os.mkfifo(fifo)
-    assert read_export(fifo, 1000) is None and not fifo.exists()  # does not block
-    directory = tmp_path / "dir.json"
-    directory.mkdir()
-    assert read_export(directory, 1000) is None and not directory.exists()
-    assert read_export(tmp_path / "missing", 10) is None
 
 
 async def test_review_exports_never_follow_links_or_block_on_fifos(tmp_path, monkeypatch):

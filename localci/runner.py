@@ -10,7 +10,6 @@ import os
 import posixpath
 import re
 import shutil
-import stat
 import tarfile
 import tempfile
 import threading
@@ -54,7 +53,7 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
-from localci.run_limits import ArtifactBudget, write_archive
+from localci.run_limits import ArtifactBudget, has_space, write_archive
 from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
 from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
@@ -599,38 +598,6 @@ def remove_agent_configuration(root: Path) -> list[str]:
     return removed
 
 
-def read_export(path: Path, limit: int) -> bytes | None:
-    """Read a file copied out of a container: regular file only, no links, bounded.
-
-    Anything else at the path (symlink, FIFO, device, directory, oversized file)
-    is removed so later readers cannot block on it or follow it.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        fd = None
-    data = None
-    if fd is not None:
-        try:
-            info = os.fstat(fd)
-            if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    data = handle.read(limit + 1)
-                if len(data) > limit:
-                    data = None
-        finally:
-            os.close(fd)
-    if data is None:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
-    return data
-
-
 def offline_review_prompt(head: str, base: str) -> str:
     return (
         "Local CI execution context (authoritative for source/scope acquisition): "
@@ -680,7 +647,7 @@ async def _archive_io(function, *args):
     # The caller owns a temporary path. Join any in-flight work before unlink.
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
-        await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
         await asyncio.gather(task, return_exceptions=True)
         raise
@@ -1059,6 +1026,56 @@ class Runner:
             return False
         await asyncio.to_thread(self.log, f"Nested Docker probe failed:\n{output}\n")
         return True
+
+    async def copy_review_export(self, name: str, filename: str, dest: Path, limit: int) -> bytes | None:
+        """Bound Docker's tar stream before publishing a single redacted report."""
+
+        def publish(path: Path):
+            try:
+                with tarfile.open(path, "r:") as bundle:
+                    member = bundle.next()
+                    if (
+                        member is None
+                        or member.name != filename
+                        or not member.isfile()
+                        or member.issparse()
+                        or not 0 <= member.size <= limit
+                    ):
+                        return None
+                    stream = bundle.extractfile(member)
+                    if stream is None:
+                        return None
+                    with stream:
+                        raw = stream.read(limit + 1)
+                    if len(raw) != member.size or bundle.next() is not None:
+                        return None
+            except tarfile.TarError:
+                return None
+            data = redact(raw.decode(errors="replace"), self.sensitive).encode()
+            if len(data) > limit:
+                return None
+            if not has_space(dest.parent, len(data)):
+                raise RuntimeError("Insufficient disk space for review report")
+            report = path.with_suffix(".redacted")
+            report.write_bytes(data)
+            report.replace(dest)
+            return data
+
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".localci-") as directory:
+            path = Path(directory) / "report.tar"
+            code, _ = await self.command(
+                "docker",
+                "cp",
+                f"{name}:/tmp/{filename}",
+                "-",
+                check=False,
+                quiet=True,
+                stdout_file=path,
+                stdout_limit=limit + 65536,
+            )
+            if code or not path.exists():
+                return None
+            return await _archive_io(publish, path)
 
     async def copy_artifacts_from_worker(self, name: str, dest: Path, sysbox: bool):
         """Copy the worker's /artifacts tree into ``dest``; missing artifacts are not an error."""
@@ -1920,60 +1937,29 @@ class Runner:
                                 }
                             )
                         )
-                        artifact_code, _ = await self.command(
-                            "docker",
-                            "cp",
-                            f"{review_name}:/tmp/review.json",
-                            str(artifact_dir / "mergecraft.json"),
-                            check=False,
-                            capture=True,
-                            quiet=True,  # Absent when the review did not produce it.
+                        result_data = await self.copy_review_export(
+                            review_name, "review.json", artifact_dir / "mergecraft.json", 2_000_000
                         )
-                        if artifact_code:
+                        if result_data is None:
                             await asyncio.to_thread(
                                 self.log,
                                 f"mergeCraft exited {code} without a JSON report; see its diagnostic output above.\n",
                             )
-
-                        def export(path: Path, limit: int) -> bytes | None:
-                            # Container-controlled output: regular file only, no links/FIFOs, bounded.
-                            data = read_export(path, limit)
-                            if data is None:
-                                return None
-                            data = redact(data.decode(errors="replace"), self.sensitive).encode()
-                            path.write_bytes(data)
-                            return data
-
-                        result_file = artifact_dir / "mergecraft.json"
-                        result_data = await asyncio.to_thread(export, result_file, 2_000_000)
-                        evidence_file = artifact_dir / "mergecraft-evidence.json"
-                        await self.command(
-                            "docker",
-                            "cp",
-                            f"{review_name}:/tmp/mergecraft-evidence.json",
-                            str(evidence_file),
-                            check=False,
-                            capture=True,
-                            quiet=True,  # Absent when the review did not produce it.
+                        evidence_data = await self.copy_review_export(
+                            review_name,
+                            "mergecraft-evidence.json",
+                            artifact_dir / "mergecraft-evidence.json",
+                            10_000_000,
                         )
-                        evidence_data = await asyncio.to_thread(export, evidence_file, 10_000_000)
                         for filename, limit in (
                             ("mergecraft-review.md", 1_000_000),
                             ("mergecraft-metrics.json", 100_000),
                             ("mergecraft-profile.jsonl", 6_000_000),
                             ("mergecraft-usage.json", 100_000),
                         ):
-                            exported = artifact_dir / filename
-                            await self.command(
-                                "docker",
-                                "cp",
-                                f"{review_name}:/tmp/{filename}",
-                                str(exported),
-                                check=False,
-                                capture=True,
-                                quiet=True,  # Absent when the review did not produce it.
+                            await self.copy_review_export(
+                                review_name, filename, artifact_dir / filename, limit
                             )
-                            await asyncio.to_thread(export, exported, limit)
 
                         def bind_evidence():
                             runtime_path = artifact_dir / "mergecraft-runtime.json"

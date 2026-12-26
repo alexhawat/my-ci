@@ -20,6 +20,7 @@ from localci.github import GitHub, app_jwt
 from localci.policy import Blocked, eligible, is_pr_workflow, plan, review_state, workflow
 from localci.runner import Runner, redact
 from localci.store import SCHEMA_VERSION, Store
+from tests.run_limits_fixtures import archive
 
 
 def pr(head="a" * 40, base="b" * 40):
@@ -312,7 +313,7 @@ async def test_review_credentials_are_only_given_to_fresh_outer_container(tmp_pa
                 '{"event":"verdict","protocol_version":"1","outcome":"passed","exit_code":0}\n{"event":"run_finished","protocol_version":"1","exit_code":0}\n'
             )
         if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
-            Path(args[3]).write_text('{"findings":[]}')
+            kwargs["stdout_file"].write_bytes(archive({"review.json": (b'{"findings":[]}')}))
         return 0, ""
 
     async def cleanup(name):

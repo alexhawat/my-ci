@@ -1,25 +1,14 @@
 import asyncio
-import io
 import json
 import sys
-import tarfile
 import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from localci.controller import Controller
+from tests.run_limits_fixtures import archive
 from tests.test_runner_regressions import log_runner
-
-
-def archive(entries: dict[str, bytes]) -> bytes:
-    data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w") as bundle:
-        for name, payload in entries.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(payload)
-            bundle.addfile(info, io.BytesIO(payload))
-    return data.getvalue()
 
 
 @pytest.mark.parametrize("sysbox", [False, True])
@@ -150,4 +139,33 @@ async def test_real_pipe_budget_across_jobs(tmp_path, monkeypatch, sysbox):
     assert (dest / "proof").read_bytes() == b"ok"
     with pytest.raises(RuntimeError, match="archive"):
         await runner.copy_artifacts_from_worker("worker", dest, sysbox)
+    assert not list(tmp_path.glob(".localci-*"))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        {"review.json": b"{}"},
+        {"review.json": b"123"},
+        {"other": b""},
+        {"review.json": b"{}", "extra": b""},
+        {},
+    ],
+)
+async def test_review_tar_bounds(tmp_path, entries):
+    runner = log_runner(tmp_path)
+    dest = tmp_path / "report"
+
+    async def command(*args, stdout_file, stdout_limit, **kwargs):
+        assert args == ("docker", "cp", "worker:/tmp/review.json", "-")
+        assert stdout_limit == 65538
+        stdout_file.write_bytes(archive(entries))
+        return 0, ""
+
+    runner.command = command
+    data = await runner.copy_review_export("worker", "review.json", dest, 2)
+    if entries == {"review.json": b"{}"}:
+        assert data == dest.read_bytes() == b"{}"
+    else:
+        assert data is None and not dest.exists()
     assert not list(tmp_path.glob(".localci-*"))
