@@ -16,7 +16,7 @@ def test_worker_binds():
     services = yaml.safe_load(Path("compose.yaml").read_text())["services"]
     assert services["worker"]["stop_grace_period"] == "2m"
     extra = yaml.safe_load(Path("compose.lightweight.yaml").read_text())["services"]
-    for service, count in [(services["app"], 1), (services["worker"], 2), (extra["worker"], 1)]:
+    for service, count in [(services["runtime-init"], 1), (services["worker"], 2), (extra["worker"], 1)]:
         mounts = [
             v for v in service["volumes"] if isinstance(v, dict) and v["source"].startswith("./runtime/")
         ]
