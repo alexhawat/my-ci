@@ -138,3 +138,105 @@ def test_migration_preserves_key_and_rejects_linked_private_files(tmp_path, monk
     (root / "encryption.key").symlink_to(source)
     with pytest.raises(RuntimeError, match="private"):
         migration.initialize(root, source, target)
+
+
+def test_opencode_wrapper_routes_config_and_requires_it(monkeypatch):
+    import json
+    import os
+    import runpy
+    import sys
+
+    wrapper = "localci/runtime_users_opencode.py"
+    monkeypatch.setattr(sys, "argv", ["opencode", "run", "fixture"])
+    monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+    with pytest.raises(SystemExit, match="requires.*OPENCODE_CONFIG_CONTENT"):
+        runpy.run_path(wrapper)
+    endpoint = "http://127.0.0.1:18765/openai/v1"
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT", json.dumps({"provider": {"openai": {"options": {"timeout": 3000}}}})
+    )
+
+    def endpoints(path):
+        assert str(path) == "/control/endpoints.json"
+        return json.dumps({"openai": endpoint})
+
+    monkeypatch.setattr(Path, "read_text", endpoints)
+    calls = []
+
+    def exec_stub(path, args):
+        calls.append((path, args, json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])))
+
+    monkeypatch.setattr(os, "execv", exec_stub)
+    runpy.run_path(wrapper)
+    [(binary, args, config)] = calls
+    assert binary == "/usr/local/bin/opencode" and args == ["opencode", "run", "fixture"]
+    assert config["provider"]["openai"]["options"] == {
+        "timeout": 3000,
+        "baseURL": endpoint,
+        "apiKey": "worker-relay",
+    }
+
+
+def test_repeat_init_recovers_interrupted_artifacts_without_following_links(tmp_path, monkeypatch):
+    import os
+
+    from localci import runtime_users_init as migration
+
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setattr(migration, "DASHBOARD", root.stat().st_uid)
+    changed = set()
+    monkeypatch.setattr(os, "fchown", lambda fd, *args: changed.add(os.fstat(fd).st_ino))
+
+    def record(name, uid, gid, *, dir_fd, follow_symlinks):
+        assert not follow_symlinks
+        changed.add(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino)
+
+    monkeypatch.setattr(os, "chown", record)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    migration.initialize(root, source, tmp_path / "token")
+    nested = root / "artifacts" / "interrupted" / "ci"
+    nested.mkdir(parents=True)
+    (nested / "report").write_text("test")
+    outside = tmp_path / "outside"
+    outside.write_text("unchanged")
+    (nested / "hard").hardlink_to(outside)
+    (nested / "sym").symlink_to(outside)
+    (nested / "dir").symlink_to(tmp_path, target_is_directory=True)
+    changed.clear()
+    migration.initialize(root, source, tmp_path / "token")
+    assert {nested.stat().st_ino, (nested / "report").stat().st_ino} <= changed
+    assert outside.stat().st_ino not in changed and tmp_path.stat().st_ino not in changed
+
+
+@pytest.mark.parametrize("frame", [b"bad json", b'["/path","%%%"]', b"{}", b"x" * 129, None])
+async def test_relay_closes_bridge_on_eof_or_invalid_input(frame):
+    import asyncio
+    import base64
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from localci.runtime_users import ReviewRelay
+
+    relay = ReviewRelay({"models": ["openai/gpt-5"]}, {"OPENAI_API_KEY": "fixture"}, pipeline=False)
+    relay.post = AsyncMock(return_value=(200, "application/json", b"ok"))
+    reader = asyncio.StreamReader(limit=128)
+    writer = Mock()
+    writer.drain = AsyncMock()
+    if frame is None:
+        reader.feed_data(b'["/openai/v1/responses","e30="]\n')
+        reader.feed_eof()
+        await asyncio.wait_for(relay.serve(reader, writer), 1)
+        relay.post.assert_awaited_once_with("/openai/v1/responses", b"{}")
+        assert json.loads(writer.write.call_args.args[0]) == [
+            200,
+            "application/json",
+            base64.b64encode(b"ok").decode(),
+        ]
+    else:
+        reader.feed_data(frame + b"\n")
+        with pytest.raises(RuntimeError, match="Invalid isolated review relay frame"):
+            await asyncio.wait_for(relay.serve(reader, writer), 1)
+        relay.post.assert_not_awaited()
+    writer.close.assert_called_once()

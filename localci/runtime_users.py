@@ -95,8 +95,23 @@ class ReviewRelay:
         return 403, "text/plain", b"Denied"
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        while frame := await reader.readline():
-            path, encoded = json.loads(frame)
-            code, mime, body = await self.post(path, base64.b64decode(encoded, validate=True))
-            writer.write(json.dumps([code, mime, base64.b64encode(body).decode()]).encode() + b"\n")
-            await writer.drain()
+        try:
+            while frame := await reader.readline():
+                packet = json.loads(frame)
+                if (
+                    not isinstance(packet, list)
+                    or len(packet) != 2
+                    or not all(isinstance(v, str) for v in packet)
+                ):
+                    raise ValueError
+                path, encoded = packet
+                payload = base64.b64decode(encoded, validate=True)
+                code, mime, body = await self.post(path, payload)
+                writer.write(json.dumps([code, mime, base64.b64encode(body).decode()]).encode() + b"\n")
+                await writer.drain()
+        except (ValueError, RecursionError):
+            # Neither the frame nor the exception text belongs in the run log.
+            raise RuntimeError("Invalid isolated review relay frame") from None
+        finally:
+            # Release the bridge even when the frame is malformed or too large.
+            writer.close()

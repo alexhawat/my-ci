@@ -57,7 +57,8 @@ def initialize(root: Path, source: Path, token: Path):
         folder = root / name
         folder.mkdir(exist_ok=True)
         provision(folder, directory=True)
-        if migration:
+        # SIGKILL may have interrupted a previous run before its final handoff.
+        if migration or name == "artifacts":
             share_outputs(folder)
     provision(root, directory=True)
     for log in (root / "service-logs").glob("*.log*"):
