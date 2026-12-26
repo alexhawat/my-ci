@@ -90,7 +90,7 @@ async def test_missing_isolation_prevents_launch(tmp_path, actual):
         path.mkdir()
     engine = lane_agent.OpenCodeEngine(command, image="fixture", cpus=1, memory_gb=1)
     with pytest.raises(RuntimeError, match="isolation"):
-        await engine.run(*dirs, lane_agent.Limits(30, 1, "openai/new", "fixture"), env=KEYS)
+        await engine.run(*dirs, lane_agent.Limits(30, 1, "openai/gpt-5", "fixture"), env=KEYS)
     assert calls == ["create", "inspect", "rm"]
 
 
@@ -163,7 +163,7 @@ async def test_launch_contains_no_secrets_and_redacts_output(tmp_path):
     for path in dirs:
         path.mkdir()
     engine = lane_agent.OpenCodeEngine(command, image="fixture", cpus=1, memory_gb=1)
-    result = await engine.run(*dirs, lane_agent.Limits(30, 1, "openai/new", "fixture"), env=KEYS)
+    result = await engine.run(*dirs, lane_agent.Limits(30, 1, "openai/gpt-5", "fixture"), env=KEYS)
     assert all(value not in result.log for value in KEYS.values())
     assert result.provider_usage == ()
 

@@ -784,8 +784,8 @@ LOG_BYTES = 65_536
 class Outcome:
     """How a fix attempt ended (``lane_attempts.outcome``), or ``accepted``: the agent's
     change set passed the guard and ``patch`` is ready to push. ``started`` is whether a
-    container may have run: such an attempt is charged at its ceiling and counts, however
-    it ended and whatever the container reported (nothing it emits can lower either)."""
+    container may have run. It counts even when the worker reconciles a lower charge
+    from provider usage. Missing usage keeps the full reservation."""
 
     outcome: str
     summary: str
@@ -794,6 +794,7 @@ class Outcome:
     head_after: str = ""
     # A fix of the staging branch: the pull request it opened.
     number: int = 0
+    charge_usd: float | None = None
 
 
 def redacted(outcome: Outcome, secrets: list[str]) -> Outcome:
@@ -986,7 +987,8 @@ class Fixer:
             # Shown to people only: the container wrote it, so it never lowers a charge.
             reported = json.dumps({"reported_cost_usd": result.cost_usd})
             await asyncio.to_thread((directory / "result.json").write_text, reported)
-            return await self.judge(result, work, out, manifest, lane, secrets)
+            judged = await self.judge(result, work, out, manifest, lane, secrets)
+            return dataclasses.replace(judged, charge_usd=result.charge_usd)
         finally:
             await asyncio.to_thread(remove_scratch, directory)
 

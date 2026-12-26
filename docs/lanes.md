@@ -176,15 +176,15 @@ A refusal ends the attempt with outcome `refused` and parks the pull request wit
 
 ### Budgets
 
-Every attempt that may have started a container is charged the lane's full `max_usd_per_attempt` and uses up one of the pull request's attempts, whatever it ended with and whatever the agent reported: nothing the container prints, exits with or leaves behind can lower either. An attempt that never started one (its head could not be fetched, or its evidence read) is charged nothing and does not count.
+Before a fix or base fix starts, the worker reserves the full `max_usd_per_attempt` in the same database transaction that checks the lane’s daily balance. Every started attempt counts toward the attempt limit. If preparation fails before launch, the reservation is released. On completion the worker replaces the reservation once with its provider usage charge. Missing or invalid usage, a provider timeout or a worker crash leaves the full reservation in place.
 
 - **Attempts per pull request** (`max_attempts`, default 3). When they are used up, the pull request is parked with `3 fix attempts used (the lane allows 3)`. A head pushed by anyone but my-ci resets the count to 0. An attempt a stopped worker left running is closed as `no-verdict` and counts.
-- **Per lane and UTC day** (`daily_usd`, default $10.00): the charges of the lane's attempts since midnight UTC, read from the stored attempts, so a restart does not reset it. When it is reached, the pull request stays `red` with `the lane's fix budget of $10.00 for today (UTC) is spent; fixing resumes after midnight UTC`. It is not parked.
+- **Per lane and UTC day** (`daily_usd`, default $10.00): the charges of the lane's attempts since midnight UTC, read from the stored attempts, so a restart does not reset it. When the remaining balance cannot cover another full attempt, the pull request stays `red` with `the lane's fix budget of $10.00 for today (UTC) is spent; fixing resumes after midnight UTC`. It is not parked.
 - **Wall clock**: 20 minutes per attempt. The container is removed and the attempt ends `error` with `the fix agent did not finish within 20 minutes`.
-- **Cost meter**: while the agent runs, my-ci adds up the cost the agent reports for each model step and removes the container once the total reaches `max_usd_per_attempt` (outcome `budget`, `the fix agent reached the attempt's limit of $2.00; nothing was pushed`). The reported total is kept beside the attempt's log for you to read (`result.json`); it is never used to lower a charge. A step the CLI does not report, or reports in a line the meter cannot read, is not counted by the meter.
+- **Cost meter**. Only the worker sends provider requests. It limits each text request to 128,000 estimated input tokens (escaped JSON bytes plus 4,096 for framing and 32 per opening brace) and at most 8,192 output tokens, reduced to fit the remaining budget. All calls share one balance. Provider-hosted tools, attachments, paid tiers and multiple candidates are refused. The CLI estimate in `result.json` can trigger an early stop but cannot reduce a charge.
 - **Capacity**: one fix at a time per worker (`a fix waits: another fix is running on this worker`), and none while a run is queued (`a fix waits: runs are queued for execution`). A running fix does not reserve its 2 CPUs and 4 GB in the run accounting.
 
-**What this bounds.** With the defaults ($2.00 per attempt, $10.00 per lane per day, 3 attempts per pull request), a lane starts at most 5 attempts per UTC day, and a pull request at most 3 until someone else pushes to it: at most 5 × 20 = 100 minutes of agent time per lane per day, charged as $10.00. Those are runs and charges as my-ci counts them. The money actually spent is bounded only by the provider: an attempt can spend more than its charge in 20 minutes when the meter cannot see the cost, so the real dollar bound is the spend limit on the dedicated key.
+**Rate table v1** uses conservative input/output dollars per million tokens for the three default model names only. The rates are $1.25/$10 for [GPT-5](https://developers.openai.com/api/docs/models/gpt-5), $6/$15 for [Claude Sonnet 4.5](https://platform.claude.com/docs/en/about-claude/pricing) including cache writes, and $3/$15 for [Gemini 2.5 Pro](https://ai.google.dev/gemini-api/docs/pricing) including thinking tokens in output. The worker holds a fix if its selected reviewer or fallback has no rate. Recheck availability and prices before enabling fixes or changing models. These are local accounting limits. Provider tokenization, pricing changes and other key usage can affect billing, so keep a separate provider spend limit.
 
 ### How attempts end
 
@@ -194,7 +194,7 @@ Every attempt that may have started a container is charged the lane's full `max_
 | `refused` | The guard refused the change, the agent left too much to take back, or the head branch is not one my-ci may write to. | `parked`: `fix refused: <rule>` |
 | `no-change` | The agent changed nothing. | `red`: `the agent changed no file` |
 | `head-moved` | The pull request (or, for a fix of the staging branch, the staging branch) changed before the push, or GitHub refused the fast forward. Nothing was pushed. | `red` with the reason |
-| `budget` | The reported cost reached the attempt's limit. Nothing was pushed. | `red` with the reason |
+| `budget` | The worker refused more inference or the CLI estimate reached the attempt's limit. Nothing was pushed. | `red` with the reason |
 | `error` | The agent timed out, failed, exited with a non-zero code, the worker stopped (`the worker stopped before the fix finished`), or pushing failed (`pushing the fix failed (HTTP 500)`). Also an attempt that never started a container: the head could not be fetched within 2 minutes (`preparing the fix failed: ...`), the evidence could not be read, or the worker's start-up had not removed old containers within 5 minutes; those are charged nothing, do not count, and the same head is not tried again for an hour (`a fix waits: the last attempt for this head could not start (...); it is tried again after HH:MM UTC`). | `red` with the reason |
 | `no-verdict` | A worker that stopped left it running; the next worker closes it. | judged again |
 
@@ -383,8 +383,8 @@ A matcher needs at least one field. A pull request's author writes its title and
 |---|---|---|
 | `enabled` | `false` | Let an agent fix red pull requests of the lane (see [Fixing with an agent](#fixing-with-an-agent)). |
 | `max_attempts` | `3` (1–5) | Fix attempts per pull request until it is parked, and per staging tip for a fix of the staging branch. |
-| `max_usd_per_attempt` | `2.0` (0.1–5) | What every started attempt is charged; the cost meter stops the agent when its reported cost reaches it. |
-| `daily_usd` | `10.0` (0–100) | The charges the lane's attempts may reach per UTC day (5 attempts with the defaults). |
+| `max_usd_per_attempt` | `2.0` (0.1–5) | Full reservation and maximum local charge per attempt. |
+| `daily_usd` | `10.0` (0–100) | The charges the lane's attempts may reach per UTC day, attributed to the day each attempt starts. |
 | `deny_paths` | `[".github/workflows/"]` | Path prefixes a fix may not write or delete, in any letter case. `./deploy` and `/deploy/` both mean `deploy/`. |
 | `max_files` | `30` (1–100) | The most paths one fix may change. |
 | `max_bytes` | `200000` (1–1000000) | The most bytes of new content one fix may write in all. |
