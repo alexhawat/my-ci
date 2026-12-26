@@ -55,6 +55,7 @@ class Controller:
         self.poll_error = self.capacity_error = ""
         # Finalization failures by run id, with the time they happened.
         self.run_errors: dict[str, tuple[str, float]] = {}
+        self.next_reclaim = 0.0
         self.last_poll = 0.0
         self.last_discovery = 0.0
         self.last_dashboard_pr_sync = float("-inf")
@@ -483,43 +484,27 @@ class Controller:
                 await asyncio.wait_for(self.wake.wait(), 60)
 
     def prune(self):
-        self.store.execute("DELETE FROM run_usage WHERE created<?", (time.time() - 90 * 86400,))
-        cutoff = time.time() - 14 * 86400
-        # Transient publication failures are retried for the full retention period,
-        # then abandoned explicitly so an unpublished run cannot be retained forever.
-        self.store.execute(
-            """UPDATE runs SET published=1,publish_error=CASE WHEN publish_error=''
-            THEN 'Publication abandoned at retention age'
-            ELSE publish_error||'; publication abandoned at retention age' END
-            WHERE finished<? AND published=0 AND state NOT IN ('queued','running')""",
-            (cutoff,),
-        )
-        for run in self.store.rows("SELECT id FROM runs WHERE finished<? AND published=1", (cutoff,)):
-            (self.root / "logs" / f"{run['id']}.log").unlink(missing_ok=True)
-            shutil.rmtree(self.root / "artifacts" / run["id"], ignore_errors=True)
-            self.store.execute("DELETE FROM run_events WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM resource_samples WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM runs WHERE id=?", (run["id"],))
-            self.store.execute("DELETE FROM legacy_log_events WHERE run_id=?", (run["id"],))
-            self.store.execute("DELETE FROM legacy_log_imports WHERE run_id=?", (run["id"],))
-            self.publish_retries.pop(run["id"], None)
-            self.publish_backoff.pop(run["id"], None)
-        # A lane fix attempt's files (its agent log) go with the same 14-day rule; what a
-        # finished attempt held only while it ran goes at once.
+        now = time.time()
+        cutoff = now - 14 * 86400
+        expired, finished = self.store.prune_history(now, cutoff)
+        for rid in expired:
+            self.publish_retries.pop(rid, None)
+            self.publish_backoff.pop(rid, None)
+            (self.root / "logs" / f"{rid}.log").unlink(missing_ok=True)
+            shutil.rmtree(self.root / "artifacts" / rid, ignore_errors=True)
         for directory in attempt_directories(self.root):
-            found = self.store.rows("SELECT finished FROM lane_attempts WHERE id=?", (directory.name,))
-            if not found or found[0]["finished"] is None:
+            if directory.name not in finished:
                 continue
-            if found[0]["finished"] < cutoff:
+            if finished[directory.name] < cutoff:
                 shutil.rmtree(directory, ignore_errors=True)
             else:
                 remove_scratch(directory)
-        self.store.execute(
-            """DELETE FROM dashboard_pr_status WHERE checked<? AND NOT EXISTS (
-                SELECT 1 FROM runs WHERE repo=dashboard_pr_status.repo AND pr=dashboard_pr_status.number
-            )""",
-            (cutoff,),
-        )
+        if now >= self.next_reclaim:
+            self.next_reclaim = now + 86400
+            try:
+                self.store.reclaim_space()
+            except (OSError, sqlite3.Error):
+                log.warning("Database compaction deferred", exc_info=True)
 
     async def index_legacy_logs(self):
         while True:

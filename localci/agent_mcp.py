@@ -42,12 +42,12 @@ class AgentMcpMiddleware:
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         auth = headers.get("authorization", "")
         if not auth.lower().startswith("bearer "):
-            self.token_store.audit("anonymous", "denied", scope.get("path", ""), "missing bearer")
+            self.token_store.count_anonymous_denial()
             await _json_error(send, 401, "Bearer token required")
             return
         verified = await self.token_store.verify_async(auth[7:].strip())
         if not verified:
-            self.token_store.audit("anonymous", "denied", scope.get("path", ""), "invalid token")
+            self.token_store.count_anonymous_denial()
             await _json_error(send, 401, "Invalid or expired token")
             return
         self.token_store.audit(verified.id, "auth", scope.get("path", ""), "mcp")
