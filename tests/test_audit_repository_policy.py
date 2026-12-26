@@ -26,6 +26,7 @@ def check_updates(updates):
 def test_update_targets():
     updates = yaml.safe_load(Path(".github/dependabot.yml").read_text())["updates"]
     check_updates(updates)
+    assert all(entry.get("target-branch") == "test" for entry in updates)
     for ecosystem in ("npm", "pip"):
         with pytest.raises(AssertionError):
             check_updates([u for u in updates if u["package-ecosystem"] != ecosystem])
