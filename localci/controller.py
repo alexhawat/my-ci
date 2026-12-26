@@ -21,7 +21,7 @@ from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
-from localci.runner import Runner, redaction_values
+from localci.runner import Runner, discard_credentials, redaction_values
 from localci.store import PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
@@ -534,6 +534,14 @@ class Controller:
 
     async def worker(self):
         # Only the exclusive worker service may recover runs and manage containers.
+        def discard_work():
+            work = self.root / "work"
+            for directory in work.glob("*"):
+                if directory.is_dir() and not directory.is_symlink():
+                    discard_credentials(directory)
+            shutil.rmtree(work, ignore_errors=True)
+
+        await asyncio.to_thread(discard_work)
         await asyncio.to_thread(self.store.reconcile_results)
         await asyncio.to_thread(reconcile_legacy_reviews, self.store, self.root)
         runner = Runner(self.store, self.github, self.root, self.secrets)
@@ -544,19 +552,10 @@ class Controller:
         info = json.loads(output)
         self.capacity = {"cpus": info["NCPU"], "memory_gb": int(info["MemTotal"] / 2**30)}
         log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "ps", "-aq", "--filter", "label=localci.worker=true", stdout=asyncio.subprocess.PIPE
-        )
-        output, _ = await proc.communicate()
-        for name in output.decode().split():
-            await runner.cleanup(name)
-        # Lane fix containers carry the same label; a fix waits for this (``Fixer.ready``).
+        await runner.cleanup_networks(startup=True)
         self.containers_swept.set()
-        await runner.cleanup_networks()  # Per-run networks whose containers are already gone.
         self.deployment, self.update_unavailable = await updater.detect()
         await updater.reconcile(self.store)  # The helper that replaced the previous worker.
-        # A crash cannot leave decrypted CI/provider credentials in the data volume.
-        await asyncio.to_thread(shutil.rmtree, self.root / "work", ignore_errors=True)
         for row in await asyncio.to_thread(self.store.rows, "SELECT id FROM runs WHERE state='running'"):
             await asyncio.to_thread(
                 partial(
@@ -608,10 +607,10 @@ class Controller:
                         self.run_errors[rid] = (f"Run {rid[:8]} finalization failed: {exc}", time.time())
                     del active[task]
                 await asyncio.to_thread(self.expire_run_errors)
-                if not active and time.monotonic() - swept > NETWORK_SWEEP_SECONDS and sweep.done():
-                    # Networks whose removal lost a race with a slow container teardown. In the
-                    # background: a slow Docker daemon must not delay claiming the next run.
-                    # Removal only succeeds for networks no container is attached to.
+                if time.monotonic() - swept > NETWORK_SWEEP_SECONDS and sweep.done():
+                    # Check leases in the background so Docker cannot delay new claims.
+                    if sweep.exception() is not None:
+                        log.warning("Previous worker resource sweep failed")
                     swept = time.monotonic()
                     sweep = asyncio.create_task(
                         Runner(self.store, self.github, self.root, self.secrets).cleanup_networks()
@@ -656,4 +655,4 @@ class Controller:
             sweep.cancel()
             for task in active:
                 task.cancel()
-            await asyncio.gather(*active, return_exceptions=True)
+            await asyncio.gather(sweep, *active, return_exceptions=True)
