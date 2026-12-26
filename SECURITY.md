@@ -36,7 +36,9 @@ The frame is not trusted. It can send only the fixed message set of the hosted e
 | The dashboard session | Not the frame: opaque origin, no cookie, messages only. |
 | The editor socket | The dashboard container and the editor container. |
 
-The dashboard's **Update to latest** builds and starts whatever the deployment's `origin` serves on the update branch, with the execution worker's Docker socket, so it trusts that remote as much as a manual `git pull` and rebuild would. Like other dashboard writes, it requires the permitted Tailscale login and a matching `Origin`. It only fast-forwards, refuses a checkout with uncommitted tracked changes, and never starts while a run is active. Set `LOCALCI_SELF_UPDATE=0` to remove it.
+Dashboard updates trust the stable releases of `LOCALCI_UPDATE_REPO` (default `alexhawat/my-ci`). Choose this repository as carefully as a host administrator because its executor receives Docker access. The old `LOCALCI_UPDATE_BRANCH` setting has no effect. Set `LOCALCI_SELF_UPDATE=0` to disable updates.
+
+Verify a backup before confirming the release commit. The helper waits for active runs to finish, checks the tag against the confirmed commit and verifies the image digests and revision labels. It requires a fast-forward, a clean tracked checkout and an unchanged database schema. If startup fails, it attempts to restore the previous checkout and images. Recovery does not restore data. See [dashboard updates](README.md#updating-from-the-dashboard) for prerequisites and recovery steps.
 
 ## Supported versions
 

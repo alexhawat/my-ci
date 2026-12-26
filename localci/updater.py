@@ -1,22 +1,16 @@
-"""Update a Docker Compose deployment of my-ci to the latest upstream commit, from the dashboard.
-
-The dashboard only records the request. The execution worker, which owns the Docker socket,
-stops admitting runs, waits until no run is active, then starts a detached helper container from
-its own image. The helper fast-forwards the deployment's git checkout to the upstream branch,
-rebuilds the app and worker images with the new commit as ``LOCALCI_VERSION`` and recreates
-both services. The helper is not part of the Compose project, so it outlives the worker it
-replaces; the new worker records its outcome and removes it.
-
-Only the ``app`` and ``worker`` services are rebuilt. The CI worker, jobs and review images
-(``Dockerfile.worker``, ``Dockerfile.jobs``, ``scripts/build_review.sh``) are left as they are.
-"""
+"""Install an explicitly confirmed published release from a detached executor helper."""
 
 import asyncio
 import json
 import os
 import posixpath
+import re
 import shlex
+import signal
+import subprocess
 import time
+from contextlib import suppress
+from pathlib import Path
 
 KEY = "update"
 ACTIVE = ("requested", "running")
@@ -24,7 +18,8 @@ HELPER_LABEL = "localci.updater"
 HELPER_TIMEOUT = 3600
 LOG_LIMIT = 8000
 SOCKET = "/var/run/docker.sock"
-SERVICES = ("app", "worker")
+IMAGES = {"dashboard": ("app", "localci-controller:1"), "executor": ("worker", "localci-executor:1")}
+DOCKER_TIMEOUT = 5
 
 # The editor is an optional profile; the helper is not part of the Compose project and
 # cannot read the database, so it asks the app for the add-on flag. A failure of either
@@ -40,46 +35,191 @@ else
 fi
 """
 
-# Runs in the helper container as root, for the Docker socket. Git runs as the checkout's
-# owner so that no file in the checkout becomes root-owned.
-SCRIPT = (
-    r"""set -eu
-owner=$(stat -c %u:%g "$LOCALCI_CHECKOUT")
-checkout() {
-  setpriv --reuid="${owner%:*}" --regid="${owner#*:}" --clear-groups env HOME=/tmp \
-    git -c safe.directory="$LOCALCI_CHECKOUT" -C "$LOCALCI_CHECKOUT" "$@"
-}
-if [ -n "$(checkout status --porcelain --untracked-files=no)" ]; then
-  echo "The deployment checkout has uncommitted changes to tracked files. Commit or discard them, then update again." >&2
-  exit 3
-fi
-before=$(checkout rev-parse HEAD)
-checkout fetch --quiet origin "$LOCALCI_UPDATE_BRANCH"
-checkout merge --quiet --ff-only FETCH_HEAD
-after=$(checkout rev-parse HEAD)
-echo "localci-update: $before $after"
-if [ "$after" = "$LOCALCI_RUNNING_VERSION" ]; then
-  echo "Already running $after; nothing to rebuild."
-  exit 0
-fi
-eval "$LOCALCI_COMPOSE build --build-arg LOCALCI_VERSION=$after $LOCALCI_SERVICES"
-eval "$LOCALCI_COMPOSE up -d --no-build $LOCALCI_SERVICES"
-echo "Updated to $after."
-"""
-    + EDITOR_BLOCK
-)
+
+def upstream() -> str:
+    repo = os.environ.get("LOCALCI_UPDATE_REPO", "").strip() or "alexhawat/my-ci"
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*", repo):
+        raise ValueError("Invalid update repository")
+    return repo
+
+
+def validate(candidate: dict):
+    if (
+        candidate.get("repo") != upstream()
+        or not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", candidate.get("tag", ""))
+        or not re.fullmatch("[a-f0-9]{40}", candidate.get("sha", ""))
+        or any(not re.fullmatch("sha256:[a-f0-9]{64}", candidate.get(key, "")) for key in IMAGES)
+    ):
+        raise ValueError("Invalid release identity")
+
+
+def release(data: dict) -> dict:
+    """Parse only the canonical records appended by the protected release job."""
+    if data["draft"] is not False or data["prerelease"] is not False:
+        raise ValueError("Expected a published stable release")
+    repo = upstream()
+    lines = data["body"].splitlines()
+
+    def one(prefix):
+        values = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+        if len(values) != 1:
+            raise ValueError("Missing or ambiguous release metadata")
+        return values[0]
+
+    candidate = {"repo": repo, "tag": data["tag_name"], "sha": one("Source commit ")}
+    for image in IMAGES:
+        candidate[image] = one(f"- ghcr.io/{repo.lower()}/{image}@")
+    validate(candidate)
+    return candidate
+
+
+def install():
+    """Run from the existing executor image, never import code from the mounted checkout."""
+    checkout = Path(os.environ["LOCALCI_CHECKOUT"])
+    candidate = json.loads(os.environ["LOCALCI_RELEASE"])
+    validate(candidate)
+    source = "https://github.com/" + candidate["repo"]
+    sha = candidate["sha"]
+    compose = shlex.split(os.environ["LOCALCI_COMPOSE"])
+    owner = checkout.stat()
+
+    def run(*args, timeout=20):
+        with subprocess.Popen(args, stdout=subprocess.PIPE, start_new_session=True, text=True) as proc:
+            try:
+                output, _ = proc.communicate(timeout=timeout)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise
+            if proc.returncode:
+                raise RuntimeError(f"{args[0]} failed with status {proc.returncode}")
+            return output.strip()
+
+    def git(*args):
+        return run(
+            "setpriv",
+            f"--reuid={owner.st_uid}",
+            f"--regid={owner.st_gid}",
+            "--clear-groups",
+            "env",
+            "HOME=/tmp",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_NO_REPLACE_OBJECTS=1",
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(checkout),
+            *args,
+            timeout=90,
+        )
+
+    def verify_clean():
+        if git("status", "--porcelain", "--untracked-files=no"):
+            raise RuntimeError("The deployment checkout has uncommitted changes to tracked files.")
+
+    verify_clean()
+    before = git("rev-parse", "HEAD")
+    running = os.environ["LOCALCI_RUNNING_VERSION"]
+    if running and running != before:
+        raise RuntimeError("Checkout differs from running revision")
+    ref = "refs/tags/" + candidate["tag"]
+    if git("ls-remote", "--get-url", source + ".git") != source + ".git":
+        raise RuntimeError("Git URL rewrite refused")
+    git("fetch", "--quiet", "--no-tags", source + ".git", ref)
+    if git("rev-parse", "FETCH_HEAD^{commit}") != sha:
+        raise RuntimeError("Release tag moved")
+    git("merge-base", "--is-ancestor", before, sha)
+    for rev in (before, sha):
+        schema = re.findall(r"^SCHEMA_VERSION = ([0-9]+)$", git("show", rev + ":localci/store.py"), re.M)
+        if schema != [os.environ["LOCALCI_SCHEMA"]]:
+            raise RuntimeError("Schema change requires an offline upgrade with a verified backup")
+
+    def current(service):
+        container = run(*compose, "ps", "-q", service)
+        if not container:
+            raise RuntimeError(f"Missing {service} container")
+        return run("docker", "inspect", "--format", "{{.Image}}", container)
+
+    def check_config():
+        services = json.loads(run(*compose, "config", "--format", "json"))["services"]
+        for service, tag in [*IMAGES.values(), ("runtime-init", IMAGES["executor"][1])]:
+            if services[service]["image"] != tag:
+                raise RuntimeError("Unsupported Compose image override")
+        for service in ("app", "worker"):
+            health = services[service]["healthcheck"]
+            if health.get("disable") or health["test"][0] == "NONE":
+                raise RuntimeError("Healthcheck required")
+
+    check_config()
+    previous = {service: current(service) for service, _ in IMAGES.values()}
+    incoming = {}
+    for key, (service, _) in IMAGES.items():
+        image = f"ghcr.io/{candidate['repo'].lower()}/{key}@{candidate[key]}"
+        run("docker", "pull", image, timeout=300)
+        record = json.loads(run("docker", "image", "inspect", image))[0]
+        labels = record["Config"]["Labels"]
+        if (
+            image not in record["RepoDigests"]
+            or labels["org.opencontainers.image.revision"] != sha
+            or labels["org.opencontainers.image.source"] != source
+            or f"LOCALCI_VERSION={sha}" not in record["Config"]["Env"]
+        ):
+            raise RuntimeError("Unexpected release image")
+        incoming[service] = record["Id"]
+
+    def recreate(images):
+        # The initializer changes data ownership. Neither service may still be using it.
+        run(*compose, "stop", "app", "worker", timeout=180)
+        for service, tag in IMAGES.values():
+            run("docker", "tag", images[service], tag)
+        up = [*compose, "up", "-d", "--force-recreate", "--no-deps", "--no-build", "--pull", "never"]
+        run(*up, "runtime-init", timeout=60)
+        initializer = run(*compose, "ps", "-aq", "runtime-init")
+        if (
+            not initializer
+            or run("docker", "wait", initializer, timeout=180) != "0"
+            or run("docker", "inspect", "--format", "{{.Image}}", initializer) != images["worker"]
+        ):
+            raise RuntimeError("Runtime initialization failed")
+        run(*up, "--wait", "--wait-timeout", "180", "app", "worker", timeout=240)
+        for service, expected in images.items():
+            if current(service) != expected:
+                raise RuntimeError(f"Unexpected running {service} image")
+
+    verify_clean()
+    if git("rev-parse", "HEAD") != before:
+        raise RuntimeError("Deployment checkout changed during update")
+    print(f"localci-update: {before} {sha}", flush=True)
+    replacing = False
+    try:
+        git("merge", "--quiet", "--ff-only", sha)
+        if git("rev-parse", "HEAD") != sha:
+            raise RuntimeError("Unexpected checkout after fast-forward")
+        verify_clean()
+        check_config()
+        replacing = True
+        recreate(incoming)
+    except Exception:
+        if git("rev-parse", "HEAD") == sha:
+            git("reset", "--keep", before)
+        if git("rev-parse", "HEAD") != before:
+            raise RuntimeError("Rollback blocked by concurrent checkout changes") from None
+        if replacing:
+            recreate(previous)
+        print("Restored previous checkout and services.", flush=True)
+        raise
+    print(f"Updated to {sha}.", flush=True)
+    try:
+        run("sh", "-c", EDITOR_BLOCK, timeout=90)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print("Check the optional editor manually.")
 
 
 def version() -> str:
     """The commit this image was built from, or "" for a build that did not record it."""
     return os.environ.get("LOCALCI_VERSION", "").strip()
-
-
-def upstream() -> tuple[str, str]:
-    return (
-        os.environ.get("LOCALCI_UPDATE_REPO", "").strip() or "alexhawat/my-ci",
-        os.environ.get("LOCALCI_UPDATE_BRANCH", "").strip() or "main",
-    )
 
 
 def load(store) -> dict:
@@ -94,13 +234,13 @@ def save(store, value: dict):
     )
 
 
-def transition(store, allowed: tuple[str | None, ...], value: dict) -> bool:
+def transition(store, allowed: tuple[str | None, ...], value: dict, expected: dict | None = None) -> bool:
     """Replace the update state only if its current state is one of ``allowed``, atomically."""
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT value FROM settings WHERE key=?", (KEY,)).fetchone()
         current = json.loads(row[0]).get("state") if row else None
-        if current not in allowed:
+        if current not in allowed or (expected is not None and (not row or json.loads(row[0]) != expected)):
             return False
         db.execute(
             "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -131,6 +271,13 @@ def deployment(inspect: dict) -> tuple[dict | None, str]:
         not posixpath.isabs(f) or posixpath.commonpath([directory, f]) != directory for f in files
     ):
         return None, "Self-update needs every Compose file inside the project directory."
+    if (
+        posixpath.normpath(directory) != directory
+        or directory in ("/", "/app")
+        or directory.startswith("/app/")
+        or files != [directory + "/compose.yaml"]
+    ):
+        return None, "Self-update requires the standard compose.yaml outside the helper runtime."
     socket = next(
         (m["Source"] for m in inspect.get("Mounts", []) if m.get("Destination") == SOCKET),
         "",
@@ -146,7 +293,10 @@ def deployment(inspect: dict) -> tuple[dict | None, str]:
     }, ""
 
 
-def helper_command(target: dict, name: str, branch: str, running: str) -> list[str]:
+def helper_command(target: dict, name: str, candidate: dict, running: str) -> list[str]:
+    from localci.store import SCHEMA_VERSION
+
+    validate(candidate)
     compose = shlex.join(
         [
             "docker",
@@ -177,27 +327,51 @@ def helper_command(target: dict, name: str, branch: str, running: str) -> list[s
         "-e",
         f"LOCALCI_CHECKOUT={target['directory']}",
         "-e",
-        f"LOCALCI_UPDATE_BRANCH={branch}",
+        f"LOCALCI_UPDATE_REPO={upstream()}",
+        "-e",
+        f"LOCALCI_RELEASE={json.dumps(candidate)}",
+        "-e",
+        f"LOCALCI_SCHEMA={SCHEMA_VERSION}",
         "-e",
         f"LOCALCI_RUNNING_VERSION={running}",
         "-e",
         f"LOCALCI_COMPOSE={compose}",
-        "-e",
-        f"LOCALCI_SERVICES={' '.join(SERVICES)}",
         "--entrypoint",
-        "sh",
+        "python",
         target["image"],
-        "-c",
-        SCRIPT,
+        "-I",
+        "/app/localci/updater.py",
     ]
 
 
-async def docker(*args: str) -> tuple[int, str]:
+async def docker(*args: str, max_seconds: float | None = None) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
-        "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        "docker",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
-    output, _ = await proc.communicate()
-    return proc.returncode or 0, output.decode(errors="replace")
+    # Keep draining while killing the group. A descendant can inherit the
+    # pipes even after the Docker CLI itself has exited.
+    drain = asyncio.create_task(proc.communicate())
+    try:
+        output, error = await asyncio.wait_for(
+            asyncio.shield(drain), max_seconds if max_seconds is not None else DOCKER_TIMEOUT
+        )
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with suppress(TimeoutError, OSError):
+            await asyncio.wait_for(drain, 2)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), 2)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return 124, "Docker command timed out"
+    if args[0] == "logs":
+        output += error
+    return proc.returncode or 0, (error if proc.returncode else output).decode(errors="replace")
 
 
 async def detect() -> tuple[dict | None, str]:
@@ -217,17 +391,36 @@ async def start(store, target: dict | None, reason: str):
     if state.get("state") != "requested":
         return
     if target is None:
-        save(store, {**state, "state": "failed", "finished": time.time(), "error": reason})
-        return
-    _, branch = upstream()
-    name = f"{target['project']}-update-{int(time.time())}"
-    code, output = await docker(*helper_command(target, name, branch, version())[1:])
-    if code:
-        save(
-            store, {**state, "state": "failed", "finished": time.time(), "error": output.strip()[-LOG_LIMIT:]}
+        transition(
+            store,
+            ("requested",),
+            {**state, "state": "failed", "finished": time.time(), "error": reason},
+            state,
         )
         return
-    save(store, {**state, "state": "running", "started": time.time(), "helper": name, "from": version()})
+    candidate = state.get("release", {})
+    try:
+        validate(candidate)
+        if state.get("from") != version():
+            raise ValueError("Running revision changed")
+    except (TypeError, ValueError, AttributeError):
+        transition(
+            store,
+            ("requested",),
+            {**state, "state": "failed", "finished": time.time(), "error": "Release confirmation expired."},
+            state,
+        )
+        return
+    name = f"{target['project']}-update-{time.time_ns()}"
+    running = {**state, "state": "running", "started": time.time(), "helper": name}
+    if not transition(store, ("requested",), running, state):
+        return
+    code, output = await docker(*helper_command(target, name, candidate, version())[1:], max_seconds=15)
+    if code and code != 124:
+        save(
+            store,
+            {**running, "state": "failed", "finished": time.time(), "error": output.strip()[-LOG_LIMIT:]},
+        )
 
 
 async def reconcile(store):
@@ -237,6 +430,8 @@ async def reconcile(store):
         return
     name = state.get("helper", "")
     code, output = await docker("inspect", "--format", "{{json .State}}", name)
+    if code and "No such" not in output:
+        return  # Keep draining when the daemon cannot tell us whether the helper is active.
     if code:
         save(
             store,
@@ -247,8 +442,28 @@ async def reconcile(store):
     if status.get("Running"):
         if time.time() - state.get("started", time.time()) < HELPER_TIMEOUT:
             return
-        await docker("kill", name)
+        if (await docker("kill", name))[0]:
+            return
         exit_code, timed_out = None, True
+    elif (
+        status.get("Status") != "exited"
+        or not status.get("StartedAt")
+        or str(status["StartedAt"]).startswith("0001-01-01")
+    ):
+        # A timed-out docker run can leave a created container with exit code zero.
+        # Never force-remove it if the daemon started it after the inspection.
+        if (await docker("rm", name))[0]:
+            return
+        save(
+            store,
+            {
+                **state,
+                "state": "failed",
+                "finished": time.time(),
+                "error": "The update helper did not start or complete normally.",
+            },
+        )
+        return
     else:
         exit_code, timed_out = status.get("ExitCode"), False
     _, log = await docker("logs", "--tail", "200", name)
@@ -260,6 +475,8 @@ async def reconcile(store):
             parts = line.split()
             if len(parts) == 3:
                 result["checkout_from"], result["to"] = parts[1], parts[2]
+    if state.get("release"):
+        result["to"] = state["release"]["sha"]
     if exit_code == 0:
         result["state"] = "succeeded"
     else:
@@ -271,3 +488,7 @@ async def reconcile(store):
             else (lines[-1] if lines else f"The update helper exited with status {exit_code}.")
         )
     save(store, result)
+
+
+if __name__ == "__main__":
+    install()

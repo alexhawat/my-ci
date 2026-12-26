@@ -688,26 +688,22 @@ def register_dashboard(app, controller, repo_name, get_run):
 
     latest: dict = {}
 
-    async def latest_commit() -> dict:
-        """The upstream branch head, cached for five minutes; errors are cached for one."""
-        if latest and time.time() - latest["fetched"] < (300 if latest.get("sha") else 60):
-            return latest
-        repo, branch = updater.upstream()
+    async def latest_release(*, fresh=False) -> dict:
+        if not fresh and latest and time.time() - latest["fetched"] < (300 if latest.get("sha") else 60):
+            return latest.copy()
         try:
-            data = await controller.github.request("GET", f"repos/{repo}/commits/{branch}")
-            commit = data["commit"]
-            when = datetime.fromisoformat(commit["committer"]["date"].replace("Z", "+00:00"))
+            repo = updater.upstream()
+            data = await controller.github.request("GET", f"repos/{repo}/releases/latest")
+            value = updater.release(data)
+            when = datetime.fromisoformat(data["published_at"].replace("Z", "+00:00"))
+            value.update(date=when.timestamp(), url=f"https://github.com/{repo}/releases/tag/{value['tag']}")
+        except (RuntimeError, httpx.HTTPError, KeyError, TypeError, ValueError, OSError, AttributeError):
             value = {
-                "sha": data["sha"],
-                "message": commit["message"].splitlines()[0][:200] if commit["message"] else "",
-                "date": when.timestamp(),
-                "url": data.get("html_url", f"https://github.com/{repo}/commit/{data['sha']}"),
+                "error": "No verified release available. Check the update repository and release metadata."
             }
-        except (RuntimeError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            value = {"error": f"Could not read {repo}@{branch} from GitHub: {exc}"}
         latest.clear()
-        latest.update(value, repo=repo, branch=branch, fetched=time.time())
-        return latest
+        latest.update(value, fetched=time.time())
+        return latest.copy()
 
     def update_status() -> dict:
         worker = controller.status()
@@ -715,6 +711,8 @@ def register_dashboard(app, controller, repo_name, get_run):
         unavailable = worker.get("update_unavailable", "The execution worker does not support updates yet.")
         if not worker["online"]:
             unavailable = "The execution worker is offline."
+        elif not unavailable and worker.get("update_protocol") != 1:
+            unavailable = "Upgrade the worker manually to enable confirmed releases."
         return {
             "current": worker.get("version") or updater.version(),
             "update": updater.load(store),
@@ -725,30 +723,45 @@ def register_dashboard(app, controller, repo_name, get_run):
     @app.get("/api/update")
     async def get_update():
         status = await asyncio.to_thread(update_status)
-        return {**status, "latest": {k: v for k, v in (await latest_commit()).items() if k != "fetched"}}
+        return {**status, "latest": {k: v for k, v in (await latest_release()).items() if k != "fetched"}}
 
     @app.post("/api/update")
-    def request_update(request: Request):
-        status = update_status()
+    async def request_update(request: Request, confirmation: dict | None = None):
+        status = await asyncio.to_thread(update_status)
         if status["unavailable"]:
             raise HTTPException(400, status["unavailable"])
+        if not confirmation:
+            raise HTTPException(400, "Confirm the exact published release")
+        release = await latest_release(fresh=True)
+        status = await asyncio.to_thread(update_status)
+        identity = {key: release.get(key) for key in ("repo", "tag", "sha", *updater.IMAGES)}
+        if (
+            status["unavailable"]
+            or not release.get("sha")
+            or confirmation != {**identity, "from": status["current"]}
+            or release["sha"] == status["current"]
+        ):
+            raise HTTPException(409, "The release or deployment changed. Refresh and confirm again.")
         value = {
+            "release": identity,
             "state": "requested",
             "requested": time.time(),
             "requested_by": request.headers.get("tailscale-user-login", ""),
             "from": status["current"],
         }
-        if not updater.transition(store, (None, "succeeded", "failed", "cancelled"), value):
+        if not await asyncio.to_thread(
+            updater.transition, store, (None, "succeeded", "failed", "cancelled"), value
+        ):
             raise HTTPException(409, "An update is already pending or running")
         logger.info("Dashboard update requested", extra=log_context("update"))
-        controller.notify()
-        return update_status()
+        await asyncio.to_thread(controller.notify)
+        return await asyncio.to_thread(update_status)
 
     @app.delete("/api/update")
     def cancel_update():
         state = updater.load(store)
         if not updater.transition(
-            store, ("requested",), {**state, "state": "cancelled", "finished": time.time()}
+            store, ("requested",), {**state, "state": "cancelled", "finished": time.time()}, state
         ):
             raise HTTPException(409, "Only an update that has not started can be cancelled")
         logger.info("Pending dashboard update cancelled", extra=log_context("update"))

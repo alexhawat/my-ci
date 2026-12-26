@@ -3,6 +3,7 @@ version: 2
 # Minor and patch updates are batched into one pull request per ecosystem;
 # majors arrive on their own. Dependabot pull requests cannot receive the
 # reviewer's API key, so they are gated by CI only (see mergecraft.yml).
+# Version updates go to test. GitHub opens security updates against main.
 updates:
   - package-ecosystem: github-actions
     target-branch: test
@@ -46,6 +47,7 @@ updates:
       default-days: 7
 
   - package-ecosystem: npm
+    target-branch: test
     directory: /tests/browser
     schedule:
       interval: weekly
@@ -57,6 +59,7 @@ updates:
 
   # Keep review-sdk.txt hash-locked using the compile command in its header.
   - package-ecosystem: pip
+    target-branch: test
     directory: /.github/requirements
     schedule:
       interval: weekly

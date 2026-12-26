@@ -259,25 +259,15 @@ A workflow in which no job ran is reported as skipped and named in the run summa
 
 ### Updating from the dashboard
 
-**Execution settings → my-ci version** shows the commit the running images were built from and the latest commit on `alexhawat/my-ci@main`. **Update to latest** does what you would otherwise do by hand. New runs pause, and active runs finish first; an update that has not started yet can be cancelled. Then the execution worker starts a short-lived helper container from its own image. The helper:
+**Execution settings → my-ci version** compares the running revision with the latest published stable GitHub release. Verify a current backup before updating. Confirm the full commit shown in the dialog. The server checks the repository, tag, source SHA, running revision and both GHCR image digests again before queuing. New runs pause while active runs finish. You can cancel until the helper starts.
 
-1. fast-forwards the deployment's git checkout to the upstream branch;
-2. rebuilds the `app` and `worker` images with `LOCALCI_VERSION` set to the new commit;
-3. recreates both services.
+Self-update requires the standard Compose file and image names, a clean tracked checkout, public HTTPS Git and GHCR access, and a release produced by the protected release workflow. Missing release metadata disables the button. The detached helper uses the configured repository independently of the checkout remote. It checks the release tag against the confirmed commit, verifies both images by digest and revision, and requires a fast-forward with the same database schema version. Use the offline upgrade procedure for schema changes or custom Compose overlays.
 
-The dashboard is unavailable for about a minute. The new worker records the result and the helper's log, which the panel shows. Runs resume after the update, and also after a failed one.
-
-The update needs:
-
-- a Compose deployment from a git checkout, with every Compose file inside the project directory;
-- an `origin` remote the host can fetch without a prompt;
-- no uncommitted changes to tracked files. Untracked files such as `.env` and `runtime/` are left alone.
-
-Git runs as the checkout's owner. The update fast-forwards only; a checkout with local commits is refused rather than merged. It rebuilds only the dashboard and execution worker images. When a release changes `Dockerfile.worker`, `Dockerfile.jobs` or the review build, rebuild those by hand as in the quick start; the release notes say when. Images built by hand show an unrecorded version until the first dashboard update, unless built with `--build-arg LOCALCI_VERSION=$(git rev-parse HEAD)`.
+The helper recreates the dashboard and worker with their runtime initializer, waits for both health checks and checks the running image IDs. The dashboard is temporarily unavailable. On failure it attempts to restore the previous checkout and running image IDs and repeats the health checks. If recovery fails, inspect the helper log and recover manually from your verified backup before resuming work. Self-update does not restore data or rebuild the CI worker, jobs or review images.
 
 This release moves the pinned mergeCraft revision to one with hosted mode, so after updating run `bash scripts/build_review.sh` and then `docker compose --profile mergecraft up -d editor`. Until then the mergeCraft tab says the review image is older than the editor, and reviews keep running on the old image.
 
-- `LOCALCI_UPDATE_REPO` and `LOCALCI_UPDATE_BRANCH` (optional): the repository whose latest commit is shown, default `alexhawat/my-ci`, and the branch to fetch from `origin`, default `main`.
+- `LOCALCI_UPDATE_REPO` selects a trusted GitHub repository, default `alexhawat/my-ci`. Its executor receives Docker access. The old `LOCALCI_UPDATE_BRANCH` setting has no effect.
 - `LOCALCI_SELF_UPDATE=0` turns the button off.
 
 ### Agent access (API + MCP)
@@ -399,23 +389,41 @@ The dashboard provides structured output, raw output, redacted log export, failu
 
 ## Backup and recovery
 
-Create a consistent archive containing the SQLite database and encryption key:
+Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.
+
+### Create an encrypted backup
+
+Use an independent Fernet key. Keep it outside both the data volume and backup directory, with a separate recovery copy. Losing the key makes the archive unusable. For example, with the project dependencies installed, set `BACKUP_KEY` to a new absolute path in a private directory outside the checkout and generate the key once. The exclusive create prevents accidental overwrite.
 
 ```sh
-docker compose exec -T app python /app/backup.py
+umask 077
+uv run --frozen python -c 'import sys; from cryptography.fernet import Fernet; open(sys.argv[1], "xb").write(Fernet.generate_key())' "${BACKUP_KEY:?}"
 ```
 
-Archives are written below `/data/backups` with mode 0600 and appear under their final name only once complete. The tool reads the database read-only and never migrates it, so it is safe to run a newer release's tool before upgrading. It fails without creating anything if the database or encryption key is missing. The data volume must support hard links (ordinary Docker named volumes do). Logs and artifacts are omitted. Copy archives out of the container for safekeeping, for example `docker compose cp app:/data/backups/<archive> .`. Keep the database and encryption key together; stored credentials cannot be decrypted without the matching key.
-
-To restore, stop both services (`docker compose stop`) and copy a trusted archive created by this tool into the checkout root. Run the following from the checkout root, since Compose needs `compose.yaml` and `.env` there; it extracts the archive into the data volume and removes obsolete SQLite WAL/SHM sidecars:
+Set `BACKUP_KEY` to the absolute path of the private key file and `BACKUP_DIR` to an existing, dedicated off-volume directory. On Linux, grant the app identity (UID 10002) read access to the mode 0600 key and write access to the directory. The destination filesystem must support file locking, hard links and directory sync. Use a separate directory for each installation and backup key.
 
 ```sh
-docker compose run --rm --no-deps -T -v "$PWD:/restore:ro" app sh -c \
-  'tar -xzf /restore/<archive> -C /data && rm -f /data/localci.db-wal /data/localci.db-shm'
-docker compose up -d
+docker compose run --rm --no-deps -T \
+  -v "${BACKUP_KEY:?}:/run/backup.key:ro" -v "${BACKUP_DIR:?}:/archive" \
+  app python /app/backup.py --key-file /run/backup.key --destination /archive --keep 7
 ```
 
-The archive contains `localci.db` and `encryption.key` at its top level; delete the copy in the checkout root afterwards. Keep `runtime/github-token` separately or rerun `login.sh`.
+The command prints the completed archive path. It reads a consistent SQLite snapshot without migrating the source. It encrypts the database and `encryption.key` together, verifies the archive, then publishes it with mode 0600. It keeps seven encrypted backups by default. Without a destination it uses `/data/backups` on the same volume. Missing keys or damaged history block creation. Preserve suspect files separately and investigate before retrying. Allow room for a temporary database and several in-memory copies of the compressed archive. Logs, artifacts and the host GitHub token are separate.
+
+### Rehearse recovery
+
+Set `ARCHIVE` to the printed filename alone and `RESTORE_DIR` to an existing private staging directory writable by UID 10002. The child directory `restored` must not exist.
+
+```sh
+docker compose run --rm --no-deps -T \
+  -v "${BACKUP_KEY:?}:/run/backup.key:ro" -v "${BACKUP_DIR:?}:/archive:ro" \
+  -v "${RESTORE_DIR:?}:/stage" app python /app/backup.py \
+  --key-file /run/backup.key --restore "/archive/${ARCHIVE:?}" --destination /stage/restored
+```
+
+For a trusted pre-upgrade plaintext archive only, replace `--key-file /run/backup.key --restore` with `--restore-trusted-legacy` and omit the backup key mount. Legacy archives are unauthenticated and never rotated automatically. Protect them until encrypted recovery is verified.
+
+Test the restored database and key in isolation. For recovery, stop all services, preserve the current volume, and copy the restored pair to a clean volume with no old SQLite sidecars. Restore the matching configuration and `runtime/github-token` or rerun `login.sh`. Start runtime-init before the dashboard and worker, then check login, settings and queue state before reopening access.
 
 ## Development
 
