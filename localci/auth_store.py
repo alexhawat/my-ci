@@ -64,20 +64,45 @@ class AuthStore:
         self._after_auth_write()
         return AuthUser(user_id, normalized, None, "local")
 
-    def upsert_github_user(self, login: str, email: str | None) -> AuthUser:
-        login_key = login.strip()
-        rows = self.store.rows("SELECT * FROM auth_users WHERE github_login=? COLLATE NOCASE", (login_key,))
-        if rows:
-            row = rows[0]
-            return AuthUser(row["id"], row["email"], row["github_login"], row["provider"])
-        user_id = uuid.uuid4().hex
-        normalized = (email or f"{login_key}@users.noreply.github.com").strip().casefold()
-        created = time.time()
+    def relink_github_user(self, user_id: str, github_id: int) -> None:
+        """Offline only. The operator must independently verify both IDs."""
+        if type(github_id) is not int or not 0 < github_id < 2**63:
+            raise ValueError("Invalid GitHub ID")
         try:
-            self.store.execute(
-                "INSERT INTO auth_users(id,email,password_hash,github_login,provider,created) VALUES(?,?,?,?,?,?)",
-                (user_id, normalized, "", login_key, "github", created),
-            )
+            with self.store.connect() as db:
+                changed = db.execute(
+                    "UPDATE auth_users SET provider_id=? WHERE id=? AND provider='github' AND provider_id IS NULL",
+                    (github_id, user_id),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError("Expected an unlinked GitHub user")
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("GitHub ID already linked") from exc
+
+    def upsert_github_user(self, github_id: int, login: str, email: str | None) -> AuthUser:
+        if type(github_id) is not int or not 0 < github_id < 2**63:
+            raise ValueError("Invalid GitHub ID")
+        login_key = login.strip()
+        normalized = (email or f"{github_id}@users.noreply.github.com").strip().casefold()
+        try:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT id,email FROM auth_users WHERE provider='github' AND provider_id=?", (github_id,)
+                ).fetchone()
+                if row:
+                    db.execute("UPDATE auth_users SET github_login=? WHERE id=?", (login_key, row["id"]))
+                    return AuthUser(row["id"], row["email"], login_key, "github")
+                if db.execute(
+                    "SELECT 1 FROM auth_users WHERE provider='github' AND provider_id IS NULL AND github_login=? COLLATE NOCASE",
+                    (login_key,),
+                ).fetchone():
+                    raise ValueError("Legacy GitHub login requires operator verification")
+                user_id = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO auth_users(id,email,github_login,provider,created,provider_id) VALUES(?,?,?,?,?,?)",
+                    (user_id, normalized, login_key, "github", time.time(), github_id),
+                )
         except sqlite3.IntegrityError as exc:
             raise ValueError("That GitHub identity conflicts with an existing account") from exc
         return AuthUser(user_id, normalized, login_key, "github")
@@ -250,16 +275,22 @@ class AuthStore:
 
         prune_auth_tables(self.store)
 
-    def save_oauth_state(self, state: str) -> None:
-        self.store.execute("INSERT INTO auth_oauth_states(state,created) VALUES(?,?)", (state, time.time()))
+    def save_oauth_state(self, state: str, challenge: str, next_path: str) -> None:
+        self.store.execute(
+            "INSERT INTO auth_oauth_states(state,created,challenge,next_path) VALUES(?,?,?,?)",
+            (state, time.time(), challenge, next_path),
+        )
         self._after_auth_write()
 
-    def consume_oauth_state(self, state: str, *, max_age: int = 600) -> bool:
-        rows = self.store.rows("SELECT created FROM auth_oauth_states WHERE state=?", (state,))
-        if not rows:
-            return False
-        self.store.execute("DELETE FROM auth_oauth_states WHERE state=?", (state,))
-        return time.time() - rows[0]["created"] <= max_age
+    def consume_oauth_state(self, state: str, challenge: str, max_age: int) -> str | None:
+        with self.store.connect() as db:
+            row = db.execute(
+                "DELETE FROM auth_oauth_states WHERE state=? AND challenge=? RETURNING created,next_path",
+                (state, challenge),
+            ).fetchone()
+            if row and 0 <= time.time() - row["created"] < max_age:
+                return row["next_path"]
+            return None
 
     def reserve_login(self, key: str, config: AuthConfig) -> float | None:
         """Charge in-flight checks as failures so concurrent requests cannot bypass the cap."""

@@ -127,7 +127,7 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 - `MYCI_SESSION_MAX_AGE` (optional): session lifetime in seconds, default `604800` (seven days).
 - `MYCI_SECURE_COOKIES` (optional): force `Secure` cookies; defaults to on when `LOCALCI_URL` uses HTTPS.
 - `MYCI_GITHUB_CLIENT_ID` and `MYCI_GITHUB_CLIENT_SECRET`: GitHub OAuth app credentials for “Sign in with GitHub”. Set the callback URL to `{LOCALCI_URL}/auth/github/callback`.
-- `MYCI_GITHUB_ALLOWLIST` (required when GitHub OAuth credentials are set): comma-separated allowed GitHub logins or `org:ORG_NAME` entries.
+- `MYCI_GITHUB_ALLOWLIST` (required when GitHub OAuth credentials are set): comma-separated numeric GitHub account IDs such as `id:42` or active membership in `org:ORG_NAME`. Each grant gives full dashboard access. Bare logins prevent startup.
 - `MYCI_LOCAL_AUTH_ENABLED`: enable the email/password form.
 - `MYCI_SIGNUP_ENABLED` (optional): allow self-registration when `MYCI_LOCAL_AUTH_ENABLED` is also on, default off.
 - `MYCI_SIGNUP_ALLOWLIST` (required when signup is on): comma-separated email addresses and/or `@domain` suffixes allowed to register.
@@ -143,6 +143,14 @@ Off by default. When `MYCI_AUTH_ENABLED` is true, the dashboard and API require 
 Self-service signup is email-verified: `POST /auth/signup` accepts only an email and emails a one-time link; opening the link shows a password form; the account is created only after `POST /auth/signup/verify` succeeds.
 - `MYCI_ADMIN_EMAIL` and `MYCI_ADMIN_PASSWORD` (optional): seed the first local admin on startup when no such user exists.
 - `MYCI_LOGIN_MAX_FAILURES` and `MYCI_LOGIN_LOCKOUT_SECONDS` (optional): local login rate limits.
+
+**Upgrading GitHub login to schema 14**
+
+1. Stop all database writers, back up the data volume and verify a restore in isolation. Set `LOCALCI_URL` to the external HTTP(S) base including any proxy prefix. Use HTTPS beyond local development. Register the matching callback shown above. A login attempt expires after ten minutes and starting another in the same browser replaces its verifier.
+2. Independently confirm each numeric ID using trusted historical records or the known owner's authenticated GitHub profile through a verified channel. A lookup of the old login alone is unsafe because logins can be reassigned. Replace individual grants with `id:NUMBER`. Review organization grants separately.
+3. Before allowing traffic, run `python -m localci.oauth_identity /data/localci.db list` in the upgraded environment with the existing data volume mounted. This migrates the database, clears in-flight OAuth attempts, revokes legacy GitHub sessions and lists unlinked dashboard IDs with their former logins. Local accounts are preserved.
+4. For each confirmed pair run `python -m localci.oauth_identity /data/localci.db relink USER_ID --verified-github-id NUMBER`. Unconfirmed accounts remain unlinked. Duplicate assignments and changes to existing links are refused. Resolve account conflicts offline. Restart services and check sign-in with the verified account.
+5. For rollback, stop all services and restore the verified pre-upgrade volume before running the older release. Keep GitHub login disabled on that release because it trusts mutable logins. Keep dashboard authentication enabled with a tested local admin.
 
 Create additional local users with `docker compose exec app python -m localci.auth_cli create-user --email you@example.com`.
 

@@ -1,0 +1,42 @@
+# Only the integration branch `test` may merge into `main`.
+name: Merge source
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+concurrency:
+  group: merge-source-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-source:
+    name: Merge source (test only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify merge source branch
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          ALLOWED_HEAD: test
+        run: |
+          set -euo pipefail
+          if [ "${HEAD_REPO}" = "${BASE_REPO}" ] && [ "${HEAD_REF}" = "${ALLOWED_HEAD}" ]; then
+            {
+              echo "### Merge source"
+              echo "Pull request head \`${HEAD_REF}\` from this repository is allowed to merge into \`main\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          {
+            echo "### Merge source"
+            echo "Only branch \`${ALLOWED_HEAD}\` from \`${BASE_REPO}\` may merge into \`main\`."
+            echo "This pull request uses \`${HEAD_REF}\` from \`${HEAD_REPO}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "::error title=Merge source (test only)::Only branch ${ALLOWED_HEAD} from ${BASE_REPO} may merge into main (got ${HEAD_REF} from ${HEAD_REPO})."
+          exit 1

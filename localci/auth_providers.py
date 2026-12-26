@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class OAuthIdentity:
+    github_id: int
     login: str
     email: str | None
 
@@ -42,16 +43,18 @@ class GitHubOAuthProvider(AuthProvider):
             scope += " read:org"
         return scope
 
-    def authorize_url_for(self, config: AuthConfig, state: str, redirect_uri: str) -> str:
+    def authorize_url_for(self, config: AuthConfig, state: str, redirect_uri: str, challenge: str) -> str:
         params = {
             "client_id": config.github_client_id,
             "redirect_uri": redirect_uri,
             "scope": self.oauth_scope(config),
             "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
         }
         return f"{self.authorize_url}?{urlencode(params)}"
 
-    async def exchange(self, config: AuthConfig, code: str, redirect_uri: str) -> str:
+    async def exchange(self, config: AuthConfig, code: str, redirect_uri: str, verifier: str) -> str:
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 self.token_url,
@@ -60,6 +63,7 @@ class GitHubOAuthProvider(AuthProvider):
                     "client_id": config.github_client_id,
                     "client_secret": config.github_client_secret,
                     "code": code,
+                    "code_verifier": verifier,
                     "redirect_uri": redirect_uri,
                 },
             )
@@ -89,7 +93,10 @@ class GitHubOAuthProvider(AuthProvider):
         login = user.get("login")
         if not isinstance(login, str) or not login:
             raise RuntimeError("GitHub user response missing login")
-        return OAuthIdentity(login=login, email=email)
+        github_id = user.get("id")
+        if type(github_id) is not int or not 0 < github_id < 2**63:
+            raise RuntimeError("GitHub user response missing numeric ID")
+        return OAuthIdentity(github_id=github_id, login=login, email=email)
 
     def _verified_email(self, emails: list) -> str | None:
         verified = [item for item in emails if item.get("verified") is True and item.get("email")]
@@ -100,10 +107,9 @@ class GitHubOAuthProvider(AuthProvider):
             return verified[0]["email"]
         return None
 
-    async def allowed(self, config: AuthConfig, access_token: str, login: str) -> bool:
+    async def allowed(self, config: AuthConfig, access_token: str, github_id: int) -> bool:
         if not config.github_allowlist:
             return False
-        login_cf = login.casefold()
         for entry in config.github_allowlist:
             if entry.startswith("org:"):
                 org = entry[4:].strip()
@@ -111,7 +117,7 @@ class GitHubOAuthProvider(AuthProvider):
                     continue
                 if await self._member_of(access_token, org):
                     return True
-            elif entry.casefold() == login_cf:
+            elif entry == f"id:{github_id}":
                 return True
         return False
 

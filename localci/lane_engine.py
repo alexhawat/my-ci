@@ -36,7 +36,7 @@ from localci.auto_merge import (
     local_refusal,
     merge_error,
 )
-from localci.github import GitHubError
+from localci.github import GitHubError, github_session
 from localci.lane_agent import fix_model
 from localci.lane_diagnose import (
     MAX_UPDATES,
@@ -275,6 +275,10 @@ class LaneEngine:
         return True
 
     async def run_once(self):
+        async with github_session(self.github):
+            await self._run_once()
+
+    async def _run_once(self):
         repos = await asyncio.to_thread(
             self.store.rows, "SELECT name,enabled,config FROM repos ORDER BY name"
         )

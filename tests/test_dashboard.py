@@ -785,7 +785,7 @@ def test_merge_button_merges_the_reviewed_commit_and_reports_refusals(client):
 
     response = http.post("/api/repos/o/r/prs/1/merge", json=body)
     assert response.status_code == 200 and response.json() == {"merged": True, "sha": "d" * 40}
-    c.github.merge.assert_awaited_once_with("o/r", 1, "a" * 40, "squash")
+    c.github.merge.assert_awaited_once_with("o/r", 1, "a" * 40, "squash", interactive=True)
     assert [(r["id"], r["pr_merged"]) for r in http.get("/api/state").json()["runs"]] == [(rid, True)]
     # The merged PR leaves the list at once and GitHub is asked again for the rest.
     assert [p["number"] for p in http.get("/api/prs").json()["prs"]] == [2]
