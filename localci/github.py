@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -372,6 +372,19 @@ class GitHub:
         return token
 
     async def request(self, method: str, path: str, *, credential: str | None = None, **kwargs) -> Any:
+        # Treat caller input as a relative API resource only. Check before HTTPX
+        # normalizes dot segments, then verify the actual destination before sending.
+        resource = unquote(path.partition("?")[0])
+        if (
+            not resource
+            or resource.startswith("/")
+            or ":" in resource.split("/", 1)[0]
+            or "\\" in resource
+            or "#" in path
+            or any(part in (".", "..") for part in resource.split("/"))
+            or any(ord(char) < 32 for char in resource)
+        ):
+            raise ValueError("Invalid GitHub API resource")
         token = credential or self.token()
         identity = hashlib.sha256(token.encode()).digest()
         remaining = self._limited.get(identity, 0) - time.monotonic()
@@ -387,10 +400,17 @@ class GitHub:
             if self._client is None:
                 self._client = httpx.AsyncClient(base_url="https://api.github.com/", timeout=40)
             client = self._client
-            key = identity, str(client.build_request(method, path, params=kwargs.get("params")).url)
+            request = client.build_request(method, path, headers=headers, **kwargs)
+            if (
+                request.url.scheme != "https"
+                or request.url.netloc != b"api.github.com"
+                or request.url.userinfo
+            ):
+                raise ValueError("Invalid GitHub API origin")
+            key = identity, str(request.url)
             cached = self._cache.get(key) if method == "GET" else None
             if cached:
-                headers["If-None-Match"] = cached[0]
+                request.headers["If-None-Match"] = cached[0]
             # Only reads may replay here. Writes must return to the caller for
             # reconciliation and a new authorization, even on a lost response.
             read = method == "GET" or (
@@ -399,13 +419,13 @@ class GitHub:
                 and kwargs.get("json", {}).get("query", "").lstrip().startswith("query")
             )
             for attempt in range(3):
-                response = await client.request(method, path, headers=headers, **kwargs)
+                response = await client.send(request, follow_redirects=False)
                 status = response.status_code
                 if status == 304:
                     if not cached:
                         raise RuntimeError("GitHub returned 304 without a cached response")
                     return json.loads(cached[1])
-                if status < 400:
+                if 200 <= status < 300:
                     result = response.json() if response.content else None
                     if method == "GET":
                         self._cache.pop(key, None)

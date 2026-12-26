@@ -186,3 +186,28 @@ async def test_retryable_405_with_retry_after_keeps_reason_and_wait(feed):
             await github.merge("o/r", 1, "a" * 40, "merge")
         assert caught.value.retryable and 590 < caught.value.retry_after <= 600
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "https://other.invalid/info",
+        "//other.invalid/info",
+        "repos/o/r/../other",
+        "repos/o/r/%2e%2e/other",
+        "repos/o/r#fragment",
+    ],
+)
+async def test_transport_rejects_non_api_resources_before_sending(feed, resource):
+    github, _, requests, _, _ = feed
+    with pytest.raises(ValueError, match="Invalid GitHub API"):
+        await github.request("GET", resource)
+    assert not requests
+
+
+async def test_transport_never_follows_redirects(feed):
+    github, responses, requests, _, _ = feed
+    responses.append(httpx.Response(302, headers={"Location": "https://other.invalid/"}))
+    with pytest.raises(GitHubError, match="302"):
+        await github.request("GET", "repos/o/r")
+    assert [str(r.url) for r in requests] == ["https://api.github.com/repos/o/r"]
