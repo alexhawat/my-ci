@@ -20,19 +20,18 @@ class AgentRepoPatch(BaseModel):
     review: bool | None = None
 
 
-def _bearer(authorization: Annotated[str | None, Header()] = None) -> str:
+def _bearer(authorization: str | None) -> str | None:
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "Bearer token required")
+        return None
     return authorization[7:].strip()
 
 
 async def audit_oversized_agent_request(request: Request, token_store: AgentTokenStore) -> None:
     """Preserve authenticated editor audit events when the parser never runs."""
-    authorization = request.headers.get("authorization", "")
-    if not authorization.lower().startswith("bearer "):
-        return
-    token = await token_store.verify_async(_bearer(authorization))
+    raw = _bearer(request.headers.get("authorization"))
+    token = await token_store.verify_async(raw) if raw is not None else None
     if token is None:
+        token_store.count_anonymous_denial()
         return
     path = request.url.path
     editor_repo = rf"{EDITOR_MOUNT}/repos/[^/]+/[^/]+"
@@ -47,10 +46,14 @@ async def audit_oversized_agent_request(request: Request, token_store: AgentToke
 def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> None:
     router = APIRouter()
 
-    async def require_token(raw: str = Depends(_bearer)) -> VerifiedToken:
+    async def require_token(authorization: Annotated[str | None, Header()] = None) -> VerifiedToken:
+        raw = _bearer(authorization)
+        if raw is None:
+            token_store.count_anonymous_denial()
+            raise HTTPException(401, "Bearer token required")
         verified = await token_store.verify_async(raw)
         if not verified:
-            token_store.audit("anonymous", "denied", "api", "invalid token")
+            token_store.count_anonymous_denial()
             raise HTTPException(401, "Invalid or expired token")
         return verified
 

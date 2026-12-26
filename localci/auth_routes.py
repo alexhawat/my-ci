@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import html
 import logging
 import secrets
 import smtplib
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import anyio
 import httpx
@@ -32,7 +33,8 @@ from localci.auth_tokens import hash_signup_token
 INVALID_CREDENTIALS = "Invalid credentials"
 SIGNUP_ACK = "If this email can sign up, we sent a link."
 SIGNUP_VERIFY_FAIL = "This confirmation link is invalid or has expired."
-OAUTH_NEXT_COOKIE = "myci_oauth_next"
+OAUTH_COOKIE = "myci_oauth_verifier"
+OAUTH_TTL = 600
 _logger = logging.getLogger(__name__)
 
 
@@ -203,8 +205,13 @@ def register_auth_routes(app, service: AuthService) -> None:
     github = service.github
     secure = service.config.secure_cookies
 
-    def redirect_uri(request: Request) -> str:
-        return str(request.base_url).rstrip("/") + "/auth/github/callback"
+    redirect_uri = service.controller.base_url + "/auth/github/callback"
+    callback = urlsplit(redirect_uri)
+    oauth_secure = secure or callback.scheme == "https"
+
+    def challenge(verifier: str) -> str:
+        digest = hashlib.sha256(verifier.encode()).digest()
+        return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
     @router.get("/auth/login", response_class=HTMLResponse)
     async def login_page(request: Request, error: str = "", next: str = "/"):
@@ -333,17 +340,19 @@ def register_auth_routes(app, service: AuthService) -> None:
         if not github.available(service.config):
             raise HTTPException(404)
         state = new_oauth_state()
-        service.store.save_oauth_state(state)
-        url = github.authorize_url_for(service.config, state, redirect_uri(request))
+        verifier = secrets.token_urlsafe(32)
+        binding = challenge(verifier)
+        service.store.save_oauth_state(state, binding, safe_redirect_path(next))
+        url = github.authorize_url_for(service.config, state, redirect_uri, binding)
         response = RedirectResponse(url, status_code=302)
-        next_safe = safe_redirect_path(next)
         response.set_cookie(
-            OAUTH_NEXT_COOKIE,
-            next_safe,
+            OAUTH_COOKIE,
+            verifier,
+            max_age=OAUTH_TTL,
             httponly=True,
             samesite="lax",
-            secure=secure,
-            path="/auth",
+            secure=oauth_secure,
+            path=callback.path,
         )
         return response
 
@@ -351,23 +360,35 @@ def register_auth_routes(app, service: AuthService) -> None:
     async def github_callback(request: Request, code: str = "", state: str = ""):
         if not github.available(service.config):
             raise HTTPException(404)
-        if not code or not state or not service.store.consume_oauth_state(state):
-            return RedirectResponse("/auth/login?error=invalid+oauth+state", status_code=302)
+
+        def redirect(path: str, status: int = 302) -> RedirectResponse:
+            response = RedirectResponse(path, status_code=status)
+            response.delete_cookie(
+                OAUTH_COOKIE, path=callback.path, secure=oauth_secure, httponly=True, samesite="lax"
+            )
+            return response
+
+        verifier = request.cookies.get(OAUTH_COOKIE, "")
+        next_path = (
+            service.store.consume_oauth_state(state, challenge(verifier), OAUTH_TTL)
+            if verifier and state
+            else None
+        )
+        if not code or next_path is None:
+            return redirect("/auth/login?error=invalid+oauth+state")
         try:
-            token = await github.exchange(service.config, code, redirect_uri(request))
+            token = await github.exchange(service.config, code, redirect_uri, verifier)
             identity = await github.identity(token)
-            if not await github.allowed(service.config, token, identity.login):
-                return RedirectResponse("/auth/login?error=login+not+allowed", status_code=302)
-            user = service.store.upsert_github_user(identity.login, identity.email)
+            if not await github.allowed(service.config, token, identity.github_id):
+                return redirect("/auth/login?error=login+not+allowed")
+            user = service.store.upsert_github_user(identity.github_id, identity.login, identity.email)
         except ValueError:
-            return RedirectResponse("/auth/login?error=login+account+conflict", status_code=302)
+            return redirect("/auth/login?error=account+conflict+contact+operator+for+verified+GitHub+relink")
         except (httpx.HTTPError, RuntimeError):
-            return RedirectResponse("/auth/login?error=GitHub+sign-in+failed", status_code=302)
+            return redirect("/auth/login?error=GitHub+sign-in+failed")
         session = service.store.create_session(user.id, ttl=service.config.session_max_age)
-        next_path = safe_redirect_path(request.cookies.get(OAUTH_NEXT_COOKIE))
-        response = RedirectResponse(next_path, status_code=303)
+        response = redirect(next_path, 303)
         apply_session_cookies(response, service.config, session)
-        response.delete_cookie(OAUTH_NEXT_COOKIE, path="/auth", secure=secure)
         return response
 
     @router.post("/auth/login")

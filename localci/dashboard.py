@@ -596,7 +596,7 @@ def register_dashboard(app, controller, repo_name, get_run):
         if name not in {r["name"] for r in await asyncio.to_thread(store.watched_repos)}:
             raise HTTPException(400, "Enable or watch the repository before merging its pull requests")
         try:
-            result = await controller.github.merge(name, number, body.sha, body.method)
+            result = await controller.github.merge(name, number, body.sha, body.method, interactive=True)
         except GitHubError as exc:
             # GitHub decides: branch protection, required checks and reviews all apply.
             detail = {
