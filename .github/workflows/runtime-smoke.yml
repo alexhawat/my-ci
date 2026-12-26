@@ -1,0 +1,33 @@
+name: Runtime smoke
+
+on:
+  schedule:
+    - cron: '37 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: >-
+      github.event_name == 'schedule' &&
+      github.repository == 'alexhawat/my-ci' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main'
+    environment: runtime-smoke
+    # No standing runners. The independent job admission check is mandatory.
+    runs-on: runtime-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check isolated runtime
+        env:
+          SMOKE_TOKEN: ${{ secrets.RUNTIME_SMOKE_TOKEN }}
+        run: bash scripts/runtime-smoke.sh
