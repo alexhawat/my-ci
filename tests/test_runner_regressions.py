@@ -345,7 +345,7 @@ class ReviewFlow:
             self.store,
             GitHub(token),
             tmp_path / "data",
-            lambda _, scope: {"KEY": review_secret} if scope == "review" else {},
+            lambda _, scope: {"OPENAI_API_KEY": review_secret} if scope == "review" else {},
         )
         self.calls: list[tuple] = []
         self.review_json = '{"findings":[]}'
@@ -388,11 +388,13 @@ class ReviewFlow:
             return (0, JOB) if args[-1].endswith(".yml") else (0, "{}")
         if args[:2] == ("git", "diff"):
             kwargs["output"].write_bytes(self.patch)
-        if args[:2] == ("docker", "cp") and args[3].endswith(":/review"):
-            root = Path(args[2].removesuffix("/."))
+        if args[:4] == ("docker", "cp", "-a", "-"):
+            root = kwargs["stdin_file"].parent / "review-export"
             self.reviewed = {str(p.relative_to(root)) for p in root.rglob("*")}
         if "act" in args:
             self.runner.completed_jobs = self.jobs.get(Path(args[args.index("-W") + 1]).name, 1)
+        if args[:2] == ("docker", "inspect") and "CapDrop" in args[-2]:
+            return 0, 'none false 0 mergecraft ["ALL"] ["no-new-privileges"]'
         if args[:3] == ("docker", "start", "-a"):
             for event in ("verdict", "run_finished"):
                 self.runner.log(
@@ -433,9 +435,9 @@ async def test_ci_worker_gets_its_own_labelled_network_and_the_reviewer_does_not
     worker = next(c for c in flow.calls if c[:3] == ("docker", "run", "-d"))
     assert worker[worker.index("--network") + 1] == network
     # The review container holds provider credentials: no path to the privileged CI
-    # worker over the per-run network; Docker's default bridge gives it egress.
+    # worker over the per-run network. Only worker-mediated inference can leave.
     reviewer = next(c for c in flow.calls if c[:3] == ("docker", "create", "--init"))
-    assert "--network" not in reviewer and not any(a.startswith("--network=") for a in reviewer)
+    assert "--network=none" in reviewer
     # The network goes last: after both containers, the work directory and the final state.
     assert flow.cleanups[-2:] == [f"{network}-review", network]
     assert flow.removed_networks == [network]

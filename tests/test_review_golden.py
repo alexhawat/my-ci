@@ -38,7 +38,7 @@ CONTROL_FILES = ("local-review-pipeline", "review-config.yaml", "review-env")
 # The values a fixture review environment may hold.  Anything else -- in
 # particular anything credential-shaped -- fails ``test_golden_env_values_are_sentinels``.
 ALLOWED_ENV_VALUES = {
-    SECRET,
+    "worker-relay",
     "1",
     "5",
     "1200",
@@ -76,7 +76,7 @@ BASE_TRUSTED_REVIEWER = """agents:
 """
 
 CASES = {
-    # An empty pipeline writes no pipeline file and passes the stored keys through.
+    # An empty pipeline writes no pipeline file and uses the isolated default roster.
     "empty-pipeline": {
         "base": "{}\n",
         "config": {"review_pipeline": []},
@@ -155,6 +155,7 @@ CASES = {
             ]
         },
         "secrets": {"TEAM_B_API_KEY": SECRET},
+        "blocked": True,
     },
     "ceiling-set": {
         "base": BASE_SECTIONS,
@@ -337,7 +338,7 @@ def test_golden_env_values_are_sentinels():
             key, _, value = line.partition("=")
             assert key, f"{env_file}: a line without a name"
             assert value in ALLOWED_ENV_VALUES, f"{env_file}: {key} holds an unexpected value"
-    assert SECRET in (GOLDEN / "one-chain" / "review-env").read_text()
+    assert SECRET not in (GOLDEN / "one-chain" / "review-env").read_text()
 
 
 def test_no_recorded_case_writes_a_local_review_pipeline_file():

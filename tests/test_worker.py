@@ -162,7 +162,10 @@ def test_dashboard_compose_has_no_docker_access():
         paths = mount if isinstance(mount, str) else mount["source"] + ":" + mount["target"]
         assert "docker.sock" not in paths and "runner-image.tar" not in paths
     assert any("docker.sock" in value for value in services["worker"]["volumes"])
-    assert "ports" not in services["worker"] and "depends_on" not in services["worker"]
+    assert "ports" not in services["worker"]
+    assert services["worker"]["depends_on"] == {
+        "runtime-init": {"condition": "service_completed_successfully"}
+    }
     assert services["worker"]["image"] != services["app"]["image"]
 
 
