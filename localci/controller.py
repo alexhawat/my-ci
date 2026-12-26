@@ -21,6 +21,7 @@ from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
+from localci.run_limits import has_space
 from localci.runner import Runner, discard_credentials, redaction_values
 from localci.store import PR_PAUSED, Store
 
@@ -608,6 +609,7 @@ class Controller:
                     checked = time.monotonic()
                     await updater.reconcile(self.store)
                 unfit = False
+                low_disk = False
                 # Lowering the limit drains existing runs; it never kills them. A requested
                 # update drains them the same way before it restarts the services.
                 while updater.admits_runs(settings, update) and len(active) < settings["max_parallel_runs"]:
@@ -624,13 +626,18 @@ class Controller:
                             )
                         )
                         break
+                    if not await asyncio.to_thread(has_space, self.root):
+                        low_disk = True
+                        break
                     run = await asyncio.to_thread(self.store.claim, settings)
                     if not run:
                         break
                     active[asyncio.create_task(self.execute_run(run))] = {**settings, "run": run}
                 # Recomputed every pass, so it clears as soon as the queued run fits or leaves.
                 self.capacity_error = (
-                    "Queued run does not fit configured host capacity; reduce CPU/memory limits "
+                    "Low disk space; free worker storage to resume queued runs"
+                    if low_disk
+                    else "Queued run does not fit configured host capacity; reduce CPU/memory limits "
                     "or free an active run"
                     if unfit
                     else ""

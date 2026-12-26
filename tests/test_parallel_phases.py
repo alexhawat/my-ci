@@ -10,6 +10,7 @@ from localci.github import GitHub
 from localci.reporting import reports
 from localci.runner import Runner
 from localci.store import Store
+from tests.test_audit_run_limits import archive
 
 
 @pytest.mark.parametrize("first", ["ci", "review"])
@@ -118,7 +119,7 @@ async def test_phases_overlap_keep_secrets_and_results_independent(tmp_path, mon
             Path(args[3]).write_text(json.dumps({"findings": findings, "source": "review"}))
         if args[:2] == ("docker", "cp") and args[2].endswith(":/artifacts/."):
             # An untrusted CI artifact must never replace the review result.
-            (Path(args[3]) / "mergecraft.json").write_text('{"source":"ci"}')
+            kwargs["stdout_file"].write_bytes(archive({"mergecraft.json": b'{"source":"ci"}'}))
         return 0, ""
 
     runner.command = command
