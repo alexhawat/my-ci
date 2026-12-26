@@ -126,7 +126,7 @@ class Controller:
                 "heartbeat": 0,
             }
         )
-        status["online"] = bool(status.get("heartbeat") and time.time() - status["heartbeat"] < 30)
+        status["online"] = bool(status.get("heartbeat") and 0 <= time.time() - status["heartbeat"] < 30)
         return status
 
     def notify(self, *, discover=False):

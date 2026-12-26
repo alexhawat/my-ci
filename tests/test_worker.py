@@ -73,10 +73,12 @@ async def test_worker_receives_dashboard_sync_and_publishes_status(tmp_path):
         assert status["capacity"] == worker.capacity
         assert worker.last_discovery == 0 and worker.wake.is_set()
         assert healthy(tmp_path)
-        worker.store.execute(
-            "UPDATE settings SET value=? WHERE key='worker_status'", (json.dumps({**status, "heartbeat": 1}),)
-        )
-        assert not dashboard.status()["online"] and not healthy(tmp_path)
+        for timestamp in (1, status["heartbeat"] + 3600):
+            worker.store.execute(
+                "UPDATE settings SET value=? WHERE key='worker_status'",
+                (json.dumps({**status, "heartbeat": timestamp}),),
+            )
+            assert not dashboard.status()["online"] and not healthy(tmp_path)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

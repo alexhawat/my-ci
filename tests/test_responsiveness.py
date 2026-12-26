@@ -76,7 +76,7 @@ def test_log_batch_preserves_all_job_results_redaction_and_events(tmp_path):
 
 
 def test_independent_process_writers_serialize_without_sqlite_busy(tmp_path):
-    import select
+    import selectors
     import subprocess
     from pathlib import Path
 
@@ -101,6 +101,13 @@ for batch in range(20):
             [(sys.argv[2], batch, 'ci', 'scan', 'info', str(i)) for i in range(20)])
 store.close()
 """
+
+    def readable(stream):
+        # select() cannot monitor descriptors above FD_SETSIZE on Linux.
+        with selectors.DefaultSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            return selector.select(timeout=10)
+
     processes = [
         subprocess.Popen(
             [sys.executable, "-c", script, str(path), str(index)],
@@ -114,7 +121,7 @@ store.close()
     ]
     try:
         for process in processes:
-            assert select.select([process.stdout], [], [], 10)[0], "writer did not start"
+            assert readable(process.stdout), "writer did not start"
             assert process.stdout.readline().strip() == "ready"
         # Hold the write transaction until every peer has reached its insert.
         with store.writer():
@@ -122,7 +129,7 @@ store.close()
                 process.stdin.write("go\n")
                 process.stdin.flush()
             for process in processes:
-                assert select.select([process.stdout], [], [], 10)[0], "writer did not proceed"
+                assert readable(process.stdout), "writer did not proceed"
                 assert process.stdout.readline().strip() == "writing"
         for process in processes:
             _, error = process.communicate(timeout=20)

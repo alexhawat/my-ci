@@ -749,11 +749,13 @@ def register_dashboard(app, controller, repo_name, get_run):
             "requested_by": request.headers.get("tailscale-user-login", ""),
             "from": status["current"],
         }
-        if not updater.transition(store, (None, "succeeded", "failed", "cancelled"), value):
+        if not await asyncio.to_thread(
+            updater.transition, store, (None, "succeeded", "failed", "cancelled"), value
+        ):
             raise HTTPException(409, "An update is already pending or running")
         logger.info("Dashboard update requested", extra=log_context("update"))
-        controller.notify()
-        return update_status()
+        await asyncio.to_thread(controller.notify)
+        return await asyncio.to_thread(update_status)
 
     @app.delete("/api/update")
     def cancel_update():
