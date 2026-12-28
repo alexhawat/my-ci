@@ -180,6 +180,45 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
         audit(token, request, "read")
         return svc.logs_metadata(run_id)
 
+    @router.get("/runs/{run_id}/logs")
+    def run_logs(
+        run_id: str,
+        request: Request,
+        offset: int = Query(0, ge=0),
+        limit: int | None = Query(None, ge=1, le=131_072),
+        tail: int | None = Query(None, ge=0, le=131_072),
+        step: str | None = Query(None, min_length=1, max_length=260),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise HTTPException(404)
+        audit(token, request, "read")
+        return svc.get_run_log(run_id, offset=offset, limit=limit, tail=tail, step=step)
+
+    @router.get("/analytics/timing")
+    def analytics_timing(
+        request: Request,
+        repo: str | None = None,
+        days: int = Query(30),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.get_timing_stats(repo=repo, days=days)
+
+    @router.get("/analytics/slowest-steps")
+    def analytics_slowest_steps(
+        request: Request,
+        repo: str | None = None,
+        days: int = Query(30),
+        limit: int = Query(10, ge=1, le=50),
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.get_slowest_steps(repo=repo, days=days, limit=limit)
+
     @router.get("/queue")
     def queue(
         request: Request, svc: AgentService = Depends(service), token: VerifiedToken = Depends(require_token)
