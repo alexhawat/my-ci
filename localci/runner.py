@@ -1809,6 +1809,13 @@ class Runner:
                             blockers.append(str(exc))
                             await asyncio.to_thread(self.step, "mergeCraft", "blocked", blockers[-1])
                             return
+                        if relay.skipped:
+                            await asyncio.to_thread(
+                                self.log,
+                                "Review models not available to isolated reviews: "
+                                + ", ".join(relay.skipped)
+                                + "\n",
+                            )
                         shutil.copyfile(
                             Path(__file__).with_name("agent_sandbox_bridge.py"), review_control / "bridge.py"
                         )

@@ -1661,12 +1661,21 @@ def test_plan_still_requires_unconfigured_secrets_everywhere(level, field):
 
 
 def test_code_scan_is_linear_in_the_number_of_literals():
-    expression = "${{ " + " || ".join(f"github.event.label == 'value-{n}'" for n in range(20_000)) + " }}"
-    assert len(expression) > 200_000
-    started = time.monotonic()
-    assert secret_references({"if": expression, "env": {"A": expression}}) == (set(), False)
-    assert not github_token_referenced({"run": expression})
-    assert time.monotonic() - started < 2  # Quadratic rescans took 13.5 s for one traversal.
+    def cpu_seconds(literals):
+        expression = (
+            "${{ " + " || ".join(f"github.event.label == 'value-{n}'" for n in range(literals)) + " }}"
+        )
+        runs = []
+        for _ in range(3):
+            started = time.process_time()
+            assert secret_references({"if": expression, "env": {"A": expression}}) == (set(), False)
+            assert not github_token_referenced({"run": expression})
+            runs.append(time.process_time() - started)
+        return min(runs)
+
+    # Growth, not a time limit, so a slow or busy runner cannot fail it: 8 times the
+    # literals cost about 8 times the CPU when linear and about 64 times when quadratic.
+    assert cpu_seconds(2_000) < 24 * cpu_seconds(250)
 
 
 # Sysbox CI workers and nested daemon addressing --------------------------------------------------

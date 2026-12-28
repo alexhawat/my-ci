@@ -236,3 +236,45 @@ async def test_worker_relay_limits_provider_bodies(monkeypatch, code, limit, exp
     assert status == expected
     assert data == b"Provider response exceeds limit"
     assert relay.usage == [None]
+
+
+def test_fixes_never_use_a_review_only_provider(monkeypatch):
+    from localci.agent_sandbox import ProviderRelay
+
+    model, key = "opencode-go/deepseek-v4.1-flash", "OPENCODE_GO_API_KEY"
+    slot = {"label": "Go", "model": model, "credential": key}
+    keys = {**KEYS, key: "fixture-go"}
+    monkeypatch.delenv("LOCALCI_FIX_MODELS", raising=False)
+    assert lane_agent.fix_model({"review_pipeline": [[slot]]}, keys) == "anthropic/claude-sonnet-4-5"
+    with pytest.raises(ValueError, match="unsupported provider"):
+        ProviderRelay(model, keys)
+    monkeypatch.setenv("LOCALCI_FIX_MODELS", model)
+    with pytest.raises(ValueError, match="LOCALCI_FIX_MODELS"):
+        lane_agent.fix_model({}, keys)
+
+
+def test_bridge_passes_on_only_the_opencode_go_session():
+    import json
+    import sys
+
+    from localci import agent_sandbox_bridge
+
+    cli = """
+from http.client import HTTPConnection
+for path in ("/opencode-go/x", "/openai/x"):
+    conn = HTTPConnection("127.0.0.1", 18765, timeout=5)
+    conn.request("POST", path, b"{}", {"x-opencode-session": "ses_1", "authorization": "not-forwarded"})
+    assert conn.getresponse().read() == b""
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", agent_sandbox_bridge.__file__, sys.executable, "-I", "-c", cli],
+        input='[200, "application/json", ""]\n' * 2,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        ["/opencode-go/x", "e30=", "ses_1"],
+        ["/openai/x", "e30="],
+    ]

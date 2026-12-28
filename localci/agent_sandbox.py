@@ -5,18 +5,24 @@ import base64
 import json
 import os
 import re
+import uuid
+from collections.abc import Collection
 
 import httpx
 
 from localci.review_pipeline import BUILTIN_KEYS
 
 DEFAULT_MODELS = "anthropic/claude-sonnet-4-5,openai/gpt-5,google/gemini-2.5-pro"
+# Fixes need a price per token, so they stay on the providers lane_agent can price.
+FIX_PROVIDERS = frozenset({"openai", "anthropic", "google"})
+REVIEW_PROVIDERS = FIX_PROVIDERS | {"opencode-go"}
 
 
-def provider(model: str) -> str:
-    if not re.fullmatch(r"(openai|anthropic|google)/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", model):
-        raise ValueError("unsupported fix provider or model")
-    return model.split("/", 1)[0]
+def provider(model: str, allowed: Collection[str] = FIX_PROVIDERS) -> str:
+    label, _, name = model.partition("/")
+    if label not in allowed or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", name):
+        raise ValueError("unsupported provider or model")
+    return label
 
 
 def fallback_models() -> list[str]:
@@ -34,8 +40,10 @@ def fallback_models() -> list[str]:
     return models
 
 
-def selected_key(model: str, credentials: dict[str, str]) -> dict[str, str]:
-    key = BUILTIN_KEYS[provider(model)]
+def selected_key(
+    model: str, credentials: dict[str, str], allowed: Collection[str] = FIX_PROVIDERS
+) -> dict[str, str]:
+    key = BUILTIN_KEYS[provider(model, allowed)]
     value = credentials.get(key, "")
     if not value.strip() or not value.isascii() or not value.isprintable():
         raise ValueError("missing or invalid fix provider credential")
@@ -50,26 +58,44 @@ BASES = {
     "openai": ("https://api.openai.com", "/v1"),
     "anthropic": ("https://api.anthropic.com", "/v1"),
     "google": ("https://generativelanguage.googleapis.com", "/v1beta"),
+    # Only Go's OpenAI-format endpoint. Its Anthropic- and Google-format models are denied.
+    "opencode-go": ("https://opencode.ai", "/inference/go/openai/v1"),
 }
+# OpenCode Go asks clients to name themselves and send a stable ID per conversation.
+GO_USER_AGENT = "my-ci-review/1.0"
+SESSION = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 
 
 class ProviderRelay:
     def __init__(
-        self, model: str, credentials: dict[str, str], *, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        model: str,
+        credentials: dict[str, str],
+        *,
+        allowed: Collection[str] = FIX_PROVIDERS,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
-        self.provider = provider(model)
+        self.provider = provider(model, allowed)
         self.model = model.split("/", 1)[1]
-        self.key, self._secret = next(iter(selected_key(model, credentials).items()))
+        self.key, self._secret = next(iter(selected_key(model, credentials, allowed).items()))
         self.origin, self.prefix = BASES[self.provider]
         self.transport = transport
+        # Used when a request names no valid conversation of its own.
+        self.session = uuid.uuid4().hex
         # One entry per accepted request. None means unknown usage, never free.
         self.usage: list[dict | None] = []
 
-    def headers(self) -> dict[str, str]:
+    def headers(self, session: str = "") -> dict[str, str]:
         if self.provider == "anthropic":
             return {"x-api-key": self._secret, "anthropic-version": "2023-06-01"}
         if self.provider == "google":
             return {"x-goog-api-key": self._secret}
+        if self.provider == "opencode-go":
+            return {
+                "authorization": "Bearer " + self._secret,
+                "user-agent": GO_USER_AGENT,
+                "x-opencode-session": session if SESSION.fullmatch(session) else self.session,
+            }
         return {"authorization": "Bearer " + self._secret}
 
     def permits(self, path: str, body: dict) -> bool:
@@ -78,8 +104,8 @@ class ProviderRelay:
             return path in (endpoint + ":generateContent", endpoint + ":streamGenerateContent?alt=sse")
         if body.get("model") != self.model:
             return False
-        if self.provider == "openai":
-            return path in ("/v1/responses", "/v1/chat/completions")
+        if self.provider in ("openai", "opencode-go"):
+            return path in (self.prefix + "/responses", self.prefix + "/chat/completions")
         return path == "/v1/messages"
 
     def record(self, data: bytes):
@@ -98,7 +124,7 @@ class ProviderRelay:
                     if isinstance(usage, dict) and usage:
                         self.usage[-1] = {**(self.usage[-1] or {}), **usage}
 
-    async def post(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+    async def post(self, path: str, raw: bytes, session: str = "") -> tuple[int, str, bytes]:
         try:
             body = json.loads(raw)
         except ValueError:
@@ -107,18 +133,18 @@ class ProviderRelay:
             return 403, "text/plain", b"Denied"
         self.usage.append(None)
         try:
-            return await self._request(path, body)
+            return await self._request(path, body, session)
         except httpx.TimeoutException:
             return 504, "text/plain", b"Provider timeout"
         except httpx.HTTPError:
             return 502, "text/plain", b"Provider unavailable"
 
-    async def _request(self, path: str, body: dict) -> tuple[int, str, bytes]:
+    async def _request(self, path: str, body: dict, session: str) -> tuple[int, str, bytes]:
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, transport=self.transport, timeout=120
         ) as client:
             async with client.stream(
-                "POST", self.origin + path, headers=self.headers(), json=body
+                "POST", self.origin + path, headers=self.headers(session), json=body
             ) as response:
                 if not response.is_success and not response.is_error:
                     return 502, "text/plain", b"Provider request failed"

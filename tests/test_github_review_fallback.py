@@ -18,7 +18,7 @@ def job_step(job, label):
     return next(step["run"] for step in steps if step.get("id", step.get("name")) == label)
 
 
-def run_claude_gate(tmp_path, packet, check, kind, settings, stale=None, stale_reads=0):
+def run_primary_gate(tmp_path, packet, check, kind, settings, stale=None, stale_reads=0):
     check_runs = (
         [
             {
@@ -92,7 +92,7 @@ def run_claude_gate(tmp_path, packet, check, kind, settings, stale=None, stale_r
         ("neutral", "neutral", "timed_out", {}, "sdk"),
         ("neutral", "neutral", "", {"DIAGNOSTIC": "provider_failure"}, "sdk"),
         ("neutral", "neutral", "", {"FAILOVER_ELIGIBLE": "true"}, "sdk"),
-        ("success", "success", "infra_error", {}, "claude"),
+        ("success", "success", "infra_error", {}, "primary"),
         ("failure", "failure", "infra_error", {}, None),
         ("", "failure", "infra_error", {}, None),
         ("failure", "", "infra_error", {}, None),
@@ -129,8 +129,8 @@ def run_claude_gate(tmp_path, packet, check, kind, settings, stale=None, stale_r
         ("neutral", "success", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, None),
     ],
 )
-def test_claude_gate(tmp_path, packet, check, kind, settings, expected):
-    result, output = run_claude_gate(tmp_path, packet, check, kind, settings)
+def test_primary_gate(tmp_path, packet, check, kind, settings, expected):
+    result, output = run_primary_gate(tmp_path, packet, check, kind, settings)
     assert (result.returncode == 0) == (expected is not None), result.stderr
     assert output == (f"reviewer={expected}" if expected else None)
 
@@ -146,16 +146,16 @@ UNFINISHED = {
 
 
 @pytest.mark.parametrize("stale", [[], [UNFINISHED]], ids=["missing", "unfinished"])
-@pytest.mark.parametrize("check,expected", [("success", "reviewer=claude"), ("failure", None)])
-def test_claude_gate_waits_for_its_own_check(tmp_path, stale, check, expected):
-    result, output = run_claude_gate(tmp_path, check, check, "", POLICY, stale, 2)
+@pytest.mark.parametrize("check,expected", [("success", "reviewer=primary"), ("failure", None)])
+def test_primary_gate_waits_for_its_own_check(tmp_path, stale, check, expected):
+    result, output = run_primary_gate(tmp_path, check, check, "", POLICY, stale, 2)
     assert (result.returncode == 0) == (expected is not None), result.stderr
     assert output == expected
     assert len((tmp_path / "reads").read_text().split()) == 3
 
 
-def test_claude_gate_fails_when_its_check_never_appears(tmp_path):
-    result, output = run_claude_gate(tmp_path, "success", "", "", POLICY)
+def test_primary_gate_fails_when_its_check_never_appears(tmp_path):
+    result, output = run_primary_gate(tmp_path, "success", "", "", POLICY)
     assert result.returncode == 1 and output is None
     assert "::error title=mergeCraft review incomplete::" in result.stdout.decode()
     assert len((tmp_path / "reads").read_text().split()) == 5
@@ -165,9 +165,9 @@ def test_claude_gate_fails_when_its_check_never_appears(tmp_path):
     "recognizer,title",
     [("supersededHead", "mergeCraft review superseded"), ("", "mergeCraft requested changes")],
 )
-def test_claude_gate_names_a_superseded_run(tmp_path, recognizer, title):
+def test_primary_gate_names_a_superseded_run(tmp_path, recognizer, title):
     settings = {"REVIEW_SKIP_RECOGNIZER": recognizer, **POLICY}
-    result, output = run_claude_gate(tmp_path, "neutral", "neutral", "", settings)
+    result, output = run_primary_gate(tmp_path, "neutral", "neutral", "", settings)
     # It must not pass: nothing reviewed this commit.
     assert result.returncode == 1 and output is None
     assert f"::error title={title}::" in result.stdout.decode()
@@ -253,7 +253,7 @@ def test_ci_wait_cannot_add_outputs_through_a_job_name(tmp_path):
 @pytest.mark.parametrize(
     "reviewer,passes",
     [
-        ("claude", True),
+        ("primary", True),
         ("sdk", True),
         ("ignored", True),
         ("policy", True),
