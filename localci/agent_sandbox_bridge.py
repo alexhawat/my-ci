@@ -25,7 +25,11 @@ class Bridge(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         encoded = base64.b64encode(self.rfile.read(size)).decode()
-        print(json.dumps([self.path, encoded]), flush=True)
+        frame = [self.path, encoded]
+        session = self.headers.get("x-opencode-session")
+        if session and self.path.startswith("/opencode-go/"):
+            frame.append(session)  # The worker validates it; no other header is passed on.
+        print(json.dumps(frame), flush=True)
         try:
             status, mime, payload = json.loads(sys.stdin.buffer.readline())
             body = base64.b64decode(payload, validate=True)

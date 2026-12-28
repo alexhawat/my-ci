@@ -138,6 +138,8 @@ Reviewers are edited in the **mergeCraft** tab. The **Configure** dialog keeps t
 
 After upgrading an existing worker, rebuild its review image with `scripts/build_review.sh` before the first review after updating; this release moves each model slot’s key to mergeCraft’s native credential binding, and the rebuilt image must match it.
 
+Reviews run without network access, and the worker sends their model requests. It serves OpenAI, Anthropic, Google and OpenCode Go (`openai/`, `anthropic/`, `google/` and `opencode-go/` models), each only at that provider's own endpoint. For OpenCode Go it calls the OpenAI-format endpoint, so Go models that need the Anthropic or Google format are refused. It passes on OpenCode's session ID and identifies itself as `my-ci-review/1.0`, as Go asks of clients. In a review that uses the base configuration's models, a model from any other provider is dropped from the chain and named in the run log, and the review is blocked when none is left. In a reviewer pipeline set in my-ci, such a model blocks the review. OpenCode Go is for reviews only: fixes need a price per token and use the first three.
+
 Each provider in a trusted review roster needs its own review-scoped credential binding, using the provider's configured environment index or documented credential name. Credential changes apply to the next execution. A confirmed free-tier HTTP 429 rejection is recorded against its single pending request with zero charged tokens and can proceed to the next configured model with the same shared budget. Completed requests retain their usage; incomplete or ambiguous accounting still stops the review.
 
 Which failures move on to the next model:
