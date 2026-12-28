@@ -504,6 +504,8 @@ async def test_simultaneous_closed_pr_requests_share_one_fetch_per_repository(tm
         calls.append(path)
         running += 1
         peak = max(peak, running)
+        if running == 2:
+            release.set()
         await release.wait()
         running -= 1
         return []
@@ -513,9 +515,9 @@ async def test_simultaneous_closed_pr_requests_share_one_fetch_per_repository(tm
     headers = {"Tailscale-User-Login": "owner@example.com"}
     async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers) as http:
         requests = [asyncio.create_task(http.get("/api/prs?state=closed")) for _ in range(5)]
-        await asyncio.sleep(0.2)
-        release.set()
-        assert all(r.status_code == 200 for r in await asyncio.gather(*requests))
+        # Both fetches must overlap. Bound the wait if a regression serializes them.
+        responses = await asyncio.wait_for(asyncio.gather(*requests), timeout=10)
+        assert all(r.status_code == 200 for r in responses)
     # One request per repository, and the two repositories were fetched at the same time.
     assert sorted(calls) == sorted(
         f"repos/{n}/pulls?state=closed&sort=updated&direction=desc" for n in ("o/r", "o/second")
