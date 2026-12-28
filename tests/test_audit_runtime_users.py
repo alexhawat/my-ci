@@ -240,3 +240,168 @@ async def test_relay_closes_bridge_on_eof_or_invalid_input(frame):
             await asyncio.wait_for(relay.serve(reader, writer), 1)
         relay.post.assert_not_awaited()
     writer.close.assert_called_once()
+
+
+GO = "opencode-go/deepseek-v4.1-flash"
+GO_BASE = "/opencode-go/inference/go/openai/v1"
+
+GO_SLOT = {"LLM_PROVIDER_1": "opencode-go", "LLM_PROVIDER_1_API_KEY": "fixture"}
+
+
+def go_config(*models, **entry):
+    providers = [{"label": "opencode-go", "envIndex": 1, "authKind": "api_key", **entry}]
+    return {"models": list(models), "providers": [*providers, {"label": "mistral", "envIndex": 3}]}
+
+
+async def test_opencode_go_uses_the_registered_key_and_only_its_own_endpoint():
+    from localci.runtime_users import ReviewRelay
+
+    calls = []
+
+    def fixture(request):
+        calls.append(request)
+        return httpx.Response(200, json={"echo": "fixture-go", "usage": {"prompt_tokens": 3}})
+
+    keys = {"LLM_PROVIDER_1_API_KEY": "fixture-go", "LLM_PROVIDER_3_API_KEY": "fixture-mistral"}
+    config = go_config(GO, "mistral/fallback")
+    config["agents"] = {
+        "reviewer": {"modelChain": [GO, "mistral/fallback"]},
+        "verifier": {"modelChain": ["mistral/fallback"]},
+        "lens": {"modelChain": ["mistral/fallback", GO], "credentialEnv": ["A", "B"]},
+    }
+    relay = ReviewRelay(config, keys, pipeline=False)
+    assert config["models"] == [GO]
+    assert [agent["modelChain"] for agent in config["agents"].values()] == [
+        [GO],
+        ["mistral/fallback"],
+        ["mistral/fallback", GO],
+    ]
+    assert relay.skipped == ["mistral/fallback"] and set(relay.routes) == {GO}
+    assert relay.environment == dict.fromkeys(
+        ["LLM_PROVIDER_1_API_KEY", "OPENCODE_GO_API_KEY"], "worker-relay"
+    )
+    assert relay.endpoints() == {"opencode-go": "http://127.0.0.1:18765" + GO_BASE}
+    relay.routes[GO].transport = httpx.MockTransport(fixture)
+    body = b'{"model":"deepseek-v4.1-flash"}'
+    for path in (
+        "/opencode-go/v1/chat/completions",
+        "/opencode-go/inference/go/anthropic/v1/messages",
+        "/opencode-go/inference/openai/v1/chat/completions",
+        GO_BASE + "/models",
+        GO_BASE + "/../chat/completions",
+        "/openai/v1/chat/completions",
+    ):
+        assert (await relay.post(path, body))[0] == 403
+    assert (await relay.post(GO_BASE + "/chat/completions", b'{"model":"other"}'))[0] == 403
+    assert calls == []
+    status, _, data = await relay.post(GO_BASE + "/chat/completions", body, "ses_fixture1")
+    assert status == 200 and b"fixture-go" not in data
+    [request] = calls
+    assert str(request.url) == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    assert request.headers["authorization"] == "Bearer fixture-go"
+    assert request.headers["user-agent"] == "my-ci-review/1.0"
+    assert request.headers["x-opencode-session"] == "ses_fixture1"
+    assert relay.routes[GO].usage == [{"prompt_tokens": 3}]
+
+
+@pytest.mark.parametrize("session", ["", "a b", "a\r\nx-evil: 1", "ses_1\n", "x" * 129, "é"])
+async def test_opencode_go_replaces_an_unusable_session_with_a_stable_one(session):
+    from localci.runtime_users import ReviewRelay
+
+    seen = []
+
+    def fixture(request):
+        seen.append(request.headers["x-opencode-session"])
+        return httpx.Response(200, json={})
+
+    relay = ReviewRelay({"models": [GO]}, {"OPENCODE_GO_API_KEY": "fixture"}, pipeline=False)
+    relay.routes[GO].transport = httpx.MockTransport(fixture)
+    for _ in range(2):
+        body = b'{"model":"deepseek-v4.1-flash"}'
+        assert (await relay.post(GO_BASE + "/chat/completions", body, session))[0] == 200
+    assert seen == [relay.routes[GO].session] * 2
+
+
+async def test_session_is_sent_only_to_opencode_go():
+    from localci.runtime_users import ReviewRelay
+
+    def fixture(request):
+        assert "x-opencode-session" not in request.headers
+        return httpx.Response(200, json={})
+
+    relay = ReviewRelay({"models": ["openai/gpt-5"]}, {"OPENAI_API_KEY": "fixture"}, pipeline=False)
+    relay.routes["openai/gpt-5"].transport = httpx.MockTransport(fixture)
+    assert (await relay.post("/openai/v1/responses", b'{"model":"gpt-5"}', "ses_1"))[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("config", "keys"),
+    [
+        (go_config("mistral/only"), {"LLM_PROVIDER_3_API_KEY": "fixture"}),
+        (go_config(GO), {}),
+        # A key registered for another host must not reach OpenCode's.
+        (go_config(GO, url="https://example.com/v1"), {"LLM_PROVIDER_1_API_KEY": "fixture"}),
+        (go_config(GO, authKind="oauth"), {"LLM_PROVIDER_1_API_KEY": "fixture"}),
+        # A stored slot label does not override what the base configuration says.
+        (go_config(GO, url="https://example.com/v1"), GO_SLOT),
+        (go_config(GO, authKind="oauth"), GO_SLOT),
+        ({"models": [GO], "providers": [{"label": "mistral", "envIndex": 1}]}, GO_SLOT),
+    ],
+)
+def test_review_without_a_reachable_model_is_refused(config, keys):
+    from localci.runtime_users import ReviewRelay
+
+    with pytest.raises(ValueError, match="OpenAI, Anthropic, Google or OpenCode Go"):
+        ReviewRelay(config, keys, pipeline=False)
+
+
+@pytest.mark.parametrize(
+    ("config", "keys", "name"),
+    [
+        ({"models": [GO]}, GO_SLOT, "LLM_PROVIDER_1_API_KEY"),
+        # The registered slot has no stored key, so a labelled one still serves the provider.
+        (go_config(GO, envIndex=9), GO_SLOT, "LLM_PROVIDER_1_API_KEY"),
+        (
+            go_config(GO, envIndex=9),
+            {**GO_SLOT, "LLM_PROVIDER_9_API_KEY": "fixture-nine", "OPENCODE_GO_API_KEY": "fixture-named"},
+            "LLM_PROVIDER_9_API_KEY",
+        ),
+        (go_config(GO), {"OPENCODE_GO_API_KEY": "fixture-named"}, "OPENCODE_GO_API_KEY"),
+    ],
+)
+def test_opencode_go_key_lookup_order(config, keys, name):
+    from localci.runtime_users import ReviewRelay
+
+    assert ReviewRelay(config, keys, pipeline=False).names == {GO: name}
+
+
+def test_pipeline_accepts_opencode_go_and_still_refuses_other_providers():
+    from localci.runtime_users import ReviewRelay
+
+    name = "LOCALCI_REVIEW_KEY_0_0"
+
+    def config(model):
+        return {"agents": {"reviewer": {"modelChain": [model], "credentialEnv": [name]}}}
+
+    relay = ReviewRelay(config(GO), {name: "fixture"}, pipeline=True)
+    assert set(relay.environment) == {name, "OPENCODE_GO_API_KEY"}
+    with pytest.raises(ValueError, match="Unsupported isolated review provider"):
+        ReviewRelay(config("mistral/x"), {name: "fixture"}, pipeline=True)
+
+
+async def test_relay_reads_the_optional_session_from_a_frame():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from localci.runtime_users import ReviewRelay
+
+    relay = ReviewRelay({"models": [GO]}, {"OPENCODE_GO_API_KEY": "fixture"}, pipeline=False)
+    relay.post = AsyncMock(return_value=(200, "application/json", b"ok"))
+    writer = Mock()
+    writer.drain = AsyncMock()
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'["/p","e30=","ses_1"]\n["/p","e30=","ses_1","extra"]\n')
+    reader.feed_eof()
+    with pytest.raises(RuntimeError, match="Invalid isolated review relay frame"):
+        await relay.serve(reader, writer)
+    relay.post.assert_awaited_once_with("/p", b"{}", "ses_1")
