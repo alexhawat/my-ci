@@ -23,6 +23,7 @@ import yaml
 
 from localci import ci_report
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
+from localci.git_mirror import checkout_from_mirror, checkout_from_network, git_mirrors_enabled
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
@@ -1292,21 +1293,28 @@ class Runner:
                 "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
                 "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
             }
-            await self.command(
-                "git",
-                "clone",
-                "--no-checkout",
-                "--",
-                f"https://github.com/{run['repo']}.git",
-                str(checkout),
-                env=git_env,
-                max_seconds=600,
-            )
             for sha in (run["head"], run["base"]):
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     raise Blocked("Invalid GitHub commit SHA")
-                await self.command("git", "fetch", "origin", sha, cwd=checkout, env=git_env, max_seconds=300)
-            await self.command("git", "checkout", "--detach", run["base"], cwd=checkout)
+            if git_mirrors_enabled(config.get("execution")):
+                await checkout_from_mirror(
+                    self.command,
+                    data_root=self.root,
+                    repo=run["repo"],
+                    head=run["head"],
+                    base=run["base"],
+                    checkout=checkout,
+                    git_env=git_env,
+                )
+            else:
+                await checkout_from_network(
+                    self.command,
+                    repo=run["repo"],
+                    head=run["head"],
+                    base=run["base"],
+                    checkout=checkout,
+                    git_env=git_env,
+                )
             review_config = {}
             review_config_error = None
             if run_review:
