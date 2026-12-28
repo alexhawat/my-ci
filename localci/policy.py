@@ -65,9 +65,7 @@ def pr_force_full_ci(pr: dict) -> bool:
     labels = pr.get("labels")
     if not isinstance(labels, list):
         return False
-    return any(
-        isinstance(label, dict) and label.get("name") == CI_FORCE_FULL_LABEL for label in labels
-    )
+    return any(isinstance(label, dict) and label.get("name") == CI_FORCE_FULL_LABEL for label in labels)
 
 
 def read_ci_skip_policy(config: object) -> CiSkipPolicy:

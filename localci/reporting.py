@@ -51,9 +51,7 @@ def reports(run: dict, root: Path, store, secrets: list[str]) -> dict:
         policy_skipped = [
             s
             for s in ci
-            if s["state"] == "skipped"
-            and s.get("skipped_by_policy")
-            and s["name"] != "Checkout"
+            if s["state"] == "skipped" and s.get("skipped_by_policy") and s["name"] != "Checkout"
         ]
         ran_or_policy = any(s["state"] == "success" and s["name"] != "Checkout" for s in ci) or bool(
             policy_skipped
@@ -327,9 +325,7 @@ def comment_body(run: dict, kind: str, report: dict, url: str) -> str:
                 *[f"- {literal(v)}" for v in job["summaries"]],
             ]
     skipped = [
-        c
-        for c in report["checks"]
-        if c["state"] in {"skipped", "blocked"} and not c.get("skipped_by_policy")
+        c for c in report["checks"] if c["state"] in {"skipped", "blocked"} and not c.get("skipped_by_policy")
     ]
     if skipped:
         lines += ["", "### Checks not executed", ""]

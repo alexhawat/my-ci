@@ -90,9 +90,7 @@ def test_per_workflow_paths_rule():
             policy,
             ".github/workflows/ci.yml",
             force_full=False,
-            selected_workflow_paths=frozenset(
-                {".github/workflows/ci.yml", ".github/workflows/docs.yml"}
-            ),
+            selected_workflow_paths=frozenset({".github/workflows/ci.yml", ".github/workflows/docs.yml"}),
         )
         is not None
     )
@@ -101,9 +99,7 @@ def test_per_workflow_paths_rule():
         policy,
         ".github/workflows/docs.yml",
         force_full=False,
-        selected_workflow_paths=frozenset(
-            {".github/workflows/ci.yml", ".github/workflows/docs.yml"}
-        ),
+        selected_workflow_paths=frozenset({".github/workflows/ci.yml", ".github/workflows/docs.yml"}),
     )
     assert docs_reason and "skipWhenOnly" in docs_reason
 

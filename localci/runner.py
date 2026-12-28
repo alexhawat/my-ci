@@ -1395,9 +1395,7 @@ class Runner:
             files = workflow_files(config.get("workflows", []))
             workflow_order = list(files.values())
             path_by_filename = {filename: repo_path for repo_path, filename in files.items()}
-            selected_workflow_paths = frozenset(
-                path for path in files if not is_local_workflow(path)
-            )
+            selected_workflow_paths = frozenset(path for path in files if not is_local_workflow(path))
             for path, filename in files.items():
                 override = config.get("workflow_overrides", {}).get(path)
                 if override:
@@ -1590,9 +1588,7 @@ class Runner:
                 # cannot reach each other's artifact server or job service ports over
                 # Docker's shared default bridge. Named after the worker container;
                 # removed only by _finalize (remove_network), after the container.
-                await self.command(
-                    "docker", "network", "rm", network, check=False, capture=True, quiet=True
-                )
+                await self.command("docker", "network", "rm", network, check=False, capture=True, quiet=True)
                 await self.command(
                     "docker",
                     "network",
@@ -1649,12 +1645,12 @@ class Runner:
                     if LIGHTWEIGHT_JOB_ARCHIVE.is_file():
                         job_image, job_archive = "localci-jobs-lightweight:1", LIGHTWEIGHT_JOB_ARCHIVE
                         await asyncio.to_thread(
-                                self.log, "Using lightweight CI job image after review policy match.\n"
+                            self.log, "Using lightweight CI job image after review policy match.\n"
                         )
                     else:
                         await asyncio.to_thread(
-                                self.log,
-                                "Lightweight CI job archive is unavailable; using the standard image.\n",
+                            self.log,
+                            "Lightweight CI job archive is unavailable; using the standard image.\n",
                         )
                 # Seed the local runner image before starting act.
                 if sysbox:
@@ -1704,8 +1700,8 @@ class Runner:
                     # the worker itself and outlive this cleanup.
                     if index and not await remove_nested_containers():
                         raise RuntimeError(
-                                f"Could not remove containers left by the previous workflow from the "
-                                f"CI worker; stopping CI before {filename}"
+                            f"Could not remove containers left by the previous workflow from the "
+                            f"CI worker; stopping CI before {filename}"
                         )
                     self.completed_jobs = 0
                     self.fault_evidence = FaultEvidence()
@@ -1765,15 +1761,13 @@ class Runner:
                     )
                     removed = False
                     try:
-                        await self.copy_to_worker(
-                                name, secret_file, f"/control/{filename}.secrets", sysbox
-                        )
+                        await self.copy_to_worker(name, secret_file, f"/control/{filename}.secrets", sysbox)
                         code, _ = await self.command(*args, check=False, max_seconds=None)
                     finally:
                         removed = await remove_worker_secrets(filename)
                     if not removed:
                         raise RuntimeError(
-                                f"Could not remove {filename} secrets from the CI worker; stopping CI"
+                            f"Could not remove {filename} secrets from the CI worker; stopping CI"
                         )
                     if code and self.fault_evidence.verdict() and await self.nested_docker_fault(name):
                         raise NestedDockerFault(FAULT_MESSAGE)
@@ -2152,12 +2146,7 @@ class Runner:
                     )
             if blockers and final_state == "success":
                 final_state, message = "blocked", "; ".join(blockers)
-            if (
-                prepared
-                and not ci_jobs
-                and final_state == "success"
-                and ci_policy_skip_count < len(prepared)
-            ):
+            if prepared and not ci_jobs and final_state == "success" and ci_policy_skip_count < len(prepared):
                 # Every selected workflow ran zero jobs (e.g. all `if:` false). The review's
                 # own result stays on its step; the run is not green without CI.
                 final_state, message = (
