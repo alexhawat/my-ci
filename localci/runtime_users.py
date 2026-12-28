@@ -30,19 +30,38 @@ def pack_review(source: Path, destination: Path):
         archive.add(source, arcname="review", filter=owner)
 
 
+def provider_entries(config: dict) -> list[dict]:
+    entries = config.get("providers")
+    return [entry for entry in (entries if isinstance(entries, list) else []) if isinstance(entry, dict)]
+
+
 def registered_keys(config: dict) -> dict[str, str]:
     """The key variable of each API-key provider the trusted base configuration registers."""
-    entries = config.get("providers")
     return {
         entry["label"]: f"LLM_PROVIDER_{entry['envIndex']}_API_KEY"
-        for entry in (entries if isinstance(entries, list) else [])
-        if isinstance(entry, dict)
-        and isinstance(entry.get("label"), str)
+        for entry in provider_entries(config)
+        if isinstance(entry.get("label"), str)
         and isinstance(entry.get("envIndex"), int | str)
         and entry.get("authKind", "api_key") == "api_key"
         # The relay calls fixed endpoints, so a key meant for another host is never used.
         and not entry.get("url")
     }
+
+
+def labelled_key(label: str, config: dict, credentials: dict[str, str]) -> str | None:
+    """The key of a slot whose stored LLM_PROVIDER_<n> names this provider.
+
+    The base configuration decides first: a provider it registers only for another host or
+    login, or a slot it gives to another provider, never supplies a key here.
+    """
+    entries = provider_entries(config)
+    if label not in registered_keys(config) and any(entry.get("label") == label for entry in entries):
+        return None
+    taken = {f"LLM_PROVIDER_{entry.get('envIndex')}" for entry in entries if entry.get("label") != label}
+    for name, value in credentials.items():
+        if re.fullmatch(r"LLM_PROVIDER_[0-9]+", name) and value == label and name not in taken:
+            return name + "_API_KEY"
+    return None
 
 
 class ReviewRelay:
@@ -70,14 +89,7 @@ class ReviewRelay:
                 if key not in credentials:
                     key = BUILTIN_KEYS.get(label)
                 if key not in credentials:
-                    key = next(
-                        (
-                            name + "_API_KEY"
-                            for name, value in credentials.items()
-                            if re.fullmatch(r"LLM_PROVIDER_[0-9]+", name) and value == label
-                        ),
-                        None,
-                    )
+                    key = labelled_key(label, config, credentials)
                 if key and key in credentials:
                     self.add(model, key, credentials)
             if self.routes and self.skipped:

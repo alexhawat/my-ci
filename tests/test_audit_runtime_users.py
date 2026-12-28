@@ -245,6 +245,8 @@ async def test_relay_closes_bridge_on_eof_or_invalid_input(frame):
 GO = "opencode-go/deepseek-v4.1-flash"
 GO_BASE = "/opencode-go/inference/go/openai/v1"
 
+GO_SLOT = {"LLM_PROVIDER_1": "opencode-go", "LLM_PROVIDER_1_API_KEY": "fixture"}
+
 
 def go_config(*models, **entry):
     providers = [{"label": "opencode-go", "envIndex": 1, "authKind": "api_key", **entry}]
@@ -340,6 +342,10 @@ async def test_session_is_sent_only_to_opencode_go():
         # A key registered for another host must not reach OpenCode's.
         (go_config(GO, url="https://example.com/v1"), {"LLM_PROVIDER_1_API_KEY": "fixture"}),
         (go_config(GO, authKind="oauth"), {"LLM_PROVIDER_1_API_KEY": "fixture"}),
+        # A stored slot label does not override what the base configuration says.
+        (go_config(GO, url="https://example.com/v1"), GO_SLOT),
+        (go_config(GO, authKind="oauth"), GO_SLOT),
+        ({"models": [GO], "providers": [{"label": "mistral", "envIndex": 1}]}, GO_SLOT),
     ],
 )
 def test_review_without_a_reachable_model_is_refused(config, keys):
@@ -347,6 +353,26 @@ def test_review_without_a_reachable_model_is_refused(config, keys):
 
     with pytest.raises(ValueError, match="OpenAI, Anthropic, Google or OpenCode Go"):
         ReviewRelay(config, keys, pipeline=False)
+
+
+@pytest.mark.parametrize(
+    ("config", "keys", "name"),
+    [
+        ({"models": [GO]}, GO_SLOT, "LLM_PROVIDER_1_API_KEY"),
+        # The registered slot has no stored key, so a labelled one still serves the provider.
+        (go_config(GO, envIndex=9), GO_SLOT, "LLM_PROVIDER_1_API_KEY"),
+        (
+            go_config(GO, envIndex=9),
+            {**GO_SLOT, "LLM_PROVIDER_9_API_KEY": "fixture-nine", "OPENCODE_GO_API_KEY": "fixture-named"},
+            "LLM_PROVIDER_9_API_KEY",
+        ),
+        (go_config(GO), {"OPENCODE_GO_API_KEY": "fixture-named"}, "OPENCODE_GO_API_KEY"),
+    ],
+)
+def test_opencode_go_key_lookup_order(config, keys, name):
+    from localci.runtime_users import ReviewRelay
+
+    assert ReviewRelay(config, keys, pipeline=False).names == {GO: name}
 
 
 def test_pipeline_accepts_opencode_go_and_still_refuses_other_providers():
