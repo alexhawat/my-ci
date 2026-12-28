@@ -128,9 +128,7 @@ def _container_env_options() -> str:
     )
 
 
-def wiring_for_run(
-    data_root: Path, repo: str, pr: dict, *, enabled: bool
-) -> DependencyCacheWiring | None:
+def wiring_for_run(data_root: Path, repo: str, pr: dict, *, enabled: bool) -> DependencyCacheWiring | None:
     if not enabled:
         return None
     tier = cache_tier(pr, repo)
