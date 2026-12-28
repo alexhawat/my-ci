@@ -14,7 +14,7 @@ from localci.review_pipeline import pipeline_v2
 from localci.store import PullRequestPaused, RetryLimitReached, RevisionChanged, lane_pauses, save_lane_pauses
 
 
-async def retry_pull_request_run(controller, run_id: str) -> str:
+async def retry_pull_request_run(controller, run_id: str, *, force_full_ci: bool = False) -> str:
     rows = controller.store.rows("SELECT * FROM runs WHERE id=?", (run_id,))
     if not rows:
         raise HTTPException(404, "Unknown run")
@@ -29,6 +29,8 @@ async def retry_pull_request_run(controller, run_id: str) -> str:
     if not eligible(pr, run["repo"]):
         raise HTTPException(400, "Only open, non-draft, same-repository PRs can run")
     config = json.loads(controller.store.repo(run["repo"])["config"])
+    if force_full_ci:
+        config = {**config, "force_full_ci": True}
     try:
         new_id = await asyncio.to_thread(
             partial(
