@@ -1271,6 +1271,139 @@ class Runner:
             return False
         return diff_matches_review_skip(diff, globs)
 
+    async def _trusted_base_mergecraft(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        *,
+        load_policy: bool,
+        run_review: bool,
+    ) -> tuple[dict, BaseException | None, CiSkipPolicy, list[str] | None]:
+        review_config: dict = {}
+        review_config_error = None
+        ci_policy = CiSkipPolicy()
+        changed_paths = None
+        if not load_policy:
+            return review_config, review_config_error, ci_policy, changed_paths
+        try:
+            code, base_config = await self.command(
+                "git",
+                "show",
+                f"{base}:.mergecraft/config.yaml",
+                cwd=checkout,
+                capture=True,
+                check=False,
+                quiet=True,
+            )
+            base_policy = (yaml.safe_load(base_config) or {}) if code == 0 else {}
+            if isinstance(base_policy, dict):
+                review_config = copy.deepcopy(base_policy)
+                ci_policy = read_ci_skip_policy(base_policy)
+            changed_paths = await self.changed_paths(checkout, base, head)
+        except Cancelled:
+            raise
+        except (OSError, RuntimeError, yaml.YAMLError) as exc:
+            if run_review:
+                review_config_error = exc
+        return review_config, review_config_error, ci_policy, changed_paths
+
+    async def _apply_review_path_skip(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        review_config: dict,
+        config: dict,
+        *,
+        gated: bool,
+        skip_reason: str,
+        run_review: bool,
+    ) -> tuple[bool, str, bool, bool]:
+        skipped_by_policy = False
+        use_lightweight_jobs = False
+        globs = take_review_skip_globs(review_config)
+        if run_review and globs and await self.review_paths_match(checkout, base, head, globs):
+            skip_reason = SKIP_PATHS_SKIP
+            skipped_by_policy = True
+            run_review = False
+            use_lightweight_jobs = config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
+        if skipped_by_policy:
+            skip_reason += (
+                "; skipped by policy, which meets the passing-review requirement; CI still runs"
+                if gated
+                else "; skipped by policy; CI still runs"
+            )
+            await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason, skipped_by_policy=True)
+        elif skip_reason:
+            skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
+            await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
+        return run_review, skip_reason, skipped_by_policy, use_lightweight_jobs
+
+    async def _prepare_workflow_controls(
+        self,
+        checkout: Path,
+        control: Path,
+        run: dict,
+        config: dict,
+        secrets: dict,
+        files: dict[str, str],
+    ) -> tuple[list[str], list[str], dict[str, set[str]]]:
+        prepared: list[str] = []
+        blockers: list[str] = []
+        workflow_secrets: dict[str, set[str]] = {}
+        for path, filename in files.items():
+            override = config.get("workflow_overrides", {}).get(path)
+            if override:
+                text = override["content"]
+                origin = (
+                    "uploaded or pasted here"
+                    if is_local_workflow(path)
+                    else f"imported from {override['source_ref']}"
+                )
+                await asyncio.to_thread(
+                    self.log, f"Using local workflow v{override['version']}: {path} ({origin})\n"
+                )
+            elif is_local_workflow(path):
+                blockers.append(
+                    f"{path}: this local workflow was deleted; unselect it in repository settings"
+                )
+                await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
+                continue
+            else:
+                code, text = await self.command(
+                    "git",
+                    "show",
+                    f"{run['base']}:{path}",
+                    cwd=checkout,
+                    capture=True,
+                    check=False,
+                    quiet=True,
+                )
+                if code:
+                    blockers.append(f"{path}: not found in base commit {run['base'][:12]}")
+                    await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
+                    continue
+                await asyncio.to_thread(
+                    self.log,
+                    f"Using GitHub base {run['base'][:12]}: {path}; "
+                    f"executing on {os.environ.get('LOCALCI_HOST_LABEL', 'local worker')}\n",
+                )
+            try:
+                data, notes = plan(text, set(secrets), config.get("variables", {}))
+                destination = control / filename
+                destination.write_text(yaml.safe_dump(data, sort_keys=False))
+                names, dynamic = secret_references(data)
+                if "GITHUB_TOKEN" in secrets or github_token_referenced(data):
+                    names.add("GITHUB_TOKEN")
+                workflow_secrets[destination.name] = set(secrets) if dynamic else {n.upper() for n in names}
+                prepared.append(destination.name)
+                await asyncio.to_thread(self.log, "\n".join(notes) + "\n")
+            except Blocked as exc:
+                blockers.append(str(exc))
+                await asyncio.to_thread(self.step, filename, "blocked", str(exc))
+        return prepared, blockers, workflow_secrets
+
     async def execute(self, run: dict):
         self.run = run
         config = await asyncio.to_thread(json.loads, run["config"])
@@ -1334,124 +1467,49 @@ class Runner:
                     raise Blocked("Invalid GitHub commit SHA")
                 await self.command("git", "fetch", "origin", sha, cwd=checkout, env=git_env, max_seconds=300)
             await self.command("git", "checkout", "--detach", run["base"], cwd=checkout)
-            review_config = {}
-            review_config_error = None
-            ci_policy = CiSkipPolicy()
-            changed_paths: list[str] | None = None
             force_full_ci = bool(config.get("force_full_ci")) or pr_force_full_ci(pr)
-            needs_base_policy = run_review or bool(config.get("workflows"))
-            if needs_base_policy:
-                try:
-                    code, base_config = await self.command(
-                        "git",
-                        "show",
-                        f"{run['base']}:.mergecraft/config.yaml",
-                        cwd=checkout,
-                        capture=True,
-                        check=False,
-                        quiet=True,  # Optional file: absent in most repositories.
-                    )
-                    base_policy = (yaml.safe_load(base_config) or {}) if code == 0 else {}
-                    if isinstance(base_policy, dict):
-                        review_config = copy.deepcopy(base_policy)
-                        ci_policy = read_ci_skip_policy(base_policy)
-                    changed_paths = await self.changed_paths(checkout, run["base"], run["head"])
-                except Cancelled:
-                    raise
-                except (OSError, RuntimeError, yaml.YAMLError) as exc:
-                    if run_review:
-                        # Let the review lane report the config error while CI still runs.
-                        review_config_error = exc
-            if run_review:
-                globs = take_review_skip_globs(review_config)
-                if globs and await self.review_paths_match(checkout, run["base"], run["head"], globs):
-                    skip_reason = SKIP_PATHS_SKIP
-                    skipped_by_policy = True
-                    run_review = False
-                    use_lightweight_jobs = (
-                        config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
-                    )
-            if skipped_by_policy:
-                skip_reason += (
-                    "; skipped by policy, which meets the passing-review requirement; CI still runs"
-                    if gated
-                    else "; skipped by policy; CI still runs"
-                )
-                await asyncio.to_thread(
-                    self.step, "mergeCraft", "skipped", skip_reason, skipped_by_policy=True
-                )
-            elif skip_reason:
-                skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
-                await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
+            (
+                review_config,
+                review_config_error,
+                ci_policy,
+                changed_paths,
+            ) = await self._trusted_base_mergecraft(
+                checkout,
+                run["base"],
+                run["head"],
+                load_policy=bool(run_review or config.get("workflows")),
+                run_review=run_review,
+            )
+            (
+                run_review,
+                skip_reason,
+                skipped_by_policy,
+                use_lightweight_jobs,
+            ) = await self._apply_review_path_skip(
+                checkout,
+                run["base"],
+                run["head"],
+                review_config,
+                config,
+                gated=gated,
+                skip_reason=skip_reason,
+                run_review=run_review,
+            )
             review_secrets = (
                 await asyncio.to_thread(self.secret_reader, run["repo"], "review") if run_review else {}
             )
             self.sensitive.extend(redaction_values({}, review_secrets))
 
             # Pin workflows to the trusted base. The tested tree is a real merge, like PR CI on GitHub.
-            prepared = []
-            workflow_secrets: dict[str, set[str]] = {}
             blockers = []
             files = workflow_files(config.get("workflows", []))
             workflow_order = list(files.values())
             path_by_filename = {filename: repo_path for repo_path, filename in files.items()}
             selected_workflow_paths = frozenset(path for path in files if not is_local_workflow(path))
-            for path, filename in files.items():
-                override = config.get("workflow_overrides", {}).get(path)
-                if override:
-                    text = override["content"]
-                    origin = (
-                        "uploaded or pasted here"
-                        if is_local_workflow(path)
-                        else f"imported from {override['source_ref']}"
-                    )
-                    await asyncio.to_thread(
-                        self.log, f"Using local workflow v{override['version']}: {path} ({origin})\n"
-                    )
-                elif is_local_workflow(path):
-                    # Deleted after it was selected: there is nothing in the repository to fall back to.
-                    blockers.append(
-                        f"{path}: this local workflow was deleted; unselect it in repository settings"
-                    )
-                    await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
-                    continue
-                else:
-                    code, text = await self.command(
-                        "git",
-                        "show",
-                        f"{run['base']}:{path}",
-                        cwd=checkout,
-                        capture=True,
-                        check=False,
-                        quiet=True,
-                    )
-                    if code:
-                        blockers.append(f"{path}: not found in base commit {run['base'][:12]}")
-                        await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
-                        continue
-                    await asyncio.to_thread(
-                        self.log,
-                        f"Using GitHub base {run['base'][:12]}: {path}; "
-                        f"executing on {os.environ.get('LOCALCI_HOST_LABEL', 'local worker')}\n",
-                    )
-                try:
-                    data, notes = plan(text, set(secrets), config.get("variables", {}))
-                    destination = control / filename
-                    destination.write_text(yaml.safe_dump(data, sort_keys=False))
-                    names, dynamic = secret_references(data)
-                    # Enabling host GitHub login is the operator's opt-in for every selected
-                    # workflow: actions default their token input to github.token without
-                    # naming it, so withholding it from "non-referencing" workflows breaks them.
-                    if "GITHUB_TOKEN" in secrets or github_token_referenced(data):
-                        names.add("GITHUB_TOKEN")
-                    workflow_secrets[destination.name] = (
-                        set(secrets) if dynamic else {n.upper() for n in names}
-                    )
-                    prepared.append(destination.name)
-                    await asyncio.to_thread(self.log, "\n".join(notes) + "\n")
-                except Blocked as exc:
-                    blockers.append(str(exc))
-                    await asyncio.to_thread(self.step, filename, "blocked", str(exc))
+            prepared, workflow_blockers, workflow_secrets = await self._prepare_workflow_controls(
+                checkout, control, run, config, secrets, files
+            )
+            blockers.extend(workflow_blockers)
             ci_skip_reasons = {
                 filename: ci_workflow_skip_reason(
                     changed_paths,
