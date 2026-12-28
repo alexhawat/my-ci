@@ -458,7 +458,12 @@ async def test_runner_uses_local_and_repository_workflows_under_unique_names(tmp
     await runner.execute(store.claim())
     row = store.rows("SELECT * FROM runs WHERE id=?", (rid,))[0]
     # A local workflow is never looked up in the repository.
-    assert shown == [".github/workflows/ci.yml", "ci/ci.yml", "ci/missing.yml"]
+    assert shown == [
+        ".mergecraft/config.yaml",
+        ".github/workflows/ci.yml",
+        "ci/ci.yml",
+        "ci/missing.yml",
+    ]
     assert acts == ["/control/ci.yml", "/control/ci-2.yml", "/control/ci-3.yml"]
     steps = {s["name"]: s for s in json.loads(row["steps"])}
     assert steps["ci-3.yml"]["state"] == "success"
