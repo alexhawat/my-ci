@@ -1,0 +1,13 @@
+# Apply after compose.yaml. Digest values are bare 64-character hex strings.
+services:
+  app:
+    build: !reset null
+    image: ${RELEASE_REGISTRY:?missing registry}/dashboard@sha256:${DASHBOARD_DIGEST:?missing dashboard digest}
+    pull_policy: missing
+  worker:
+    build: !reset null
+    image: &executor ${RELEASE_REGISTRY:?missing registry}/executor@sha256:${EXECUTOR_DIGEST:?missing executor digest}
+    pull_policy: missing
+  runtime-init:
+    image: *executor
+    pull_policy: missing

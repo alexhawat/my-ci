@@ -1,5 +1,8 @@
 # Test plan — the review image bump and the editor state it reports
 
+Historical results below describe the original build. For the current contract, see
+[tests/test_review_image_pin.py](../../tests/test_review_image_pin.py) and run the [project checks](../../README.md#development).
+
 **Plan:** 0005 · **Spec:** §10 (review image), §5.3 (state) · **Decisions:** D1, D5, D6, D7 ·
 **Owner:** `test-creator`
 
@@ -110,8 +113,7 @@ really probes inside the bounded wait; the label test does the same so an image-
 still observed. `_FakeProcess.kill()` now also releases the `hang` event, so a timeout path that
 kills before it reaps sees `communicate()` return instead of blocking on the same pipe again.
 
-Current-code failure modes (observed at `4ac5ff8`, log
-`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-red.log`): the constants test raises
+Current-code failure modes (observed at `4ac5ff8`): the constants test raises
 `AttributeError` (neither constant exists); the hung case raises `TimeoutError` from the 8 s
 `asyncio.wait_for` around the pump — the heartbeat never writes its second record because
 `await proc.communicate()` never returns; both failed-probe cases assert `None == {"id": …,
@@ -122,9 +124,7 @@ sees `inspected == 2` before the reference ever changed (there is no throttle); 
 both revisions (characterisation).
 
 A throwaway worktree was used to check the suite can green: a scratch implementation of exactly
-the fix above turned these 57 tests green (log
-`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-green-simulation.log`; never
-committed). It also showed the hung test earns its keep — `TimeoutError` subclasses `OSError`, so
+the fix above turned these 57 tests green. It also showed the hung test earns its keep — `TimeoutError` subclasses `OSError`, so
 `except OSError` listed before `except TimeoutError` returns `None` without killing the process
 and the test fails on the unreaped pipe.
 
@@ -143,8 +143,7 @@ marker**: the tests are plain red until the fix commits, so the implementation w
 ordinary tests.
 
 Red run, `uv run pytest -q tests/test_worker.py tests/test_editor_state.py` at `4ac5ff8`:
-**8 failed, 49 passed** in 33.5 s — every wait is bounded, nothing hangs. Log
-`.ignorelocal/evidence/0005-review-image-bump/pr112-throttle-red.log`. The eight:
+**8 failed, 49 passed** in 33.5 s — every wait is bounded, nothing hangs. The eight:
 
 - `test_worker.py::test_the_review_image_probe_has_a_deadline_and_a_refresh_interval`
 - `test_worker.py::test_a_hung_review_image_probe_does_not_stall_the_heartbeat`
@@ -178,7 +177,7 @@ the now-unused `import pytest` in `test_review_image_pin.py`.
 | W3.R | `test_review_image_pin.py::test_both_dockerfile_builds_carry_the_editor_contract_label`, `::test_the_script_verifies_the_contract_after_the_build`, `test_editor_state.py::test_a_missing_socket_uses_the_reported_review_image_label` (all 8 params: `no-status-record,no-review-image,no-label,null-label,label-present,not-an-integer,float-string,float`), `::test_the_state_command_reports_the_same_label_driven_state` (same 8), `test_worker.py::test_the_heartbeat_reports_the_review_image_contract_label` | `uv run pytest -q tests/test_review_image_pin.py tests/test_editor_state.py tests/test_worker.py` | 55 passed |
 | W4.R | full list from `AGENTS.md` § Commands | see below | **met** — all pass at `9b607fc` |
 
-W2.R also verified from `.ignorelocal/evidence/0005-review-image-bump/w2-build2.log` that the
+W2.R also verified that the
 build ended `EXIT=0`, built `localci-review:1` from mergeCraft `f6599f88…`, and that all
 fourteen `patches/test_*.py` files ran (`--network=none`) and printed 23 `PASS` lines, and that
 `git diff e9bdbce -- patches/test_*.py` is only the D5 `1.21.0` → `1.23.0` literal in
@@ -192,9 +191,7 @@ W4.R command outcomes at `9b607fc` (re-run from the top after the
 **2664 passed, 1 skipped, 0 failed**. The earlier W4.R run at `5578c5f` failed only
 `tests/test_lane_sync.py::test_product_code_names_no_plan_ids` because the W3 docstring in
 `localci/controller.py::read_review_image` named the plan; `9b607fc` removed that reference
-without changing behaviour, and no test was weakened. Full run:
-`.ignorelocal/evidence/0005-review-image-bump/w4r-full-pytest-final.log` (the superseded red
-run is kept as `w4r-full-pytest.log`).
+without changing behaviour, and no test was weakened.
 
 How to run a contract by hand: the URL-read contracts use
 `uv run pytest -q tests/test_review_image_pin.py` (files only), the state contracts

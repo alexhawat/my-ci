@@ -272,7 +272,7 @@ def engine_run(tmp_path, docker, *, usd=2.0):
     (work / "run.sh").write_text("#!/bin/sh\n")
     (work / "run.sh").chmod(0o755)
     engine = OpenCodeEngine(docker, image="example.invalid/review:test", cpus=2, memory_gb=4)
-    limits = Limits(seconds=1200, usd=usd, model="openai/gpt-test", container="localci-lane-fix-abc")
+    limits = Limits(seconds=1200, usd=usd, model="openai/gpt-5", container="localci-lane-fix-abc")
     result = asyncio.run(engine.run(work, control, out, limits, env={"OPENAI_API_KEY": "k-FAKE"}))
     return result, work, control, out
 

@@ -1,5 +1,8 @@
 # Test plan — the mergeCraft tab
 
+Historical results below describe the original build. For the current contract, see
+[tests/test_editor_model.py](../../tests/test_editor_model.py) and run the [project checks](../../README.md#development).
+
 **Plan:** 0004 · **Spec:** §7, §11 · **Friend spec:** §5.1, §5.2 · **Owner:** `test-creator`
 
 The suite was written before W2–W5 and is red until those waves land. This is the
@@ -102,5 +105,4 @@ this suite does not assert prose.
 The new node tests fail because `editor-list.mjs` and `editor-shell.mjs` do not exist, the
 navigation tests fail on the missing `mergecraft` destination and `repo` return, the markup
 tests fail on the missing elements, and the browser spec fails because the tab is not built.
-The existing suite is otherwise unchanged and green; the red output is in
-`.ignorelocal/evidence/0004-mergecraft-tab/w1-red.txt`.
+The existing suite is otherwise unchanged and green.

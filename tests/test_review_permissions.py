@@ -9,6 +9,7 @@ from localci import review_bootstrap
 from localci.github import GitHub
 from localci.runner import Runner
 from localci.store import Store
+from tests.run_limits_fixtures import archive
 
 
 def test_review_preserves_valid_evidence_when_final_report_is_missing(tmp_path):
@@ -111,10 +112,12 @@ async def test_review_launch_uses_bootstrap_and_missing_artifact_keeps_original_
                 )
             return exit_code, ""
         if args[:2] == ("docker", "cp") and args[2].endswith(":/tmp/review.json"):
-            assert kwargs["capture"] is True
+            assert args[3] == "-" and kwargs["stdout_limit"] == 2_065_536
             if exit_code:
                 return 1, "Could not find file"
-            Path(args[3]).write_text('{"outcome":"passed","findings":[]}')
+            kwargs["stdout_file"].write_bytes(
+                archive({"review.json": (b'{"outcome":"passed","findings":[]}')})
+            )
         return 0, ""
 
     async def cleanup(name):

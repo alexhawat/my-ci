@@ -123,7 +123,13 @@ async def test_heartbeat_protocol_race_does_not_cancel_running_work(tmp_path, mo
             cancelled.set()
 
     monkeypatch.setattr(Store, "connect", flaky)
-    monkeypatch.setattr(Controller, "worker", work)
+
+    async def schedule(self):
+        # Exercise the real heartbeat owner without Docker startup.
+        self.capacity = {"cpus": 8, "memory_gb": 16}
+        await self.schedule()
+
+    monkeypatch.setattr(Controller, "worker", schedule)
     monkeypatch.setattr(Controller, "monitor", work)
     task = asyncio.create_task(serve(tmp_path, stop))
     try:

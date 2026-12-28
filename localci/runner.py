@@ -10,7 +10,6 @@ import os
 import posixpath
 import re
 import shutil
-import stat
 import tarfile
 import tempfile
 import threading
@@ -54,6 +53,7 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
+from localci.run_limits import ArchiveTooLarge, ArtifactBudget, has_space, write_archive
 from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
 from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
@@ -598,38 +598,6 @@ def remove_agent_configuration(root: Path) -> list[str]:
     return removed
 
 
-def read_export(path: Path, limit: int) -> bytes | None:
-    """Read a file copied out of a container: regular file only, no links, bounded.
-
-    Anything else at the path (symlink, FIFO, device, directory, oversized file)
-    is removed so later readers cannot block on it or follow it.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        fd = None
-    data = None
-    if fd is not None:
-        try:
-            info = os.fstat(fd)
-            if stat.S_ISREG(info.st_mode) and info.st_size <= limit:
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    data = handle.read(limit + 1)
-                if len(data) > limit:
-                    data = None
-        finally:
-            os.close(fd)
-    if data is None:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
-    return data
-
-
 def offline_review_prompt(head: str, base: str) -> str:
     return (
         "Local CI execution context (authoritative for source/scope acquisition): "
@@ -671,6 +639,20 @@ def discard_credentials(work: Path):
     shutil.rmtree(work / "ci-secrets", ignore_errors=True)
 
 
+LOG_LIMIT = 8_000_000
+LOG_MARKER = "[log truncated]"
+
+
+async def _archive_io(function, *args):
+    # The caller owns a temporary path. Join any in-flight work before unlink.
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 class Runner:
     def __init__(self, store: Store, github: GitHub, root: Path, secret_reader):
         self.store, self.github, self.root, self.secret_reader = store, github, root, secret_reader
@@ -686,6 +668,8 @@ class Runner:
         self._write_lock = threading.RLock()
         self.phase = "Setup"
         self.event_count = 0
+        self.artifacts = ArtifactBudget()
+        self.log_truncated = False
         self.review_events: dict[str, dict] = {}
 
     @property
@@ -717,15 +701,26 @@ class Runner:
                     if ci_report.job_result(parsed[1], parsed[2]) == "success":
                         self.completed_jobs += 1
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.log_path.exists() and self.log_path.stat().st_size > 8_000_000:
+        if self.log_truncated:
             return
         clean = sanitize(text, self.sensitive)
         events = []
-        with self.log_path.open("a") as f:
+        with self.log_path.open("ab") as f:
+            remaining = LOG_LIMIT - f.tell()
             for line in clean.splitlines():
                 timestamp = time.time()
                 stamp = datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="milliseconds")
-                f.write(f"{stamp} {line}\n")
+                record = f"{stamp} {line}\n".encode()
+                marker = f"{stamp} {LOG_MARKER}\n".encode()
+                if len(record) + len(marker) > remaining:
+                    if remaining >= len(marker):
+                        f.write(marker)
+                        if self.run.get("id"):
+                            events.append((self.run["id"], timestamp, self.phase, "", "warning", LOG_MARKER))
+                    self.log_truncated = True
+                    break
+                f.write(record)
+                remaining -= len(record)
                 if self.run.get("id") and self.event_count < 50000:
                     # Consume act's single separator only. Extra indentation identifies
                     # step output and must reach the shared result recognizer intact.
@@ -791,6 +786,7 @@ class Runner:
         quiet: bool = False,
         stdin_file: Path | None = None,
         stdout_file: Path | None = None,
+        stdout_limit: int | None = None,
         relay: ReviewRelay | None = None,
     ) -> tuple[int, str]:
         """Run a command; ``honor_cancel=False`` is for bounded cleanup that must run anyway.
@@ -810,7 +806,7 @@ class Runner:
         not ready yet).
 
         ``stdin_file`` feeds a file to the command's stdin; ``stdout_file`` writes its
-        stdout to a file without the capture limit, with stderr logged as for a
+        stdout to a file with an optional byte limit, with stderr logged as for a
         captured command. Both are for tar streams into and out of a Sysbox worker.
         """
         if honor_cancel:
@@ -822,7 +818,11 @@ class Runner:
             stderr = asyncio.subprocess.DEVNULL if quiet else asyncio.subprocess.PIPE
         with contextlib.ExitStack() as files:
             stdin = files.enter_context(stdin_file.open("rb")) if stdin_file else None
-            stdout = files.enter_context(stdout_file.open("wb")) if stdout_file else asyncio.subprocess.PIPE
+            stdout = (
+                files.enter_context(stdout_file.open("wb"))
+                if stdout_file and stdout_limit is None
+                else asyncio.subprocess.PIPE
+            )
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=cwd,
@@ -908,11 +908,21 @@ class Runner:
                 emit(pending.decode(errors="replace"))
             await flush()
 
+        async def spool(stream: asyncio.StreamReader, path: Path, remaining: int):
+            path.write_bytes(b"")
+            while chunk := await stream.read(65536):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ArchiveTooLarge("CI artifact archive byte limit exceeded")
+                await _archive_io(write_archive, path, chunk)
+
         readers = []
         if relay:
             assert proc.stdout and proc.stdin and proc.stderr
             readers.append(asyncio.create_task(relay.serve(proc.stdout, proc.stdin)))
             readers.append(asyncio.create_task(log_lines(proc.stderr)))
+        elif proc.stdout and stdout_file and stdout_limit is not None:
+            readers.append(asyncio.create_task(spool(proc.stdout, stdout_file, stdout_limit)))
         elif proc.stdout:
             readers.append(asyncio.create_task(collect(proc.stdout) if captured else log_lines(proc.stdout)))
         if (captured or stdout_file is not None) and proc.stderr:
@@ -932,17 +942,27 @@ class Runner:
                     if reader.done() and reader.exception():
                         raise reader.exception()  # type: ignore[misc]
                 await asyncio.sleep(0.4)
-            for reader in readers:
-                await reader
-        finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, 9)
-                await proc.wait()
+            # Descendants may inherit the pipe after the command exits.
+            await asyncio.wait_for(asyncio.gather(*readers), timeout=10)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, 9)
             for reader in readers:
                 reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await reader
+            await asyncio.gather(*readers, return_exceptions=True)
+
+            # A failed reader may have left a paused, full pipe. Drain after
+            # stopping readers so subprocess shutdown cannot wait on it.
+            async def drain(stream):
+                while await stream.read(65536):
+                    pass
+
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(2):
+                    await asyncio.gather(*(drain(pipe) for pipe in (proc.stdout, proc.stderr) if pipe))
+                    await proc.wait()
+            raise
+
         code = proc.returncode or 0
         if code and check:
             raise RuntimeError(f"{args[0]} exited {code}; see run log")
@@ -1007,39 +1027,77 @@ class Runner:
         await asyncio.to_thread(self.log, f"Nested Docker probe failed:\n{output}\n")
         return True
 
+    async def copy_review_export(self, name: str, filename: str, dest: Path, limit: int) -> bytes | None:
+        """Bound Docker's tar stream before publishing a single redacted report."""
+
+        def publish(path: Path):
+            try:
+                with tarfile.open(path, "r:") as bundle:
+                    member = bundle.next()
+                    if (
+                        member is None
+                        or member.name != filename
+                        or not member.isfile()
+                        or member.issparse()
+                        or not 0 <= member.size <= limit
+                    ):
+                        return None
+                    stream = bundle.extractfile(member)
+                    if stream is None:
+                        return None
+                    with stream:
+                        raw = stream.read(limit + 1)
+                    if len(raw) != member.size or bundle.next() is not None:
+                        return None
+            except tarfile.TarError:
+                return None
+            data = redact(raw.decode(errors="replace"), self.sensitive).encode()
+            if len(data) > limit:
+                return None
+            if not has_space(dest.parent, len(data)):
+                raise RuntimeError("Insufficient disk space for review report")
+            report = path.with_suffix(".redacted")
+            report.write_bytes(data)
+            report.replace(dest)
+            return data
+
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".localci-") as directory:
+            path = Path(directory) / "report.tar"
+            try:
+                code, _ = await self.command(
+                    "docker",
+                    "cp",
+                    f"{name}:/tmp/{filename}",
+                    "-",
+                    check=False,
+                    quiet=True,
+                    stdout_file=path,
+                    stdout_limit=limit + 65536,
+                )
+            except ArchiveTooLarge:
+                # A rejected optional export must not invalidate the primary report.
+                return None
+            if code or not path.exists():
+                return None
+            return await _archive_io(publish, path)
+
     async def copy_artifacts_from_worker(self, name: str, dest: Path, sysbox: bool):
         """Copy the worker's /artifacts tree into ``dest``; missing artifacts are not an error."""
-        if not sysbox:
-            await self.command("docker", "cp", f"{name}:/artifacts/.", str(dest), check=False)
-            return
+        args = (
+            ("docker", "exec", name, "tar", "-C", "/artifacts", "-cf", "-", ".")
+            if sysbox
+            else ("docker", "cp", f"{name}:/artifacts/.", "-")
+        )
         with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".localci-", suffix=".tar") as archive:
+            path = Path(archive.name)
             code, _ = await self.command(
-                "docker",
-                "exec",
-                name,
-                "tar",
-                "-C",
-                "/artifacts",
-                "-cf",
-                "-",
-                ".",
-                stdout_file=Path(archive.name),
-                check=False,
+                *args, stdout_file=path, stdout_limit=self.artifacts.wire_left, check=False
             )
+            self.artifacts.wire_left -= path.stat().st_size
             if code:
                 return
-
-            def unpack():
-                # Regular files and directories only, never outside dest: the tar stream
-                # comes from a worker that ran PR code.
-                def regular(member, path):
-                    return tarfile.data_filter(member, path) if member.isfile() or member.isdir() else None
-
-                with tarfile.open(archive.name, "r") as bundle:
-                    bundle.extractall(dest, filter=regular)
-
             try:
-                await asyncio.to_thread(unpack)
+                await _archive_io(self.artifacts.unpack, path, dest)
             except (tarfile.TarError, OSError) as exc:
                 await asyncio.to_thread(self.log, f"Could not copy CI artifacts: {exc}\n")
 
@@ -1141,10 +1199,11 @@ class Runner:
         with self._write_lock:
             self._step(name, state, message, **details)
 
+    def _steps(self):
+        return json.loads(self.store.rows("SELECT steps FROM runs WHERE id=?", (self.run["id"],))[0]["steps"])
+
     def _step(self, name: str, state: str, message: str = "", **details):
-        steps = json.loads(
-            self.store.rows("SELECT steps FROM runs WHERE id=?", (self.run["id"],))[0]["steps"]
-        )
+        steps = self._steps()
         entry = next((s for s in steps if s["name"] == name), None)
         now = time.time()
         if entry:
@@ -1187,8 +1246,8 @@ class Runner:
 
     async def execute(self, run: dict):
         self.run = run
-        config = json.loads(run["config"])
-        pr = json.loads(run["snapshot"])
+        config = await asyncio.to_thread(json.loads, run["config"])
+        pr = await asyncio.to_thread(json.loads, run["snapshot"])
         review_enabled = bool(config.get("review"))
         gated = bool(config.get("ci_requires_review"))
         skip_reason = DEPENDABOT_SKIP if review_enabled and dependabot_pr(pr) else ""
@@ -1217,8 +1276,8 @@ class Runner:
             await asyncio.to_thread(self.cancelled)
             work.mkdir(parents=True, mode=0o700)
             control.mkdir()
-            token = self.github.token()
-            secrets = self.secret_reader(run["repo"], "ci")
+            token = await asyncio.to_thread(self.github.token)
+            secrets = await asyncio.to_thread(self.secret_reader, run["repo"], "ci")
             if config.get("github_auth") == "gh":
                 secrets = {**secrets, "GITHUB_TOKEN": token, "GH_TOKEN": token}
             self.sensitive = [token, *redaction_values(secrets, {})]
@@ -1288,7 +1347,9 @@ class Runner:
             elif skip_reason:
                 skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
                 await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
-            review_secrets = self.secret_reader(run["repo"], "review") if run_review else {}
+            review_secrets = (
+                await asyncio.to_thread(self.secret_reader, run["repo"], "review") if run_review else {}
+            )
             self.sensitive.extend(redaction_values({}, review_secrets))
 
             # Pin workflows to the trusted base. The tested tree is a real merge, like PR CI on GitHub.
@@ -1880,68 +1941,41 @@ class Runner:
                                 }
                             )
                         )
-                        artifact_code, _ = await self.command(
-                            "docker",
-                            "cp",
-                            f"{review_name}:/tmp/review.json",
-                            str(artifact_dir / "mergecraft.json"),
-                            check=False,
-                            capture=True,
-                            quiet=True,  # Absent when the review did not produce it.
+                        result_data = await self.copy_review_export(
+                            review_name, "review.json", artifact_dir / "mergecraft.json", 2_000_000
                         )
-                        if artifact_code:
+                        if result_data is None:
                             await asyncio.to_thread(
                                 self.log,
                                 f"mergeCraft exited {code} without a JSON report; see its diagnostic output above.\n",
                             )
-
-                        def export(path: Path, limit: int) -> bytes | None:
-                            # Container-controlled output: regular file only, no links/FIFOs, bounded.
-                            data = read_export(path, limit)
-                            if data is None:
-                                return None
-                            data = redact(data.decode(errors="replace"), self.sensitive).encode()
-                            path.write_bytes(data)
-                            return data
-
-                        result_file = artifact_dir / "mergecraft.json"
-                        result_data = await asyncio.to_thread(export, result_file, 2_000_000)
-                        evidence_file = artifact_dir / "mergecraft-evidence.json"
-                        await self.command(
-                            "docker",
-                            "cp",
-                            f"{review_name}:/tmp/mergecraft-evidence.json",
-                            str(evidence_file),
-                            check=False,
-                            capture=True,
-                            quiet=True,  # Absent when the review did not produce it.
+                        evidence_data = await self.copy_review_export(
+                            review_name,
+                            "mergecraft-evidence.json",
+                            artifact_dir / "mergecraft-evidence.json",
+                            10_000_000,
                         )
-                        evidence_data = await asyncio.to_thread(export, evidence_file, 10_000_000)
                         for filename, limit in (
                             ("mergecraft-review.md", 1_000_000),
                             ("mergecraft-metrics.json", 100_000),
                             ("mergecraft-profile.jsonl", 6_000_000),
                             ("mergecraft-usage.json", 100_000),
                         ):
-                            exported = artifact_dir / filename
-                            await self.command(
-                                "docker",
-                                "cp",
-                                f"{review_name}:/tmp/{filename}",
-                                str(exported),
-                                check=False,
-                                capture=True,
-                                quiet=True,  # Absent when the review did not produce it.
+                            await self.copy_review_export(
+                                review_name, filename, artifact_dir / filename, limit
                             )
-                            await asyncio.to_thread(export, exported, limit)
-                        runtime_path = artifact_dir / "mergecraft-runtime.json"
-                        runtime = json.loads(runtime_path.read_text())
-                        if evidence_data is not None:
-                            runtime["evidence_sha256"] = hashlib.sha256(evidence_data).hexdigest()
-                        runtime_path.write_text(json.dumps(runtime))
+
+                        def bind_evidence():
+                            runtime_path = artifact_dir / "mergecraft-runtime.json"
+                            runtime = json.loads(runtime_path.read_text())
+                            if evidence_data is not None:
+                                runtime["evidence_sha256"] = hashlib.sha256(evidence_data).hexdigest()
+                            runtime_path.write_text(json.dumps(runtime))
+
+                        await asyncio.to_thread(bind_evidence)
                         findings = None
                         try:
-                            findings = primary_findings(artifact_dir)
+                            findings = await asyncio.to_thread(primary_findings, artifact_dir)
                             primary_available = True
                         except (ValueError, TypeError, OSError):
                             primary_available = False
@@ -1958,7 +1992,9 @@ class Runner:
                         )
                         if result_data is not None:
                             try:
-                                findings = json.loads(result_data).get("findings", [])
+                                findings = (await asyncio.to_thread(json.loads, result_data)).get(
+                                    "findings", []
+                                )
                                 if isinstance(findings, list):
                                     for finding in findings[:100]:
                                         if isinstance(finding, dict):
@@ -2005,9 +2041,7 @@ class Runner:
                     docker_fault = docker_fault or isinstance(exc, NestedDockerFault)
                     final_state, message = "error", redact(str(exc), self.sensitive)
                     await asyncio.to_thread(self.log, f"ERROR: {message}\n")
-                    steps = json.loads(
-                        self.store.rows("SELECT steps FROM runs WHERE id=?", (run["id"],))[0]["steps"]
-                    )
+                    steps = await asyncio.to_thread(self._steps)
                     for step in steps:
                         if step["name"] in names and step["state"] in ("queued", "running"):
                             await asyncio.to_thread(self.step, step["name"], "error", message)
@@ -2041,11 +2075,9 @@ class Runner:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
             if docker_fault:
-                rows = await asyncio.to_thread(
-                    self.store.rows, "SELECT steps FROM runs WHERE id=?", (run["id"],)
-                )
+                steps = await asyncio.to_thread(self._steps)
                 # A check that really failed, here or in the review, keeps the run's result.
-                if not any(step["state"] == "failure" for step in json.loads(rows[0]["steps"])):
+                if not any(step["state"] == "failure" for step in steps):
                     end_reason = NESTED_DOCKER_FAULT
                     await asyncio.to_thread(
                         self.log, "Re-queued automatically in a fresh container if still eligible.\n"

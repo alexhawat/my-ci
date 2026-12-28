@@ -22,12 +22,20 @@ import stat
 import tarfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY, ProviderRelay, fallback_models, selected_key
 from localci.review_pipeline import pipeline_v2
 from localci.runner import docker_env_file, redact
+
+# v1 standard text rates in nano-USD per token, with conservative cache/tier bounds.
+RATES_V1 = {
+    "openai/gpt-5": (1250, 10000),
+    "anthropic/claude-sonnet-4-5": (6000, 15000),
+    "google/gemini-2.5-pro": (3000, 15000),
+}
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,7 @@ class EngineResult:
     budget_exhausted: bool = False
     exit_code: int = 0
     provider_usage: tuple[dict | None, ...] = ()
+    charge_usd: float | None = None
 
 
 class FixEngine(Protocol):
@@ -103,7 +112,11 @@ OPENCODE_CONFIG = {
 }
 # The review image's unprivileged account, the one the review's bootstrap drops to.
 CONTAINER_USER = "mergecraft"
-OPENCODE_ENV = {"OPENCODE_CONFIG": "/control/opencode.json", "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+OPENCODE_ENV = {
+    "OPENCODE_CONFIG": "/control/opencode.json",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+}
 # More output than this ends the attempt as an error: its cost could not be read whole.
 OUTPUT_LIMIT = 8 * 1024 * 1024
 # How long a command ended early (its process group killed) may take to close its output.
@@ -153,6 +166,268 @@ def fix_model(config: dict, credentials: dict[str, str]) -> str:
             selected_key(model, credentials)
             return model
     return ""
+
+
+# Only text and client-executed functions have a token-only price. No stored
+# conversations, provider tools, attachments, paid tiers or multiple candidates.
+_FIELDS = {
+    "/v1/responses": {
+        "input",
+        "instructions",
+        "max_output_tokens",
+        "store",
+        "reasoning",
+        "text",
+        "prompt_cache_key",
+        "include",
+    },
+    "/v1/chat/completions": {"messages", "max_completion_tokens", "stream_options", "reasoning_effort"},
+    "/v1/messages": {"messages", "system", "max_tokens", "thinking", "metadata"},
+}
+_COMMON = {"model", "stream", "tools", "tool_choice", "temperature", "top_p", "stop"}
+_BLOCKS = {
+    "message",
+    "text",
+    "input_text",
+    "output_text",
+    "function_call",
+    "function_call_output",
+    "tool_use",
+    "tool_result",
+    "function",
+    "thinking",
+}
+
+
+def text_only(value: object) -> bool:
+    if isinstance(value, list):
+        return all(text_only(item) for item in value)
+    if not isinstance(value, dict):
+        return True
+    if value.get("type") == "reasoning":
+        # Self-contained reasoning from store=false can be replayed. An id
+        # alone would ask the provider to expand unmetered remote state.
+        summary = value.get("summary", [])
+        return (
+            not value.keys() - {"type", "id", "encrypted_content", "summary", "status"}
+            and isinstance(value.get("encrypted_content"), str)
+            and bool(value["encrypted_content"])
+            and isinstance(summary, list)
+            and all(
+                isinstance(item, dict)
+                and item.get("type") == "summary_text"
+                and isinstance(item.get("text"), str)
+                and not item.keys() - {"type", "text"}
+                for item in summary
+            )
+        )
+    if value.get("type", "text") not in _BLOCKS:
+        return False
+    for key, item in value.items():
+        if key == "status" and value.get("type") == "function_call" and item == "completed":
+            continue
+        if key == "thoughtSignature" and "functionCall" in value and isinstance(item, str):
+            continue
+        if key == "cache_control" and isinstance(item, dict) and item.get("type") == "ephemeral":
+            continue
+        if key in {"args", "response"} or (key == "input" and value.get("type") == "tool_use"):
+            continue
+        if key not in {
+            "type",
+            "role",
+            "content",
+            "text",
+            "name",
+            "id",
+            "call_id",
+            "arguments",
+            "output",
+            "tool_calls",
+            "tool_call_id",
+            "function",
+            "tool_use_id",
+            "is_error",
+            "input",
+            "parts",
+            "functionCall",
+            "functionResponse",
+            "args",
+            "response",
+            "thinking",
+            "signature",
+        } or not text_only(item):
+            return False
+    return True
+
+
+def output_field(provider: str, path: str, body: dict) -> tuple[dict, str] | None:
+    tools = body.get("tools", [])
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        return None
+    if provider == "google":
+        if body.keys() - {"contents", "systemInstruction", "generationConfig", "tools"}:
+            return None
+        if not text_only([body.get("contents"), body.get("systemInstruction")]):
+            return None
+        if any(set(t) != {"functionDeclarations"} for t in tools):
+            return None
+        config = body.setdefault("generationConfig", {})
+        if not isinstance(config, dict) or config.keys() - {
+            "temperature",
+            "topP",
+            "maxOutputTokens",
+            "stopSequences",
+        }:
+            return None
+        return config, "maxOutputTokens"
+    if body.keys() - (_COMMON | _FIELDS[path]):
+        return None
+    if not text_only([body.get(k) for k in ("input", "messages", "system", "instructions")]):
+        return None
+    if provider == "anthropic":
+        if any(t.keys() - {"name", "description", "input_schema", "cache_control"} for t in tools):
+            return None
+        return body, "max_tokens"
+    if any(t.get("type") != "function" for t in tools):
+        return None
+    if path == "/v1/responses":
+        if body.get("include", []) not in ([], ["reasoning.encrypted_content"]):
+            return None
+        return body, "max_output_tokens"
+    if body.get("stream"):
+        body["stream_options"] = {"include_usage": True}
+    return body, "max_completion_tokens"
+
+
+def token_counts(provider: str, path: str, usage: dict | None) -> tuple[int, int] | None:
+    if not usage:
+        return None
+
+    def count(key: str, default: int | None = None) -> int:
+        value = usage.get(key, default)
+        if type(value) is not int or value < 0:
+            raise ValueError
+        return value
+
+    try:
+        if provider == "google":
+            prompt = count("promptTokenCount")
+            output = count("totalTokenCount") - prompt
+            if output < count("candidatesTokenCount") + count("thoughtsTokenCount", 0):
+                return None
+        elif path == "/v1/chat/completions":
+            prompt, output = count("prompt_tokens"), count("completion_tokens")
+        else:
+            prompt, output = count("input_tokens"), count("output_tokens")
+            if provider == "anthropic":
+                prompt += count("cache_creation_input_tokens", 0) + count("cache_read_input_tokens", 0)
+        if prompt <= 0 or output < 0 or count("total_tokens", prompt + output) != prompt + output:
+            return None
+        return prompt, output
+    except ValueError:
+        return None
+
+
+def terminal_usage(provider: str, data: bytes) -> dict | None:
+    """Never reconcile from an intermediate event, even on a clean HTTP EOF."""
+    lines = [line[5:].strip() for line in data.splitlines() if line.startswith(b"data:")]
+    done = bool(lines and lines[-1] == b"[DONE]")
+    if done:
+        lines.pop()
+    try:
+        events = [json.loads(line) for line in lines] if lines else [json.loads(data)]
+        if not all(isinstance(event, dict) for event in events):
+            return None
+        final = events[-1]
+        if provider == "google":
+            if lines and not any(c.get("finishReason") for c in final.get("candidates", [])):
+                return None
+            return final.get("usageMetadata")
+        if not lines:
+            if final.get("status", "completed") != "completed":
+                return None
+            return final.get("usage")
+        if provider == "anthropic":
+            if (
+                len(events) < 3
+                or events[0].get("type") != "message_start"
+                or events[-2].get("type") != "message_delta"
+                or final.get("type") != "message_stop"
+            ):
+                return None
+            initial = events[0]["message"]["usage"]
+            delta = events[-2]["usage"]
+            return {**initial, "output_tokens": delta["output_tokens"]}
+        if final.get("type") == "response.completed":
+            response = final["response"]
+            return response.get("usage") if response.get("status", "completed") == "completed" else None
+        if done and final.get("choices") == []:
+            return final.get("usage")
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    return None
+
+
+class BudgetRelay(ProviderRelay):
+    """One serialized worker-side meter for every request in this attempt."""
+
+    def __init__(self, model: str, credentials: dict[str, str], usd: float, *, transport=None):
+        super().__init__(model, credentials, transport=transport)
+        self.rates = RATES_V1.get(model)
+        self.remaining = int(Decimal(str(usd)) * 10**9)
+        self.spent = 0
+        self.exhausted = False
+        self.lock = asyncio.Lock()
+
+    def record(self, data: bytes):
+        usage = terminal_usage(self.provider, data)
+        self.usage[-1] = usage if isinstance(usage, dict) else None
+
+    @property
+    def charge_usd(self) -> float | None:
+        return self.spent / 10**9 if self.spent and self.remaining >= 0 else None
+
+    async def post(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+        async with self.lock:
+            if self.provider == "anthropic" and path == "/v1/messages?beta=true":
+                path = "/v1/messages"
+            if not self.rates or self.exhausted:
+                return 403, "text/plain", b"Unavailable"
+            try:
+                body = json.loads(raw)
+                if not isinstance(body, dict) or not self.permits(path, body):
+                    return 403, "text/plain", b"Denied"
+                field = output_field(self.provider, path, body)
+            except (ValueError, TypeError, RecursionError):
+                field = None
+            if not field:
+                return 403, "text/plain", b"Unsupported request"
+            target, key = field
+            requested = target.get(key, 8192)
+            if type(requested) is not int or requested <= 0:
+                return 400, "text/plain", b"Invalid output limit"
+            input_rate, output_rate = self.rates
+            # Reserve serialized text at one token per escaped byte, with
+            # framing overhead for the provider and individual content blocks.
+            encoded = json.dumps(body)
+            prompt_bound = len(encoded) + 4096 + 32 * encoded.count("{")
+            limit = min(requested, 8192, (self.remaining - input_rate * prompt_bound) // output_rate)
+            if limit <= 0 or prompt_bound > 128000:
+                self.exhausted = True
+                return 429, "text/plain", b"Attempt budget exceeded"
+            target[key] = limit
+            # Fail closed even if cancelled while the upstream call is in flight.
+            available = self.remaining
+            self.remaining = -1
+            self.exhausted = True
+            result = await super().post(path, json.dumps(body).encode())
+            counts = token_counts(self.provider, path, self.usage[-1])
+            if counts and counts[0] <= prompt_bound and counts[1] <= limit:
+                cost = counts[0] * input_rate + counts[1] * output_rate
+                self.spent += cost
+                self.remaining = available - cost
+                self.exhausted = self.remaining == 0
+            return result
 
 
 class BudgetReached(Exception):
@@ -397,11 +672,23 @@ class OpenCodeEngine:
         ``limits.usd`` stops the agent (``budget_exhausted``); nothing is copied back then."""
         if not self.image:
             raise RuntimeError("LOCALCI_REVIEW_IMAGE is not set")
-        relay = ProviderRelay(limits.model, env)
+        if limits.model not in RATES_V1 or not math.isfinite(limits.usd) or limits.usd <= 0:
+            raise ValueError("unpriced model or invalid fix budget")
+        relay = BudgetRelay(limits.model, env, limits.usd)
         endpoint = "http://127.0.0.1:18765" + relay.prefix
+        # No model catalog fetch is possible inside the networkless container.
+        adapter = {"openai": "@ai-sdk/openai", "google": "@ai-sdk/google", "anthropic": "@ai-sdk/anthropic"}
         config = {
             **OPENCODE_CONFIG,
-            "provider": {relay.provider: {"options": {"baseURL": endpoint, "apiKey": "worker-relay"}}},
+            "provider": {
+                relay.provider: {
+                    "options": {"baseURL": endpoint, "apiKey": "worker-relay"},
+                    "npm": adapter[relay.provider],
+                    "models": {
+                        relay.model: {"name": relay.model, "limit": {"context": 128000, "output": 8192}}
+                    },
+                }
+            },
         }
         (control / "opencode.json").write_text(json.dumps(config))
         shutil.copyfile(Path(__file__).with_name("agent_sandbox_bridge.py"), control / "bridge.py")
@@ -475,14 +762,17 @@ class OpenCodeEngine:
                     log=redact("".join(lines), list(env.values())),
                     budget_exhausted=True,
                     provider_usage=tuple(relay.usage),
+                    charge_usd=relay.charge_usd,
                 )
-            if not code:
+            if not code and not relay.exhausted:
                 await self.copy_out(name, work, out, private)
             return EngineResult(
                 cost_usd=opencode_cost(log),
                 log=redact(log, list(env.values())),
                 exit_code=code,
+                budget_exhausted=relay.exhausted,
                 provider_usage=tuple(relay.usage),
+                charge_usd=relay.charge_usd,
             )
         finally:
             shutil.rmtree(private, ignore_errors=True)

@@ -59,3 +59,20 @@ test('update polling announces draining, restart, disconnection and recovery',as
   await expect(page.locator('#update-status')).toContainText('Last update finished');
   await expect(page.locator('#update-log')).toHaveText('Fixture update log');
 });
+
+test('operator confirms the full release revision before submitting pinned identities',async({page})=>{
+  await openDashboard(page);
+  const latest={repo:'example/project',tag:'v1.2.3',sha:'d'.repeat(40),dashboard:'sha256:'+'1'.repeat(64),executor:'sha256:'+'2'.repeat(64)};
+  const current='c'.repeat(40);
+  let submitted;
+  await page.route('**/api/update',async route=>{
+    if(route.request().method()==='POST') submitted=route.request().postDataJSON();
+    await route.fulfill({json:{current,latest,update:{}}});
+  });
+  await navigate(page,'execution');
+  await page.locator('#update-now').click();
+  await expect(page.locator('#confirmation-message')).toContainText(latest.sha);
+  expect(submitted).toBeUndefined();
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(()=>submitted).toEqual({...latest,from:current});
+});

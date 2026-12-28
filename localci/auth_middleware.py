@@ -11,10 +11,18 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from localci.agent_tokens import parse_agent_token, token_store_from_controller
 from localci.auth_session import csrf_valid, session_from_request
+from localci.editor_proxy import FRAME_PREFIX, STATIC_PREFIX
 
 if TYPE_CHECKING:
     from localci.auth_service import AuthService
 
+_PUBLIC_AUTH_PATHS = {
+    "/auth/login",
+    "/auth/signup",
+    "/auth/signup/verify",
+    "/auth/github",
+    "/auth/github/callback",
+}
 _TAILSCALE_MESSAGE = "Open this dashboard through its private Tailscale HTTPS URL"
 
 
@@ -70,12 +78,10 @@ async def enforce_dashboard_access(
     addon_enabled,
     editor_prefixes: tuple[str, ...],
 ) -> Response | None:
-    path = request.url.path
+    path = request.scope["path"]
     if path == "/healthz":
         return None
-    if auth is not None and (
-        path.startswith("/static/") or path.startswith("/mergecraft/static/") or path.startswith("/auth/")
-    ):
+    if auth is not None and (path.startswith("/static/") or path in _PUBLIC_AUTH_PATHS):
         denied = tailscale_denied(request)
         if denied is not None:
             return denied
@@ -105,6 +111,18 @@ async def enforce_dashboard_access(
             if request.headers.get("origin", "").rstrip("/") != controller.base_url:
                 return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
         return _editor_absent(controller, path, editor_prefixes)
+
+    if path.startswith(f"{STATIC_PREFIX}/"):
+        denied = tailscale_denied(request)
+        if denied is not None:
+            return denied
+
+    if path.startswith(f"{STATIC_PREFIX}/{FRAME_PREFIX}") and request.method in {"GET", "HEAD"}:
+        session_id = request.app.state.editor_proxy.frame_session_id(path.removeprefix(f"{STATIC_PREFIX}/"))
+        if not session_id or not auth.store.get_session(session_id):
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        request.state.editor_frame = True
+        return None
 
     session = session_from_request(request, auth.config, auth.store)
     if session is None:

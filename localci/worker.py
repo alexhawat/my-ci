@@ -15,7 +15,7 @@ from pathlib import Path
 from localci import github_status
 from localci.agent_sandbox import fallback_models
 from localci.auto_merge import AutoMerger
-from localci.controller import Controller
+from localci.controller import Controller, worker_instance
 from localci.lane_agent import OpenCodeEngine, run_command
 from localci.lane_engine import LaneEngine
 from localci.lane_fix import Fixer, sweep_attempts
@@ -44,7 +44,11 @@ def healthy(root: Path) -> bool:
         with sqlite3.connect(f"file:{root / 'localci.db'}?mode=ro", uri=True, timeout=5) as db:
             row = db.execute("SELECT value FROM settings WHERE key='worker_status'").fetchone()
         status = json.loads(row[0]) if row else {}
-        return bool(status.get("heartbeat") and time.time() - status["heartbeat"] < 30)
+        return bool(
+            status.get("instance") == worker_instance()
+            and status.get("heartbeat")
+            and 0 <= time.time() - status["heartbeat"] < 30
+        )
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return False
 
@@ -66,7 +70,6 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
         tasks = [
             asyncio.create_task(controller.monitor()),
             asyncio.create_task(controller.worker()),
-            asyncio.create_task(controller.heartbeat()),
             asyncio.create_task(github_status.monitor(controller.store)),
             asyncio.create_task(controller.index_legacy_logs()),
             # Only this exclusive service merges, so two processes can never race a merge.

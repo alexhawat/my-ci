@@ -57,8 +57,8 @@ def changed_of(row) -> list:
     return json.loads(value) if isinstance(value, str) else list(value)
 
 
-def test_schema_version_is_thirteen():
-    assert SCHEMA_VERSION == 14
+def test_schema_version_is_fifteen():
+    assert SCHEMA_VERSION == 15
 
 
 def test_a_fresh_database_has_the_audit_table_its_index_and_rows(tmp_path):
@@ -80,7 +80,7 @@ def test_a_version_twelve_database_migrates_and_keeps_its_rows(tmp_path):
         db.execute("PRAGMA user_version=12")
 
     store = Store(path)
-    assert user_version(path) == SCHEMA_VERSION == 14
+    assert user_version(path) == SCHEMA_VERSION == 15
     assert "editor_audit" in table_names(path)
     assert "editor_audit_repo" in index_names(path)
     assert store.rows("SELECT name FROM repos")[0]["name"] == "owner/repo"
