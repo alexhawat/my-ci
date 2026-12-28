@@ -1,7 +1,9 @@
 # Test plan — base-config pull request (plan 0002)
 
-Source: `.ignorelocal/waves/0002-base-config-pull-request-wave-plan.md` W1; spec
-`.ignorelocal/specs/0001-editor-in-my-ci.md` §3.2 and §11. Every GitHub call ends at a
+Historical results below describe the original build. For the current contract, see
+[tests/test_editor_base_pull.py](../../tests/test_editor_base_pull.py) and run the [project checks](../../README.md#development).
+
+Source: plan 0002 W1, editor specification §3.2 and §11. Every GitHub call ends at a
 fake; no test reads `LOCALCI_TOKEN_FILE`, starts Docker or contacts github.com.
 
 ## Contracts and where they are covered
@@ -34,8 +36,7 @@ Command:
 uv run pytest -q tests/test_editor_base_pull.py tests/test_github_base_pull.py tests/test_editor_api.py tests/test_editor_contract.py
 ```
 
-Observed: **66 failed, 48 passed**; the full output is
-`.ignorelocal/evidence/0002-base-config-pull-request-wave-plan/w1-red.txt`.
+Observed: **66 failed, 48 passed**.
 The failures are the contracts above: no `POST …/base-pull` route (404/405), no
 `GitHub.open_pull_for_head` and no `localci.editor_base_pull`, so the dry run, writes,
 refusals, rate limit, audit and recorded answers all fail. The suite collects with no

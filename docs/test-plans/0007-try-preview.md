@@ -1,6 +1,9 @@
 # Test plan — preview and try; retire the dialog's own editor (plan 0007)
 
-**Plan:** 0007 · **Spec:** `.ignorelocal/specs/0001-editor-in-my-ci.md` §3, §6, §7.5, §9, §11 · **Owner:** `test-creator`
+Historical results below describe the original build. For the current contract, see
+[tests/test_editor_try.py](../../tests/test_editor_try.py) and run the [project checks](../../README.md#development).
+
+**Plan:** 0007 · **Spec:** editor specification §3, §6, §7.5, §9, §11 · **Owner:** `test-creator`
 
 The suite was written in W1 before W2–W4. Python tests for later waves carry non-strict
 `xfail(reason="green after Wn: …")`; node tests use `test.skip(… [green after Wn])`; browser
@@ -123,13 +126,12 @@ the real dashboard app. mergeCraft page-model test names are recorded from pinne
 Commands and evidence:
 
 - `uv run pytest -q tests/test_editor_preview.py tests/test_editor_try.py tests/test_editor_contract.py tests/test_editor_dialog_replacement.py tests/test_dashboard_markup.py tests/test_settings_and_sources.py tests/test_editor_proxy.py`
-  → **113 passed, 44 xfailed**; saved at `.ignorelocal/evidence/0007-try-preview/w1-python-red.txt`.
+  → **113 passed, 44 xfailed**.
 - `node --test tests/*.mjs` → **154 pass, 8 skipped** (the eight new node cases marked
-  `green after W2`/`W3`); saved at `.ignorelocal/evidence/0007-try-preview/w1-node-red.txt`.
+  `green after W2`/`W3`).
 - `npm --prefix tests/browser test -- context-help.spec.cjs repositories.spec.cjs mergecraft.spec.cjs`
   → **78 passed, 18 skipped** (the new browser cases marked `green after W3`/`W4`; the new
-  add/reorder/remove save case and the new-key shell case are baseline characterisations);
-  saved at `.ignorelocal/evidence/0007-try-preview/w1-browser-red.txt`.
+  add/reorder/remove save case and the new-key shell case are baseline characterisations).
 - `uv run ruff check` and `uv run ruff format --check` on the changed tests: clean;
   `uv run pyright -p pyproject.toml`: 0 errors.
 
@@ -144,19 +146,17 @@ removal/deprecation markup/browser tests.
   stub-frame try accept/cancel cases), deleted `tests/test_pipeline.mjs`, removed the old
   `#add-reviewer`/`#slot-editor`/`#slot-key` block from `context-help.spec.cjs` in favour of
   the `#repo-mergecraft-edit` tip in the same test, and deleted the plan 0006 read-only-dialog
-  case from `repositories.spec.cjs`. Evidence `.ignorelocal/evidence/0007-try-preview/w4-r.txt`.
+  case from `repositories.spec.cjs`.
 - W3.R: removed every `green after W3` marker from `tests/test_editor_try.py`,
   `tests/test_editor_contract.py::test_the_try_recording_equals_the_live_answer`, and the
   shell try tests. Unmarked result: `pytest tests/test_editor_try.py tests/test_editor_contract.py`
-  34 passed; `node --test tests/test_editor_shell.mjs` 35 pass; evidence
-  `.ignorelocal/evidence/0007-try-preview/w3-r.txt`. Browser try tests stay marked until
+  34 passed; `node --test tests/test_editor_shell.mjs` 35 pass. Browser try tests stay marked until
   W4.R because they belong to W1.4.
 - W2.R: removed every `green after W2` marker from `tests/test_editor_preview.py`,
   `tests/test_editor_proxy.py::test_plan_and_catalog_reach_their_recorded_upstream_paths`,
   `tests/test_editor_contract.py::test_the_preview_recording_equals_the_live_answer`, and the
   shell preview/compute tests. Unmarked result: 75 passed, 1 xfailed (the W3 try recording),
-  node 30 pass, 5 skipped (W3 try shell tests); evidence
-  `.ignorelocal/evidence/0007-try-preview/w2-r.txt`.
+  node 30 pass, 5 skipped (W3 try shell tests).
 - W1: the plan's W1.2 phrase "bot hold recorded on the new run" is tested as the existing
   `retry_pull_request_run` contract: a held bot revision's retry is an operator approval and
   queues the new run exactly like `POST /api/runs/{rid}/retry`; the old held row keeps
