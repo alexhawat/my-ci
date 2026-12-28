@@ -32,7 +32,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         mergeable
         mergeStateStatus
         reviewDecision
-        latestReviews {
+        latestReviews(first: 100) {
           nodes {
             state
             submittedAt

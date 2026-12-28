@@ -1,6 +1,10 @@
 import json
+import re
 import time
 
+import pytest
+
+from localci import github
 from localci.decisions import list_ranked_decisions
 from localci.github_snapshot import (
     GITHUB_CHECKS_REFRESH_SECONDS,
@@ -142,3 +146,14 @@ async def test_cache_github_checks_keeps_snapshot_on_graphql_failure(tmp_path):
     await controller.cache_github_checks("o/r")
     assert controller.store.github_checks_snapshots()["o/r"]["prs"]["2"]["head"] == HEAD
     controller.store.close()
+
+
+@pytest.mark.parametrize("name", sorted(name for name in vars(github) if name.endswith("_QUERY")))
+def test_graphql_connections_set_a_page_size(name):
+    # GitHub rejects the whole query when any connection has neither `first` nor `last`.
+    connections = re.findall(
+        r"(\w+)\s*(\([^)]*\))?\s*\{\s*(?:pageInfo|totalCount|nodes|edges)\b", getattr(github, name)
+    )
+    assert connections
+    unbounded = [field for field, args in connections if not re.search(r"\b(?:first|last):", args)]
+    assert unbounded == []
