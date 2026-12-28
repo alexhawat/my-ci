@@ -1357,10 +1357,63 @@ async function configure(name) {
   resetLanes(r);loadLaneChoices(r);
   renderSecrets();credentialChoices();showLocalSettings();draftBase=Object.fromEntries(Object.entries(readDraft()).map(([key,value])=>[key,JSON.stringify(value)]));updateDraft();$('settings').showModal();
   await loadWorkflowChoices(r.config.workflows||[]);
+  void loadWorkflowAudit();
 }
 // Files outside .github/workflows/ added in this dialog, listed until it closes.
 const addedPaths=new Set();
 const sourceLabel={workflows:'GITHUB BASE → LOCAL DOCKER',repository:'REPOSITORY FILE · BASE → LOCAL DOCKER',local:'LOCAL ONLY'};
+const auditStatusClass = s => ({pass:'success',fail:'failure',n_a:'none'}[s] || '');
+function renderWorkflowAudit(report) {
+  const panel = $('workflow-audit-score'), table = $('workflow-audit-checks'), status = $('workflow-audit-status');
+  if (!report) {
+    panel.hidden = table.hidden = true;
+    status.textContent = 'No workflow audit yet.';
+    return;
+  }
+  const when = report.audited_at ? date(report.audited_at * 1000) : 'unknown time';
+  const ziz = report.zizmor_available ? `${(report.zizmor_findings || []).length} zizmor finding(s)` : 'zizmor not installed';
+  status.textContent = `Audited ${esc(report.ref || 'default branch')} at ${when} · ${ziz}.`;
+  replaceHTML(panel, `<div><dt>Score</dt><dd>${esc(String(report.score?.percent ?? 0))}%</dd></div><div><dt>Passed</dt><dd>${esc(String(report.score?.passed ?? 0))}</dd></div><div><dt>Failed</dt><dd>${esc(String(report.score?.failed ?? 0))}</dd></div>`);
+  panel.hidden = false;
+  const rows = (report.checks || []).map(check => {
+    const findings = (check.findings || []).slice(0, 3).map(f => `<small>${esc(f.file)}${f.job ? ' · ' + esc(f.job) : ''} — ${esc(f.detail)}</small>`).join('');
+    const extra = check.pinned_ratio != null ? `<small>Pinned ${Math.round(check.pinned_ratio * 100)}% (${check.pinned_count}/${(check.pinned_count||0)+(check.unpinned_count||0)})</small>` : '';
+    return `<tr><td>${badge(check.status)}</td><td>${esc(check.title)}</td><td>${findings}${extra}</td></tr>`;
+  });
+  replaceHTML(table, rows.length ? `<div class="data-table"><table><thead><tr><th>Status</th><th>Check</th><th>Details</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="muted">No checks ran.</p>');
+  table.hidden = false;
+}
+async function loadWorkflowAudit() {
+  const session = repoSession, name = selectedRepo?.name;
+  if (!name) return;
+  $('workflow-audit-status').textContent = 'Loading workflow audit…';
+  $('workflow-audit-score').hidden = $('workflow-audit-checks').hidden = true;
+  try {
+    const report = await api(`/repos/${name}/workflow-audit`);
+    if (session !== repoSession) return;
+    renderWorkflowAudit(report);
+  } catch (error) {
+    if (session !== repoSession) return;
+    $('workflow-audit-status').textContent = error.message || 'Workflow audit failed.';
+  }
+}
+async function refreshWorkflowAudit() {
+  const session = repoSession, name = selectedRepo?.name;
+  if (!name) return;
+  const button = $('workflow-audit-refresh');
+  button.disabled = true;
+  $('workflow-audit-status').textContent = 'Refreshing workflow audit…';
+  try {
+    const report = await api(`/repos/${name}/workflow-audit`, {method:'POST'});
+    if (session !== repoSession) return;
+    renderWorkflowAudit(report);
+  } catch (error) {
+    if (session !== repoSession) return;
+    $('workflow-audit-status').textContent = error.message || 'Workflow audit refresh failed.';
+  } finally {
+    if (session === repoSession) button.disabled = false;
+  }
+}
 async function loadWorkflowChoices(selected) {
   const session=repoSession, request=++workflowRequest, name=selectedRepo.name, include=[...addedPaths].map(p=>'include='+encodeURIComponent(p)).join('&');
   try {
@@ -2204,6 +2257,7 @@ $('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];i
 $('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
+$('workflow-audit-refresh').addEventListener('click',()=>void refreshWorkflowAudit());
 // ------------------------------------------------------------------ Lane rules editor
 // The repository dialog's Lanes section edits the draft's lanes directly; Save repository
 // settings sends them with the rest of the configuration, and the server's refusal is
