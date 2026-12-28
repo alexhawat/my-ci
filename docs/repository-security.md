@@ -28,7 +28,7 @@ account with access is the owner.
 - **`CodeQL`** (`.github/workflows/codeql.yml`) scans workflows, Python and
   JavaScript, for whichever of them exist on the ref.
 - **`mergeCraft`** (`.github/workflows/mergecraft.yml`) reviews pull requests
-  with Claude Sonnet 5.5 first. The required `mergeCraft review` check also
+  with DeepSeek V4.1 Flash on OpenCode Go first. The required `mergeCraft review` check also
   accepts a completed OpenAI Agents SDK backup review after a provider failure.
 
 ## How the mergeCraft review is contained
@@ -52,17 +52,17 @@ scope, so these properties matter:
   `autoMergeEnabled` are false. It posts comments and a check; the check is
   computed from typed findings, not from what the model says.
 - **Each job holds the least token scope it needs.** The wait job can only
-  read check-runs. The Claude job writes reviews and checks. The SDK job
+  read check-runs. The primary job writes reviews and checks. The SDK job
   can read contents and publish a pull request review.
 - **Dependabot pull requests are gated by CI only.** When GitHub identifies
   `dependabot[bot]` as the pull request author, the mergeCraft jobs are
   skipped. GitHub accepts the skipped `mergeCraft review` job as a required
   check, and `CI gate` must still pass.
-- **Claude's verdict is final when it reports blockers.** The backup runs
-  for same-repository PRs when the Anthropic key is absent or the primary
+- **DeepSeek's verdict is final when it reports blockers.** The backup runs
+  for same-repository PRs when the OpenCode Go key is absent or the primary
   review fails to produce a verdict because of a provider or runtime error.
-  Claude's own approval check and evidence packet still gate completed
-  Claude reviews. A policy rejection, conflicting verdicts, or a check-runs
+  DeepSeek's own approval check and evidence packet still gate completed
+  DeepSeek reviews. A policy rejection, conflicting verdicts, or a check-runs
   API error fails the required job.
 - **The backup runs on a fresh GitHub-hosted runner.** It reads the event's
   base and head commits as Git objects and uses the OpenAI Responses API
@@ -92,7 +92,7 @@ reviewer's verdict and findings. A blocking finding still fails the check.
 These cannot be set from a pull request. Do them once, in this order.
 
 1. **Configure the reviewers.** In Settings → Secrets and variables → Actions,
-   set the repository secret `ANTHROPIC_API_KEY` for Claude and `OPENAI_API_KEY`
+   set the repository secret `OPENCODE_GO_API_KEY` for DeepSeek and `OPENAI_API_KEY`
    for the backup. Use API keys with spend limits. The backup defaults to
    `openai/gpt-5.6-terra`. To select another OpenAI model available to your
    API project, set the Actions variable `MERGECRAFT_AGENTS_SDK_MODEL`.

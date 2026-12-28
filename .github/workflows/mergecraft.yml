@@ -1,7 +1,7 @@
 # mergeCraft PR review — hardened reference workflow.
 #
 # Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6.
-# Local changes: the Action pin, the primary Claude reviewer and OpenAI
+# Local changes: the Action pin, the primary DeepSeek reviewer and OpenAI
 # Agents SDK fallback, CI_JOB_PREFIX, job-level skips for Dependabot,
 # and a gate that fails closed when a review produced no result.
 # Repository access rules are in docs/repository-security.md.
@@ -18,8 +18,8 @@
 # review job to let those PRs through with a warning instead (see the comment
 # there).
 #
-# A same-repository PR can use the OpenAI Agents SDK when Claude cannot run.
-# A completed Claude verdict stays authoritative. The required job fails if
+# A same-repository PR can use the OpenAI Agents SDK when DeepSeek cannot run.
+# A completed DeepSeek verdict stays authoritative. The required job fails if
 # neither reviewer can finish or if the effective reviewer reports blockers.
 #
 # ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ jobs:
           exit 0
 
   primary:
-    name: mergeCraft Claude review
+    name: mergeCraft primary review
     outputs:
       reviewer: ${{ steps.gate.outputs.reviewer || steps.skipped.outputs.reviewer || (github.event_name == 'workflow_dispatch' && 'manual') }}
     needs: wait-for-ci
@@ -245,10 +245,10 @@ jobs:
       # Same-repo guard: fork PRs must never receive repository secrets under
       # pull_request_target.
       IS_SAME_REPO: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
-      # Only the primary reviewer receives the Anthropic secret. The SDK job
+      # Only the primary reviewer receives the OpenCode Go secret. The SDK job
       # has its own runner, checkout and credential.
       HAS_SDK_AUTH: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && secrets.OPENAI_API_KEY != '' }}
-      HAS_AUTH: ${{ secrets.ANTHROPIC_API_KEY != '' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      HAS_AUTH: ${{ secrets.OPENCODE_GO_API_KEY != '' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
       # What this job concludes when HAS_AUTH is false and no review runs (fork
       # PR, or no provider credential). `fail` (default): the job fails, so a
       # required check never passes unreviewed; fork PRs then need a maintainer
@@ -308,14 +308,14 @@ jobs:
         if: env.HAS_AUTH != 'true'
         run: |
           if [ "${HAS_SDK_AUTH}" = "true" ]; then
-            echo "::notice::Anthropic key unavailable. Using the OpenAI Agents SDK backup."
+            echo "::notice::OpenCode Go key unavailable. Using the OpenAI Agents SDK backup."
             echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           if [ "${IS_SAME_REPO}" != "true" ]; then
             reason="Fork PR — secrets are withheld, so no review ran."
           else
-            reason="No provider credential is set, so no review ran. Set ANTHROPIC_API_KEY for Claude or OPENAI_API_KEY for the PR backup."
+            reason="No provider credential is set, so no review ran. Set OPENCODE_GO_API_KEY for DeepSeek or OPENAI_API_KEY for the PR backup."
           fi
           if [ "${SKIPPED_REVIEW:-fail}" = "pass" ]; then
             echo "::warning title=mergeCraft skipped::${reason} SKIPPED_REVIEW=pass, so this job passes without a review."
@@ -392,8 +392,8 @@ jobs:
           # cleanly and report failure instead.
           timeout: 25m
           # The backup uses the Agents SDK in a separate job. Keep the native
-          # action pinned to Claude so it cannot spend another provider first.
-          model: anthropic/claude-sonnet-5-5
+          # action pinned to DeepSeek so it cannot spend another provider first.
+          model: opencode-go/deepseek-v4.1-flash
           model_pin: enabled
           push: disabled
           shell: disabled
@@ -420,12 +420,14 @@ jobs:
           # the run records an empty Action pin and cannot report a pin/image
           # mismatch. Keep it equal to the `uses:` ref.
           MERGECRAFT_ACTION_SHA: c63574a2e92b8f4692b9b1a956d940f99bc1babb
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The registered provider reads slot 9 (see .mergecraft/config.yaml).
+          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          LLM_PROVIDER_9_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
 
       - name: mergeCraft review incomplete (non-fatal)
         if: env.HAS_AUTH == 'true' && steps.mergecraft.outcome != 'success'
         run: |
-          echo "::notice title=mergeCraft incomplete::Claude did not finish successfully. The gate will check the recorded verdict and backup eligibility."
+          echo "::notice title=mergeCraft incomplete::DeepSeek did not finish successfully. The gate will check the recorded verdict and backup eligibility."
 
       # Gate on this run's own review verdict rather than on the review step's
       # exit code, so agent infrastructure failures do not read as "changes
@@ -454,7 +456,7 @@ jobs:
       # the case with neither a verdict nor a mergecraft-approval check at all
       # (upstream fails open there): this job is the required check in this
       # repository, so nothing else would block that merge.
-      - name: Check the Claude verdict or select the SDK backup
+      - name: Check the DeepSeek verdict or select the SDK backup
         id: gate
         if: github.event_name == 'pull_request_target' && env.HAS_AUTH == 'true'
         env:
@@ -540,7 +542,7 @@ jobs:
                 ( "${FAILOVER_ELIGIBLE}" == true || "${DIAGNOSTIC}" == provider_failure ||
                   "${FAILURE_KIND}" == infra_error || "${FAILURE_KIND}" == timed_out ||
                   ( "${NO_OUTPUT}" == true && -z "${check}${DIAGNOSTIC}" ) ) ]]; then
-            echo "::notice::Claude could not complete the review. Using the OpenAI Agents SDK backup."
+            echo "::notice::DeepSeek could not complete the review. Using the OpenAI Agents SDK backup."
             echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -609,15 +611,15 @@ jobs:
             echo "::error title=mergeCraft requested changes::mergecraft review verdict is ${verdict} — address the review feedback on this PR."
             exit 1
           fi
-          echo "reviewer=claude" >> "${GITHUB_OUTPUT}"
+          echo "reviewer=primary" >> "${GITHUB_OUTPUT}"
           echo "mergeCraft approval: structural gate passed (no blockers in the typed Finding list)."
 
       # A fresh approval must include the orchestrator's same-head coverage.
       # Keep the packet out of the environment. Preserve JSON types so a
       # missing field or the string "true" cannot stand in for boolean true.
-      - name: Require observed changes for Claude approval
+      - name: Require observed changes for DeepSeek approval
         id: coverage
-        if: steps.gate.outputs.reviewer == 'claude'
+        if: steps.gate.outputs.reviewer == 'primary'
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REVIEWED_HEAD_SHA: ${{ fromJSON(steps.mergecraft.outputs.evidence_packet).reviewed_head_sha }}
@@ -651,13 +653,13 @@ jobs:
           set -euo pipefail
           test "${PRIMARY_RESULT}" = success
           case "${REVIEWER}" in
-            claude|sdk|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}" ;;
+            primary|sdk|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}" ;;
             *) echo "::error::Missing primary review decision"; exit 1 ;;
           esac
 
-      # In the ordinary Claude path this required job ends at the step above.
+      # In the ordinary DeepSeek path this required job ends at the step above.
       # A fresh runner ensures the SDK script and Python imports come only
-      # from the trusted workflow revision, regardless of Claude's checkout.
+      # from the trusted workflow revision, regardless of the primary reviewer's checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.primary.outputs.reviewer == 'sdk'
         with:

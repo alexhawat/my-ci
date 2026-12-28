@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 import yaml
-from test_github_review_fallback import HEAD, POLICY, WORKFLOW, job_step, run_claude_gate
+from test_github_review_fallback import HEAD, POLICY, WORKFLOW, job_step, run_primary_gate
 
 
 def test_hosted_review_uses_observable_reads_and_trusted_policy():
@@ -17,6 +17,16 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
     pin = "c63574a2e92b8f4692b9b1a956d940f99bc1babb"
     assert action["uses"] == f"alexhawat/mergeCraft@{pin}"
     assert action["env"]["MERGECRAFT_ACTION_SHA"] == pin
+    # The pinned model, its registered provider and the key the workflow passes agree.
+    model = "opencode-go/deepseek-v4.1-flash"
+    assert config["models"] == [action["with"]["model"]] == [model]
+    assert action["with"]["model_pin"] == "enabled"
+    (provider,) = config["providers"]
+    assert provider["label"] == model.split("/")[0]
+    key = "${{ secrets.OPENCODE_GO_API_KEY }}"
+    assert action["env"][f"LLM_PROVIDER_{provider['envIndex']}_API_KEY"] == key
+    assert "secrets.OPENCODE_GO_API_KEY != ''" in primary["env"]["HAS_AUTH"]
+    assert not any("ANTHROPIC" in name for name in action["env"])
     assert action["with"]["shell"] == action["with"]["push"] == "disabled"
     assert action["if"] == "env.HAS_AUTH == 'true'"
     assert "github.event.pull_request.head.repo.full_name == github.repository" in primary["env"]["HAS_AUTH"]
@@ -25,7 +35,7 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
     prompt = job_step("primary", "prompt")
     assert "mergecraft_read_diff" in prompt and "nextOffset" in prompt
     coverage = next(step for step in steps if step.get("id") == "coverage")
-    assert coverage["if"] == "steps.gate.outputs.reviewer == 'claude'"
+    assert coverage["if"] == "steps.gate.outputs.reviewer == 'primary'"
     assert (
         "toJSON(fromJSON(steps.mergecraft.outputs.evidence_packet).coverage.complete)"
         in coverage["env"]["COMPLETE"]
@@ -45,8 +55,8 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
     ],
 )
 def test_review_coverage_gate(tmp_path, verdict, complete, reviewed_head, passes):
-    result, output = run_claude_gate(tmp_path, verdict, verdict, "", POLICY)
-    if output == "reviewer=claude":
+    result, output = run_primary_gate(tmp_path, verdict, verdict, "", POLICY)
+    if output == "reviewer=primary":
         assert result.returncode == 0
         result = subprocess.run(
             ["bash", "-c", job_step("primary", "coverage")],

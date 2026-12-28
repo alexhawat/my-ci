@@ -1,7 +1,14 @@
 # mergeCraft repo config. Under `pull_request_target` this file is read from the
 # default branch, so a pull request cannot change the settings of its own review.
 models:
-- anthropic/claude-sonnet-5-5
+- opencode-go/deepseek-v4.1-flash
+
+# The key is the OPENCODE_GO_API_KEY repository secret, which the workflow passes
+# to this slot as LLM_PROVIDER_9_API_KEY.
+providers:
+- label: opencode-go
+  harness: opencode
+  envIndex: 9
 
 # Review-only: the reviewer may not push, run repo commands, approve or merge.
 push: disabled
@@ -11,7 +18,7 @@ prApproveEnabled: false
 autoMergeEnabled: false
 
 trust:
-  # Codex sandbox override; unused here (the reviewer is Claude Code).
+  # Codex sandbox override; unused here (the reviewer runs on OpenCode).
   agentSandbox: 'never'
   # The review runs on `pull_request_target`, where mergeCraft treats every run
   # as untrusted unless this is `full`; an untrusted run can only conclude
@@ -25,5 +32,10 @@ trust:
 review:
   coverage:
     # The hosted reviewer records returned ranges through mergecraft_read_diff.
-    # Supplying a diff or opening it with Claude's native Read gives no credit.
+    # Supplying a diff or opening it with the agent's native Read gives no credit.
     onIncomplete: inconclusive
+
+runBounds:
+  # DeepSeek counts cached context again at every tool turn, so a full review of a
+  # large pull request can pass the 2M default and end without a verdict.
+  tokenBudget: 20000000
