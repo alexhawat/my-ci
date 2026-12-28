@@ -1666,7 +1666,9 @@ def test_code_scan_is_linear_in_the_number_of_literals():
     started = time.monotonic()
     assert secret_references({"if": expression, "env": {"A": expression}}) == (set(), False)
     assert not github_token_referenced({"run": expression})
-    assert time.monotonic() - started < 2  # Quadratic rescans took 13.5 s for one traversal.
+    # Quadratic rescans took 13.5 s for one traversal. Linear scans take up to 2.7 s on a
+    # busy Python 3.12 CI runner, where coverage tracing is slower.
+    assert time.monotonic() - started < 6
 
 
 # Sysbox CI workers and nested daemon addressing --------------------------------------------------
