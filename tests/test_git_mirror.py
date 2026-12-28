@@ -27,7 +27,9 @@ def _origin_url(origin: Path):
     return remote
 
 
-async def git_command(directory: Path | None, *args: str, env: dict | None = None, check: bool = True) -> tuple[int, str]:
+async def git_command(
+    directory: Path | None, *args: str, env: dict | None = None, check: bool = True
+) -> tuple[int, str]:
     merged = {**os.environ, **GIT_ENV, **(env or {})}
     command = await asyncio.create_subprocess_exec(
         "git",
