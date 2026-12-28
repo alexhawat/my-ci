@@ -21,7 +21,7 @@ ACTIVE = ("queued", "running")
 NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
@@ -427,6 +427,29 @@ class Store:
                     ON CONFLICT(repo,pr,head,base) DO UPDATE SET
                         attempts=MAX(revision_attempts.attempts,excluded.attempts)"""
                 )
+            if version < 16:
+                _schema(
+                    db,
+                    """
+                    CREATE TABLE IF NOT EXISTS run_timings (
+                        run_id TEXT NOT NULL,
+                        repo TEXT NOT NULL,
+                        created REAL NOT NULL,
+                        level TEXT NOT NULL,
+                        workflow TEXT NOT NULL DEFAULT '',
+                        job TEXT NOT NULL DEFAULT '',
+                        step TEXT NOT NULL DEFAULT '',
+                        duration_seconds REAL NOT NULL,
+                        gating INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (run_id, level, workflow, job, step)
+                    );
+                    CREATE INDEX IF NOT EXISTS run_timings_created ON run_timings(created);
+                    CREATE INDEX IF NOT EXISTS run_timings_repo ON run_timings(repo, created);
+                """,
+                )
+                from localci.timing_analytics import backfill_run_timings
+
+                backfill_run_timings(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def __del__(self):
@@ -516,6 +539,7 @@ class Store:
                 "DELETE FROM run_usage WHERE created<? AND NOT EXISTS (SELECT 1 FROM runs WHERE id=run_id AND state IN ('queued','running'))",
                 (now - 90 * 86400,),
             )
+            db.execute("DELETE FROM run_timings WHERE created<?", (now - 90 * 86400,))
             # Publication retries end at the retention age. Delete unpublished
             # terminal runs in the same transaction as their events.
             expired = [
@@ -524,7 +548,13 @@ class Store:
                     "SELECT id FROM runs WHERE finished<? AND state NOT IN ('queued','running')", (cutoff,)
                 )
             ]
-            for table in ("run_events", "resource_samples", "legacy_log_events", "legacy_log_imports"):
+            for table in (
+                "run_events",
+                "resource_samples",
+                "legacy_log_events",
+                "legacy_log_imports",
+                "run_timings",
+            ):
                 db.executemany(f"DELETE FROM {table} WHERE run_id=?", ((rid,) for rid in expired))
             db.executemany("DELETE FROM runs WHERE id=?", ((rid,) for rid in expired))
             db.execute(
@@ -1103,6 +1133,9 @@ class Store:
             (SELECT MAX(0,finished-started) FROM runs WHERE id=?),0) WHERE run_id=?""",
             (state, rid, rid),
         )
+        from localci.timing_analytics import persist_run_timings
+
+        persist_run_timings(db, rid)
 
     def reconcile_results(self):
         # Derived result repair; individual historical check outcomes remain intact.

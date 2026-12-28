@@ -56,6 +56,7 @@ const date = t => t ? new Date(t*1000).toLocaleString(undefined, {dateStyle:'sho
 const fixed = n => Number(n || 0).toLocaleString(undefined,{maximumFractionDigits:1});
 const memory = n => n ? fixed(n / 2**30)+' GiB' : '—';
 function elapsed(seconds) { if(seconds == null) return '—'; const s=Math.max(0,Math.floor(seconds)); return `${Math.floor(s/60)}m ${s%60}s`; }
+const timingSec = value => value == null ? '—' : elapsed(value);
 function duration(run) {
   if (!run.started) return run.state === 'queued' ? 'Awaiting start' : 'Unmeasured';
   const end = run.finished || (run.state === 'running' ? Date.now()/1000 : null);
@@ -1641,6 +1642,48 @@ function capacityPlan() {
   replaceHTML(panel,dataTable('capacity','<tbody>' + rows.join('') + '</tbody>')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`);
 }
 let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
+function timingStatsTable(id, rows, emptyText) {
+  if (!rows?.length) return `<p class="muted">${emptyText}</p>`;
+  const body = rows.map(row => {
+    const cells = {
+      label: esc(row.label || row.workflow || row.step || '—'),
+      level: esc(row.level || '—'),
+      samples: esc(row.samples ?? 0),
+      p50: timingSec(row.p50_seconds),
+      p95: timingSec(row.p95_seconds),
+      total: timingSec(row.total_seconds),
+      previous: timingSec(row.previous_p95_seconds),
+      current: timingSec(row.current_p95_seconds),
+      delta: row.delta_seconds == null ? '—' : '+' + timingSec(row.delta_seconds),
+    };
+    return '<tr>' + tableCells(id, cells) + '</tr>';
+  }).join('');
+  return dataTable(id, '<tbody>' + body + '</tbody>');
+}
+function renderTimingAnalytics(timings) {
+  if (!timings) return;
+  const queue = timings.queue || {};
+  const cards = [
+    ['Queue median', timingSec(queue.p50_seconds), 'Worker start − run created'],
+    ['Queue p95', timingSec(queue.p95_seconds), `${queue.samples || 0} samples`],
+    ['Slowest p95', timingSec(timings.slowest_gating?.[0]?.p95_seconds), timings.slowest_gating?.[0]?.label || 'No gating checks'],
+    ['Regressions', String(timings.regressions?.length || 0), 'vs equal prior window'],
+  ];
+  replaceHTML($('analytics-timing-metrics'), cards.map(([label,value,detail]) => `<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
+  replaceHTML($('analytics-timing-slow'), timingStatsTable('timing-slow', timings.slowest_gating, 'No gating check timings in this period.'));
+  replaceHTML($('analytics-timing-regress'), timingStatsTable('timing-regress', timings.regressions, 'No significant slowdowns versus the prior window.'));
+  replaceHTML($('analytics-timing-workflows'), timingStatsTable('timing-workflow', timings.workflows, 'No workflow-level timings recorded.'));
+  replaceHTML($('analytics-timing-jobs'), timingStatsTable('timing-job', timings.jobs, 'No job timings (act events may have been pruned).'));
+  replaceHTML($('analytics-timing-steps'), timingStatsTable('timing-step', timings.steps, 'No step timings (act events may have been pruned).'));
+  $('analytics-timing-note').textContent = timings.note || '';
+}
+function syncAnalyticsRepoOptions(repositories, selected) {
+  const select = $('analytics-repo');
+  const repos = [...new Set((repositories || []).map(row => row.repo).filter(Boolean))].sort();
+  const value = selected ?? select.value;
+  select.innerHTML = '<option value="">All repositories</option>' + repos.map(repo => `<option value="${esc(repo)}">${esc(repo)}</option>`).join('');
+  if (value && repos.includes(value)) select.value = value;
+}
 function usageTable(rows, first) {
   if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
   const id = first === 'day' ? 'daily' : 'usage';
@@ -1670,20 +1713,26 @@ function renderDailyUsage() {
 }
 async function loadAnalytics() {
   const request=++analyticsRequest, days=Number($('analytics-days').value);
-  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days;
-  if(analyticsData?.days!==days){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
+  const repo=$('analytics-repo').value;
+  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days && $('analytics-repo').value===repo;
+  if(analyticsData?.days!==days || analyticsData?.repo!==repo){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
   try {
-    const data=await api('/analytics?days='+days);
-    if(!live()||data.days!==days)return;
+    const params=new URLSearchParams({days:String(days)});
+    if(repo) params.set('repo', repo);
+    const data=await api('/analytics?'+params);
+    if(!live()||data.days!==days||(data.repo||'')!==repo)return;
     analyticsData=data;analyticsLoadedAt=Date.now();
+    syncAnalyticsRepoOptions(data.repositories, repo);
     const t=data.totals;
     const cards=[['Runs',t.runs,`${t.success} passed · ${t.failure} failed / blocked`],['Run minutes',fixed(t.minutes),'Elapsed across runs'],['CPU core-minutes',t.runs&&!t.measured_runs?'Unmeasured':fixed(t.cpu_minutes),`${t.measured_runs} of ${t.runs} runs sampled`],['Peak memory',t.measured_runs?memory(t.peak_memory_bytes):'—','Largest sampled single-run usage']];
     replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
     $('analytics-note').textContent=data.measurement;
     renderDailyUsage();
+    renderTimingAnalytics(data.timings);
     replaceHTML($('analytics-repos'),usageTable(data.repositories,'repo'));
     $('analytics-content').hidden=false;
-    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'} · UTC day buckets`;
+    const repoLabel=repo?` · ${repo}`:'';
+    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'}${repoLabel} · UTC day buckets`;
   } catch(error) {
     if (!live()) return;
     $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
@@ -2119,7 +2168,7 @@ $('auto-merge-form').addEventListener('submit', async event => {
     $('auto-merge-saved').textContent = error.message;
   }
 });
-$('analytics-days').addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
+for (const id of ['analytics-days','analytics-repo']) $(id).addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
 const connections=agentConnections({get:$,api,escape:esc,formatDate:date});
 let connectionsRevision=0, repoLinksHTML='';
 function renderPreferences() {
@@ -2612,7 +2661,7 @@ const filterIds = {
   overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],
   runs: ['run-search','run-repo','run-result','run-period','run-from','run-through','history-group','history-order'],
   prs: ['pr-search','pr-repo','pr-status','pr-result','pr-period','pr-from','pr-through','pr-sort','pr-order'],
-  repositories:['search'], analytics:['analytics-days'],
+  repositories:['search'], analytics:['analytics-days','analytics-repo'],
 };
 function snapshot(invoker = document.activeElement) {
   const filters = {};
@@ -2681,7 +2730,10 @@ async function applyRoute({initial = false, restore = false} = {}) {
     if (restore && name === 'prs' && saved?.prMode) {
       prMode = saved.prMode; updatePRMode();
     }
-    if (restore && name === 'analytics' && saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
+    if (restore && name === 'analytics') {
+      if (saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
+      if (saved?.filters?.['analytics-repo']) $('analytics-repo').value = saved.filters['analytics-repo'];
+    }
     viewResult = await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
   }
