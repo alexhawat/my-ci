@@ -15,6 +15,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from localci import github_status, lane_operations, updater
 from localci.auto_merge import PASSING, check_outcomes
+from localci.dependency_cache import (
+    purge_repo_cache,
+    repo_cache_size,
+    validate_repo_name,
+)
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.lane_operations import (
     lane_attempt,
@@ -767,6 +772,34 @@ def register_dashboard(app, controller, repo_name, get_run):
         logger.info("Pending dashboard update cancelled", extra=log_context("update"))
         controller.notify()
         return update_status()
+
+    @app.get("/api/repos/{owner}/{repo}/dependency-cache")
+    def dependency_cache_status(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        try:
+            validate_repo_name(name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        config = json.loads(store.repo(name)["config"])
+        return {
+            "enabled": bool(config.get("dependency_cache_enabled")),
+            "bytes": repo_cache_size(controller.root, name),
+        }
+
+    @app.delete("/api/repos/{owner}/{repo}/dependency-cache")
+    def dependency_cache_purge(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        try:
+            validate_repo_name(name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        removed = purge_repo_cache(controller.root, name)
+        logger.info(
+            "Purged per-repository dependency cache (%s bytes)",
+            removed,
+            extra=log_context("dependency-cache-purge", repo=name),
+        )
+        return {"ok": True, "bytes_removed": removed}
 
     @app.get("/api/repos/{owner}/{repo}/workflow")
     async def get_workflow(owner: str, repo: str, path: str, version: int | None = None):
