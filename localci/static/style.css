@@ -79,3 +79,7 @@ input[type=radio]{accent-color:var(--green);width:15px;height:15px;margin:0;padd
   #mergecraft-workspace{display:block}
   #mergecraft-nav{max-height:55dvh;margin-bottom:12px;border-bottom:1px solid var(--line)}
 }
+.analytics-filters{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:center}
+.metrics-compact{grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:18px}
+.metrics-compact article{padding:14px 16px}
+.metrics-compact strong{font-size:22px;margin:8px 0}

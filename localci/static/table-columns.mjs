@@ -30,6 +30,11 @@ const tables = {
     [['phase','Phase']]),
   events:schema('Run events',[['time','Timestamp'],['phase','Phase'],['job','Job'],['level','Level'],['message','Message']]),
   profile:schema('Agent timing profile',[['name','Tool'],['calls','Calls'],['seconds','Seconds'],['errors','Errors']]),
+  'timing-slow':schema('Slowest gating checks',[['label','Check'],['level','Level'],['samples','Samples'],['p50','Median'],['p95','p95'],['total','Total time']]),
+  'timing-regress':schema('Timing regressions',[['label','Check'],['previous','Previous p95'],['current','Current p95'],['delta','Change']]),
+  'timing-workflow':schema('Workflow timings',[['label','Workflow'],['samples','Samples'],['p50','Median'],['p95','p95'],['total','Total time']]),
+  'timing-job':schema('Job timings',[['label','Job'],['samples','Samples'],['p50','Median'],['p95','p95'],['total','Total time']]),
+  'timing-step':schema('Step timings',[['label','Step'],['samples','Samples'],['p50','Median'],['p95','p95'],['total','Total time']]),
 };
 
 const preferencePrefix = 'my-ci.columns.v1.';
