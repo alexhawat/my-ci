@@ -107,10 +107,12 @@ def _extract_step_section(raw: bytes, step: str) -> tuple[bytes, bool]:
     if not step:
         return raw, True
     # The runner writes each marker as a line of its own; job output is prefixed "[job]".
-    marker = re.search(rb"^--- " + re.escape(step.encode()) + rb" ---\n", raw, re.M)
+    # Runner._log prepends a UTC timestamp. Also support unstamped logs.
+    prefix = rb"^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00 )?--- "
+    marker = re.search(prefix + re.escape(step.encode()) + rb" ---\n", raw, re.M)
     if not marker:
         return b"", False
-    following = re.compile(rb"^--- .+ ---$", re.M).search(raw, marker.end())
+    following = re.compile(prefix + rb".+ ---$", re.M).search(raw, marker.end())
     return raw[marker.end() : following.start() if following else len(raw)], True
 
 

@@ -122,11 +122,12 @@ def test_get_run_log_pagination_and_tail(env, tmp_path):
     assert tail["truncated_at_start"] is True
 
 
-def test_get_run_log_step_filter_and_bounds(env, tmp_path):
+@pytest.mark.parametrize("stamp", ["", "2026-12-29T11:23:42.212+00:00 "])
+def test_get_run_log_step_filter_and_bounds(env, tmp_path, stamp):
     http, controller, raw, read_only, token_store = env
     rid = controller.store.enqueue("o/r", _pr(), {"workflows": []})
     text = "\n--- .github/workflows/ci.yml ---\nworkflow body\n--- mergeCraft ---\nreview body\n"
-    _write_log(controller.root, rid, text)
+    _write_log(controller.root, rid, "".join(stamp + line for line in text.splitlines(keepends=True)))
 
     step = http.get(
         f"/api/agent/v1/runs/{rid}/logs",

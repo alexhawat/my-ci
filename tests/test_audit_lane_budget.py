@@ -230,6 +230,9 @@ def test_forged_cli_zero_and_repeated_requests(tmp_path):
 )
 async def test_terminal_usage_required(model, key, path, body, events, expected):
     def provider(request):
+        if path == "/v1/messages?beta=true":
+            assert request.url.raw_path == path.encode()
+            assert "thinking-binding-controls-2026-08-01" in request.headers["anthropic-beta"]
         payload = json.loads(request.content)
         assert any(
             k in payload.get("generationConfig", payload)
