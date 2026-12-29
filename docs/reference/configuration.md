@@ -14,7 +14,8 @@
 
 These are read from `.env`. The following are internal container paths and image names. `compose.yaml` sets only `LOCALCI_REVIEW_IMAGE`; the others use the defaults built into the code, so they matter only when running the services outside Compose:
 
-- `LOCALCI_DATA`: data directory, default `/data`.
+- `LOCALCI_DATA`: data directory, default `/data`. Per-repository bare git mirrors for run checkouts live under `<LOCALCI_DATA>/mirrors/`.
+- `LOCALCI_GIT_MIRRORS` (optional): `0`/`false` disables bare mirrors and restores a full-network `git clone --no-checkout` per run; enabled by default. Per-repository `execution.git_mirrors: false` in the dashboard config also disables mirrors for that repo.
 - `LOCALCI_TOKEN_FILE`: GitHub token file, default `/run/secrets/github-token`.
 - `LOCALCI_WORKER_IMAGE`: disposable CI worker image, default `localci-worker:1`. Set this alongside `LOCALCI_WORKER_RUNTIME` to select a custom Sysbox-compatible image and runtime pair.
 - `LOCALCI_REVIEW_IMAGE`: review image. Compose sets `localci-review:1`; outside Compose it is required when review is enabled.
@@ -62,6 +63,24 @@ Do not place credentials in `.env.example`, Compose, workflow YAML, or documenta
 ### Review token ceiling
 
 Repository settings expose an optional **Review token ceiling** (1–100,000,000). This is an operator-controlled override: the worker writes it into its trusted review config with zero tolerance and a flat round multiplier, and pins the same value in the review process environment. Other base settings and all review gates remain intact. Blank preserves the trusted base budget. PR-head config cannot change its own review policy. Settings are snapshotted per run; save and Retry to apply a new ceiling. The startup log identifies the operator override. Usage arrives after each response, so the final in-flight response may exceed the limit.
+
+### Skip CI for matching diffs
+
+Set `ci.skipWhenOnly` and optional per-workflow rules in the trusted base branch's
+`.mergecraft/config.yaml`. my-ci evaluates the pull-request diff before running
+each selected workflow.
+
+- `ci.skipWhenOnly`: when every changed path matches one of the listed globs, every
+  selected workflow is reported as **skipped by policy** (successful for the run) and
+  `act` is not invoked.
+- `ci.workflows.<workflow-path>.paths`: skip that workflow when **no** changed path
+  matches any listed glob (useful when several workflows are selected).
+- `ci.workflows.<workflow-path>.skipWhenOnly`: skip only that workflow when every
+  changed path matches its globs.
+
+If the diff cannot be read, the policy or workflow files changed, or the pull request
+carries the `my-ci:full-ci` label, my-ci runs full CI instead of skipping. A manual
+retry with `force_full_ci=true` on `POST /api/runs/{id}/retry` does the same.
 
 ### Skip review for matching diffs
 

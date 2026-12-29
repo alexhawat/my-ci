@@ -580,9 +580,9 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/runs/{rid}/retry")
-    async def retry(rid: str):
+    async def retry(rid: str, force_full_ci: bool = False):
         get_run(rid)
-        new_id = await retry_pull_request_run(controller, rid)
+        new_id = await retry_pull_request_run(controller, rid, force_full_ci=force_full_ci)
         return {"id": new_id}
 
     register_dashboard(app, controller, repo_name, get_run)

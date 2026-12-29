@@ -24,6 +24,7 @@ import yaml
 from localci import ci_report
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
 from localci.dependency_cache import docker_host_path, merge_container_options, wiring_for_run
+from localci.git_mirror import checkout_from_mirror, checkout_from_network, git_mirrors_enabled
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
@@ -32,13 +33,18 @@ from localci.policy import (
     LOCAL_RUNNERS,
     SKIP_PATHS_SKIP,
     Blocked,
+    CiSkipPolicy,
+    changed_paths_from_diff,
+    ci_workflow_skip_reason,
     dependabot_pr,
-    diff_matches_review_skip,
     github_token_referenced,
     is_local_workflow,
+    paths_match_skip_globs,
     plan,
+    pr_force_full_ci,
     runtime_image,
     secret_references,
+    take_ci_skip_policy,
     take_review_skip_globs,
     workflow_files,
 )
@@ -1223,10 +1229,10 @@ class Runner:
             "UPDATE runs SET steps=?,published=0 WHERE id=?", (json.dumps(steps), self.run["id"])
         )
 
-    async def review_paths_match(self, checkout: Path, base: str, head: str, globs: tuple[str, ...]) -> bool:
+    async def changed_paths(self, checkout: Path, base: str, head: str) -> list[str] | None:
         try:
             # Treat renames as delete plus add so both paths must be covered by the policy.
-            code, paths = await self.command(
+            code, diff = await self.command(
                 "git",
                 "diff",
                 "--name-only",
@@ -1242,8 +1248,149 @@ class Runner:
         except Cancelled:
             raise
         except (OSError, RuntimeError):
-            return False
-        return code == 0 and diff_matches_review_skip(paths, globs)
+            return None
+        return changed_paths_from_diff(diff) if code == 0 else None
+
+    async def review_paths_match(self, checkout: Path, base: str, head: str, globs: tuple[str, ...]) -> bool:
+        paths = await self.changed_paths(checkout, base, head)
+        return bool(paths) and paths_match_skip_globs(paths, globs)
+
+    async def _trusted_base_mergecraft(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        *,
+        load_policy: bool,
+        run_review: bool,
+    ) -> tuple[dict, BaseException | None, CiSkipPolicy, list[str] | None]:
+        review_config: dict = {}
+        review_config_error = None
+        ci_policy = CiSkipPolicy()
+        changed_paths = None
+        if not load_policy:
+            return review_config, review_config_error, ci_policy, changed_paths
+        try:
+            code, base_config = await self.command(
+                "git",
+                "show",
+                f"{base}:.mergecraft/config.yaml",
+                cwd=checkout,
+                capture=True,
+                check=False,
+                quiet=True,  # Optional file: absent in most repositories.
+            )
+            review_config = (yaml.safe_load(base_config) or {}) if code == 0 else {}
+            ci_policy = take_ci_skip_policy(review_config)
+            if ci_policy.global_globs or ci_policy.workflows:
+                changed_paths = await self.changed_paths(checkout, base, head)
+        except Cancelled:
+            raise
+        except (OSError, RuntimeError, yaml.YAMLError) as exc:
+            # Let the review lane report the config error while CI still runs.
+            if run_review:
+                review_config_error = exc
+        return review_config, review_config_error, ci_policy, changed_paths
+
+    async def _apply_review_path_skip(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        review_config: dict,
+        config: dict,
+        *,
+        gated: bool,
+        skip_reason: str,
+        run_review: bool,
+    ) -> tuple[bool, str, bool, bool]:
+        skipped_by_policy = False
+        use_lightweight_jobs = False
+        globs = take_review_skip_globs(review_config)
+        if run_review and globs and await self.review_paths_match(checkout, base, head, globs):
+            skip_reason = SKIP_PATHS_SKIP
+            skipped_by_policy = True
+            run_review = False
+            use_lightweight_jobs = config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
+        if skipped_by_policy:
+            skip_reason += (
+                "; skipped by policy, which meets the passing-review requirement; CI still runs"
+                if gated
+                else "; skipped by policy; CI still runs"
+            )
+            await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason, skipped_by_policy=True)
+        elif skip_reason:
+            skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
+            await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
+        return run_review, skip_reason, skipped_by_policy, use_lightweight_jobs
+
+    async def _prepare_workflow_controls(
+        self,
+        checkout: Path,
+        control: Path,
+        run: dict,
+        config: dict,
+        secrets: dict,
+        files: dict[str, str],
+    ) -> tuple[list[str], list[str], dict[str, set[str]]]:
+        prepared: list[str] = []
+        blockers: list[str] = []
+        workflow_secrets: dict[str, set[str]] = {}
+        for path, filename in files.items():
+            override = config.get("workflow_overrides", {}).get(path)
+            if override:
+                text = override["content"]
+                origin = (
+                    "uploaded or pasted here"
+                    if is_local_workflow(path)
+                    else f"imported from {override['source_ref']}"
+                )
+                await asyncio.to_thread(
+                    self.log, f"Using local workflow v{override['version']}: {path} ({origin})\n"
+                )
+            elif is_local_workflow(path):
+                # Deleted after it was selected: there is nothing in the repository to fall back to.
+                blockers.append(
+                    f"{path}: this local workflow was deleted; unselect it in repository settings"
+                )
+                await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
+                continue
+            else:
+                code, text = await self.command(
+                    "git",
+                    "show",
+                    f"{run['base']}:{path}",
+                    cwd=checkout,
+                    capture=True,
+                    check=False,
+                    quiet=True,
+                )
+                if code:
+                    blockers.append(f"{path}: not found in base commit {run['base'][:12]}")
+                    await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
+                    continue
+                await asyncio.to_thread(
+                    self.log,
+                    f"Using GitHub base {run['base'][:12]}: {path}; "
+                    f"executing on {os.environ.get('LOCALCI_HOST_LABEL', 'local worker')}\n",
+                )
+            try:
+                data, notes = plan(text, set(secrets), config.get("variables", {}))
+                destination = control / filename
+                destination.write_text(yaml.safe_dump(data, sort_keys=False))
+                names, dynamic = secret_references(data)
+                # Enabling host GitHub login is the operator's opt-in for every selected
+                # workflow: actions default their token input to github.token without
+                # naming it, so withholding it from "non-referencing" workflows breaks them.
+                if "GITHUB_TOKEN" in secrets or github_token_referenced(data):
+                    names.add("GITHUB_TOKEN")
+                workflow_secrets[destination.name] = set(secrets) if dynamic else {n.upper() for n in names}
+                prepared.append(destination.name)
+                await asyncio.to_thread(self.log, "\n".join(notes) + "\n")
+            except Blocked as exc:
+                blockers.append(str(exc))
+                await asyncio.to_thread(self.step, filename, "blocked", str(exc))
+        return prepared, blockers, workflow_secrets
 
     async def execute(self, run: dict):
         self.run = run
@@ -1293,128 +1440,83 @@ class Runner:
                 "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
                 "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
             }
-            await self.command(
-                "git",
-                "clone",
-                "--no-checkout",
-                "--",
-                f"https://github.com/{run['repo']}.git",
-                str(checkout),
-                env=git_env,
-                max_seconds=600,
-            )
             for sha in (run["head"], run["base"]):
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     raise Blocked("Invalid GitHub commit SHA")
-                await self.command("git", "fetch", "origin", sha, cwd=checkout, env=git_env, max_seconds=300)
-            await self.command("git", "checkout", "--detach", run["base"], cwd=checkout)
-            review_config = {}
-            review_config_error = None
-            if run_review:
-                try:
-                    code, base_config = await self.command(
-                        "git",
-                        "show",
-                        f"{run['base']}:.mergecraft/config.yaml",
-                        cwd=checkout,
-                        capture=True,
-                        check=False,
-                        quiet=True,  # Optional file: absent in most repositories.
-                    )
-                    review_config = (yaml.safe_load(base_config) or {}) if code == 0 else {}
-                except Cancelled:
-                    raise
-                except (OSError, RuntimeError, yaml.YAMLError) as exc:
-                    # Let the review lane report the config error while CI still runs.
-                    review_config_error = exc
-
-                globs = take_review_skip_globs(review_config)
-                if globs and await self.review_paths_match(checkout, run["base"], run["head"], globs):
-                    skip_reason = SKIP_PATHS_SKIP
-                    skipped_by_policy = True
-                    run_review = False
-                    use_lightweight_jobs = (
-                        config.get("variables", {}).get("LOCALCI_LIGHTWEIGHT_JOBS") == "true"
-                    )
-            if skipped_by_policy:
-                skip_reason += (
-                    "; skipped by policy, which meets the passing-review requirement; CI still runs"
-                    if gated
-                    else "; skipped by policy; CI still runs"
+            if git_mirrors_enabled(config.get("execution")):
+                await checkout_from_mirror(
+                    self.command,
+                    data_root=self.root,
+                    repo=run["repo"],
+                    head=run["head"],
+                    base=run["base"],
+                    checkout=checkout,
+                    git_env=git_env,
                 )
-                await asyncio.to_thread(
-                    self.step, "mergeCraft", "skipped", skip_reason, skipped_by_policy=True
+            else:
+                await checkout_from_network(
+                    self.command,
+                    repo=run["repo"],
+                    head=run["head"],
+                    base=run["base"],
+                    checkout=checkout,
+                    git_env=git_env,
                 )
-            elif skip_reason:
-                skip_reason += "; CI requires a passing review" if gated else "; CI still runs"
-                await asyncio.to_thread(self.step, "mergeCraft", "skipped", skip_reason)
+            force_full_ci = bool(config.get("force_full_ci")) or pr_force_full_ci(pr)
+            (
+                review_config,
+                review_config_error,
+                ci_policy,
+                changed_paths,
+            ) = await self._trusted_base_mergecraft(
+                checkout,
+                run["base"],
+                run["head"],
+                load_policy=bool(run_review or config.get("workflows")),
+                run_review=run_review,
+            )
+            (
+                run_review,
+                skip_reason,
+                skipped_by_policy,
+                use_lightweight_jobs,
+            ) = await self._apply_review_path_skip(
+                checkout,
+                run["base"],
+                run["head"],
+                review_config,
+                config,
+                gated=gated,
+                skip_reason=skip_reason,
+                run_review=run_review,
+            )
             review_secrets = (
                 await asyncio.to_thread(self.secret_reader, run["repo"], "review") if run_review else {}
             )
             self.sensitive.extend(redaction_values({}, review_secrets))
 
             # Pin workflows to the trusted base. The tested tree is a real merge, like PR CI on GitHub.
-            prepared = []
-            workflow_secrets: dict[str, set[str]] = {}
             blockers = []
             files = workflow_files(config.get("workflows", []))
             workflow_order = list(files.values())
-            for path, filename in files.items():
-                override = config.get("workflow_overrides", {}).get(path)
-                if override:
-                    text = override["content"]
-                    origin = (
-                        "uploaded or pasted here"
-                        if is_local_workflow(path)
-                        else f"imported from {override['source_ref']}"
-                    )
-                    await asyncio.to_thread(
-                        self.log, f"Using local workflow v{override['version']}: {path} ({origin})\n"
-                    )
-                elif is_local_workflow(path):
-                    # Deleted after it was selected: there is nothing in the repository to fall back to.
-                    blockers.append(
-                        f"{path}: this local workflow was deleted; unselect it in repository settings"
-                    )
-                    await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
-                    continue
-                else:
-                    code, text = await self.command(
-                        "git",
-                        "show",
-                        f"{run['base']}:{path}",
-                        cwd=checkout,
-                        capture=True,
-                        check=False,
-                        quiet=True,
-                    )
-                    if code:
-                        blockers.append(f"{path}: not found in base commit {run['base'][:12]}")
-                        await asyncio.to_thread(self.step, filename, "blocked", blockers[-1])
-                        continue
-                    await asyncio.to_thread(
-                        self.log,
-                        f"Using GitHub base {run['base'][:12]}: {path}; "
-                        f"executing on {os.environ.get('LOCALCI_HOST_LABEL', 'local worker')}\n",
-                    )
-                try:
-                    data, notes = plan(text, set(secrets), config.get("variables", {}))
-                    destination = control / filename
-                    destination.write_text(yaml.safe_dump(data, sort_keys=False))
-                    names, dynamic = secret_references(data)
-                    # Enabling host GitHub login is the operator's opt-in for every selected
-                    # workflow: actions default their token input to github.token without
-                    # naming it, so withholding it from "non-referencing" workflows breaks them.
-                    if "GITHUB_TOKEN" in secrets or github_token_referenced(data):
-                        names.add("GITHUB_TOKEN")
-                    workflow_secrets[destination.name] = (
-                        set(secrets) if dynamic else {n.upper() for n in names}
-                    )
-                    prepared.append(destination.name)
-                    await asyncio.to_thread(self.log, "\n".join(notes) + "\n")
-                except Blocked as exc:
-                    blockers.append(str(exc))
-                    await asyncio.to_thread(self.step, filename, "blocked", str(exc))
+            path_by_filename = {filename: repo_path for repo_path, filename in files.items()}
+            selected_workflow_paths = frozenset(path for path in files if not is_local_workflow(path))
+            prepared, workflow_blockers, workflow_secrets = await self._prepare_workflow_controls(
+                checkout, control, run, config, secrets, files
+            )
+            blockers.extend(workflow_blockers)
+            ci_skip_reasons = {
+                filename: ci_workflow_skip_reason(
+                    changed_paths,
+                    ci_policy,
+                    path_by_filename[filename],
+                    force_full=force_full_ci,
+                    selected_workflow_paths=selected_workflow_paths,
+                )
+                for filename in prepared
+            }
+            ci_policy_skip_count = sum(1 for reason in ci_skip_reasons.values() if reason)
+            runnable_ci = [filename for filename in prepared if not ci_skip_reasons.get(filename)]
             code, _ = await self.command(
                 "git",
                 "-c",
@@ -1524,247 +1626,244 @@ class Runner:
 
             async def ci_phase():
                 nonlocal executed, ci_jobs, final_state, message
-                if prepared:
-                    cache_wiring = None
-                    if config.get("dependency_cache_enabled"):
-                        host_root = await docker_host_path(self.command, self.root)
-                        if host_root is None:
-                            await asyncio.to_thread(
-                                self.log,
-                                "Dependency cache unavailable: could not locate the data volume on the "
-                                "Docker host. CI runs without it.\n",
-                            )
-                        else:
-                            cache_wiring = await asyncio.to_thread(
-                                wiring_for_run, self.root, run["repo"], pr, enabled=True, host_root=host_root
-                            )
-                    runtime = worker_runtime()
-                    sysbox = runtime == "sysbox-runc"
-                    # A user-defined bridge per run, for the CI worker only: concurrent runs
-                    # cannot reach each other's artifact server or job service ports over
-                    # Docker's shared default bridge. Named after the worker container;
-                    # removed only by _finalize (remove_network), after the container.
-                    await self.command(
-                        "docker", "network", "rm", network, check=False, capture=True, quiet=True
-                    )
-                    await self.command(
-                        "docker",
-                        "network",
-                        "create",
-                        "--driver",
-                        "bridge",
-                        "--label",
-                        "localci.worker=true",
-                        network,
-                    )
-                    worker_run = [
-                        "docker",
-                        "run",
-                        "-d",
-                        "--name",
-                        name,
-                        "--label",
-                        "localci.worker=true",
-                        "--network",
-                        network,
-                        *WORKER_RUNTIMES[runtime],
-                        f"--memory={ci_memory}g",
-                        f"--cpus={ci_cpus}",
-                        "--pids-limit=8192",
-                        "-e",
-                        "DOCKER_TLS_CERTDIR=",
-                    ]
-                    if cache_wiring:
-                        worker_run.extend(cache_wiring.worker_volumes)
-                    worker_run.extend(
-                        [
-                            os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1"),
-                            "--host=unix:///var/run/docker.sock",
-                            *nested_network_arguments(),
-                            *nested_dns_arguments(),
-                        ]
-                    )
-                    await self.command(*worker_run)
-                    for _ in range(60):
-                        code, _ = await self.command(
-                            "docker", "exec", name, "docker", "info", capture=True, check=False, quiet=True
+                for filename in prepared:
+                    if reason := ci_skip_reasons.get(filename):
+                        await asyncio.to_thread(
+                            self.step, filename, "skipped", reason, skipped_by_policy=True
                         )
-                        if code == 0:
-                            break
-                        await asyncio.sleep(1)
-                    else:
-                        raise RuntimeError("Docker worker failed to start")
-                    if cache_wiring:
+                if not runnable_ci:
+                    return
+                cache_wiring = None
+                if config.get("dependency_cache_enabled"):
+                    host_root = await docker_host_path(self.command, self.root)
+                    if host_root is None:
                         await asyncio.to_thread(
                             self.log,
-                            f"Per-repository dependency cache enabled ({cache_wiring.tier} tier).\n",
-                        )
-                    await asyncio.to_thread(
-                        self.log,
-                        "Sysbox nested Docker ready. PR code runs in a user-namespaced system container "
-                        "that shares the host kernel; trusted repositories only.\n"
-                        if sysbox
-                        else "Privileged nested Docker ready. PR code has host-root-equivalent access; "
-                        "trusted repositories only.\n",
-                    )
-                    await self.copy_to_worker(name, checkout, "/workspace", sysbox)
-                    await self.copy_to_worker(name, control, "/control", sysbox)
-                    # Use the same per-run Docker isolation with either runner archive.
-                    job_image, job_archive = "localci-jobs:1", STANDARD_JOB_ARCHIVE
-                    if use_lightweight_jobs:
-                        if LIGHTWEIGHT_JOB_ARCHIVE.is_file():
-                            job_image, job_archive = "localci-jobs-lightweight:1", LIGHTWEIGHT_JOB_ARCHIVE
-                            await asyncio.to_thread(
-                                self.log, "Using lightweight CI job image after review policy match.\n"
-                            )
-                        else:
-                            await asyncio.to_thread(
-                                self.log,
-                                "Lightweight CI job archive is unavailable; using the standard image.\n",
-                            )
-                    # Seed the local runner image before starting act.
-                    if sysbox:
-                        await self.command(
-                            "docker",
-                            "exec",
-                            "-i",
-                            name,
-                            "docker",
-                            "load",
-                            stdin_file=job_archive,
-                            max_seconds=600,
+                            "Dependency cache unavailable: could not locate the data volume on the "
+                            "Docker host. CI runs without it.\n",
                         )
                     else:
-                        await self.command(
-                            "docker",
-                            "cp",
-                            str(job_archive),
-                            f"{name}:/runner-image.tar",
-                            max_seconds=600,
+                        cache_wiring = await asyncio.to_thread(
+                            wiring_for_run, self.root, run["repo"], pr, enabled=True, host_root=host_root
                         )
-                        await self.command(
-                            "docker",
-                            "exec",
-                            name,
-                            "sh",
-                            "-c",
-                            "docker load -i /runner-image.tar && rm /runner-image.tar",
-                            max_seconds=600,
+                runtime = worker_runtime()
+                sysbox = runtime == "sysbox-runc"
+                # A user-defined bridge per run, for the CI worker only: concurrent runs
+                # cannot reach each other's artifact server or job service ports over
+                # Docker's shared default bridge. Named after the worker container;
+                # removed only by _finalize (remove_network), after the container.
+                await self.command("docker", "network", "rm", network, check=False, capture=True, quiet=True)
+                await self.command(
+                    "docker",
+                    "network",
+                    "create",
+                    "--driver",
+                    "bridge",
+                    "--label",
+                    "localci.worker=true",
+                    network,
+                )
+                await self.command(
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    name,
+                    "--label",
+                    "localci.worker=true",
+                    "--network",
+                    network,
+                    *WORKER_RUNTIMES[runtime],
+                    f"--memory={ci_memory}g",
+                    f"--cpus={ci_cpus}",
+                    "--pids-limit=8192",
+                    "-e",
+                    "DOCKER_TLS_CERTDIR=",
+                    *(cache_wiring.worker_volumes if cache_wiring else ()),
+                    os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1"),
+                    "--host=unix:///var/run/docker.sock",
+                    *nested_network_arguments(),
+                    *nested_dns_arguments(),
+                )
+                for _ in range(60):
+                    code, _ = await self.command(
+                        "docker", "exec", name, "docker", "info", capture=True, check=False, quiet=True
+                    )
+                    if code == 0:
+                        break
+                    await asyncio.sleep(1)
+                else:
+                    raise RuntimeError("Docker worker failed to start")
+                if cache_wiring:
+                    await asyncio.to_thread(
+                        self.log, f"Per-repository dependency cache enabled ({cache_wiring.tier} tier).\n"
+                    )
+                await asyncio.to_thread(
+                    self.log,
+                    "Sysbox nested Docker ready. PR code runs in a user-namespaced system container "
+                    "that shares the host kernel; trusted repositories only.\n"
+                    if sysbox
+                    else "Privileged nested Docker ready. PR code has host-root-equivalent access; "
+                    "trusted repositories only.\n",
+                )
+                await self.copy_to_worker(name, checkout, "/workspace", sysbox)
+                await self.copy_to_worker(name, control, "/control", sysbox)
+                # Use the same per-run Docker isolation with either runner archive.
+                job_image, job_archive = "localci-jobs:1", STANDARD_JOB_ARCHIVE
+                if use_lightweight_jobs:
+                    if LIGHTWEIGHT_JOB_ARCHIVE.is_file():
+                        job_image, job_archive = "localci-jobs-lightweight:1", LIGHTWEIGHT_JOB_ARCHIVE
+                        await asyncio.to_thread(
+                            self.log, "Using lightweight CI job image after review policy match.\n"
                         )
-                    # Count the passing prefix of the selected order. A blocked file may
-                    # be absent from prepared and must still hold back its successors.
-                    passed_workflows = 0
-                    for index, filename in enumerate(prepared):
-                        if (
-                            config.get("require_previous_workflow_success")
-                            and filename != workflow_order[passed_workflows]
-                        ):
-                            reason = f"Requires {workflow_order[passed_workflows]} to pass"
-                            await asyncio.to_thread(self.step, filename, "skipped", reason)
-                            blockers.append(f"{filename}: {reason}")
-                            continue
-                        # Workflows share the worker and its nested daemon; fail closed if a
-                        # previous workflow's containers cannot be removed. Still least
-                        # exposure only: a privileged job can escape the nested daemon into
-                        # the worker itself and outlive this cleanup.
-                        if index and not await remove_nested_containers():
-                            raise RuntimeError(
-                                f"Could not remove containers left by the previous workflow from the "
-                                f"CI worker; stopping CI before {filename}"
-                            )
-                        self.completed_jobs = 0
-                        self.fault_evidence = FaultEvidence()
-                        await asyncio.to_thread(self.step, filename, "running")
-                        await asyncio.to_thread(self.log, f"\n--- {filename} ---\n")
-                        container_options = merge_container_options(
+                    else:
+                        await asyncio.to_thread(
+                            self.log,
+                            "Lightweight CI job archive is unavailable; using the standard image.\n",
+                        )
+                # Seed the local runner image before starting act.
+                if sysbox:
+                    await self.command(
+                        "docker",
+                        "exec",
+                        "-i",
+                        name,
+                        "docker",
+                        "load",
+                        stdin_file=job_archive,
+                        max_seconds=600,
+                    )
+                else:
+                    await self.command(
+                        "docker",
+                        "cp",
+                        str(job_archive),
+                        f"{name}:/runner-image.tar",
+                        max_seconds=600,
+                    )
+                    await self.command(
+                        "docker",
+                        "exec",
+                        name,
+                        "sh",
+                        "-c",
+                        "docker load -i /runner-image.tar && rm /runner-image.tar",
+                        max_seconds=600,
+                    )
+                # Count the passing prefix of the selected order. A blocked file may
+                # be absent from prepared and must still hold back its successors.
+                passed_workflows = 0
+                for index, filename in enumerate(prepared):
+                    if ci_skip_reasons.get(filename):
+                        # Meets the next one's requirement only if its own was met.
+                        passed_workflows += filename == workflow_order[passed_workflows]
+                        continue
+                    if (
+                        config.get("require_previous_workflow_success")
+                        and filename != workflow_order[passed_workflows]
+                    ):
+                        reason = f"Requires {workflow_order[passed_workflows]} to pass"
+                        await asyncio.to_thread(self.step, filename, "skipped", reason)
+                        blockers.append(f"{filename}: {reason}")
+                        continue
+                    # Workflows share the worker and its nested daemon; fail closed if a
+                    # previous workflow's containers cannot be removed. Still least
+                    # exposure only: a privileged job can escape the nested daemon into
+                    # the worker itself and outlive this cleanup.
+                    if index and not await remove_nested_containers():
+                        raise RuntimeError(
+                            f"Could not remove containers left by the previous workflow from the "
+                            f"CI worker; stopping CI before {filename}"
+                        )
+                    self.completed_jobs = 0
+                    self.fault_evidence = FaultEvidence()
+                    await asyncio.to_thread(self.step, filename, "running")
+                    await asyncio.to_thread(self.log, f"\n--- {filename} ---\n")
+                    args = [
+                        "docker",
+                        "exec",
+                        "-w",
+                        "/control",
+                        name,
+                        "act",
+                        "pull_request",
+                        "-C",
+                        "/workspace",
+                        "-W",
+                        f"/control/{filename}",
+                        "-e",
+                        "/control/event.json",
+                        "--actor",
+                        pr["user"]["login"],
+                        "--secret-file",
+                        f"/control/{filename}.secrets",
+                        "--var-file",
+                        "/control/vars",
+                        "--env-file",
+                        "/dev/null",
+                        "--input-file",
+                        "/dev/null",
+                        "--artifact-server-path",
+                        "/artifacts",
+                        "--artifact-server-addr",
+                        "0.0.0.0",
+                        "--artifact-server-port",
+                        "34567",
+                        "--network",
+                        "host",
+                        "--container-options",
+                        merge_container_options(
                             "--init --security-opt seccomp=unconfined --shm-size=2g "
                             "--tmpfs /tmp:rw,exec,nosuid,size=4g,mode=1777",
                             cache_wiring,
+                        ),
+                        "--pull=false",
+                        "--concurrent-jobs",
+                        str(config.get("job_parallelism", 1)),
+                        "--rm",
+                        *(cache_wiring.act_args if cache_wiring else ()),
+                    ]
+                    for label in LOCAL_RUNNERS:
+                        args += ["-P", f"{label}={job_image}"]
+                    for label in EXTERNAL_RUNNERS:
+                        args += ["-P", f"{label}={runtime_image(label, filename)}"]
+                    # Only this workflow's secrets are present in the worker, and only
+                    # while its act invocation runs; removed before the next starts.
+                    ci_secret_dir.mkdir(mode=0o700, exist_ok=True)
+                    secret_file = ci_secret_dir / f"{filename}.secrets"
+                    secret_file.touch(mode=0o600)
+                    secret_file.write_text(
+                        dotenv_file({"GITHUB_TOKEN": "", **workflow_values[filename]}), encoding="utf-8"
+                    )
+                    removed = False
+                    try:
+                        await self.copy_to_worker(name, secret_file, f"/control/{filename}.secrets", sysbox)
+                        code, _ = await self.command(*args, check=False, max_seconds=None)
+                    finally:
+                        removed = await remove_worker_secrets(filename)
+                    if not removed:
+                        raise RuntimeError(
+                            f"Could not remove {filename} secrets from the CI worker; stopping CI"
                         )
-                        args = [
-                            "docker",
-                            "exec",
-                            "-w",
-                            "/control",
-                            name,
-                            "act",
-                            "pull_request",
-                            "-C",
-                            "/workspace",
-                            "-W",
-                            f"/control/{filename}",
-                            "-e",
-                            "/control/event.json",
-                            "--actor",
-                            pr["user"]["login"],
-                            "--secret-file",
-                            f"/control/{filename}.secrets",
-                            "--var-file",
-                            "/control/vars",
-                            "--env-file",
-                            "/dev/null",
-                            "--input-file",
-                            "/dev/null",
-                            "--artifact-server-path",
-                            "/artifacts",
-                            "--artifact-server-addr",
-                            "0.0.0.0",
-                            "--artifact-server-port",
-                            "34567",
-                            "--network",
-                            "host",
-                            "--container-options",
-                            container_options,
-                            "--pull=false",
-                            "--concurrent-jobs",
-                            str(config.get("job_parallelism", 1)),
-                            "--rm",
-                        ]
-                        if cache_wiring:
-                            args.extend(cache_wiring.act_args)
-                        for label in LOCAL_RUNNERS:
-                            args += ["-P", f"{label}={job_image}"]
-                        for label in EXTERNAL_RUNNERS:
-                            args += ["-P", f"{label}={runtime_image(label, filename)}"]
-                        # Only this workflow's secrets are present in the worker, and only
-                        # while its act invocation runs; removed before the next starts.
-                        ci_secret_dir.mkdir(mode=0o700, exist_ok=True)
-                        secret_file = ci_secret_dir / f"{filename}.secrets"
-                        secret_file.touch(mode=0o600)
-                        secret_file.write_text(
-                            dotenv_file({"GITHUB_TOKEN": "", **workflow_values[filename]}), encoding="utf-8"
-                        )
-                        removed = False
-                        try:
-                            await self.copy_to_worker(
-                                name, secret_file, f"/control/{filename}.secrets", sysbox
-                            )
-                            code, _ = await self.command(*args, check=False, max_seconds=None)
-                        finally:
-                            removed = await remove_worker_secrets(filename)
-                        if not removed:
-                            raise RuntimeError(
-                                f"Could not remove {filename} secrets from the CI worker; stopping CI"
-                            )
-                        if code and self.fault_evidence.verdict() and await self.nested_docker_fault(name):
-                            raise NestedDockerFault(FAULT_MESSAGE)
-                        executed += self.completed_jobs
-                        ci_jobs += self.completed_jobs
-                        state = "failure" if code else ("success" if self.completed_jobs else "skipped")
-                        await asyncio.to_thread(
-                            self.step,
-                            filename,
-                            state,
-                            f"act exited {code}; {self.completed_jobs} jobs passed",
-                        )
-                        if state == "success":
-                            passed_workflows += 1
-                        if code:
-                            final_state, message = "failure", "One or more CI workflows failed"
-                    # CI-controlled artifacts cannot overwrite review evidence.
-                    ci_artifacts = artifact_dir / "ci"
-                    ci_artifacts.mkdir(exist_ok=True)
-                    await self.copy_artifacts_from_worker(name, ci_artifacts, sysbox)
+                    if code and self.fault_evidence.verdict() and await self.nested_docker_fault(name):
+                        raise NestedDockerFault(FAULT_MESSAGE)
+                    executed += self.completed_jobs
+                    ci_jobs += self.completed_jobs
+                    state = "failure" if code else ("success" if self.completed_jobs else "skipped")
+                    await asyncio.to_thread(
+                        self.step,
+                        filename,
+                        state,
+                        f"act exited {code}; {self.completed_jobs} jobs passed",
+                    )
+                    if state == "success":
+                        passed_workflows += 1
+                    if code:
+                        final_state, message = "failure", "One or more CI workflows failed"
+                # CI-controlled artifacts cannot overwrite review evidence.
+                ci_artifacts = artifact_dir / "ci"
+                ci_artifacts.mkdir(exist_ok=True)
+                await self.copy_artifacts_from_worker(name, ci_artifacts, sysbox)
 
             async def ci_lane():
                 try:
@@ -2123,7 +2222,7 @@ class Runner:
                     )
             if blockers and final_state == "success":
                 final_state, message = "blocked", "; ".join(blockers)
-            if prepared and not ci_jobs and final_state == "success":
+            if prepared and not ci_jobs and final_state == "success" and ci_policy_skip_count < len(prepared):
                 # Every selected workflow ran zero jobs (e.g. all `if:` false). The review's
                 # own result stays on its step; the run is not green without CI.
                 final_state, message = (
@@ -2132,11 +2231,13 @@ class Runner:
                 )
             if not prepared and not run_review:
                 final_state, message = "blocked", "; ".join(blockers) or "No CI workflows selected"
+            all_ci_skipped_by_policy = bool(prepared and ci_policy_skip_count == len(prepared))
             if final_state == "success" and not executed:
-                final_state, message = (
-                    "blocked",
-                    "No checks executed; check workflow conditions and variables",
-                )
+                if not (all_ci_skipped_by_policy and (not run_review or skipped_by_policy)):
+                    final_state, message = (
+                        "blocked",
+                        "No checks executed; check workflow conditions and variables",
+                    )
             await asyncio.to_thread(self.check_cancel)
             self.check_deadline("the final checks")
         except asyncio.CancelledError:

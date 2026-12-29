@@ -201,7 +201,7 @@ async def test_trusted_path_policy_controls_the_review_lane(
     act_args = []
 
     async def run_command(*args, **kwargs):
-        if args[:2] == ("git", "clone") and args[-2].startswith("https://"):
+        if args[:2] == ("git", "clone") and str(args[-2]).startswith("https://"):
             args = (*args[:-2], str(origin), args[-1])
         if args[:2] == ("git", "diff") and "--name-only" in args:
             if case == "invalid filename encoding":
