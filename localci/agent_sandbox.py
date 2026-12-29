@@ -106,7 +106,8 @@ class ProviderRelay:
             return False
         if self.provider in ("openai", "opencode-go"):
             return path in (self.prefix + "/responses", self.prefix + "/chat/completions")
-        return path == "/v1/messages"
+        # OpenCode uses this exact query on Anthropic Messages requests.
+        return path in ("/v1/messages", "/v1/messages?beta=true")
 
     def record(self, data: bytes):
         """Read only the provider's JSON response or event stream, before returning it."""

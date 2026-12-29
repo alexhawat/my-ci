@@ -405,3 +405,29 @@ async def test_relay_reads_the_optional_session_from_a_frame():
     with pytest.raises(RuntimeError, match="Invalid isolated review relay frame"):
         await relay.serve(reader, writer)
     relay.post.assert_awaited_once_with("/p", b"{}", "ses_1")
+
+
+async def test_anthropic_review_accepts_opencode_messages_with_exact_beta_flag():
+    from localci.runtime_users import ReviewRelay
+
+    calls = []
+
+    def fixture(request):
+        calls.append(str(request.url))
+        assert request.headers["x-api-key"] == "fixture"
+        return httpx.Response(200, json={"ok": True})
+
+    model = "anthropic/claude-sonnet-5-5"
+    relay = ReviewRelay({"models": [model]}, {"ANTHROPIC_API_KEY": "fixture"}, pipeline=False)
+    relay.routes[model].transport = httpx.MockTransport(fixture)
+    body = b'{"model":"claude-sonnet-5-5"}'
+    path = "/anthropic/v1/messages"
+    for extra in ("?beta=false", "?beta=true&other=1", "/batch?beta=true"):
+        assert (await relay.post(path + extra, body))[0] == 403
+    assert (await relay.post(path + "?beta=true", b'{"model":"other"}'))[0] == 403
+    for extra in ("", "?beta=true"):
+        assert (await relay.post(path + extra, body))[0] == 200
+    assert calls == [
+        "https://api.anthropic.com/v1/messages",
+        "https://api.anthropic.com/v1/messages?beta=true",
+    ]
