@@ -413,6 +413,12 @@ async def test_anthropic_review_accepts_opencode_messages_with_exact_beta_flag()
     calls = []
 
     def fixture(request):
+        if request.url.query:
+            assert request.headers["anthropic-beta"] == (
+                "interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01"
+            )
+        else:
+            assert "anthropic-beta" not in request.headers
         calls.append(str(request.url))
         assert request.headers["x-api-key"] == "fixture"
         return httpx.Response(200, json={"ok": True})

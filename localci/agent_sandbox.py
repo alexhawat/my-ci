@@ -141,12 +141,15 @@ class ProviderRelay:
             return 502, "text/plain", b"Provider unavailable"
 
     async def _request(self, path: str, body: dict, session: str) -> tuple[int, str, bytes]:
+        headers = self.headers(session)
+        if self.provider == "anthropic" and path == "/v1/messages?beta=true":
+            # The pinned OpenCode client sends thinking.block_binding. Supply
+            # its protocol flags here, never headers chosen by the sandbox.
+            headers["anthropic-beta"] = "interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01"
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, transport=self.transport, timeout=120
         ) as client:
-            async with client.stream(
-                "POST", self.origin + path, headers=self.headers(session), json=body
-            ) as response:
+            async with client.stream("POST", self.origin + path, headers=headers, json=body) as response:
                 if not response.is_success and not response.is_error:
                     return 502, "text/plain", b"Provider request failed"
                 # Keep retry and context-limit signals without forwarding headers or redirects.
