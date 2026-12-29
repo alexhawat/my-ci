@@ -144,7 +144,8 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
 
     @server.tool(
         name="get_run_log",
-        description="Read a bounded, redacted slice of a run log with offset, tail or step filters.",
+        description="Read a bounded, redacted slice of a run log with offset, tail or step filters. "
+        "Pass next_offset as offset to read on.",
     )
     async def get_run_log(
         run_id: str,

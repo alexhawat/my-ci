@@ -157,6 +157,43 @@ def test_get_run_log_redacts_secrets(env, tmp_path):
     assert str(controller.root) not in payload["content"]
 
 
+@pytest.mark.parametrize("step", [None, "ci.yml"])
+def test_paging_returns_every_line_and_never_part_of_a_secret(env, step):
+    http, controller, *_ = env
+    controller.store.execute(
+        "INSERT INTO secrets VALUES(?,?,?)",
+        ("o/r", "ci:TOKEN", controller.cipher.encrypt(SECRET.encode()).decode()),
+    )
+    rid = controller.store.enqueue("o/r", _pr(), {"workflows": []})
+    lines = [f"line {n} {SECRET if n % 3 == 0 else 'plain'}" for n in range(40)]
+    _write_log(controller.root, rid, "--- ci.yml ---\n" + "\n".join(lines) + "\n")
+    expected = "\n".join(lines).replace(SECRET, "[redacted]") + "\n"
+    for limit in range(60, 110):
+        text, offset = "", 0
+        while offset is not None:
+            page = read_run_log(controller, rid, offset=offset, limit=limit, step=step)
+            text += page["content"]
+            assert page["next_offset"] is None or page["next_offset"] > offset
+            offset = page["next_offset"]
+        assert text.removeprefix("--- ci.yml ---\n") == expected
+    # Any offset, not only the ones the server hands out.
+    for offset in range(200):
+        content = read_run_log(controller, rid, offset=offset, limit=90)["content"]
+        assert SECRET[:6] not in content and SECRET[-6:] not in content
+
+
+def test_a_line_longer_than_the_limit_is_noted_and_paging_goes_on(env):
+    _, controller, *_ = env
+    rid = controller.store.enqueue("o/r", _pr(), {"workflows": []})
+    _write_log(controller.root, rid, "first\n" + "x" * 500 + "\nlast\n")
+    text, offset = "", 0
+    while offset is not None:
+        page = read_run_log(controller, rid, offset=offset, limit=100)
+        text, offset = text + page["content"], page["next_offset"]
+    assert text.startswith("first\n") and text.endswith("last\n")
+    assert "omitted" in text and "xx" not in text
+
+
 def test_get_run_log_missing_run(env):
     http, controller, raw, read_only, token_store = env
     assert http.get("/api/agent/v1/runs/" + "a" * 32 + "/logs").status_code == 404

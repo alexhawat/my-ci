@@ -7,6 +7,7 @@ import math
 import re
 import time
 from collections import defaultdict
+from collections.abc import Callable
 
 from fastapi import HTTPException
 
@@ -18,6 +19,7 @@ RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 DEFAULT_LOG_BYTES = 65_536
 MAX_LOG_BYTES = 131_072
 STEP_SCAN_BYTES = 32 * 1024 * 1024
+OMITTED = b"[part of a line longer than the limit omitted]\n"
 
 ANALYTICS_DAY_CHOICES = {1, 7, 14, 30, 90}
 
@@ -61,28 +63,49 @@ def _clip_limit(limit: int | None) -> int:
     return max(1, min(int(limit), MAX_LOG_BYTES))
 
 
-def _drop_partial_first_line(text: str, *, at_offset: bool) -> tuple[str, bool]:
-    if not at_offset or not text:
-        return text, False
-    if "\n" not in text:
-        return "", True
-    _, _, rest = text.partition("\n")
-    return rest, True
+def _window(
+    data: Callable[[int, int], bytes], total: int, offset: int, limit: int, tail: int | None
+) -> tuple[int, int, bytes]:
+    """The bytes to return as (start, end, content), cut at line breaks.
+
+    Whole lines keep a secret from being split across two answers, where redaction would
+    see neither half, and let ``end`` be the next offset without losing text. A single line
+    longer than ``limit`` cannot be returned whole; it is skipped with a note instead.
+    """
+    if tail is not None:
+        start = max(0, total - min(tail, limit))
+    else:
+        start = min(offset, total)
+    end = min(start + limit, total)
+    # One byte more on the left tells whether ``start`` already begins a line.
+    lead = min(start, 1)
+    raw = data(start - lead, end - start + lead)
+    if lead and not raw.startswith(b"\n"):
+        cut = raw.find(b"\n", 1)
+        if cut < 0:
+            return start, end, OMITTED if end > start else b""
+        start += cut
+        raw = raw[cut:]
+        lead = 1
+    raw = raw[lead:]
+    if end < total and not raw.endswith(b"\n"):
+        cut = raw.rfind(b"\n") + 1
+        if not cut:
+            return start, end, OMITTED
+        raw, end = raw[:cut], start + cut
+    return start, end, raw
 
 
 def _extract_step_section(raw: bytes, step: str) -> tuple[bytes, bool]:
     """Return bytes for one workflow section and whether the marker was found."""
     if not step:
         return raw, True
-    want = f"--- {step} ---".encode()
-    start = raw.find(want)
-    if start < 0:
+    # The runner writes each marker as a line of its own; job output is prefixed "[job]".
+    marker = re.search(rb"^--- " + re.escape(step.encode()) + rb" ---\n", raw, re.M)
+    if not marker:
         return b"", False
-    after = start + len(want)
-    next_marker = raw.find(b"\n--- ", after)
-    if next_marker < 0:
-        return raw[after:], True
-    return raw[after:next_marker], True
+    following = re.compile(rb"^--- .+ ---$", re.M).search(raw, marker.end())
+    return raw[marker.end() : following.start() if following else len(raw)], True
 
 
 def read_run_log(
@@ -110,88 +133,53 @@ def read_run_log(
         raise HTTPException(400, "step must be non-empty when set")
     secrets = _run_secrets(controller, repo)
 
+    answer = {
+        "run_id": run_id,
+        "total_bytes": 0,
+        "offset": 0,
+        "limit": limit,
+        "returned_bytes": 0,
+        "truncated_at_start": False,
+        "truncated_at_end": False,
+        "next_offset": None,
+        "step": step.strip() if step else None,
+        "step_found": None,
+        "content": "",
+    }
     try:
         with open_log(path) as (stream, metadata):
-            total = metadata.st_size
+            total = answer["total_bytes"] = metadata.st_size
             if step:
-                scan = min(total, STEP_SCAN_BYTES)
-                stream.seek(0)
-                raw = stream.read(scan)
-                section, found = _extract_step_section(raw, step.strip())
+                section, found = _extract_step_section(stream.read(min(total, STEP_SCAN_BYTES)), step.strip())
+                answer["step_found"] = found
                 if not found:
-                    return {
-                        "run_id": run_id,
-                        "total_bytes": total,
-                        "offset": 0,
-                        "limit": limit,
-                        "returned_bytes": 0,
-                        "truncated_at_start": False,
-                        "truncated_at_end": False,
-                        "step": step.strip(),
-                        "step_found": False,
-                        "content": "",
-                    }
-                total_section = len(section)
-                if tail is not None:
-                    window = section[max(0, total_section - min(tail, limit)) :]
-                    start_at = max(0, total_section - len(window))
-                else:
-                    start_at = min(offset, total_section)
-                    window = section[start_at : start_at + limit]
-                text = window.decode(errors="replace")
-                trimmed_start, cut_start = _drop_partial_first_line(text, at_offset=start_at > 0)
-                redacted = redact(trimmed_start, secrets)
-                return {
-                    "run_id": run_id,
-                    "total_bytes": total,
-                    "offset": start_at,
-                    "limit": limit,
-                    "returned_bytes": len(redacted.encode()),
-                    "truncated_at_start": cut_start or start_at > 0,
-                    "truncated_at_end": start_at + len(window) < total_section,
-                    "step": step.strip(),
-                    "step_found": True,
-                    "content": redacted,
-                }
+                    return answer
+                total = len(section)
 
-            if tail is not None:
-                read_len = min(tail, limit, total)
-                start = max(0, total - read_len)
+                def data(start: int, length: int) -> bytes:
+                    return section[start : start + length]
             else:
-                start = min(offset, total)
-                read_len = min(limit, total - start)
-            stream.seek(start)
-            raw = stream.read(read_len)
+
+                def data(start: int, length: int) -> bytes:
+                    stream.seek(start)
+                    return stream.read(length)
+
+            start, end, raw = _window(data, total, offset, limit, tail)
     except FileNotFoundError:
-        return {
-            "run_id": run_id,
-            "total_bytes": 0,
-            "offset": 0,
-            "limit": limit,
-            "returned_bytes": 0,
-            "truncated_at_start": False,
-            "truncated_at_end": False,
-            "step": step.strip() if step else None,
-            "step_found": None,
-            "content": "Waiting for worker…",
-        }
+        return {**answer, "content": "Waiting for worker…"}
     except OSError:
         raise HTTPException(404, "Retained run log is unavailable") from None
 
-    text = raw.decode(errors="replace")
-    trimmed_start, cut_start = _drop_partial_first_line(text, at_offset=start > 0)
-    redacted = redact(trimmed_start, secrets)
+    content = redact(raw.decode(errors="replace"), secrets)
     return {
-        "run_id": run_id,
-        "total_bytes": total,
+        **answer,
         "offset": start,
-        "limit": limit,
-        "returned_bytes": len(redacted.encode()),
-        "truncated_at_start": cut_start or start > 0,
-        "truncated_at_end": start + len(raw) < total,
-        "step": None,
-        "step_found": None,
-        "content": redacted,
+        "returned_bytes": len(content.encode()),
+        "truncated_at_start": start > 0,
+        "truncated_at_end": end < total,
+        # Offsets count raw bytes of the log (or of the step), so page with this value.
+        "next_offset": end if end < total else None,
+        "content": content,
     }
 
 
