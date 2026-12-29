@@ -68,9 +68,12 @@ def pr_force_full_ci(pr: dict) -> bool:
     return any(isinstance(label, dict) and label.get("name") == CI_FORCE_FULL_LABEL for label in labels)
 
 
-def read_ci_skip_policy(config: object) -> CiSkipPolicy:
-    """Trusted-base CI path-skip rules; invalid fragments are ignored."""
-    if not isinstance(config, dict) or not isinstance(ci := config.get("ci"), dict):
+def take_ci_skip_policy(config: object) -> CiSkipPolicy:
+    """Consume the trusted base's CI path-skip rules; invalid fragments are ignored.
+
+    ``ci`` is my-ci's own section: mergeCraft refuses a config that still has it.
+    """
+    if not isinstance(config, dict) or not isinstance(ci := config.pop("ci", None), dict):
         return CiSkipPolicy()
     global_globs = _valid_path_globs(ci.get("skipWhenOnly"))
     workflows: dict[str, CiWorkflowSkipRule] = {}

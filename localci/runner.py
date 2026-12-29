@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import contextlib
-import copy
 import functools
 import hashlib
 import ipaddress
@@ -36,14 +35,14 @@ from localci.policy import (
     changed_paths_from_diff,
     ci_workflow_skip_reason,
     dependabot_pr,
-    diff_matches_review_skip,
     github_token_referenced,
     is_local_workflow,
+    paths_match_skip_globs,
     plan,
     pr_force_full_ci,
-    read_ci_skip_policy,
     runtime_image,
     secret_references,
+    take_ci_skip_policy,
     take_review_skip_globs,
     workflow_files,
 )
@@ -1251,25 +1250,8 @@ class Runner:
         return changed_paths_from_diff(diff) if code == 0 else None
 
     async def review_paths_match(self, checkout: Path, base: str, head: str, globs: tuple[str, ...]) -> bool:
-        try:
-            code, diff = await self.command(
-                "git",
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--no-ext-diff",
-                "-z",
-                f"{base}...{head}",
-                "--",
-                cwd=checkout,
-                check=False,
-                capture=True,
-            )
-        except Cancelled:
-            raise
-        except (OSError, RuntimeError):
-            return False
-        return diff_matches_review_skip(diff, globs)
+        paths = await self.changed_paths(checkout, base, head)
+        return bool(paths) and paths_match_skip_globs(paths, globs)
 
     async def _trusted_base_mergecraft(
         self,
@@ -1294,16 +1276,16 @@ class Runner:
                 cwd=checkout,
                 capture=True,
                 check=False,
-                quiet=True,
+                quiet=True,  # Optional file: absent in most repositories.
             )
-            base_policy = (yaml.safe_load(base_config) or {}) if code == 0 else {}
-            if isinstance(base_policy, dict):
-                review_config = copy.deepcopy(base_policy)
-                ci_policy = read_ci_skip_policy(base_policy)
-            changed_paths = await self.changed_paths(checkout, base, head)
+            review_config = (yaml.safe_load(base_config) or {}) if code == 0 else {}
+            ci_policy = take_ci_skip_policy(review_config)
+            if ci_policy.global_globs or ci_policy.workflows:
+                changed_paths = await self.changed_paths(checkout, base, head)
         except Cancelled:
             raise
         except (OSError, RuntimeError, yaml.YAMLError) as exc:
+            # Let the review lane report the config error while CI still runs.
             if run_review:
                 review_config_error = exc
         return review_config, review_config_error, ci_policy, changed_paths
@@ -1365,6 +1347,7 @@ class Runner:
                     self.log, f"Using local workflow v{override['version']}: {path} ({origin})\n"
                 )
             elif is_local_workflow(path):
+                # Deleted after it was selected: there is nothing in the repository to fall back to.
                 blockers.append(
                     f"{path}: this local workflow was deleted; unselect it in repository settings"
                 )
@@ -1394,6 +1377,9 @@ class Runner:
                 destination = control / filename
                 destination.write_text(yaml.safe_dump(data, sort_keys=False))
                 names, dynamic = secret_references(data)
+                # Enabling host GitHub login is the operator's opt-in for every selected
+                # workflow: actions default their token input to github.token without
+                # naming it, so withholding it from "non-referencing" workflows breaks them.
                 if "GITHUB_TOKEN" in secrets or github_token_referenced(data):
                     names.add("GITHUB_TOKEN")
                 workflow_secrets[destination.name] = set(secrets) if dynamic else {n.upper() for n in names}
@@ -1631,13 +1617,11 @@ class Runner:
 
             async def ci_phase():
                 nonlocal executed, ci_jobs, final_state, message
-                passed_workflows = 0
                 for filename in prepared:
                     if reason := ci_skip_reasons.get(filename):
                         await asyncio.to_thread(
                             self.step, filename, "skipped", reason, skipped_by_policy=True
                         )
-                        passed_workflows += 1
                 if not runnable_ci:
                     return
                 runtime = worker_runtime()
@@ -1741,8 +1725,11 @@ class Runner:
                     )
                 # Count the passing prefix of the selected order. A blocked file may
                 # be absent from prepared and must still hold back its successors.
+                passed_workflows = 0
                 for index, filename in enumerate(prepared):
                     if ci_skip_reasons.get(filename):
+                        # Meets the next one's requirement only if its own was met.
+                        passed_workflows += filename == workflow_order[passed_workflows]
                         continue
                     if (
                         config.get("require_previous_workflow_success")

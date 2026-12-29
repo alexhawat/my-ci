@@ -11,7 +11,7 @@ from localci.policy import (
     changed_paths_from_diff,
     ci_workflow_skip_reason,
     paths_force_full_ci,
-    read_ci_skip_policy,
+    take_ci_skip_policy,
 )
 from localci.reporting import comment_body, reports
 from localci.results import aggregate
@@ -19,8 +19,8 @@ from localci.runner import Runner
 from localci.store import Store
 
 
-def test_read_ci_skip_policy_ignores_invalid_fragments():
-    policy = read_ci_skip_policy(
+def test_take_ci_skip_policy_ignores_invalid_fragments():
+    policy = take_ci_skip_policy(
         {
             "ci": {
                 "skipWhenOnly": ["docs/**", 42],
@@ -62,7 +62,7 @@ def test_changed_paths_from_diff(diff, expected):
     ],
 )
 def test_global_ci_skip(paths, force, expected):
-    policy = read_ci_skip_policy({"ci": {"skipWhenOnly": ["docs/**"]}})
+    policy = take_ci_skip_policy({"ci": {"skipWhenOnly": ["docs/**"]}})
     reason = ci_workflow_skip_reason(
         paths,
         policy,
@@ -74,7 +74,7 @@ def test_global_ci_skip(paths, force, expected):
 
 
 def test_per_workflow_paths_rule():
-    policy = read_ci_skip_policy(
+    policy = take_ci_skip_policy(
         {
             "ci": {
                 "workflows": {
@@ -251,3 +251,50 @@ def test_pr_force_full_ci_label():
 
     assert pr_force_full_ci({"labels": [{"name": CI_FORCE_FULL_LABEL}]})
     assert not pr_force_full_ci({"labels": [{"name": "other"}]})
+
+
+@pytest.mark.parametrize(
+    "outcomes,expected",
+    [
+        ({"a.yml": 0}, {"a.yml": "success", "b.yml": "skipped", "c.yml": "success"}),
+        ({"a.yml": 1}, {"a.yml": "failure", "b.yml": "skipped", "c.yml": "skipped"}),
+    ],
+)
+async def test_policy_skip_keeps_the_required_order(tmp_path, outcomes, expected):
+    """b.yml is skipped by policy: a.yml still runs first, and still holds back c.yml."""
+    token = tmp_path / "token"
+    token.write_text("fixture-token")
+    store = Store(tmp_path / "data/db")
+    runner = Runner(store, GitHub(token), tmp_path / "data", lambda repo, scope: {})
+    ran = []
+
+    async def command(*args, **kwargs):
+        if args[:2] == ("git", "show"):
+            if args[2].endswith(".mergecraft/config.yaml"):
+                return 0, "ci:\n  workflows:\n    .github/workflows/b.yml:\n      paths: ['docs/**']\n"
+            return 0, "on: pull_request\njobs: {t: {runs-on: ubuntu-latest, steps: [{run: echo ok}]}}\n"
+        if args[:2] == ("git", "diff"):
+            return 0, "src/app.py\0"
+        if "act" in args:
+            name = args[args.index("-W") + 1].rpartition("/")[2]
+            ran.append(name)
+            code = outcomes.get(name, 0)
+            runner.completed_jobs = 0 if code else 1
+            return code, ""
+        return 0, ""
+
+    runner.command = command
+    runner.cleanup = AsyncMock()
+    paths = [f".github/workflows/{name}.yml" for name in "abc"]
+    config = {"review": False, "workflows": paths, "require_previous_workflow_success": True}
+    store.enqueue("owner/repo", pr(), config)
+    await runner.execute(store.claim())
+    steps = {step["name"]: step for step in json.loads(store.rows("SELECT steps FROM runs")[0]["steps"])}
+    assert {name: steps[name]["state"] for name in expected} == expected
+    assert ran == [name for name in ("a.yml", "c.yml") if expected[name] != "skipped"]
+
+
+def test_ci_rules_are_not_left_in_the_config_mergecraft_reads():
+    config = {"ci": {"skipWhenOnly": ["docs/**"]}, "review": {"approve": True}}
+    assert take_ci_skip_policy(config).global_globs == ("docs/**",)
+    assert config == {"review": {"approve": True}}
