@@ -48,7 +48,15 @@ def reports(run: dict, root: Path, store, secrets: list[str]) -> dict:
     if config.get("workflows") and (final or ci_complete):
         states = {s["state"] for s in ci}
         state = next((s for s in ("failure", "error", "blocked", "cancelled") if s in states), "success")
-        if not any(s["state"] == "success" and s["name"] != "Checkout" for s in ci) and state == "success":
+        policy_skipped = [
+            s
+            for s in ci
+            if s["state"] == "skipped" and s.get("skipped_by_policy") and s["name"] != "Checkout"
+        ]
+        ran_or_policy = any(s["state"] == "success" and s["name"] != "Checkout" for s in ci) or bool(
+            policy_skipped
+        )
+        if not ran_or_policy and state == "success":
             state = "skipped"
         # A run-level failure outside every check (e.g. the overall time limit) must
         # not be reported as CI success. A failed review explains its own run state.
@@ -172,6 +180,7 @@ def reports(run: dict, root: Path, store, secrets: list[str]) -> dict:
                 "name": clean(s["name"], secrets, 200),
                 "state": s["state"],
                 "message": clean(s.get("message"), secrets),
+                **({"skipped_by_policy": True} if s.get("skipped_by_policy") else {}),
             }
             for s in report["checks"]
         ]
@@ -315,12 +324,21 @@ def comment_body(run: dict, kind: str, report: dict, url: str) -> str:
                 "Observed test/coverage/skip summaries:",
                 *[f"- {literal(v)}" for v in job["summaries"]],
             ]
-    skipped = [c for c in report["checks"] if c["state"] in {"skipped", "blocked"}]
+    skipped = [
+        c for c in report["checks"] if c["state"] in {"skipped", "blocked"} and not c.get("skipped_by_policy")
+    ]
     if skipped:
         lines += ["", "### Checks not executed", ""]
         lines += [
             f"- **{literal(c['name'])}: {c['state']}** — {literal(c['message'])}. This is not a passing check."
             for c in skipped
+        ]
+    policy_skipped = [c for c in report["checks"] if c.get("skipped_by_policy")]
+    if policy_skipped:
+        lines += ["", "### Checks skipped by policy", ""]
+        lines += [
+            f"- **{literal(c['name'])}: success (skipped by policy)** — {literal(c['message'])}"
+            for c in policy_skipped
         ]
     if not report.get("jobs"):
         lines += [

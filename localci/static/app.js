@@ -56,6 +56,7 @@ const date = t => t ? new Date(t*1000).toLocaleString(undefined, {dateStyle:'sho
 const fixed = n => Number(n || 0).toLocaleString(undefined,{maximumFractionDigits:1});
 const memory = n => n ? fixed(n / 2**30)+' GiB' : '—';
 function elapsed(seconds) { if(seconds == null) return '—'; const s=Math.max(0,Math.floor(seconds)); return `${Math.floor(s/60)}m ${s%60}s`; }
+const timingSec = value => value == null ? '—' : elapsed(value);
 function duration(run) {
   if (!run.started) return run.state === 'queued' ? 'Awaiting start' : 'Unmeasured';
   const end = run.finished || (run.state === 'running' ? Date.now()/1000 : null);
@@ -1335,14 +1336,20 @@ function addVariable(name='',value='') {
 function variables() {
   const result={};for(const row of document.querySelectorAll('.variable-row')) {const name=row.querySelector('.variable-name').value.trim(),value=row.querySelector('.variable-value').value;if(!name&&!value)continue;if(!/^[A-Z][A-Z0-9_]*$/.test(name))throw new Error('Variable names use uppercase letters, numbers and underscores.');if(Object.hasOwn(result,name))throw new Error('Duplicate variable: '+name);result[name]=value;}return result;
 }
+async function dependencyCacheSize(name) {
+  const el=$('repo-dependency-cache-size'); if(!el) return;
+  try{const r=await api(`/repos/${name}/dependency-cache`);el.textContent=(r.bytes?` (${(r.bytes/(1024*1024)).toFixed(1)} MiB on disk)`:'')+(r.purge_pending?' (clearing)':'');
+  }catch{el.textContent='';}
+}
 async function configure(name) {
   selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
   repoSession++; draftBase=null; immediateActions.clear();
+  $('workflow-audit-refresh').disabled=false;
   for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
   $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';
   $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
-  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-dependency-cache').checked=!!r.config.dependency_cache_enabled;dependencyCacheSize(name);$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
   const reviewPipeline=Array.isArray(r.config.review_pipeline)?r.config.review_pipeline:[];
   $('repo-mergecraft-summary').textContent=`${reviewersSentence({reviewers:reviewPipeline.length?'my-ci':r.config.review?'base':'none',reviewerCount:reviewPipeline.length})} · ${reviewThresholdLabel(r.config.review_failure_threshold)||'Major or Critical'}`;
   $('repo-mergecraft-edit').dataset.mergecraftRepo=name;
@@ -1357,10 +1364,64 @@ async function configure(name) {
   resetLanes(r);loadLaneChoices(r);
   renderSecrets();credentialChoices();showLocalSettings();draftBase=Object.fromEntries(Object.entries(readDraft()).map(([key,value])=>[key,JSON.stringify(value)]));updateDraft();$('settings').showModal();
   await loadWorkflowChoices(r.config.workflows||[]);
+  void loadWorkflowAudit();
 }
 // Files outside .github/workflows/ added in this dialog, listed until it closes.
 const addedPaths=new Set();
 const sourceLabel={workflows:'GITHUB BASE → LOCAL DOCKER',repository:'REPOSITORY FILE · BASE → LOCAL DOCKER',local:'LOCAL ONLY'};
+const auditStatus = {pass:['success','Pass'],fail:['failure','Fail'],n_a:['none','Not applicable']};
+function renderWorkflowAudit(report) {
+  const panel = $('workflow-audit-score'), table = $('workflow-audit-checks'), status = $('workflow-audit-status');
+  if (!report) {
+    panel.hidden = table.hidden = true;
+    status.textContent = 'No workflow audit yet.';
+    return;
+  }
+  const when = report.audited_at ? date(report.audited_at) : 'unknown time';
+  const ziz = report.zizmor_error ? report.zizmor_error : report.zizmor_available ? `${(report.zizmor_findings || []).length} zizmor finding(s)` : 'zizmor not installed';
+  status.textContent = `Audited ${report.ref || 'default branch'} at ${when} · ${ziz}.`;
+  replaceHTML(panel, `<div><dt>Score</dt><dd>${esc(String(report.score?.percent ?? 0))}%</dd></div><div><dt>Passed</dt><dd>${esc(String(report.score?.passed ?? 0))}</dd></div><div><dt>Failed</dt><dd>${esc(String(report.score?.failed ?? 0))}</dd></div>`);
+  panel.hidden = false;
+  const rows = (report.checks || []).map(check => {
+    const findings = (check.findings || []).slice(0, 3).map(f => `<small>${esc(f.file)}${f.job ? ' · ' + esc(f.job) : ''} — ${esc(f.detail)}</small>`).join('');
+    const extra = check.pinned_ratio != null ? `<small>Pinned ${Math.round(check.pinned_ratio * 100)}% (${check.pinned_count}/${(check.pinned_count||0)+(check.unpinned_count||0)})</small>` : '';
+    const [tone, label] = auditStatus[check.status] || ['none', check.status];
+    return `<tr><td><span class="badge ${esc(tone)}">${esc(label)}</span></td><td>${esc(check.title)}</td><td>${findings}${extra}</td></tr>`;
+  });
+  replaceHTML(table, rows.length ? `<div class="data-table"><table><thead><tr><th>Status</th><th>Check</th><th>Details</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="muted">No checks ran.</p>');
+  table.hidden = false;
+}
+async function loadWorkflowAudit() {
+  const session = repoSession, name = selectedRepo?.name;
+  if (!name) return;
+  $('workflow-audit-status').textContent = 'Loading workflow audit…';
+  $('workflow-audit-score').hidden = $('workflow-audit-checks').hidden = true;
+  try {
+    const report = await api(`/repos/${name}/workflow-audit`);
+    if (session !== repoSession) return;
+    renderWorkflowAudit(report);
+  } catch (error) {
+    if (session !== repoSession) return;
+    $('workflow-audit-status').textContent = error.message || 'Workflow audit failed.';
+  }
+}
+async function refreshWorkflowAudit() {
+  const session = repoSession, name = selectedRepo?.name;
+  if (!name) return;
+  const button = $('workflow-audit-refresh');
+  button.disabled = true;
+  $('workflow-audit-status').textContent = 'Refreshing workflow audit…';
+  try {
+    const report = await api(`/repos/${name}/workflow-audit`, {method:'POST'});
+    if (session !== repoSession) return;
+    renderWorkflowAudit(report);
+  } catch (error) {
+    if (session !== repoSession) return;
+    $('workflow-audit-status').textContent = error.message || 'Workflow audit refresh failed.';
+  } finally {
+    if (session === repoSession) button.disabled = false;
+  }
+}
 async function loadWorkflowChoices(selected) {
   const session=repoSession, request=++workflowRequest, name=selectedRepo.name, include=[...addedPaths].map(p=>'include='+encodeURIComponent(p)).join('&');
   try {
@@ -1393,6 +1454,7 @@ function readDraft() {
   return {
     Mode:repositoryMode(),
     Workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}).slice().sort(),
+    'Dependency cache':values(['repo-dependency-cache']),
     'Backup CI':values(['repo-backup-workflow','repo-backup-delay']),
     Limits:values(['repo-require-previous','repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs']),
     Variables:[...$('variable-rows').querySelectorAll('input')].map(el=>el.value),
@@ -1641,6 +1703,49 @@ function capacityPlan() {
   replaceHTML(panel,dataTable('capacity','<tbody>' + rows.join('') + '</tbody>')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`);
 }
 let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
+function timingStatsTable(id, rows, emptyText) {
+  if (!rows?.length) return `<p class="muted">${emptyText}</p>`;
+  const body = rows.map(row => {
+    const cells = {
+      label: esc(row.label || row.workflow || row.step || '—'),
+      level: esc(row.level || '—'),
+      samples: esc(row.samples ?? 0),
+      p50: timingSec(row.p50_seconds),
+      p95: timingSec(row.p95_seconds),
+      total: timingSec(row.total_seconds),
+      previous: timingSec(row.previous_p95_seconds),
+      current: timingSec(row.current_p95_seconds),
+      delta: row.delta_seconds == null ? '—' : '+' + timingSec(row.delta_seconds),
+    };
+    return '<tr>' + tableCells(id, cells) + '</tr>';
+  }).join('');
+  return dataTable(id, '<tbody>' + body + '</tbody>');
+}
+function renderTimingAnalytics(timings) {
+  if (!timings) return;
+  const queue = timings.queue || {};
+  const cards = [
+    ['Queue median', timingSec(queue.p50_seconds), 'Worker start − run created'],
+    ['Queue p95', timingSec(queue.p95_seconds), `${queue.samples || 0} samples`],
+    ['Slowest p95', timingSec(timings.slowest_gating?.[0]?.p95_seconds), timings.slowest_gating?.[0]?.label || 'No gating checks'],
+    ['Regressions', String(timings.regressions?.length || 0), 'vs equal prior window'],
+  ];
+  replaceHTML($('analytics-timing-metrics'), cards.map(([label,value,detail]) => `<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
+  replaceHTML($('analytics-timing-slow'), timingStatsTable('timing-slow', timings.slowest_gating, 'No gating check timings in this period.'));
+  replaceHTML($('analytics-timing-regress'), timingStatsTable('timing-regress', timings.regressions, 'No significant slowdowns versus the prior window.'));
+  replaceHTML($('analytics-timing-workflows'), timingStatsTable('timing-workflow', timings.workflows, 'No workflow-level timings recorded.'));
+  replaceHTML($('analytics-timing-jobs'), timingStatsTable('timing-job', timings.jobs, 'No job timings (act events may have been pruned).'));
+  replaceHTML($('analytics-timing-steps'), timingStatsTable('timing-step', timings.steps, 'No step timings (act events may have been pruned).'));
+  $('analytics-timing-note').textContent = timings.note || '';
+}
+function syncAnalyticsRepoOptions(repositories = [], selected) {
+  const select = $('analytics-repo');
+  const value = selected ?? select.value;
+  // A filtered answer names only the selected repository; keep offering the others.
+  const repos = [...new Set([...state.repos.map(repo => repo.name), ...repositories.map(row => row.repo), value].filter(Boolean))].sort();
+  select.innerHTML = '<option value="">All repositories</option>' + repos.map(repo => `<option value="${esc(repo)}">${esc(repo)}</option>`).join('');
+  if (value && repos.includes(value)) select.value = value;
+}
 function usageTable(rows, first) {
   if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
   const id = first === 'day' ? 'daily' : 'usage';
@@ -1670,20 +1775,26 @@ function renderDailyUsage() {
 }
 async function loadAnalytics() {
   const request=++analyticsRequest, days=Number($('analytics-days').value);
-  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days;
-  if(analyticsData?.days!==days){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
+  const repo=$('analytics-repo').value;
+  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days && $('analytics-repo').value===repo;
+  if(analyticsData?.days!==days || analyticsData?.repo!==repo){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
   try {
-    const data=await api('/analytics?days='+days);
-    if(!live()||data.days!==days)return;
+    const params=new URLSearchParams({days:String(days)});
+    if(repo) params.set('repo', repo);
+    const data=await api('/analytics?'+params);
+    if(!live()||data.days!==days||(data.repo||'')!==repo)return;
     analyticsData=data;analyticsLoadedAt=Date.now();
+    syncAnalyticsRepoOptions(data.repositories, repo);
     const t=data.totals;
     const cards=[['Runs',t.runs,`${t.success} passed · ${t.failure} failed / blocked`],['Run minutes',fixed(t.minutes),'Elapsed across runs'],['CPU core-minutes',t.runs&&!t.measured_runs?'Unmeasured':fixed(t.cpu_minutes),`${t.measured_runs} of ${t.runs} runs sampled`],['Peak memory',t.measured_runs?memory(t.peak_memory_bytes):'—','Largest sampled single-run usage']];
-    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
+    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
     $('analytics-note').textContent=data.measurement;
     renderDailyUsage();
+    renderTimingAnalytics(data.timings);
     replaceHTML($('analytics-repos'),usageTable(data.repositories,'repo'));
     $('analytics-content').hidden=false;
-    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'} · UTC day buckets`;
+    const repoLabel=repo?` · ${repo}`:'';
+    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'}${repoLabel} · UTC day buckets`;
   } catch(error) {
     if (!live()) return;
     $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
@@ -1947,6 +2058,11 @@ $('merge-confirm').addEventListener('click', async () => {
 });
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
+$('repo-dependency-cache-purge')?.addEventListener('click',async()=>{
+  if(!selectedRepo||!confirm(`Clear all dependency cache data for ${selectedRepo.name}?`))return;
+  try{await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice('The worker clears this cache once no run of the repository is in progress.');await dependencyCacheSize(selectedRepo.name);}
+  catch(e){notice(e.message);}
+});
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
 $('settings-form').addEventListener('submit',async event=>{
   event.preventDefault();
@@ -1960,6 +2076,7 @@ $('settings-form').addEventListener('submit',async event=>{
       backup_delay_minutes:mode==='backup' ? Number($('repo-backup-delay').value) : repo.config.backup_delay_minutes??10,
       github_actions_pause:$('repo-hosted-pause').checked,
       run_bot_prs:$('repo-run-bot-prs').checked,
+      dependency_cache_enabled:$('repo-dependency-cache').checked,
       publish_workflow_review:$('repo-publish-workflow-review').checked,
       require_previous_workflow_success:$('repo-require-previous').checked,
       ci_requires_review:mergecraft()&&$('repo-review').checked&&$('repo-ci-requires-review').checked,
@@ -2119,7 +2236,7 @@ $('auto-merge-form').addEventListener('submit', async event => {
     $('auto-merge-saved').textContent = error.message;
   }
 });
-$('analytics-days').addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
+for (const id of ['analytics-days','analytics-repo']) $(id).addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
 const connections=agentConnections({get:$,api,escape:esc,formatDate:date});
 let connectionsRevision=0, repoLinksHTML='';
 function renderPreferences() {
@@ -2204,6 +2321,7 @@ $('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];i
 $('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
 $('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
+$('workflow-audit-refresh').addEventListener('click',()=>void refreshWorkflowAudit());
 // ------------------------------------------------------------------ Lane rules editor
 // The repository dialog's Lanes section edits the draft's lanes directly; Save repository
 // settings sends them with the rest of the configuration, and the server's refusal is
@@ -2612,7 +2730,7 @@ const filterIds = {
   overview: ['overview-search','overview-repo','overview-result','overview-period','overview-from','overview-through','overview-limit','overview-latest','overview-sort','overview-order'],
   runs: ['run-search','run-repo','run-result','run-period','run-from','run-through','history-group','history-order'],
   prs: ['pr-search','pr-repo','pr-status','pr-result','pr-period','pr-from','pr-through','pr-sort','pr-order'],
-  repositories:['search'], analytics:['analytics-days'],
+  repositories:['search'], analytics:['analytics-days','analytics-repo'],
 };
 function snapshot(invoker = document.activeElement) {
   const filters = {};
@@ -2681,7 +2799,10 @@ async function applyRoute({initial = false, restore = false} = {}) {
     if (restore && name === 'prs' && saved?.prMode) {
       prMode = saved.prMode; updatePRMode();
     }
-    if (restore && name === 'analytics' && saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
+    if (restore && name === 'analytics') {
+      if (saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
+      if (saved?.filters?.['analytics-repo']) syncAnalyticsRepoOptions([], saved.filters['analytics-repo']);
+    }
     viewResult = await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
   }

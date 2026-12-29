@@ -188,6 +188,9 @@ def test_no_secret_leak_in_agent_payloads(env):
         f"/api/agent/v1/runs/{rid}",
         f"/api/agent/v1/runs/{rid}/review",
         f"/api/agent/v1/runs/{rid}/logs/meta",
+        f"/api/agent/v1/runs/{rid}/logs",
+        "/api/agent/v1/analytics/timing",
+        "/api/agent/v1/analytics/slowest-steps",
         "/api/agent/v1/queue",
     ]
     blob = ""

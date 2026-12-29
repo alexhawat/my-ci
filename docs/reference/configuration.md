@@ -14,7 +14,8 @@
 
 These are read from `.env`. The following are internal container paths and image names. `compose.yaml` sets only `LOCALCI_REVIEW_IMAGE`; the others use the defaults built into the code, so they matter only when running the services outside Compose:
 
-- `LOCALCI_DATA`: data directory, default `/data`.
+- `LOCALCI_DATA`: data directory, default `/data`. Per-repository bare git mirrors for run checkouts live under `<LOCALCI_DATA>/mirrors/`.
+- `LOCALCI_GIT_MIRRORS` (optional): `0`/`false` disables bare mirrors and restores a full-network `git clone --no-checkout` per run; enabled by default. Set it in the Compose environment and recreate the worker for the change to take effect across all repositories.
 - `LOCALCI_TOKEN_FILE`: GitHub token file, default `/run/secrets/github-token`.
 - `LOCALCI_WORKER_IMAGE`: disposable CI worker image, default `localci-worker:1`. Set this alongside `LOCALCI_WORKER_RUNTIME` to select a custom Sysbox-compatible image and runtime pair.
 - `LOCALCI_REVIEW_IMAGE`: review image. Compose sets `localci-review:1`; outside Compose it is required when review is enabled.
@@ -63,6 +64,24 @@ Do not place credentials in `.env.example`, Compose, workflow YAML, or documenta
 
 Repository settings expose an optional **Review token ceiling** (1–100,000,000). This is an operator-controlled override: the worker writes it into its trusted review config with zero tolerance and a flat round multiplier, and pins the same value in the review process environment. Other base settings and all review gates remain intact. Blank preserves the trusted base budget. PR-head config cannot change its own review policy. Settings are snapshotted per run; save and Retry to apply a new ceiling. The startup log identifies the operator override. Usage arrives after each response, so the final in-flight response may exceed the limit.
 
+### Skip CI for matching diffs
+
+Set `ci.skipWhenOnly` and optional per-workflow rules in the trusted base branch's
+`.mergecraft/config.yaml`. my-ci evaluates the pull-request diff before running
+each selected workflow.
+
+- `ci.skipWhenOnly`: when every changed path matches one of the listed globs, every
+  selected workflow is reported as **skipped by policy** (successful for the run) and
+  `act` is not invoked.
+- `ci.workflows.<workflow-path>.paths`: skip that workflow when **no** changed path
+  matches any listed glob (useful when several workflows are selected).
+- `ci.workflows.<workflow-path>.skipWhenOnly`: skip only that workflow when every
+  changed path matches its globs.
+
+If the diff cannot be read, the policy or workflow files changed, or the pull request
+carries the `my-ci:full-ci` label, my-ci runs full CI instead of skipping. A manual
+retry with `force_full_ci=true` on `POST /api/runs/{id}/retry` does the same.
+
 ### Skip review for matching diffs
 
 Set `review.skipWhenOnly` in the base branch's `.mergecraft/config.yaml` to skip
@@ -84,6 +103,26 @@ exists to fail the threshold. Every other skip still holds CI back and leaves th
 run blocked. That covers a Dependabot exemption, review turned off,
 misconfiguration, a missing provider credential, and a rule found only in the PR
 head. A failed or inconclusive review also holds CI back.
+
+### Optional per-repository dependency cache
+
+Repository settings include **Reuse dependency caches between CI runs** (`dependency_cache_enabled`, off by default). When enabled, my-ci stores cache data under `<LOCALCI_DATA>/caches/<repo_slug>/` on the worker data volume and never shares that tree across repositories.
+
+The slug is `v2-` followed by the SHA-256 hex digest of the exact `owner/repo` name, including the slash. Upgrading from the old `owner__repo` layout starts a fresh cache. Two repositories could share the same old path, so my-ci leaves those directories untouched when mounting, reporting sizes and clearing caches. To reclaim that space, stop all workers and remove only the obsolete cache directories after checking their contents.
+
+Each run uses one of two tiers:
+
+- **trusted** — pull requests whose head branch is in the same repository (the same rule as scheduling same-repo PRs).
+- **untrusted** — fork pull requests, so untrusted PR code cannot write into the trusted cache.
+
+Within a tier, my-ci wires:
+
+- **actions/cache** through act's built-in cache server (`--cache-server-path` on a persistent directory in the worker).
+- **uv**, **pip**, **npm** / **pnpm**, **Playwright**, and **Go** module/build caches through bind mounts and the usual tool environment variables (`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `npm_config_store_dir`, `PLAYWRIGHT_BROWSERS_PATH`, `GOMODCACHE`, `GOCACHE`).
+
+Queued runs keep their repository snapshot; enable the setting and retry to use it. **Clear cache** on the Configure dialog, `DELETE /api/repos/{owner}/{repo}/dependency-cache`, or `python -m localci.dependency_cache purge owner/repo` removes that repository's cache data. From the dashboard and the API, the worker clears it within about a minute, once no run of the repository is in progress. There is no size limit. `GET …/dependency-cache` reports whether caching is enabled and the on-disk size.
+
+PR code in CI still has host-root-equivalent access when nested Docker runs privileged; treat cache reuse as a performance optimization for repositories you trust, not a sandbox boundary.
 
 ### Optional lightweight job image
 

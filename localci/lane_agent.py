@@ -389,15 +389,16 @@ class BudgetRelay(ProviderRelay):
 
     async def post(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
         async with self.lock:
-            if self.provider == "anthropic" and path == "/v1/messages?beta=true":
-                path = "/v1/messages"
             if not self.rates or self.exhausted:
                 return 403, "text/plain", b"Unavailable"
             try:
                 body = json.loads(raw)
                 if not isinstance(body, dict) or not self.permits(path, body):
                     return 403, "text/plain", b"Denied"
-                field = output_field(self.provider, path, body)
+                # Validate the original path above and preserve the beta query
+                # for ProviderRelay. Only the budget schema uses the bare path.
+                schema_path = path.removesuffix("?beta=true") if self.provider == "anthropic" else path
+                field = output_field(self.provider, schema_path, body)
             except (ValueError, TypeError, RecursionError):
                 field = None
             if not field:

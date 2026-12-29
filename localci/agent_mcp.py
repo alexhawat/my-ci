@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
+from localci.agent_diagnostics import AnalyticsDays
 from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, VerifiedToken
 
@@ -141,6 +142,36 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
     @server.tool(name="get_review", description="Review findings and diagnostics for a run.")
     async def get_review(run_id: str) -> str:
         return json.dumps(_service(controller).get_review(run_id))
+
+    @server.tool(
+        name="get_run_log",
+        description="Read a bounded, redacted slice of a run log with offset, tail or step filters. "
+        "Pass next_offset as offset to read on.",
+    )
+    async def get_run_log(
+        run_id: str,
+        offset: int = 0,
+        limit: int | None = None,
+        tail: int | None = None,
+        step: str | None = None,
+    ) -> str:
+        return json.dumps(
+            _service(controller).get_run_log(run_id, offset=offset, limit=limit, tail=tail, step=step)
+        )
+
+    @server.tool(
+        name="get_timing_stats",
+        description="Timing summary for recent runs: durations, queue times, pass rates, per repo.",
+    )
+    async def get_timing_stats(repo: str | None = None, days: AnalyticsDays = 30) -> str:
+        return json.dumps(_service(controller).get_timing_stats(repo=repo, days=days))
+
+    @server.tool(
+        name="get_slowest_steps",
+        description="Slowest check/workflow steps ranked by p95 and total duration.",
+    )
+    async def get_slowest_steps(repo: str | None = None, days: AnalyticsDays = 30, limit: int = 10) -> str:
+        return json.dumps(_service(controller).get_slowest_steps(repo=repo, days=days, limit=limit))
 
     @server.tool(name="get_queue", description="Queued/running counts and worker status.")
     async def get_queue() -> str:

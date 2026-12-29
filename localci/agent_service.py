@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from localci.agent_diagnostics import read_run_log, slowest_steps, timing_stats
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.dashboard import enrich_run
 from localci.lane_operations import lane_attempt, lanes_payload, request_lane_pr, request_promotion
@@ -114,6 +115,35 @@ class AgentService:
         reports = self.controller.reports(rows[0])
         review = reports.get("review", {"state": "unavailable"})
         return self.public_view({"run_id": run_id, "review": review})
+
+    def get_run_log(
+        self,
+        run_id: str,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+        tail: int | None = None,
+        step: str | None = None,
+    ) -> dict:
+        self._need("read")
+        return self.public_view(
+            read_run_log(
+                self.controller,
+                run_id,
+                offset=offset,
+                limit=limit,
+                tail=tail,
+                step=step,
+            )
+        )
+
+    def get_timing_stats(self, *, repo: str | None = None, days: int = 30) -> dict:
+        self._need("read")
+        return self.public_view(timing_stats(self.controller.store, repo=repo, days=days))
+
+    def get_slowest_steps(self, *, repo: str | None = None, days: int = 30, limit: int = 10) -> dict:
+        self._need("read")
+        return self.public_view(slowest_steps(self.controller.store, repo=repo, days=days, limit=limit))
 
     def logs_metadata(self, run_id: str) -> dict:
         self._need("read")

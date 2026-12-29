@@ -106,6 +106,7 @@ services:
       # Ordered fallback after the stored review pipeline. Empty or invalid settings stop startup.
       LOCALCI_FIX_MODELS: ${LOCALCI_FIX_MODELS-anthropic/claude-sonnet-4-5,openai/gpt-5,google/gemini-2.5-pro}
       LOCALCI_WORKER_IMAGE: ${LOCALCI_WORKER_IMAGE:-localci-worker:1}
+      LOCALCI_GIT_MIRRORS: ${LOCALCI_GIT_MIRRORS:-}
       LOCALCI_WORKER_RUNTIME: ${LOCALCI_WORKER_RUNTIME:-}
       LOCALCI_UPDATE_REPO: ${LOCALCI_UPDATE_REPO:-}
       LOCALCI_SELF_UPDATE: ${LOCALCI_SELF_UPDATE:-}

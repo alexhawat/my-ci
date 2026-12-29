@@ -1,4 +1,4 @@
-const { test, expect, openDashboard } = require('./fixture.cjs');
+const { test, expect, makeFixture, openDashboard } = require('./fixture.cjs');
 
 const views = ['overview', 'repositories', 'prs', 'runs', 'analytics', 'logs', 'execution', 'preferences'];
 
@@ -67,4 +67,15 @@ test('log level buttons apply and clear severity filters', async ({page}) => {
   const cleared=await submit('Clear');
   expect(cleared.has('level') || cleared.has('exclude_level')).toBe(false);
   await expect(levels.locator('[aria-pressed=true]')).toHaveCount(0);
+});
+
+test('timing cards display workflow labels as plain text', async ({page}) => {
+  const fixture = makeFixture();
+  const label = '<em>release</em>';
+  fixture.slowestGating = [{label, p95_seconds: 45, samples: 2}];
+  await openDashboard(page, {fixture});
+  await page.goto('https://dashboard.example.com/?view=analytics');
+  const metrics = page.locator('#analytics-timing-metrics');
+  await expect(metrics).toContainText(label);
+  await expect(metrics.locator('em')).toHaveCount(0);
 });

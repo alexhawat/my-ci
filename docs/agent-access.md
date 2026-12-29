@@ -38,6 +38,21 @@ export MY_CI_TOKEN='paste-once-from-dashboard'
 curl -sS "$LOCALCI_URL/api/agent/v1/queue" -H "Authorization: Bearer ${MY_CI_TOKEN}"
 ```
 
+### Run timing
+
+Both reports require `read` scope. Use `repo=owner/name` to select one repository.
+The `days` window counts back from now by run creation time. Choose 1, 7, 14, 30
+(the default), or 90 days.
+
+| HTTP route | MCP tool | Result |
+|---|---|---|
+| `GET /analytics/timing` | `get_timing_stats` | Run durations, queue times and outcome rates, overall and by repository |
+| `GET /analytics/slowest-steps` | `get_slowest_steps` | Workflow checks ranked by p95 and total runtime. `limit` defaults to 10 and accepts 1–50 |
+
+After detailed runs expire at 14 days, the reports use compact run usage and
+workflow timings retained for 90 days. Queue and workflow statistics include
+only recorded samples. Missing timings contribute no sample.
+
 ### Merge lanes
 
 | Operation | Scope | Route |

@@ -258,7 +258,10 @@ async def test_each_workflow_sees_only_its_own_secrets_and_only_while_it_runs(tm
         if args[:2] == ("git", "clone"):
             Path(args[-1]).mkdir(parents=True)
         if args[:2] == ("git", "show"):
-            return 0, WORKFLOWS[Path(args[-1]).name]
+            path = args[-1].split(":", 1)[-1]
+            if path == ".mergecraft/config.yaml":
+                return 0, "{}"
+            return 0, WORKFLOWS[Path(path).name]
         if args[:2] == ("docker", "cp") and args[3].endswith(":/control"):
             files = {p.name: p.read_text() for p in Path(args[2]).iterdir()}
             assert not any(name.endswith(".secrets") for name in files)
@@ -393,7 +396,11 @@ class ReviewFlow:
         if args[:2] == ("git", "show"):
             return (0, JOB) if args[-1].endswith(".yml") else (0, "{}")
         if args[:2] == ("git", "diff"):
-            kwargs["output"].write_bytes(self.patch)
+            if kwargs.get("output") is not None:
+                kwargs["output"].write_bytes(self.patch)
+            elif kwargs.get("capture") and "--name-only" in args:
+                return 0, "README.md\0"
+            return 0, ""
         if args[:4] == ("docker", "cp", "-a", "-"):
             root = kwargs["stdin_file"].parent / "review-export"
             self.reviewed = {str(p.relative_to(root)) for p in root.rglob("*")}
@@ -1273,7 +1280,7 @@ async def test_review_patch_is_written_from_exact_diff_output(tmp_path, monkeypa
     original = flow.command
 
     async def command(*args, **kwargs):
-        if args[:2] == ("git", "diff"):
+        if args[:2] == ("git", "diff") and "--name-only" not in args:
             assert not kwargs.get("capture")
         if args[:2] == ("docker", "cp") and args[2].endswith("review-control"):
             seen["patch"] = (Path(args[2]) / "review.patch").read_bytes()

@@ -15,6 +15,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from localci import github_status, lane_operations, updater
 from localci.auto_merge import PASSING, check_outcomes
+from localci.dependency_cache import (
+    purge_pending,
+    repo_cache_size,
+    request_purge,
+    validate_repo_name,
+)
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.lane_operations import (
     lane_attempt,
@@ -41,6 +47,7 @@ from localci.service_logs import (
     open_log,
     retained_logs,
 )
+from localci.timing_analytics import build_timing_payload
 
 logger = logging.getLogger(__name__)
 
@@ -768,6 +775,31 @@ def register_dashboard(app, controller, repo_name, get_run):
         controller.notify()
         return update_status()
 
+    @app.get("/api/repos/{owner}/{repo}/dependency-cache")
+    def dependency_cache_status(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        try:
+            validate_repo_name(name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        config = json.loads(store.repo(name)["config"])
+        return {
+            "enabled": bool(config.get("dependency_cache_enabled")),
+            "bytes": repo_cache_size(controller.root, name),
+            "purge_pending": purge_pending(store, name),
+        }
+
+    @app.delete("/api/repos/{owner}/{repo}/dependency-cache")
+    def dependency_cache_purge(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        try:
+            validate_repo_name(name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        request_purge(store, name)
+        controller.notify()
+        return {"ok": True, "purge_pending": True}
+
     @app.get("/api/repos/{owner}/{repo}/workflow")
     async def get_workflow(owner: str, repo: str, path: str, version: int | None = None):
         name = repo_name(owner, repo)
@@ -916,15 +948,17 @@ def register_dashboard(app, controller, repo_name, get_run):
         return store.rows("SELECT * FROM resource_samples WHERE run_id=? ORDER BY timestamp", (rid,))
 
     @app.get("/api/analytics")
-    def analytics(days: int = 30):
+    def analytics(days: int = 30, repo: str | None = None):
         if days not in {1, 7, 14, 30, 90}:
             raise HTTPException(400, "Choose 1, 7, 14, 30, or 90 days")
         cutoff = time.time() - days * 86400
-        rows = store.rows(
-            """SELECT u.*,r.started,r.finished,r.state AS current_state FROM run_usage u
-                             LEFT JOIN runs r ON r.id=u.run_id WHERE u.created>=?""",
-            (cutoff,),
-        )
+        usage_query = """SELECT u.*,r.started,r.finished,r.state AS current_state FROM run_usage u
+                             LEFT JOIN runs r ON r.id=u.run_id WHERE u.created>=?"""
+        usage_args: tuple = (cutoff,)
+        if repo:
+            usage_query += " AND u.repo=?"
+            usage_args = (cutoff, repo)
+        rows = store.rows(usage_query, usage_args)
         by_repo = {}
         daily = {}
         totals = {
@@ -959,13 +993,26 @@ def register_dashboard(app, controller, repo_name, get_run):
                     target[key] = (
                         max(target[key], value) if key == "peak_memory_bytes" else target[key] + value
                     )
+        now = time.time()
+        with store.connect() as db:
+            timings = build_timing_payload(db, days=days, now=now, repo=repo)
         return {
             "days": days,
+            "repo": repo,
             "totals": totals,
             "repositories": [{"repo": k, **v} for k, v in sorted(by_repo.items())],
             "daily": [{"day": k, **v} for k, v in sorted(daily.items())],
+            "timings": timings,
             "measurement": "CPU time is estimated from Docker samples about every 5 seconds. Peak memory is sampled outer-container usage, including nested CI jobs. Short spikes and controller work are not included. Historical runs before this update have no resource measurements. Daily buckets use UTC.",
         }
+
+    @app.get("/api/analytics/timings")
+    def analytics_timings(days: int = 30, repo: str | None = None):
+        if days not in {1, 7, 14, 30, 90}:
+            raise HTTPException(400, "Choose 1, 7, 14, 30, or 90 days")
+        now = time.time()
+        with store.connect() as db:
+            return build_timing_payload(db, days=days, now=now, repo=repo)
 
     # ------------------------------------------------------------------ lane controls
     # Requests the worker applies at the lane's next pass; none of these calls GitHub.

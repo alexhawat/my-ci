@@ -13,6 +13,7 @@ import httpx
 from cryptography.fernet import Fernet
 
 from localci import backup_ci, key_backups, updater
+from localci.dependency_cache import apply_purges
 from localci.github import GitHub
 from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
 from localci.lane_fix import attempt_directories, remove_scratch
@@ -513,6 +514,15 @@ class Controller:
                 shutil.rmtree(directory, ignore_errors=True)
             else:
                 remove_scratch(directory)
+        try:
+            for repo, size in apply_purges(self.store, self.root).items():
+                log.info(
+                    "Cleared the dependency cache (%s bytes)",
+                    size,
+                    extra=log_context("dependency-cache-purge", repo=repo),
+                )
+        except OSError:
+            log.warning("Could not clear a dependency cache; retrying", exc_info=True)
         if now >= self.next_reclaim:
             self.next_reclaim = now + 86400
             try:

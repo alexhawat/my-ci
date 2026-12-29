@@ -87,6 +87,8 @@ class RepoConfig(BaseModel):
 
     # Bot-authored PRs carry third-party content; they wait for an operator unless enabled.
     run_bot_prs: bool = False
+    # Reuse dependency downloads across CI runs (off by default). See docs/reference/configuration.md.
+    dependency_cache_enabled: bool = False
     # With native review off, publish the mergeCraft review report a CI workflow uploaded
     # (artifact mergecraft-agents-sdk-review) as this run's review message.
     publish_workflow_review: bool = False
@@ -398,6 +400,24 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             )
         return result
 
+    @app.get("/api/repos/{owner}/{repo}/workflow-audit")
+    async def workflow_audit_get(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        from localci.workflow_audit import load_cached
+        from localci.workflow_audit_fetch import audit_repository
+
+        cached = load_cached(controller.store, name)
+        if cached:
+            return cached
+        return await audit_repository(controller, name)
+
+    @app.post("/api/repos/{owner}/{repo}/workflow-audit")
+    async def workflow_audit_refresh(owner: str, repo: str):
+        name = repo_name(owner, repo)
+        from localci.workflow_audit_fetch import audit_repository
+
+        return await audit_repository(controller, name)
+
     @app.get("/api/repos/{owner}/{repo}/lane-choices")
     async def lane_choices(owner: str, repo: str):
         """What the lane rules editor offers as choices: the repository's branches and labels
@@ -578,9 +598,9 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/runs/{rid}/retry")
-    async def retry(rid: str):
+    async def retry(rid: str, force_full_ci: bool = False):
         get_run(rid)
-        new_id = await retry_pull_request_run(controller, rid)
+        new_id = await retry_pull_request_run(controller, rid, force_full_ci=force_full_ci)
         return {"id": new_id}
 
     register_dashboard(app, controller, repo_name, get_run)
