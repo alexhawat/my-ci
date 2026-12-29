@@ -1,7 +1,8 @@
 """Persistent per-repository bare mirrors under the data directory.
 
 Run checkouts clone from a local mirror with ``git clone --local`` so each run keeps an
-isolated working tree while network fetches amortize across runs.
+isolated working tree while network fetches amortize across runs. A mirror holds branches
+and tags, as a normal clone does, not GitHub's ``refs/pull/*`` of every past pull request.
 """
 
 from __future__ import annotations
@@ -14,9 +15,12 @@ import shutil
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 _REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+# Repacking must end before the repository's lock is released: a run may clone next.
+FOREGROUND_GC = ("-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false")
 
 
 class MirrorSyncError(RuntimeError):
@@ -25,7 +29,8 @@ class MirrorSyncError(RuntimeError):
 
 Command = Callable[..., Awaitable[tuple[int, str]]]
 
-_async_locks: dict[str, asyncio.Lock] = {}
+# Per event loop: an asyncio.Lock belongs to the loop that first waited on it.
+_async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
 _async_locks_guard = threading.Lock()
 
 
@@ -61,9 +66,8 @@ def mirror_path(data_root: Path, repo: str) -> Path:
 
 def _async_lock(repo: str) -> asyncio.Lock:
     with _async_locks_guard:
-        if repo not in _async_locks:
-            _async_locks[repo] = asyncio.Lock()
-        return _async_locks[repo]
+        locks = _async_locks.setdefault(asyncio.get_running_loop(), {})
+        return locks.setdefault(repo, asyncio.Lock())
 
 
 async def scrub_mirror_credentials(command: Command, mirror: Path) -> None:
@@ -114,9 +118,11 @@ async def _sync_mirror(
     if (mirror / "HEAD").exists():
         code, _ = await command(
             "git",
+            *FOREGROUND_GC,
             "fetch",
             "--prune",
             "origin",
+            "+refs/heads/*:refs/heads/*",
             cwd=mirror,
             env=git_env,
             max_seconds=300,
@@ -127,6 +133,7 @@ async def _sync_mirror(
         for sha in (head, base):
             code, _ = await command(
                 "git",
+                *FOREGROUND_GC,
                 "fetch",
                 "origin",
                 sha,
@@ -144,7 +151,7 @@ async def _sync_mirror(
         code, _ = await command(
             "git",
             "clone",
-            "--mirror",
+            "--bare",
             "--",
             remote_url,
             str(mirror),
@@ -157,6 +164,7 @@ async def _sync_mirror(
         for sha in (head, base):
             code, _ = await command(
                 "git",
+                *FOREGROUND_GC,
                 "fetch",
                 "origin",
                 sha,
@@ -192,8 +200,12 @@ async def ensure_mirror(
     base: str,
     git_env: dict,
     remote_url: Callable[[str], str] | None = None,
+    use: Callable[[Path], Awaitable[None]] | None = None,
 ) -> Path:
-    """Update or create the bare mirror for ``repo`` and return its path."""
+    """Update or create the bare mirror for ``repo`` and return its path.
+
+    ``use`` runs before the lock is released, so no other run changes the mirror meanwhile.
+    """
     remote = (remote_url or github_remote_url)(repo)
     mirror = mirror_path(data_root, repo)
 
@@ -208,6 +220,8 @@ async def ensure_mirror(
                 base=base,
                 git_env=git_env,
             )
+            if use:
+                await use(mirror)
         finally:
             await asyncio.to_thread(_exit_file_lock, handle)
 
@@ -233,7 +247,22 @@ async def checkout_from_mirror(
     remote_url: Callable[[str], str] | None = None,
 ) -> None:
     """Populate ``checkout`` from the shared mirror (isolated ``git clone --local``)."""
-    mirror = await ensure_mirror(
+
+    async def clone(mirror: Path) -> None:
+        if checkout.exists():
+            shutil.rmtree(checkout, ignore_errors=True)
+        await command(
+            "git",
+            "clone",
+            "--local",
+            "--no-checkout",
+            "--",
+            str(mirror),
+            str(checkout),
+            max_seconds=600,
+        )
+
+    await ensure_mirror(
         command,
         data_root=data_root,
         repo=repo,
@@ -241,19 +270,10 @@ async def checkout_from_mirror(
         base=base,
         git_env=git_env,
         remote_url=remote_url,
+        use=clone,
     )
-    if checkout.exists():
-        shutil.rmtree(checkout, ignore_errors=True)
-    await command(
-        "git",
-        "clone",
-        "--local",
-        "--no-checkout",
-        "--",
-        str(mirror),
-        str(checkout),
-        max_seconds=600,
-    )
+    # act reads GITHUB_REPOSITORY from this URL; the clone left the mirror's path in it.
+    await command("git", "remote", "set-url", "origin", github_remote_url(repo), cwd=checkout)
     await command("git", "checkout", "--detach", base, cwd=checkout)
 
 

@@ -128,6 +128,81 @@ async def test_checkout_isolation_does_not_mutate_mirror(tmp_path):
     assert not (mirror / "scratch.txt").exists()
 
 
+async def test_checkout_keeps_the_github_url_act_reads_the_repository_from(tmp_path):
+    origin, shas = make_origin(tmp_path)
+    checkout = tmp_path / "checkout"
+    await checkout_from_mirror(
+        git_shell,
+        data_root=tmp_path / "data",
+        repo="acme/widget",
+        head=shas["base"],
+        base=shas["base"],
+        checkout=checkout,
+        git_env={},
+        remote_url=_origin_url(origin),
+    )
+    _, url = await git_command(checkout, "remote", "get-url", "origin")
+    assert url.strip() == "https://github.com/acme/widget.git"
+
+
+async def test_mirror_follows_branches_without_pull_request_refs(tmp_path):
+    origin, shas = make_origin(tmp_path, {"feature": {"delta.txt": b"delta\n"}})
+    base, head = shas["base"], shas["feature"]
+    await git_command(origin, "update-ref", "refs/pull/7/head", head)
+
+    async def sync(*refs):
+        mirror = await ensure_mirror(
+            git_shell,
+            data_root=tmp_path / "data",
+            repo="acme/widget",
+            head=refs[0],
+            base=base,
+            git_env={},
+            remote_url=_origin_url(origin),
+        )
+        _, listed = await git_command(mirror, "for-each-ref", "--format=%(refname) %(objectname)")
+        return listed
+
+    listed = await sync(head)
+    assert "refs/heads/feature" in listed and "refs/pull/" not in listed
+    # Rewritten, deleted and new branches all follow on the next run.
+    await git_command(origin, "update-ref", "refs/heads/feature", base)
+    await git_command(origin, "update-ref", "refs/heads/later", head)
+    listed = await sync(head)
+    assert f"refs/heads/feature {base}" in listed and f"refs/heads/later {head}" in listed
+    await git_command(origin, "update-ref", "-d", "refs/heads/later")
+    assert "refs/heads/later" not in await sync(head)
+
+
+async def test_checkout_clones_before_another_run_may_change_the_mirror(tmp_path):
+    origin, shas = make_origin(tmp_path)
+    order = []
+
+    async def recording(*args, **kwargs):
+        order.append("clone" if "--local" in args else "fetch" if "fetch" in args else "other")
+        await asyncio.sleep(0.01)
+        return await git_shell(*args, **kwargs)
+
+    await asyncio.gather(
+        *(
+            checkout_from_mirror(
+                recording,
+                data_root=tmp_path / "data",
+                repo="acme/widget",
+                head=shas["base"],
+                base=shas["base"],
+                checkout=tmp_path / name,
+                git_env={},
+                remote_url=_origin_url(origin),
+            )
+            for name in ("one", "two")
+        )
+    )
+    first = order.index("clone")
+    assert order[:first].count("fetch") == 2  # Only the first run's own commits.
+    assert (tmp_path / "one" / ".git").is_dir() and (tmp_path / "two" / ".git").is_dir()
+
+
 async def test_concurrent_sync_for_same_repo_serializes(tmp_path):
     origin, shas = make_origin(tmp_path)
     data = tmp_path / "data"
@@ -253,7 +328,7 @@ async def test_runner_execute_uses_mirror_checkout(tmp_path):
         {"workflows": [".github/workflows/ci.yml"]},
     )
     await runner.execute(store.rows("SELECT * FROM runs WHERE id=?", (rid,))[0])
-    assert any(args[:3] == ("git", "clone", "--mirror") for args in calls)
+    assert any(args[:3] == ("git", "clone", "--bare") for args in calls)
     assert any(args[:3] == ("git", "clone", "--local") for args in calls)
     assert not any(
         args[:2] == ("git", "clone") and "--no-checkout" in args and str(args[-2]).startswith("https://")
