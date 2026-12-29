@@ -1336,6 +1336,11 @@ function addVariable(name='',value='') {
 function variables() {
   const result={};for(const row of document.querySelectorAll('.variable-row')) {const name=row.querySelector('.variable-name').value.trim(),value=row.querySelector('.variable-value').value;if(!name&&!value)continue;if(!/^[A-Z][A-Z0-9_]*$/.test(name))throw new Error('Variable names use uppercase letters, numbers and underscores.');if(Object.hasOwn(result,name))throw new Error('Duplicate variable: '+name);result[name]=value;}return result;
 }
+async function dependencyCacheSize(name) {
+  const el=$('repo-dependency-cache-size'); if(!el) return;
+  try{const r=await api(`/repos/${name}/dependency-cache`);el.textContent=(r.bytes?` (${(r.bytes/(1024*1024)).toFixed(1)} MiB on disk)`:'')+(r.purge_pending?' (clearing)':'');
+  }catch{el.textContent='';}
+}
 async function configure(name) {
   selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
   repoSession++; draftBase=null; immediateActions.clear();
@@ -1343,7 +1348,7 @@ async function configure(name) {
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
   $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';
   $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
-  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
+  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-dependency-cache').checked=!!r.config.dependency_cache_enabled;dependencyCacheSize(name);$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
   const reviewPipeline=Array.isArray(r.config.review_pipeline)?r.config.review_pipeline:[];
   $('repo-mergecraft-summary').textContent=`${reviewersSentence({reviewers:reviewPipeline.length?'my-ci':r.config.review?'base':'none',reviewerCount:reviewPipeline.length})} · ${reviewThresholdLabel(r.config.review_failure_threshold)||'Major or Critical'}`;
   $('repo-mergecraft-edit').dataset.mergecraftRepo=name;
@@ -2051,6 +2056,11 @@ $('merge-confirm').addEventListener('click', async () => {
 });
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
+$('repo-dependency-cache-purge')?.addEventListener('click',async()=>{
+  if(!selectedRepo||!confirm(`Clear all dependency cache data for ${selectedRepo.name}?`))return;
+  try{await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice('The worker clears this cache once no run of the repository is in progress.');await dependencyCacheSize(selectedRepo.name);}
+  catch(e){notice(e.message);}
+});
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});
 $('settings-form').addEventListener('submit',async event=>{
   event.preventDefault();
@@ -2064,6 +2074,7 @@ $('settings-form').addEventListener('submit',async event=>{
       backup_delay_minutes:mode==='backup' ? Number($('repo-backup-delay').value) : repo.config.backup_delay_minutes??10,
       github_actions_pause:$('repo-hosted-pause').checked,
       run_bot_prs:$('repo-run-bot-prs').checked,
+      dependency_cache_enabled:$('repo-dependency-cache').checked,
       publish_workflow_review:$('repo-publish-workflow-review').checked,
       require_previous_workflow_success:$('repo-require-previous').checked,
       ci_requires_review:mergecraft()&&$('repo-review').checked&&$('repo-ci-requires-review').checked,

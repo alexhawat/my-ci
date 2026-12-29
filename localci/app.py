@@ -87,6 +87,8 @@ class RepoConfig(BaseModel):
 
     # Bot-authored PRs carry third-party content; they wait for an operator unless enabled.
     run_bot_prs: bool = False
+    # Reuse dependency downloads across CI runs (off by default). See docs/reference/configuration.md.
+    dependency_cache_enabled: bool = False
     # With native review off, publish the mergeCraft review report a CI workflow uploaded
     # (artifact mergecraft-agents-sdk-review) as this run's review message.
     publish_workflow_review: bool = False

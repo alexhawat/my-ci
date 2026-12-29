@@ -493,6 +493,11 @@ def eligible(pr: dict, repo: str) -> bool:
     )
 
 
+# Per-repository dependency caches (``localci.dependency_cache``) use the same
+# same-repository vs fork distinction: only eligible PRs write the trusted tier;
+# fork heads use a separate untrusted tier so PR code cannot poison shared caches.
+
+
 def review_state(code: int) -> tuple[str, str]:
     return {
         0: ("success", "Review passed"),

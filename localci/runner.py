@@ -23,6 +23,7 @@ import yaml
 
 from localci import ci_report
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
+from localci.dependency_cache import docker_host_path, merge_container_options, wiring_for_run
 from localci.git_mirror import checkout_from_mirror, checkout_from_network, git_mirrors_enabled
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
@@ -1632,6 +1633,19 @@ class Runner:
                         )
                 if not runnable_ci:
                     return
+                cache_wiring = None
+                if config.get("dependency_cache_enabled"):
+                    host_root = await docker_host_path(self.command, self.root)
+                    if host_root is None:
+                        await asyncio.to_thread(
+                            self.log,
+                            "Dependency cache unavailable: could not locate the data volume on the "
+                            "Docker host. CI runs without it.\n",
+                        )
+                    else:
+                        cache_wiring = await asyncio.to_thread(
+                            wiring_for_run, self.root, run["repo"], pr, enabled=True, host_root=host_root
+                        )
                 runtime = worker_runtime()
                 sysbox = runtime == "sysbox-runc"
                 # A user-defined bridge per run, for the CI worker only: concurrent runs
@@ -1665,6 +1679,7 @@ class Runner:
                     "--pids-limit=8192",
                     "-e",
                     "DOCKER_TLS_CERTDIR=",
+                    *(cache_wiring.worker_volumes if cache_wiring else ()),
                     os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1"),
                     "--host=unix:///var/run/docker.sock",
                     *nested_network_arguments(),
@@ -1679,6 +1694,10 @@ class Runner:
                     await asyncio.sleep(1)
                 else:
                     raise RuntimeError("Docker worker failed to start")
+                if cache_wiring:
+                    await asyncio.to_thread(
+                        self.log, f"Per-repository dependency cache enabled ({cache_wiring.tier} tier).\n"
+                    )
                 await asyncio.to_thread(
                     self.log,
                     "Sysbox nested Docker ready. PR code runs in a user-namespaced system container "
@@ -1793,12 +1812,16 @@ class Runner:
                         "--network",
                         "host",
                         "--container-options",
-                        "--init --security-opt seccomp=unconfined --shm-size=2g "
-                        "--tmpfs /tmp:rw,exec,nosuid,size=4g,mode=1777",
+                        merge_container_options(
+                            "--init --security-opt seccomp=unconfined --shm-size=2g "
+                            "--tmpfs /tmp:rw,exec,nosuid,size=4g,mode=1777",
+                            cache_wiring,
+                        ),
                         "--pull=false",
                         "--concurrent-jobs",
                         str(config.get("job_parallelism", 1)),
                         "--rm",
+                        *(cache_wiring.act_args if cache_wiring else ()),
                     ]
                     for label in LOCAL_RUNNERS:
                         args += ["-P", f"{label}={job_image}"]

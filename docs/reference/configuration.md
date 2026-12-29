@@ -104,6 +104,24 @@ run blocked. That covers a Dependabot exemption, review turned off,
 misconfiguration, a missing provider credential, and a rule found only in the PR
 head. A failed or inconclusive review also holds CI back.
 
+### Optional per-repository dependency cache
+
+Repository settings include **Reuse dependency caches between CI runs** (`dependency_cache_enabled`, off by default). When enabled, my-ci stores cache data under `<LOCALCI_DATA>/caches/<repo_slug>/` on the worker data volume and never shares that tree across repositories.
+
+Each run uses one of two tiers:
+
+- **trusted** — pull requests whose head branch is in the same repository (the same rule as scheduling same-repo PRs).
+- **untrusted** — fork pull requests, so untrusted PR code cannot write into the trusted cache.
+
+Within a tier, my-ci wires:
+
+- **actions/cache** through act's built-in cache server (`--cache-server-path` on a persistent directory in the worker).
+- **uv**, **pip**, **npm** / **pnpm**, **Playwright**, and **Go** module/build caches through bind mounts and the usual tool environment variables (`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `npm_config_store_dir`, `PLAYWRIGHT_BROWSERS_PATH`, `GOMODCACHE`, `GOCACHE`).
+
+Queued runs keep their repository snapshot; enable the setting and retry to use it. **Clear cache** on the Configure dialog, `DELETE /api/repos/{owner}/{repo}/dependency-cache`, or `python -m localci.dependency_cache purge owner/repo` removes that repository's cache data. From the dashboard and the API, the worker clears it within about a minute, once no run of the repository is in progress. There is no size limit. `GET …/dependency-cache` reports whether caching is enabled and the on-disk size.
+
+PR code in CI still has host-root-equivalent access when nested Docker runs privileged; treat cache reuse as a performance optimization for repositories you trust, not a sandbox boundary.
+
 ### Optional lightweight job image
 
 A repository with a lightweight workflow for the paths covered by
