@@ -1,5 +1,6 @@
 import copy
 import re
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
 import yaml
@@ -9,27 +10,124 @@ class Blocked(RuntimeError):
     pass
 
 
+def _valid_path_globs(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not all(
+        isinstance(pattern, str)
+        and "\0" not in pattern
+        and all(part not in {"", ".", ".."} for part in pattern.split("/"))
+        for pattern in value
+    ):
+        return None
+    return tuple(value)
+
+
 def take_review_skip_globs(config: object) -> tuple[str, ...]:
     """Consume the Local CI setting before passing the remaining policy to mergeCraft."""
     if not isinstance(config, dict) or not isinstance(review := config.get("review"), dict):
         return ()
-    globs = review.pop("skipWhenOnly", None)
-    if not isinstance(globs, list) or not all(
-        isinstance(pattern, str)
-        and "\0" not in pattern
-        and all(part not in {"", ".", ".."} for part in pattern.split("/"))
-        for pattern in globs
-    ):
-        return ()
-    return tuple(globs)
+    globs = _valid_path_globs(review.pop("skipWhenOnly", None))
+    return globs or ()
+
+
+def changed_paths_from_diff(diff: str) -> list[str] | None:
+    """Paths in a PR diff, or ``None`` when the list is unavailable."""
+    if not diff.endswith("\0") or "\ufffd" in diff:
+        return None
+    return [path for path in diff[:-1].split("\0") if path]
+
+
+def paths_match_skip_globs(paths: list[str], globs: tuple[str, ...]) -> bool:
+    return all(any(fnmatchcase(path, pattern) for pattern in globs) for path in paths)
 
 
 def diff_matches_review_skip(diff: str, globs: tuple[str, ...]) -> bool:
     """Require a complete, readable, nonempty NUL-delimited list of Git paths."""
-    if not diff.endswith("\0") or "\ufffd" in diff:
+    paths = changed_paths_from_diff(diff)
+    return bool(paths) and paths_match_skip_globs(paths, globs)
+
+
+@dataclass(frozen=True)
+class CiWorkflowSkipRule:
+    skip_when_only: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CiSkipPolicy:
+    global_globs: tuple[str, ...] = ()
+    workflows: dict[str, CiWorkflowSkipRule] = field(default_factory=dict)
+
+    def workflow_rule(self, workflow_path: str) -> CiWorkflowSkipRule | None:
+        return self.workflows.get(workflow_path)
+
+
+def pr_force_full_ci(pr: dict) -> bool:
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
         return False
-    paths = diff[:-1].split("\0")
-    return all(path and any(fnmatchcase(path, pattern) for pattern in globs) for path in paths)
+    return any(isinstance(label, dict) and label.get("name") == CI_FORCE_FULL_LABEL for label in labels)
+
+
+def take_ci_skip_policy(config: object) -> CiSkipPolicy:
+    """Consume the trusted base's CI path-skip rules; invalid fragments are ignored.
+
+    ``ci`` is my-ci's own section: mergeCraft refuses a config that still has it.
+    """
+    if not isinstance(config, dict) or not isinstance(ci := config.pop("ci", None), dict):
+        return CiSkipPolicy()
+    global_globs = _valid_path_globs(ci.get("skipWhenOnly"))
+    workflows: dict[str, CiWorkflowSkipRule] = {}
+    raw = ci.get("workflows")
+    if isinstance(raw, dict):
+        for path, entry in raw.items():
+            if not valid_workflow_path(path) or not isinstance(entry, dict):
+                continue
+            skip_when_only = _valid_path_globs(entry.get("skipWhenOnly")) or ()
+            paths = _valid_path_globs(entry.get("paths")) or ()
+            if skip_when_only or paths:
+                workflows[path] = CiWorkflowSkipRule(skip_when_only=skip_when_only, paths=paths)
+    return CiSkipPolicy(global_globs=global_globs or (), workflows=workflows)
+
+
+def paths_force_full_ci(paths: list[str], selected_workflow_paths: frozenset[str]) -> bool:
+    """Policy or selected workflow YAML changed: never skip CI on this diff."""
+    for path in paths:
+        if path == ".mergecraft/config.yaml" or path.startswith(".mergecraft/"):
+            return True
+        if path.startswith(".github/workflows/"):
+            return True
+        if path in selected_workflow_paths:
+            return True
+    return False
+
+
+def ci_workflow_skip_reason(
+    paths: list[str] | None,
+    policy: CiSkipPolicy,
+    workflow_path: str,
+    *,
+    force_full: bool,
+    selected_workflow_paths: frozenset[str],
+) -> str | None:
+    """When the workflow should skip, return a stable reason; otherwise ``None``.
+
+    ``None`` also means run the workflow when the path list is unavailable (full-run fallback).
+    """
+    if force_full or paths is None:
+        return None
+    if not paths:
+        return None
+    if paths_force_full_ci(paths, selected_workflow_paths):
+        return None
+    rule = policy.workflow_rule(workflow_path)
+    if policy.global_globs and paths_match_skip_globs(paths, policy.global_globs):
+        return SKIP_CI_GLOBAL
+    if rule:
+        if rule.skip_when_only and paths_match_skip_globs(paths, rule.skip_when_only):
+            return SKIP_CI_WORKFLOW.format(path=workflow_path, rule="skipWhenOnly")
+        if rule.paths and not any(paths_match_skip_globs([path], rule.paths) for path in paths):
+            return SKIP_CI_WORKFLOW.format(path=workflow_path, rule="paths")
+    return None
 
 
 # Where a selected workflow comes from. A repository path names a YAML file anywhere in
@@ -417,6 +515,9 @@ def bot_pr(pr: dict) -> bool:
 BOT_HOLD = "Bot-authored PR awaiting operator approval; review the change, then run it from the dashboard"
 DEPENDABOT_SKIP = "Dependabot PR: mergeCraft review is disabled"
 SKIP_PATHS_SKIP = "Review skipped by trusted base policy (review.skipWhenOnly)"
+SKIP_CI_GLOBAL = "CI skipped by trusted base policy (ci.skipWhenOnly)"
+SKIP_CI_WORKFLOW = "CI workflow skipped by trusted base policy ({path}; {rule})"
+CI_FORCE_FULL_LABEL = "my-ci:full-ci"
 
 
 def dependabot_pr(pr: dict) -> bool:
