@@ -97,9 +97,9 @@ Each run uses one of two tiers:
 Within a tier, my-ci wires:
 
 - **actions/cache** through act's built-in cache server (`--cache-server-path` on a persistent directory in the worker).
-- **uv**, **pip**, **npm** / **pnpm**, **Playwright**, and **Go** module/build caches through bind mounts and the usual tool environment variables (`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `PNPM_STORE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, `GOMODCACHE`, `GOCACHE`).
+- **uv**, **pip**, **npm** / **pnpm**, **Playwright**, and **Go** module/build caches through bind mounts and the usual tool environment variables (`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `npm_config_store_dir`, `PLAYWRIGHT_BROWSERS_PATH`, `GOMODCACHE`, `GOCACHE`).
 
-Queued runs keep their repository snapshot; enable the setting and retry to use it. **Clear cache** on the Configure dialog, `DELETE /api/repos/{owner}/{repo}/dependency-cache`, or `python -m localci.dependency_cache purge owner/repo` removes that repository's cache data. `GET …/dependency-cache` reports whether caching is enabled and the on-disk size.
+Queued runs keep their repository snapshot; enable the setting and retry to use it. **Clear cache** on the Configure dialog, `DELETE /api/repos/{owner}/{repo}/dependency-cache`, or `python -m localci.dependency_cache purge owner/repo` removes that repository's cache data. From the dashboard and the API, the worker clears it within about a minute, once no run of the repository is in progress. There is no size limit. `GET …/dependency-cache` reports whether caching is enabled and the on-disk size.
 
 PR code in CI still has host-root-equivalent access when nested Docker runs privileged; treat cache reuse as a performance optimization for repositories you trust, not a sandbox boundary.
 

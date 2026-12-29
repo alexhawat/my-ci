@@ -1337,7 +1337,7 @@ function variables() {
 }
 async function dependencyCacheSize(name) {
   const el=$('repo-dependency-cache-size'); if(!el) return;
-  try{const r=await api(`/repos/${name}/dependency-cache`);el.textContent=r.bytes?` (${(r.bytes/(1024*1024)).toFixed(1)} MiB on disk)`:'';
+  try{const r=await api(`/repos/${name}/dependency-cache`);el.textContent=(r.bytes?` (${(r.bytes/(1024*1024)).toFixed(1)} MiB on disk)`:'')+(r.purge_pending?' (clearing)':'');
   }catch{el.textContent='';}
 }
 async function configure(name) {
@@ -1954,7 +1954,7 @@ $('search').addEventListener('input',filterRepos);$('pr-search').addEventListene
 $('add-variable').addEventListener('click',()=>addVariable());
 $('repo-dependency-cache-purge')?.addEventListener('click',async()=>{
   if(!selectedRepo||!confirm(`Clear all dependency cache data for ${selectedRepo.name}?`))return;
-  try{const r=await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice(`Removed ${(r.bytes_removed/(1024*1024)).toFixed(1)} MiB of cache data.`);await dependencyCacheSize(selectedRepo.name);}
+  try{await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice('The worker clears this cache once no run of the repository is in progress.');await dependencyCacheSize(selectedRepo.name);}
   catch(e){notice(e.message);}
 });
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});

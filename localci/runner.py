@@ -23,7 +23,7 @@ import yaml
 
 from localci import ci_report
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
-from localci.dependency_cache import merge_container_options, wiring_for_run
+from localci.dependency_cache import docker_host_path, merge_container_options, wiring_for_run
 from localci.github import GitHub
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
@@ -1525,12 +1525,19 @@ class Runner:
             async def ci_phase():
                 nonlocal executed, ci_jobs, final_state, message
                 if prepared:
-                    cache_wiring = wiring_for_run(
-                        self.root,
-                        run["repo"],
-                        pr,
-                        enabled=bool(config.get("dependency_cache_enabled")),
-                    )
+                    cache_wiring = None
+                    if config.get("dependency_cache_enabled"):
+                        host_root = await docker_host_path(self.command, self.root)
+                        if host_root is None:
+                            await asyncio.to_thread(
+                                self.log,
+                                "Dependency cache unavailable: could not locate the data volume on the "
+                                "Docker host. CI runs without it.\n",
+                            )
+                        else:
+                            cache_wiring = await asyncio.to_thread(
+                                wiring_for_run, self.root, run["repo"], pr, enabled=True, host_root=host_root
+                            )
                     runtime = worker_runtime()
                     sysbox = runtime == "sysbox-runc"
                     # A user-defined bridge per run, for the CI worker only: concurrent runs

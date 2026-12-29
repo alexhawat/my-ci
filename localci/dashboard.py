@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field, field_validator
 from localci import github_status, lane_operations, updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.dependency_cache import (
-    purge_repo_cache,
+    purge_pending,
     repo_cache_size,
+    request_purge,
     validate_repo_name,
 )
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
@@ -784,6 +785,7 @@ def register_dashboard(app, controller, repo_name, get_run):
         return {
             "enabled": bool(config.get("dependency_cache_enabled")),
             "bytes": repo_cache_size(controller.root, name),
+            "purge_pending": purge_pending(store, name),
         }
 
     @app.delete("/api/repos/{owner}/{repo}/dependency-cache")
@@ -793,13 +795,9 @@ def register_dashboard(app, controller, repo_name, get_run):
             validate_repo_name(name)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        removed = purge_repo_cache(controller.root, name)
-        logger.info(
-            "Purged per-repository dependency cache (%s bytes)",
-            removed,
-            extra=log_context("dependency-cache-purge", repo=name),
-        )
-        return {"ok": True, "bytes_removed": removed}
+        request_purge(store, name)
+        controller.notify()
+        return {"ok": True, "purge_pending": True}
 
     @app.get("/api/repos/{owner}/{repo}/workflow")
     async def get_workflow(owner: str, repo: str, path: str, version: int | None = None):

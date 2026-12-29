@@ -1,11 +1,16 @@
 """Per-repository dependency cache layout, wiring, and dashboard APIs."""
 
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 
 from localci.app import RepoConfig, create_app
 from localci.dependency_cache import (
     cache_tier,
+    docker_host_path,
     merge_container_options,
     purge_repo_cache,
     repo_cache_size,
@@ -14,6 +19,9 @@ from localci.dependency_cache import (
     validate_repo_name,
     wiring_for_run,
 )
+from localci.github import GitHub
+from localci.runner import Runner
+from localci.store import Store
 
 
 def pr(number=1, head_repo="o/r"):
@@ -64,8 +72,39 @@ def test_opt_in_creates_isolated_paths_and_mount_wiring(tmp_path):
     assert repo_slug("o/r") != repo_slug("other/r")
     assert "-v" in wiring.worker_volumes
     assert "--cache-server-path" in wiring.act_args
-    assert "UV_CACHE_DIR=/localci/cache/uv" in wiring.container_options
+    assert "UV_CACHE_DIR=/localci/cache/uv" in wiring.act_args
     assert "/localci/cache/uv:/localci/cache/uv" in wiring.container_options
+    # ``-e`` options would replace act's RUNNER_* variables; act's own store stays private.
+    assert "-e " not in wiring.container_options
+    assert "actions" not in wiring.container_options
+    # Job images run as their own users.
+    assert (trusted / "uv").stat().st_mode & 0o777 == 0o777
+
+
+async def test_volumes_use_the_path_the_docker_host_sees(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    marker = tmp_path / "dockerenv"
+    monkeypatch.setattr("localci.dependency_cache._IN_CONTAINER", marker)
+    mounts = [
+        {"Destination": "/", "Source": "/wrong"},
+        {"Destination": str(data), "Source": "/var/lib/docker/volumes/localci-data/_data"},
+    ]
+    answers = [(0, json.dumps(mounts)), (1, ""), (0, "[]"), (0, "not json")]
+
+    async def command(*args, **kwargs):
+        assert args[:2] == ("docker", "inspect")
+        return answers.pop(0)
+
+    assert await docker_host_path(command, data) == data  # Not in a container.
+    marker.touch()
+    host = await docker_host_path(command, data)
+    assert host == Path("/var/lib/docker/volumes/localci-data/_data")
+    wiring = wiring_for_run(data, "o/r", pr(), enabled=True, host_root=host)
+    assert f"{host}/caches/o__r/trusted/uv:/localci/cache/uv" in wiring.worker_volumes
+    assert (data / "caches/o__r/trusted/uv").is_dir()
+    while answers:
+        assert await docker_host_path(command, data) is None
 
 
 def test_fork_pull_requests_use_untrusted_tier(tmp_path):
@@ -107,10 +146,62 @@ def test_dashboard_dependency_cache_api(client):
     assert status.status_code == 200
     body = status.json()
     assert body["enabled"] is True and body["bytes"] >= 0
-    purge = http.delete("/api/repos/o/r/dependency-cache")
-    assert purge.status_code == 200
-    assert purge.json()["bytes_removed"] >= 0
+    cached = tier_root(c.root, "o/r", "trusted") / "uv" / "wheel"
+    cached.write_bytes(b"x")
+    assert http.delete("/api/repos/o/r/dependency-cache").status_code == 200
+    # Only the worker may remove files that CI jobs wrote, and not under a running job.
+    assert cached.exists()
+    assert http.get("/api/repos/o/r/dependency-cache").json()["purge_pending"] is True
+    rid = c.store.enqueue("o/r", pr(), {})
+    c.store.execute("UPDATE runs SET state='running' WHERE id=?", (rid,))
+    c.prune()
+    assert cached.exists()
+    c.store.finish(rid, "success", "done")
+    c.prune()
+    assert http.get("/api/repos/o/r/dependency-cache").json() == {
+        "enabled": True,
+        "bytes": 0,
+        "purge_pending": False,
+    }
 
 
 def test_repo_config_model_defaults_dependency_cache_off():
     assert RepoConfig().dependency_cache_enabled is False
+
+
+@pytest.mark.parametrize("enabled,located", [(True, True), (True, False), (False, True)])
+async def test_runner_mounts_the_cache_only_when_it_is_on_and_found(tmp_path, monkeypatch, enabled, located):
+    token = tmp_path / "token"
+    token.write_text("fixture-token")
+    data = tmp_path / "data"
+    store = Store(data / "db")
+    runner = Runner(store, GitHub(token), data, lambda repo, scope: {})
+    calls = []
+
+    async def host_path(command, root):
+        return Path("/host") if located else None
+
+    async def command(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("git", "show"):
+            if args[2].endswith("config.yaml"):
+                return 0, "{}"
+            return 0, "on: pull_request\njobs: {t: {runs-on: ubuntu-latest, steps: [{run: echo ok}]}}\n"
+        if "act" in args:
+            runner.completed_jobs = 1
+        return 0, ""
+
+    monkeypatch.setattr("localci.runner.docker_host_path", host_path)
+    runner.command = command
+    runner.cleanup = AsyncMock()
+    config = {"workflows": [".github/workflows/ci.yml"], "dependency_cache_enabled": enabled}
+    store.enqueue("o/r", {**pr(), "title": "Test"}, config)
+    await runner.execute(store.claim())
+    assert store.rows("SELECT state FROM runs") == [{"state": "success"}]
+    worker = next(args for args in calls if args[:3] == ("docker", "run", "-d"))
+    act = next(args for args in calls if "act" in args)
+    options = act[act.index("--container-options") + 1]
+    used = enabled and located
+    assert ("/host/caches/o__r/trusted/uv:/localci/cache/uv" in worker) == used
+    assert ("UV_CACHE_DIR=/localci/cache/uv" in act) == used
+    assert ("/localci/cache/uv" in options) == used
