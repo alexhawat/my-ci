@@ -15,6 +15,10 @@ def prepare() -> None:
         raise RuntimeError("The review runtime requires a non-root mergecraft user")
     if os.getuid() != account.pw_uid or os.getgid() != account.pw_gid:
         raise RuntimeError("Could not enter the mergecraft runtime account")
+    # Native provider CLIs try public DNS from this networkless container.
+    # Only the OpenCode wrapper below routes requests through the worker's
+    # loopback bridge. Keep the configured models and credentials unchanged.
+    os.environ["MERGECRAFT_AGENT"] = "opencode"
     os.environ["PATH"] = "/control:" + os.environ["PATH"]
     os.umask(0o077)
     os.environ.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name, TMPDIR="/tmp")
