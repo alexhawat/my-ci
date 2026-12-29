@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ from typing import Any
 from localci.lanes import LaneSettings, repo_lanes
 from localci.results import aggregate
 
+log = logging.getLogger(__name__)
 ACTIVE = ("queued", "running")
 # Why a run ended, when the system rather than its checks decided. Only these
 # system-caused endings are re-queued automatically; an operator's cancel is final.
@@ -548,13 +550,8 @@ class Store:
                     "SELECT id FROM runs WHERE finished<? AND state NOT IN ('queued','running')", (cutoff,)
                 )
             ]
-            for table in (
-                "run_events",
-                "resource_samples",
-                "legacy_log_events",
-                "legacy_log_imports",
-                "run_timings",
-            ):
+            # run_timings outlives its run, as run_usage does: analytics cover 90 days.
+            for table in ("run_events", "resource_samples", "legacy_log_events", "legacy_log_imports"):
                 db.executemany(f"DELETE FROM {table} WHERE run_id=?", ((rid,) for rid in expired))
             db.executemany("DELETE FROM runs WHERE id=?", ((rid,) for rid in expired))
             db.execute(
@@ -1135,7 +1132,14 @@ class Store:
         )
         from localci.timing_analytics import persist_run_timings
 
-        persist_run_timings(db, rid)
+        # Analytics must never keep a run from finishing.
+        db.execute("SAVEPOINT run_timings")
+        try:
+            persist_run_timings(db, rid)
+        except Exception:
+            db.execute("ROLLBACK TO run_timings")
+            log.warning("Could not record timings for run %s", rid, exc_info=True)
+        db.execute("RELEASE run_timings")
 
     def reconcile_results(self):
         # Derived result repair; individual historical check outcomes remain intact.

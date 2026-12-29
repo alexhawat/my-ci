@@ -100,7 +100,7 @@ def collect_run_timings(run: dict[str, Any], db: sqlite3.Connection) -> list[dic
         )
 
     if not db.execute("SELECT 1 FROM run_events WHERE run_id=? LIMIT 1", (run["id"],)).fetchone():
-        return rows
+        return _merge_repeated(rows)
 
     store_rows = db.execute(
         "SELECT timestamp,phase,job,message FROM run_events WHERE run_id=? AND phase!='mergeCraft' ORDER BY id LIMIT 50000",
@@ -145,7 +145,20 @@ def collect_run_timings(run: dict[str, Any], db: sqlite3.Connection) -> list[dic
                     "gating": int(check.get("state") not in {"skipped"}),
                 }
             )
-    return rows
+    return _merge_repeated(rows)
+
+
+def _merge_repeated(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per run and entity: step names repeat within a job, so add their times up."""
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = _entity_key(row["level"], row["workflow"], row["job"], row["step"])
+        if key in merged:
+            merged[key]["duration_seconds"] += row["duration_seconds"]
+            merged[key]["gating"] = max(merged[key]["gating"], row["gating"])
+        else:
+            merged[key] = dict(row)
+    return list(merged.values())
 
 
 def persist_run_timings(db: sqlite3.Connection, run_id: str) -> None:
@@ -248,7 +261,8 @@ def regression_flags(
         delta = cur_p95 - prev_p95
         if delta <= 0:
             continue
-        if delta < REGRESSION_MIN_SECONDS and cur_p95 < prev_p95 * REGRESSION_RATIO:
+        # Both: seconds on an hour-long job and a doubled 0.1 s step are noise.
+        if delta < REGRESSION_MIN_SECONDS or cur_p95 < prev_p95 * REGRESSION_RATIO:
             continue
         level, workflow, job, step = key
         flags.append(

@@ -175,3 +175,54 @@ def test_build_timing_payload_sorts_slowest_gating(tmp_path):
     with store.connect() as db:
         payload = build_timing_payload(db, days=7, now=now, repo=None)
     assert payload["slowest_gating"][0]["p95_seconds"] >= payload["slowest_gating"][-1]["p95_seconds"]
+
+
+def finished_run(store, messages):
+    rid = store.enqueue("o/r", pr(), {})
+    now = time.time()
+    store.execute("UPDATE runs SET state='running',started=? WHERE id=?", (now, rid))
+    with store.connect() as db:
+        db.executemany(
+            "INSERT INTO run_events(run_id,timestamp,phase,job,level,message) VALUES(?,?,'ci.yml','CI/test','INFO',?)",
+            [(rid, now + index, message) for index, message in enumerate(messages)],
+        )
+    store.finish(rid, "success", "done")
+    return rid
+
+
+def test_repeated_step_names_do_not_keep_a_run_from_finishing(tmp_path):
+    store = Store(tmp_path / "localci.db")
+    finished_run(store, ["✅  Success - Main Install [1.5s]", "✅  Success - Main Install [2.5s]"])
+    assert store.rows("SELECT state FROM runs") == [{"state": "success"}]
+    assert store.rows("SELECT step,duration_seconds FROM run_timings WHERE level='step'") == [
+        {"step": "Install", "duration_seconds": 4.0}
+    ]
+
+
+def test_a_timing_failure_does_not_keep_a_run_from_finishing(tmp_path, monkeypatch):
+    def broken(*_):
+        raise ValueError("bad evidence")
+
+    monkeypatch.setattr("localci.timing_analytics.collect_run_timings", broken)
+    store = Store(tmp_path / "localci.db")
+    finished_run(store, [])
+    assert store.rows("SELECT state FROM runs") == [{"state": "success"}]
+    assert store.rows("SELECT * FROM run_timings") == []
+
+
+def test_timings_outlive_the_pruned_run(tmp_path):
+    store = Store(tmp_path / "localci.db")
+    finished_run(store, ["✅  Success - Main Test [3s]"])
+    now = time.time()
+    store.prune_history(now, now + 60)
+    assert store.rows("SELECT * FROM runs") == []
+    assert store.rows("SELECT * FROM run_timings WHERE level='step'")
+    store.prune_history(now + 91 * 86400, now)
+    assert store.rows("SELECT * FROM run_timings") == []
+
+
+def test_regressions_need_both_a_real_delay_and_a_real_ratio():
+    key = ("workflow", "ci.yml", "", "")
+    assert regression_flags({key: [3610.0]}, {key: [3600.0]}) == []
+    assert regression_flags({key: [0.2]}, {key: [0.1]}) == []
+    assert regression_flags({key: [20.0]}, {key: [10.0]})

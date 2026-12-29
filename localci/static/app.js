@@ -1677,10 +1677,11 @@ function renderTimingAnalytics(timings) {
   replaceHTML($('analytics-timing-steps'), timingStatsTable('timing-step', timings.steps, 'No step timings (act events may have been pruned).'));
   $('analytics-timing-note').textContent = timings.note || '';
 }
-function syncAnalyticsRepoOptions(repositories, selected) {
+function syncAnalyticsRepoOptions(repositories = [], selected) {
   const select = $('analytics-repo');
-  const repos = [...new Set((repositories || []).map(row => row.repo).filter(Boolean))].sort();
   const value = selected ?? select.value;
+  // A filtered answer names only the selected repository; keep offering the others.
+  const repos = [...new Set([...state.repos.map(repo => repo.name), ...repositories.map(row => row.repo), value].filter(Boolean))].sort();
   select.innerHTML = '<option value="">All repositories</option>' + repos.map(repo => `<option value="${esc(repo)}">${esc(repo)}</option>`).join('');
   if (value && repos.includes(value)) select.value = value;
 }
@@ -2732,7 +2733,7 @@ async function applyRoute({initial = false, restore = false} = {}) {
     }
     if (restore && name === 'analytics') {
       if (saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
-      if (saved?.filters?.['analytics-repo']) $('analytics-repo').value = saved.filters['analytics-repo'];
+      if (saved?.filters?.['analytics-repo']) syncAnalyticsRepoOptions([], saved.filters['analytics-repo']);
     }
     viewResult = await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
