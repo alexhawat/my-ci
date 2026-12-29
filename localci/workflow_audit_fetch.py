@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from fastapi import HTTPException
@@ -27,6 +28,8 @@ async def workflow_files_on_ref(github, store, name: str, ref: str) -> dict[str,
     for path in paths:
         try:
             files[path] = await github.content(name, path, ref)
+        except UnicodeDecodeError:
+            files[path] = ""  # Reported as an invalid workflow.
         except GitHubError as exc:
             if exc.status == 404:
                 continue
@@ -54,6 +57,7 @@ async def audit_repository(controller, name: str, *, ref: str | None = None) -> 
     config_text = await zizmor_config(github, name, branch)
     from localci.workflow_audit import build_report, save_cached
 
-    report = build_report(files, ref=branch, zizmor_config=config_text)
-    save_cached(controller.store, name, report)
+    # zizmor may take minutes; the event loop also serves the rest of the dashboard.
+    report = await asyncio.to_thread(build_report, files, ref=branch, zizmor_config=config_text)
+    await asyncio.to_thread(save_cached, controller.store, name, report)
     return report

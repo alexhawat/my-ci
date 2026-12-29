@@ -32,7 +32,10 @@ BUILD_STEP = re.compile(
 TEST_HINT = re.compile(r"\btest\b|pytest|jest|vitest|mocha|cargo test", re.I)
 CHECKOUT_USES = re.compile(r"actions/checkout\b", re.I)
 CACHE_USES = re.compile(r"actions/cache\b", re.I)
+FULL_DEPTH = re.compile(r"""^[^#]*\bfetch-depth["']?:\s*["']?0\b""")
 PATHS_FILTER = re.compile(r"dorny/paths-filter|changed-files|tj-actions/changed-files", re.I)
+# These two cache unless a workflow turns it off.
+CACHES_BY_DEFAULT = re.compile(r"actions/setup-go@|astral-sh/setup-uv@", re.I)
 PIN_THRESHOLD = 0.95
 
 
@@ -86,33 +89,36 @@ def _pinned(uses: str) -> bool:
 
 def _step_uses_cache(step: dict) -> bool:
     uses = _uses_value(step)
-    if uses and CACHE_USES.search(uses):
+    if not uses:
+        return False
+    if CACHE_USES.search(uses):
         return True
     with_block = step.get("with")
-    if isinstance(with_block, dict):
-        if any(
-            with_block.get(key) in (True, "true", "enabled")
-            for key in ("cache", "enable-cache", "cache-dependencies", "go-cache", "gradle-cache")
-        ):
-            return True
-    return False
+    options = with_block if isinstance(with_block, dict) else {}
+    # setup-node and setup-python name the package manager (``cache: npm``).
+    values = [
+        options[key]
+        for key in ("cache", "enable-cache", "cache-dependencies", "go-cache", "gradle-cache")
+        if key in options
+    ]
+    if values:
+        return any(str(value).strip().casefold() not in {"", "false"} for value in values)
+    return bool(CACHES_BY_DEFAULT.search(uses))
 
 
-def _job_text(job_name: str, doc: WorkflowDoc, job: dict) -> str:
-    needle = f"{job_name}:"
-    start = next((index for index, line in enumerate(doc.lines) if line.strip().startswith(needle)), 0)
-    chunk = "\n".join(doc.lines[start : start + 400])
-    return chunk
+def _job_text(job: dict) -> str:
+    """What this job's own steps use and run; other jobs in the file do not count."""
+    return "\n".join(
+        str(step[key]) for step in _steps(job) for key in ("uses", "run") if isinstance(step.get(key), str)
+    )
 
 
-def _job_needs_caching(job: dict, doc: WorkflowDoc, job_name: str) -> bool:
-    blob = _job_text(job_name, doc, job).casefold()
-    return bool(DEP_STEP.search(blob))
+def _job_needs_caching(job: dict) -> bool:
+    return bool(DEP_STEP.search(_job_text(job)))
 
 
-def _job_needs_build_cache(job: dict, doc: WorkflowDoc, job_name: str) -> bool:
-    blob = _job_text(job_name, doc, job).casefold()
-    return bool(BUILD_STEP.search(blob))
+def _job_needs_build_cache(job: dict) -> bool:
+    return bool(BUILD_STEP.search(_job_text(job)))
 
 
 def _workflow_triggers_pr(data: dict) -> bool:
@@ -150,8 +156,9 @@ def _checkout_fetch_depth(step: dict, doc: WorkflowDoc, step_index: int, job_nam
 
 
 def _checkout_depth_comment_ok(doc: WorkflowDoc, line_no: int) -> bool:
-    window = doc.lines[max(0, line_no - 8) : line_no]
-    joined = "\n".join(window).casefold()
+    # Comments only: the setting itself always says "fetch-depth".
+    window = doc.lines[max(0, line_no - 8) : line_no + 1]
+    joined = "\n".join(line.partition("#")[2] for line in window).casefold()
     return any(
         token in joined
         for token in (
@@ -171,7 +178,7 @@ def check_dependency_caching(docs: list[WorkflowDoc]) -> dict[str, Any]:
     applicable = False
     for doc in docs:
         for job_name, job in _jobs(doc):
-            if not _job_needs_caching(job, doc, job_name):
+            if not _job_needs_caching(job):
                 continue
             applicable = True
             if any(_step_uses_cache(step) for step in _steps(job)):
@@ -196,7 +203,7 @@ def check_build_cache(docs: list[WorkflowDoc]) -> dict[str, Any]:
     applicable = False
     for doc in docs:
         for job_name, job in _jobs(doc):
-            if not _job_needs_build_cache(job, doc, job_name):
+            if not _job_needs_build_cache(job):
                 continue
             applicable = True
             if any(_step_uses_cache(step) for step in _steps(job)):
@@ -220,6 +227,8 @@ def check_shallow_checkout(docs: list[WorkflowDoc]) -> dict[str, Any]:
     findings: list[Finding] = []
     applicable = False
     for doc in docs:
+        # Jobs keep the file's order, so the nth full checkout is the nth such line.
+        full = iter([n for n, line in enumerate(doc.lines) if FULL_DEPTH.search(line)])
         for job_name, job in _jobs(doc):
             for index, step in enumerate(_steps(job)):
                 depth = _checkout_fetch_depth(step, doc, index, job_name)
@@ -227,8 +236,8 @@ def check_shallow_checkout(docs: list[WorkflowDoc]) -> dict[str, Any]:
                     continue
                 applicable = True
                 if depth == 0:
-                    line_hint = doc.text[: doc.text.find(step.get("uses", ""))].count("\n")
-                    if not _checkout_depth_comment_ok(doc, line_hint):
+                    line_no = next(full, None)
+                    if line_no is None or not _checkout_depth_comment_ok(doc, line_no):
                         findings.append(
                             {
                                 "file": doc.path,
@@ -308,13 +317,17 @@ def check_change_scoped(docs: list[WorkflowDoc]) -> dict[str, Any]:
     }
 
 
+def _concurrency_group(block: object) -> str:
+    """``concurrency`` is a group name, or a mapping with one."""
+    group = block.get("group") if isinstance(block, dict) else block
+    return group.strip() if isinstance(group, str) else ""
+
+
 def check_concurrency_group(docs: list[WorkflowDoc]) -> dict[str, Any]:
     findings: list[Finding] = []
     applicable = bool(docs)
     for doc in docs:
-        concurrency = doc.data.get("concurrency")
-        group = concurrency.get("group") if isinstance(concurrency, dict) else None
-        if isinstance(group, str) and group.strip():
+        if _concurrency_group(doc.data.get("concurrency")):
             continue
         findings.append({"file": doc.path, "job": "", "detail": "Missing concurrency.group"})
     return {
@@ -385,8 +398,8 @@ def check_timeout_minutes(docs: list[WorkflowDoc]) -> dict[str, Any]:
 def _permission_block(block: object) -> dict[str, str]:
     if block == "write-all":
         return {"all": "write"}
-    if isinstance(block, str):
-        return {block: "write"}
+    if block == "read-all":
+        return {"all": "read"}
     if isinstance(block, dict):
         return {str(key): str(value) for key, value in block.items()}
     return {}
@@ -409,8 +422,18 @@ def check_permissions(docs: list[WorkflowDoc]) -> dict[str, Any]:
                     "detail": "id-token: write is set at workflow scope; scope it to jobs that need OIDC",
                 }
             )
-        broad_top = {scope for scope, level in top.items() if level in {"write", "all"}}
-        if broad_top - {"contents", "metadata"} and top:
+        if doc.data.get("permissions") is None and any(
+            job.get("permissions") is None for _, job in _jobs(doc)
+        ):
+            findings.append(
+                {
+                    "file": doc.path,
+                    "job": "",
+                    "detail": "No permissions block: jobs get the repository's default token permissions",
+                }
+            )
+        broad_top = {scope for scope, level in top.items() if level == "write"} - {"all", "id-token"}
+        if broad_top:
             if not all(isinstance(job.get("permissions"), (dict, str)) for _, job in _jobs(doc)):
                 findings.append(
                     {
@@ -438,7 +461,8 @@ def check_action_pinning(docs: list[WorkflowDoc]) -> dict[str, Any]:
     findings: list[Finding] = []
     for doc in docs:
         for job_name, job in _jobs(doc):
-            for step in _steps(job):
+            # The job itself: a reusable workflow is called with ``uses`` on the job.
+            for step in (job, *_steps(job)):
                 uses = _uses_value(step)
                 if not uses or not _third_party_uses(uses):
                     continue
@@ -457,47 +481,43 @@ def check_action_pinning(docs: list[WorkflowDoc]) -> dict[str, Any]:
     applicable = total > 0
     ratio = (pinned / total) if total else 1.0
     passing = ratio >= PIN_THRESHOLD
-    if applicable and passing and findings:
-        findings = findings[:3]
     return {
         "id": "pinned_actions",
         "title": "Pinned third-party actions",
         "status": _status(passing, applicable),
-        "findings": findings if not passing else [],
+        "findings": findings,
         "pinned_ratio": round(ratio, 4),
         "pinned_count": pinned,
         "unpinned_count": unpinned,
     }
 
 
+def _single_need(job: dict) -> str:
+    needs = job.get("needs")
+    if isinstance(needs, list) and len(needs) == 1:
+        needs = needs[0]
+    return needs if isinstance(needs, str) else ""
+
+
 def check_performance_hints(docs: list[WorkflowDoc]) -> dict[str, Any]:
     findings: list[Finding] = []
     applicable = False
     for doc in docs:
-        roots = [
-            name
-            for name, job in _jobs(doc)
-            if not job.get("needs") and not isinstance(job.get("strategy"), dict)
-        ]
-        if len(roots) > 1:
-            applicable = True
-            findings.append(
-                {
-                    "file": doc.path,
-                    "job": ", ".join(roots[:5]),
-                    "detail": "Independent jobs could run in parallel; confirm needs: dependencies are intentional",
-                }
-            )
-        for job_name, job in _jobs(doc):
-            if _job_needs_caching(job, doc, job_name) and not any(
-                _step_uses_cache(step) for step in _steps(job)
-            ):
-                applicable = True
+        # Jobs without ``needs`` already run in parallel. A chain where every job waits
+        # for the one before it cannot.
+        jobs = _jobs(doc)
+        if len(jobs) < 3:
+            continue
+        applicable = True
+        waiting = [name for name, job in jobs if job.get("needs")]
+        if len(waiting) == len(jobs) - 1 and all(_single_need(job) for _, job in jobs if job.get("needs")):
+            needed = {_single_need(job) for _, job in jobs if job.get("needs")}
+            if len(needed) == len(waiting):
                 findings.append(
                     {
                         "file": doc.path,
-                        "job": job_name,
-                        "detail": "my-ci performance hint: add dependency caching for faster local runs",
+                        "job": ", ".join(waiting[:5]),
+                        "detail": "Every job waits for the previous one; confirm each needs: is intentional",
                     }
                 )
     return {
@@ -522,20 +542,36 @@ def score_checks(checks: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def parse_workflow_files(files: dict[str, str]) -> list[WorkflowDoc]:
+def parse_workflow_files(files: dict[str, str]) -> tuple[list[WorkflowDoc], list[str]]:
+    """The workflows, and the files that are not valid ones."""
     docs: list[WorkflowDoc] = []
+    unreadable: list[str] = []
     for path, text in sorted(files.items()):
         try:
             data = workflow(text)
         except Exception:
+            unreadable.append(path)
             continue
         docs.append(WorkflowDoc(path=path, text=text, data=data))
-    return docs
+    return docs, unreadable
+
+
+def check_valid_workflows(files: dict[str, str], unreadable: list[str]) -> dict[str, Any]:
+    return {
+        "id": "valid_workflows",
+        "title": "Valid workflow files",
+        "status": _status(not unreadable, bool(files)),
+        "findings": [
+            {"file": path, "job": "", "detail": "Not a valid workflow; no other check covers this file"}
+            for path in unreadable
+        ],
+    }
 
 
 def run_deterministic_audit(files: dict[str, str]) -> dict[str, Any]:
-    docs = parse_workflow_files(files)
+    docs, unreadable = parse_workflow_files(files)
     checks = [
+        check_valid_workflows(files, unreadable),
         check_dependency_caching(docs),
         check_build_cache(docs),
         check_shallow_checkout(docs),
@@ -555,9 +591,10 @@ def run_deterministic_audit(files: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def run_zizmor(files: dict[str, str], zizmor_config: str | None) -> tuple[bool, list[dict[str, Any]]]:
+def run_zizmor(files: dict[str, str], zizmor_config: str | None) -> tuple[bool, list[dict[str, Any]], str]:
+    """Whether zizmor is installed, its findings, and why it gave none if it failed."""
     if shutil.which("zizmor") is None:
-        return False, []
+        return False, [], ""
     with tempfile.TemporaryDirectory(prefix="my-ci-zizmor-") as tmp:
         root = Path(tmp)
         workflow_dir = root / ".github" / "workflows"
@@ -591,20 +628,17 @@ def run_zizmor(files: dict[str, str], zizmor_config: str | None) -> tuple[bool, 
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return True, []
-        if completed.returncode not in (0, 1):
-            return True, []
+            return True, [], "zizmor did not finish"
+        # 0 is clean; 11 to 14 are findings, by the highest severity. The rest are errors.
+        if completed.returncode not in (0, 11, 12, 13, 14):
+            return True, [], f"zizmor exited {completed.returncode}"
         try:
-            payload = json.loads(completed.stdout or "[]")
+            payload = json.loads(completed.stdout)
         except json.JSONDecodeError:
-            return True, []
-        if isinstance(payload, list):
-            return True, [item for item in payload if isinstance(item, dict)]
-        if isinstance(payload, dict):
-            findings = payload.get("findings") or payload.get("results") or []
-            if isinstance(findings, list):
-                return True, [item for item in findings if isinstance(item, dict)]
-        return True, []
+            payload = None
+        if not isinstance(payload, list):
+            return True, [], "zizmor returned no readable report"
+        return True, [item for item in payload if isinstance(item, dict)], ""
 
 
 def build_report(
@@ -614,13 +648,14 @@ def build_report(
     zizmor_config: str | None = None,
 ) -> dict[str, Any]:
     deterministic = run_deterministic_audit(files)
-    zizmor_available, zizmor_findings = run_zizmor(files, zizmor_config)
+    zizmor_available, zizmor_findings, zizmor_error = run_zizmor(files, zizmor_config)
     return {
         **deterministic,
         "ref": ref,
         "audited_at": time.time(),
         "zizmor_available": zizmor_available,
         "zizmor_findings": zizmor_findings,
+        "zizmor_error": zizmor_error,
     }
 
 

@@ -1362,7 +1362,7 @@ async function configure(name) {
 // Files outside .github/workflows/ added in this dialog, listed until it closes.
 const addedPaths=new Set();
 const sourceLabel={workflows:'GITHUB BASE → LOCAL DOCKER',repository:'REPOSITORY FILE · BASE → LOCAL DOCKER',local:'LOCAL ONLY'};
-const auditStatusClass = s => ({pass:'success',fail:'failure',n_a:'none'}[s] || '');
+const auditStatus = {pass:['success','Pass'],fail:['failure','Fail'],n_a:['none','Not applicable']};
 function renderWorkflowAudit(report) {
   const panel = $('workflow-audit-score'), table = $('workflow-audit-checks'), status = $('workflow-audit-status');
   if (!report) {
@@ -1370,15 +1370,16 @@ function renderWorkflowAudit(report) {
     status.textContent = 'No workflow audit yet.';
     return;
   }
-  const when = report.audited_at ? date(report.audited_at * 1000) : 'unknown time';
-  const ziz = report.zizmor_available ? `${(report.zizmor_findings || []).length} zizmor finding(s)` : 'zizmor not installed';
-  status.textContent = `Audited ${esc(report.ref || 'default branch')} at ${when} · ${ziz}.`;
+  const when = report.audited_at ? date(report.audited_at) : 'unknown time';
+  const ziz = report.zizmor_error ? report.zizmor_error : report.zizmor_available ? `${(report.zizmor_findings || []).length} zizmor finding(s)` : 'zizmor not installed';
+  status.textContent = `Audited ${report.ref || 'default branch'} at ${when} · ${ziz}.`;
   replaceHTML(panel, `<div><dt>Score</dt><dd>${esc(String(report.score?.percent ?? 0))}%</dd></div><div><dt>Passed</dt><dd>${esc(String(report.score?.passed ?? 0))}</dd></div><div><dt>Failed</dt><dd>${esc(String(report.score?.failed ?? 0))}</dd></div>`);
   panel.hidden = false;
   const rows = (report.checks || []).map(check => {
     const findings = (check.findings || []).slice(0, 3).map(f => `<small>${esc(f.file)}${f.job ? ' · ' + esc(f.job) : ''} — ${esc(f.detail)}</small>`).join('');
     const extra = check.pinned_ratio != null ? `<small>Pinned ${Math.round(check.pinned_ratio * 100)}% (${check.pinned_count}/${(check.pinned_count||0)+(check.unpinned_count||0)})</small>` : '';
-    return `<tr><td>${badge(check.status)}</td><td>${esc(check.title)}</td><td>${findings}${extra}</td></tr>`;
+    const [tone, label] = auditStatus[check.status] || ['none', check.status];
+    return `<tr><td><span class="badge ${esc(tone)}">${esc(label)}</span></td><td>${esc(check.title)}</td><td>${findings}${extra}</td></tr>`;
   });
   replaceHTML(table, rows.length ? `<div class="data-table"><table><thead><tr><th>Status</th><th>Check</th><th>Details</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="muted">No checks ran.</p>');
   table.hidden = false;

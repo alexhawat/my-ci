@@ -90,26 +90,85 @@ def test_poor_workflow_fails_specific_checks():
 
 
 def test_zizmor_unavailable_without_binary():
-    available, findings = run_zizmor({".github/workflows/ci.yml": GOOD_WORKFLOW}, None)
-    assert available is False
-    assert findings == []
+    assert run_zizmor({".github/workflows/ci.yml": GOOD_WORKFLOW}, None) == (False, [], "")
 
 
-def test_zizmor_merges_mocked_json(monkeypatch):
+@pytest.mark.parametrize("code,error", [(0, ""), (11, ""), (14, ""), (1, "zizmor exited 1")])
+def test_zizmor_merges_mocked_json(monkeypatch, code, error):
     payload = [{"id": "test", "severity": "medium", "title": "example"}]
 
     def fake_run(command, cwd, capture_output, text, timeout, check):
         class Result:
-            returncode = 1
+            returncode = code
             stdout = json.dumps(payload)
 
         return Result()
 
     monkeypatch.setattr("localci.workflow_audit.shutil.which", lambda _: "/usr/bin/zizmor")
     monkeypatch.setattr("localci.workflow_audit.subprocess.run", fake_run)
-    available, findings = run_zizmor({".github/workflows/ci.yml": GOOD_WORKFLOW}, None)
-    assert available is True
-    assert findings == payload
+    files = {".github/workflows/ci.yml": GOOD_WORKFLOW}
+    assert run_zizmor(files, None) == (True, [] if error else payload, error)
+
+
+def checks(*jobs, head="on: pull_request"):
+    text = head + "\njobs:\n" + "\n".join(jobs)
+    report = run_deterministic_audit({".github/workflows/ci.yml": text})
+    return {check["id"]: check for check in report["checks"]}
+
+
+@pytest.mark.parametrize(
+    "step,status",
+    [
+        ("{uses: actions/setup-node@v4, with: {cache: npm}}", "pass"),
+        ("{uses: actions/setup-python@v5, with: {cache: pip}}", "pass"),
+        ("{uses: actions/setup-go@v5}", "pass"),
+        ("{uses: actions/setup-go@v5, with: {cache: false}}", "fail"),
+        ("{uses: actions/setup-node@v4}", "fail"),
+        ("{run: echo hello}", "n_a"),
+    ],
+)
+def test_dependency_caching_reads_the_setup_actions_cache_option(step, status):
+    assert checks(f"  a: {{steps: [{step}]}}")["dependency_caching"]["status"] == status
+
+
+def test_a_job_is_not_blamed_for_the_steps_of_a_later_job():
+    result = checks("  lint: {steps: [{run: echo ok}]}", "  build: {steps: [{run: pip install x}]}")
+    assert [f["job"] for f in result["dependency_caching"]["findings"]] == ["build"]
+
+
+@pytest.mark.parametrize(
+    "permissions,status",
+    [
+        ("read-all", "pass"),
+        ("write-all", "fail"),
+        ("{contents: write}", "fail"),
+        ("{}", "pass"),
+        (None, "fail"),
+    ],
+)
+def test_permissions(permissions, status):
+    head = "on: push" + (f"\npermissions: {permissions}" if permissions else "")
+    result = checks("  a: {steps: [{run: echo ok}]}", head=head)
+    assert result["least_privilege_permissions"]["status"] == status
+
+
+def test_only_a_chain_of_jobs_gets_the_parallel_hint():
+    job = "{steps: [{run: echo ok}]}"
+    parallel = checks(*(f"  {name}: {job}" for name in "abc"))
+    assert parallel["performance_hints"]["status"] == "pass"
+    chain = checks(f"  a: {job}", "  b: {needs: a}", "  c: {needs: [b]}")
+    assert chain["performance_hints"]["status"] == "fail"
+
+
+def test_concurrency_shorthand_and_unreadable_files():
+    assert checks("  a: {}", head="on: push\nconcurrency: ci")["concurrency_group"]["status"] == "pass"
+    report = run_deterministic_audit({".github/workflows/bad.yml": "jobs: ["})
+    assert report["checks"][0]["status"] == "fail" and report["score"]["percent"] == 0
+
+
+def test_an_unpinned_reusable_workflow_is_reported():
+    result = checks("  a: {uses: o/r/.github/workflows/x.yml@main}")
+    assert result["pinned_actions"]["status"] == "fail"
 
 
 def test_build_report_records_zizmor_flag():
@@ -170,3 +229,14 @@ def test_workflow_audit_api_shape(client):
 def test_workflow_audit_unknown_repo_validation(client):
     http, _ = client
     assert http.post("/api/repos/bad/name/workflow-audit").status_code == 404
+
+
+def test_each_full_checkout_needs_its_own_comment():
+    step = "    steps:\n      - uses: actions/checkout@v4\n        with:\n"
+    result = checks(
+        "  a:\n" + step + "          fetch-depth: 0  # full history for git log",
+        "  b:\n    runs-on: x\n    env:\n      A: 1\n      B: 1\n      C: 1\n"
+        + step
+        + "          fetch-depth: 0",
+    )
+    assert [f["job"] for f in result["shallow_checkout"]["findings"]] == ["b"]
