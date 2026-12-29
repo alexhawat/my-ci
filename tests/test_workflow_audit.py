@@ -240,3 +240,18 @@ def test_each_full_checkout_needs_its_own_comment():
         + "          fetch-depth: 0",
     )
     assert [f["job"] for f in result["shallow_checkout"]["findings"]] == ["b"]
+
+
+@pytest.mark.parametrize("config", [{"content": "/w=="}, [], {}])
+def test_unreadable_zizmor_config_returns_validation_error(client, config):
+    http, controller = client
+    controller.github.request = AsyncMock(
+        side_effect=[
+            [{"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"}],
+            {"content": "bmFtZTogQ0kK"},
+            config,
+        ]
+    )
+    response = http.post("/api/repos/o/r/workflow-audit")
+    assert response.status_code == 422
+    assert response.json()["detail"] == ".github/zizmor.yml must be a UTF-8 file"

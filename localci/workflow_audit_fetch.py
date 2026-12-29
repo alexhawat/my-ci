@@ -28,7 +28,7 @@ async def workflow_files_on_ref(github, store, name: str, ref: str) -> dict[str,
     for path in paths:
         try:
             files[path] = await github.content(name, path, ref)
-        except UnicodeDecodeError:
+        except (ValueError, KeyError, TypeError):
             files[path] = ""  # Reported as an invalid workflow.
         except GitHubError as exc:
             if exc.status == 404:
@@ -40,6 +40,8 @@ async def workflow_files_on_ref(github, store, name: str, ref: str) -> dict[str,
 async def zizmor_config(github, name: str, ref: str) -> str | None:
     try:
         return await github.content(name, ".github/zizmor.yml", ref)
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(422, ".github/zizmor.yml must be a UTF-8 file") from None
     except GitHubError as exc:
         if exc.status == 404:
             return None

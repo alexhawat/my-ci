@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from localci.runner import redact, redaction_values
 from localci.service_logs import open_log
+from localci.timing_analytics import step_duration
 
 RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -91,6 +92,10 @@ def _window(
     if end < total and not raw.endswith(b"\n"):
         cut = raw.rfind(b"\n") + 1
         if not cut:
+            # After skipping a partial line, the next line only had the remainder
+            # of the window. Retry it with a full page before deciding it is too long.
+            if start > offset:
+                return offset, start, OMITTED
             return start, end, OMITTED
         raw, end = raw[:cut], start + cut
     return start, end, raw
@@ -294,12 +299,10 @@ def slowest_steps(store, *, repo: str | None = None, days: int = 30, limit: int 
         for step in steps:
             if not isinstance(step, dict):
                 continue
-            started = step.get("started")
-            finished = step.get("finished")
+            duration = step_duration(step)
             name = step.get("name")
-            if not name or started is None or finished is None:
+            if not name or duration is None:
                 continue
-            duration = max(0.0, float(finished) - float(started))
             per_step[str(name)].append(duration)
     ranked = []
     for name, values in per_step.items():

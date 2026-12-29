@@ -11,22 +11,23 @@ from typing import Any
 
 from localci import ci_report
 
-_ACT_DURATION = re.compile(r"^(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$")
+_ACT_DURATION = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ms|[uµμn]s|h|m|s)")
+_UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ns": 1e-9}
 REGRESSION_MIN_SECONDS = 5.0
 REGRESSION_RATIO = 1.2
 
 
 def parse_act_duration(text: str) -> float | None:
     value = (text or "").strip()
-    if not value:
-        return None
-    match = _ACT_DURATION.fullmatch(value)
-    if not match:
-        return None
-    minutes = int(match.group(1) or 0)
-    seconds = float(match.group(2) or 0)
-    total = minutes * 60 + seconds
-    return total if total > 0 else None
+    total = 0.0
+    offset = 0
+    while offset < len(value):
+        match = _ACT_DURATION.match(value, offset)
+        if not match:
+            return None
+        total += float(match[1]) * _UNIT_SECONDS[match[2]]
+        offset = match.end()
+    return total if total > 0 and math.isfinite(total) else None
 
 
 def percentile(samples: list[float], p: float) -> float | None:
@@ -44,8 +45,11 @@ def percentile(samples: list[float], p: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * weight
 
 
-def _step_duration(step: dict[str, Any]) -> float | None:
-    if step.get("never_started") or step.get("state") in {"queued", "skipped", "not run"}:
+def step_duration(step: dict[str, Any]) -> float | None:
+    """Time spent executing a step, excluding queue and policy skips."""
+    if step.get("never_started") or step.get("skipped_by_policy"):
+        return None
+    if step.get("state") in ("queued", "skipped", "blocked", "not run", "skipped_by_policy"):
         return None
     start = step.get("started")
     finish = step.get("finished")
@@ -84,7 +88,7 @@ def collect_run_timings(run: dict[str, Any], db: sqlite3.Connection) -> list[dic
 
     steps = json.loads(run["steps"]) if isinstance(run["steps"], str) else run["steps"]
     for step in steps:
-        duration = _step_duration(step)
+        duration = step_duration(step)
         if duration is None:
             continue
         rows.append(
@@ -291,7 +295,6 @@ def build_timing_payload(
 
     by_entity: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
     gating: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
-    queue: list[float] = []
 
     for row in current_rows:
         key = _entity_key(row["level"], row["workflow"], row["job"], row["step"])
@@ -299,16 +302,11 @@ def build_timing_payload(
         by_entity[key].append(value)
         if row["gating"]:
             gating[key].append(value)
-        if row["level"] == "queue":
-            queue.append(value)
 
     prev_by_entity: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
-    prev_queue: list[float] = []
     for row in previous_rows:
         key = _entity_key(row["level"], row["workflow"], row["job"], row["step"])
         prev_by_entity[key].append(float(row["duration_seconds"]))
-        if row["level"] == "queue":
-            prev_queue.append(float(row["duration_seconds"]))
 
     workflows = []
     jobs = []
@@ -330,7 +328,7 @@ def build_timing_payload(
             steps.append(target)
 
     regressions = regression_flags(by_entity, prev_by_entity)
-    queue_regression = regression_flags({("queue", "", "", ""): queue}, {("queue", "", "", ""): prev_queue})
+    queue = by_entity.get(("queue", "", "", ""), [])
 
     return {
         "window_days": days,
@@ -340,6 +338,6 @@ def build_timing_payload(
         "jobs": jobs,
         "steps": steps,
         "slowest_gating": _slowest(gating),
-        "regressions": (queue_regression + regressions)[:20],
+        "regressions": regressions[:20],
         "note": "Workflow timings come from recorded check steps. Job and step timings are parsed from retained act output when run events are still available.",
     }

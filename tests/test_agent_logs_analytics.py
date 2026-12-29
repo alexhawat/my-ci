@@ -194,6 +194,25 @@ def test_a_line_longer_than_the_limit_is_noted_and_paging_goes_on(env):
     assert "omitted" in text and "xx" not in text
 
 
+@pytest.mark.parametrize("step", [None, "ci.yml"])
+def test_paging_retries_a_normal_line_after_an_oversized_one(env, step):
+    _, controller, *_ = env
+    rid = controller.store.enqueue("o/r", _pr(), {"workflows": []})
+    # The second window ends four bytes into the first normal line.
+    header = "--- ci.yml ---\n" if step else ""
+    following = "normal line\nlast line\n"
+    _write_log(controller.root, rid, header + "x" * 195 + "\n" + following)
+    offset, text = 0, ""
+    while offset is not None:
+        page = read_run_log(controller, rid, offset=offset, limit=100, step=step)
+        assert page["next_offset"] is None or page["next_offset"] > offset
+        offset = page["next_offset"]
+        text += page["content"]
+    assert text.endswith(following)
+    assert text.count("normal line") == 1
+    assert "omitted" in text and "xx" not in text
+
+
 def test_get_run_log_missing_run(env):
     http, controller, raw, read_only, token_store = env
     assert http.get("/api/agent/v1/runs/" + "a" * 32 + "/logs").status_code == 404
@@ -257,6 +276,28 @@ def test_timing_stats_and_slowest_steps(env):
     slow = http.get("/api/agent/v1/analytics/slowest-steps", params={"days": 30, "limit": 2}).json()
     assert slow["steps"][0]["step"] == "slow.yml"
     assert slow["steps"][0]["p95_seconds"] >= slow["steps"][-1]["p95_seconds"]
+
+
+def test_slowest_steps_excludes_skipped_and_blocked_timings(env):
+    http, controller, *_ = env
+    _insert_run(
+        controller.store,
+        steps=[
+            {"name": "build", "state": "success", "started": 10, "finished": 15},
+            {"name": "build", "state": "skipped", "started": 10, "finished": 500},
+            {"name": "deploy", "state": "blocked", "started": 10, "finished": 600},
+            {"name": "pending", "state": "queued", "started": 10, "finished": 600},
+            {"name": "omitted", "state": "not run", "started": 10, "finished": 600},
+            {"name": "policy", "skipped_by_policy": True, "started": 10, "finished": 600},
+            {"name": "unstarted", "never_started": True, "started": 10, "finished": 600},
+            {"name": "test", "state": "failure", "started": 10, "finished": 18},
+        ],
+    )
+    response = http.get("/api/agent/v1/analytics/slowest-steps")
+    assert response.json()["steps"] == [
+        {"step": "test", "samples": 1, "total_seconds": 8, "p95_seconds": 8},
+        {"step": "build", "samples": 1, "total_seconds": 5, "p95_seconds": 5},
+    ]
 
 
 def test_timing_empty_window(env):

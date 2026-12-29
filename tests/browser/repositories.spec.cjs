@@ -241,3 +241,15 @@ for (const [name, pipeline, sentence] of PIPELINES) {
     expect(repo.config.review_pipeline).toEqual(original);
   });
 }
+
+test('dependency cache changes require discard confirmation', async ({page}) => {
+  await openDashboard(page);
+  const settings = await openRepo(page, 'example/atlas');
+  await settings.locator('#repo-dependency-cache').check();
+  await expect(settings.locator('#repo-draft')).toContainText('Dependency cache');
+  await settings.getByRole('button',{name:'Close',exact:true}).last().click();
+  await page.locator('#confirmation-accept').click();
+  await expect(settings).not.toBeVisible();
+  await openRepo(page, 'example/atlas');
+  await expect(settings.locator('#repo-dependency-cache')).not.toBeChecked();
+});

@@ -101,8 +101,9 @@ async def test_volumes_use_the_path_the_docker_host_sees(tmp_path, monkeypatch):
     host = await docker_host_path(command, data)
     assert host == Path("/var/lib/docker/volumes/localci-data/_data")
     wiring = wiring_for_run(data, "o/r", pr(), enabled=True, host_root=host)
-    assert f"{host}/caches/o__r/trusted/uv:/localci/cache/uv" in wiring.worker_volumes
-    assert (data / "caches/o__r/trusted/uv").is_dir()
+    relative = Path("caches") / repo_slug("o/r") / "trusted/uv"
+    assert f"{host / relative}:/localci/cache/uv" in wiring.worker_volumes
+    assert (data / relative).is_dir()
     while answers:
         assert await docker_host_path(command, data) is None
 
@@ -135,6 +136,54 @@ def test_purge_and_size_stay_within_repo_tree(tmp_path):
     assert repo_cache_size(tmp_path, "o/r") == 0
     with pytest.raises(ValueError):
         purge_repo_cache(tmp_path, "../escape")
+
+
+def test_ambiguous_legacy_names_never_share_mounts_sizes_or_purges(tmp_path):
+    first, second = "a/b__c", "a__b/c"
+    legacy = tmp_path / "caches/a__b__c/trusted/pip/wheel"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"unknown owner")
+    assert repo_cache_size(tmp_path, first) == repo_cache_size(tmp_path, second) == 0
+    assert repo_slug(first) != repo_slug(second)
+    volumes = []
+    for name, payload in [(first, b"one"), (second, b"second")]:
+        mounts = set()
+        for head in [name, "fork/project"]:
+            wiring = wiring_for_run(tmp_path, name, pr(head_repo=head), enabled=True)
+            assert wiring is not None
+            mounts.update(wiring.worker_volumes[1::2])
+            (tier_root(tmp_path, name, wiring.tier) / "pip/wheel").write_bytes(payload)
+        volumes.append(mounts)
+        assert repo_cache_size(tmp_path, name) == 2 * len(payload)
+    assert volumes[0].isdisjoint(volumes[1])
+    assert purge_repo_cache(tmp_path, first) == 6
+    assert repo_cache_size(tmp_path, first) == 0
+    assert repo_cache_size(tmp_path, second) == 12
+    assert legacy.read_bytes() == b"unknown owner"
+
+
+def test_reject_linked_repository_and_mount_paths(tmp_path):
+    wiring_for_run(tmp_path, "o/other", pr(head_repo="o/other"), enabled=True)
+    other = tier_root(tmp_path, "o/other", "trusted")
+    marker = other / "pip/wheel"
+    marker.write_bytes(b"keep")
+    alias = tmp_path / "caches" / repo_slug("o/r")
+    alias.symlink_to(other.parent, target_is_directory=True)
+    for operation in (repo_cache_size, purge_repo_cache):
+        with pytest.raises(OSError):
+            operation(tmp_path, "o/r")
+    with pytest.raises(OSError):
+        wiring_for_run(tmp_path, "o/r", pr(), enabled=True)
+    alias.unlink()
+    trusted = alias / "trusted"
+    trusted.mkdir(parents=True)
+    (trusted / "go").symlink_to(other / "go", target_is_directory=True)
+    with pytest.raises(OSError):
+        wiring_for_run(tmp_path, "o/r", pr(), enabled=True)
+    # Links inside a cache are removed without counting or deleting their targets.
+    (trusted / "link").symlink_to(marker)
+    assert purge_repo_cache(tmp_path, "o/r") == 0
+    assert marker.read_bytes() == b"keep"
 
 
 def test_dashboard_dependency_cache_api(client):
@@ -202,6 +251,6 @@ async def test_runner_mounts_the_cache_only_when_it_is_on_and_found(tmp_path, mo
     act = next(args for args in calls if "act" in args)
     options = act[act.index("--container-options") + 1]
     used = enabled and located
-    assert ("/host/caches/o__r/trusted/uv:/localci/cache/uv" in worker) == used
+    assert (f"/host/caches/{repo_slug('o/r')}/trusted/uv:/localci/cache/uv" in worker) == used
     assert ("UV_CACHE_DIR=/localci/cache/uv" in act) == used
     assert ("/localci/cache/uv" in options) == used

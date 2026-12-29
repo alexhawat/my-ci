@@ -1453,6 +1453,7 @@ function readDraft() {
   return {
     Mode:repositoryMode(),
     Workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}).slice().sort(),
+    'Dependency cache':values(['repo-dependency-cache']),
     'Backup CI':values(['repo-backup-workflow','repo-backup-delay']),
     Limits:values(['repo-require-previous','repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs']),
     Variables:[...$('variable-rows').querySelectorAll('input')].map(el=>el.value),
@@ -1728,7 +1729,7 @@ function renderTimingAnalytics(timings) {
     ['Slowest p95', timingSec(timings.slowest_gating?.[0]?.p95_seconds), timings.slowest_gating?.[0]?.label || 'No gating checks'],
     ['Regressions', String(timings.regressions?.length || 0), 'vs equal prior window'],
   ];
-  replaceHTML($('analytics-timing-metrics'), cards.map(([label,value,detail]) => `<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
+  replaceHTML($('analytics-timing-metrics'), cards.map(([label,value,detail]) => `<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
   replaceHTML($('analytics-timing-slow'), timingStatsTable('timing-slow', timings.slowest_gating, 'No gating check timings in this period.'));
   replaceHTML($('analytics-timing-regress'), timingStatsTable('timing-regress', timings.regressions, 'No significant slowdowns versus the prior window.'));
   replaceHTML($('analytics-timing-workflows'), timingStatsTable('timing-workflow', timings.workflows, 'No workflow-level timings recorded.'));
@@ -1785,7 +1786,7 @@ async function loadAnalytics() {
     syncAnalyticsRepoOptions(data.repositories, repo);
     const t=data.totals;
     const cards=[['Runs',t.runs,`${t.success} passed · ${t.failure} failed / blocked`],['Run minutes',fixed(t.minutes),'Elapsed across runs'],['CPU core-minutes',t.runs&&!t.measured_runs?'Unmeasured':fixed(t.cpu_minutes),`${t.measured_runs} of ${t.runs} runs sampled`],['Peak memory',t.measured_runs?memory(t.peak_memory_bytes):'—','Largest sampled single-run usage']];
-    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${label}</span><strong>${value}</strong><small>${detail}</small></article>`).join(''));
+    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
     $('analytics-note').textContent=data.measurement;
     renderDailyUsage();
     renderTimingAnalytics(data.timings);

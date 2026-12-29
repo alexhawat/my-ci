@@ -108,6 +108,8 @@ head. A failed or inconclusive review also holds CI back.
 
 Repository settings include **Reuse dependency caches between CI runs** (`dependency_cache_enabled`, off by default). When enabled, my-ci stores cache data under `<LOCALCI_DATA>/caches/<repo_slug>/` on the worker data volume and never shares that tree across repositories.
 
+The slug is `v2-` followed by the SHA-256 hex digest of the exact `owner/repo` name, including the slash. Upgrading from the old `owner__repo` layout starts a fresh cache. Two repositories could share the same old path, so my-ci leaves those directories untouched when mounting, reporting sizes and clearing caches. To reclaim that space, stop all workers and remove only the obsolete cache directories after checking their contents.
+
 Each run uses one of two tiers:
 
 - **trusted** — pull requests whose head branch is in the same repository (the same rule as scheduling same-repo PRs).

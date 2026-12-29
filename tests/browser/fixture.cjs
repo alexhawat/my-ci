@@ -213,7 +213,7 @@ function getResponse(fixture, url) {
     case '/api/analytics': {
       const totals = { runs: 5, success: 1, failure: 2, minutes: 11, cpu_minutes: 7, peak_memory_bytes: 2 ** 29, measured_runs: 3 };
       const timings = { window_days: Number(searchParams.get('days')), repo: searchParams.get('repo') || null, queue: { samples: 0, p50_seconds: null, p95_seconds: null, total_seconds: 0 },
-        workflows: [], jobs: [], steps: [], slowest_gating: [], regressions: [], note: '' };
+        workflows: [], jobs: [], steps: [], slowest_gating: fixture.slowestGating || [], regressions: [], note: '' };
       return { days: Number(searchParams.get('days')), repo: searchParams.get('repo') || null, totals, daily: [{ day: new Date(now * 1000).toISOString().slice(0, 10), ...totals }],
         repositories: [{ repo: state.repos[0]?.name, ...totals }], timings, measurement: 'Measured by Docker samples. Daily buckets use UTC.' };
     }

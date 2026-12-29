@@ -13,6 +13,7 @@ service removes them; the dashboard records a request that the worker carries ou
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -56,8 +57,22 @@ def validate_repo_name(name: str) -> str:
 
 def repo_slug(name: str) -> str:
     """Filesystem-safe slug scoped to one repository (never shared across repos)."""
-    validate_repo_name(name)
-    return name.replace("/", "__")
+    # Hash the complete name, including its separator. Legacy owner__repo paths
+    # are ambiguous and cannot safely be reused or purged for either owner.
+    return "v2-" + hashlib.sha256(validate_repo_name(name).encode("ascii")).hexdigest()
+
+
+def _cache_path(parent: Path, *parts: str) -> Path:
+    """Never follow a link at a cache root, tier or Docker mount point."""
+    for part in parts:
+        parent = parent / part
+        if parent.is_symlink():
+            raise OSError(f"Refusing a symbolic link in the cache path: {parent}")
+    return parent
+
+
+def _repo_root(data_root: Path, repo: str) -> Path:
+    return _cache_path(data_root.resolve(), "caches", repo_slug(repo))
 
 
 def cache_tier(pr: dict, repo: str) -> str:
@@ -68,22 +83,16 @@ def cache_tier(pr: dict, repo: str) -> str:
 
 
 def tier_root(data_root: Path, repo: str, tier: str) -> Path:
-    validate_repo_name(repo)
     if tier not in _TIER:
         raise ValueError(f"Unknown cache tier {tier!r}")
-    root = data_root.resolve() / "caches" / repo_slug(repo) / tier
-    # Guard against symlink tricks: resolved path must stay under caches/.
-    base = (data_root.resolve() / "caches").resolve()
-    if root != base and base not in root.parents:
-        raise ValueError("Cache path escapes the data directory")
-    return root
+    return _cache_path(_repo_root(data_root, repo), tier)
 
 
 def ensure_tier_directories(data_root: Path, repo: str, tier: str) -> Path:
     root = tier_root(data_root, repo, tier)
-    (root / _ACTIONS_DIR).mkdir(parents=True, exist_ok=True)
+    _cache_path(root, _ACTIONS_DIR).mkdir(parents=True, exist_ok=True)
     for relative in _TOOL_DIRS:
-        folder = root / relative
+        folder = _cache_path(root, *Path(relative).parts)
         folder.mkdir(parents=True, exist_ok=True)
         # Job images run as their own users. The data directory itself is private.
         folder.chmod(0o777)
@@ -135,24 +144,18 @@ def directory_size(path: Path) -> int:
 
 
 def repo_cache_size(data_root: Path, repo: str) -> int:
-    validate_repo_name(repo)
-    base = data_root.resolve() / "caches" / repo_slug(repo)
-    return directory_size(base)
+    return directory_size(_repo_root(data_root, repo))
 
 
 def purge_repo_cache(data_root: Path, repo: str) -> int:
     """Remove all cache data for one repository; returns bytes removed."""
-    validate_repo_name(repo)
-    base = data_root.resolve() / "caches" / repo_slug(repo)
-    caches = (data_root.resolve() / "caches").resolve()
-    if base != caches and caches not in base.parents:
-        raise ValueError("Cache path escapes the data directory")
+    base = _repo_root(data_root, repo)
     if not base.exists():
         return 0
-    size = directory_size(base)
     # Out of the way first, so a run that starts now gets a new, whole tree.
-    trash = caches / f".removed-{uuid.uuid4().hex}"
+    trash = base.parent / f".removed-{uuid.uuid4().hex}"
     base.rename(trash)
+    size = directory_size(trash)
     shutil.rmtree(trash)
     return size
 

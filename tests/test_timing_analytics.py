@@ -226,3 +226,48 @@ def test_regressions_need_both_a_real_delay_and_a_real_ratio():
     assert regression_flags({key: [3610.0]}, {key: [3600.0]}) == []
     assert regression_flags({key: [0.2]}, {key: [0.1]}) == []
     assert regression_flags({key: [20.0]}, {key: [10.0]})
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [
+        ("1h2m3.45s", 3723.45),
+        ("2h0m0s", 7200),
+        ("125.5ms", 0.1255),
+        ("1s500ms", 1.5),
+        ("16µs", 16e-6),
+        ("16μs", 16e-6),
+        ("16us", 16e-6),
+        ("42ns", 42e-9),
+    ],
+)
+def test_go_step_durations(text, seconds):
+    assert parse_act_duration(text) == pytest.approx(seconds)
+
+
+@pytest.mark.parametrize("text", ["0ms", "-3ms", "1m 2s", "1hbad", "1.2.3s", "1s extra", "5"])
+def test_invalid_or_empty_step_durations(text):
+    assert parse_act_duration(text) is None
+
+
+def test_long_and_subsecond_act_steps_are_recorded(tmp_path):
+    store = Store(tmp_path / "localci.db")
+    finished_run(store, ["✅  Success - Main Build [1h1m1s]", "✅  Success - Main Upload [12.5ms]"])
+    assert store.rows("SELECT step,duration_seconds FROM run_timings WHERE level='step' ORDER BY step") == [
+        {"step": "Build", "duration_seconds": 3661.0},
+        {"step": "Upload", "duration_seconds": 0.0125},
+    ]
+
+
+def test_queue_slowdown_appears_once(tmp_path):
+    store = Store(tmp_path / "localci.db")
+    now = time.time()
+    for number, age, delay in [(1, 90000, 10), (2, 3600, 25)]:
+        rid = store.enqueue("o/r", pr(number), {})
+        created = now - age
+        store.execute("UPDATE runs SET created=?, started=? WHERE id=?", (created, created + delay, rid))
+        store.finish(rid, "success", "done")
+    with store.connect() as db:
+        payload = build_timing_payload(db, days=1, now=now, repo="o/r")
+    assert payload["queue"]["samples"] == 1
+    assert [(flag["level"], flag["delta_seconds"]) for flag in payload["regressions"]] == [("queue", 15)]
