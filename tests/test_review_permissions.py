@@ -40,6 +40,23 @@ def test_review_does_not_export_invalid_or_linked_evidence(tmp_path):
     assert not (tmp_path / "mergecraft-evidence.json").exists()
 
 
+@pytest.mark.parametrize("inherited", [None, "claude", "codex"])
+def test_isolated_review_pins_the_relay_harness(monkeypatch, inherited):
+    account = SimpleNamespace(pw_uid=10001, pw_gid=10001, pw_dir="/home/mergecraft", pw_name="mergecraft")
+    monkeypatch.setattr(review_bootstrap.pwd, "getpwnam", lambda _: account)
+    monkeypatch.setattr(review_bootstrap.os, "getuid", lambda: account.pw_uid)
+    monkeypatch.setattr(review_bootstrap.os, "getgid", lambda: account.pw_gid)
+    monkeypatch.setattr(review_bootstrap.os, "umask", lambda _: None)
+    env = {"PATH": "/usr/local/bin", "ANTHROPIC_API_KEY": "worker-relay"}
+    if inherited:
+        env["MERGECRAFT_AGENT"] = inherited
+    monkeypatch.setattr(review_bootstrap.os, "environ", env)
+    review_bootstrap.prepare()
+    assert env.get("MERGECRAFT_AGENT") == "opencode"
+    assert env["PATH"].split(":")[0] == "/control"
+    assert env["ANTHROPIC_API_KEY"] == "worker-relay"
+
+
 def test_bootstrap_refuses_privileged_start(monkeypatch):
     account = SimpleNamespace(pw_uid=10001, pw_gid=10001)
     monkeypatch.setattr(review_bootstrap.pwd, "getpwnam", lambda _: account)
