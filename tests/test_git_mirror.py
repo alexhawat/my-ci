@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import yaml
+
 from localci.git_mirror import (
     checkout_from_mirror,
     ensure_mirror,
@@ -59,7 +61,13 @@ async def git_shell(*args: str, **kwargs):
     return code, out
 
 
+def test_compose_passes_mirror_override_to_worker():
+    services = yaml.safe_load(Path("compose.yaml").read_text())["services"]
+    assert services["worker"]["environment"]["LOCALCI_GIT_MIRRORS"] == "${LOCALCI_GIT_MIRRORS:-}"
+
+
 def test_git_mirrors_enabled_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("LOCALCI_GIT_MIRRORS", raising=False)
     assert git_mirrors_enabled()
     assert git_mirrors_enabled({})
     monkeypatch.setenv("LOCALCI_GIT_MIRRORS", "0")

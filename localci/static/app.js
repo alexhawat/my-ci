@@ -1344,6 +1344,7 @@ async function dependencyCacheSize(name) {
 async function configure(name) {
   selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
   repoSession++; draftBase=null; immediateActions.clear();
+  $('workflow-audit-refresh').disabled=false;
   for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
   document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
   $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';

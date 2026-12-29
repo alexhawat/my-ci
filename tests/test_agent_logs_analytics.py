@@ -3,12 +3,13 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
-from test_agent_access import _MCP_INIT, agent_headers, mcp_headers
+from test_agent_access import _MCP_INIT, agent_headers, mcp_call, mcp_headers
 
 from localci.agent_diagnostics import MAX_LOG_BYTES, read_run_log
 from localci.agent_service import AgentService
 from localci.app import create_app
 from localci.runner import redaction_values
+from localci.timing_analytics import persist_run_timings
 
 SECRET = "super-secret-ci-token-value-here"
 
@@ -298,6 +299,53 @@ def test_slowest_steps_excludes_skipped_and_blocked_timings(env):
         {"step": "test", "samples": 1, "total_seconds": 8, "p95_seconds": 8},
         {"step": "build", "samples": 1, "total_seconds": 5, "p95_seconds": 5},
     ]
+
+
+@pytest.mark.parametrize(
+    ("path", "tool"), [("timing", "get_timing_stats"), ("slowest-steps", "get_slowest_steps")]
+)
+def test_agent_timing_includes_pruned_runs_once(env, path, tool):
+    http, controller, token, *_ = env
+    store = controller.store
+    now = time.time()
+    for number, (age, repo) in enumerate([(2, "o/r"), (21, "o/r"), (60, "o/r"), (21, "other/repo")], 1):
+        created = now - age * 86400
+        rid = _insert_run(
+            store,
+            repo=repo,
+            number=number,
+            state="failure" if age == 21 else "success",
+            created=created,
+            started=created + age,
+            finished=created + age * 3,
+            steps=[{"name": "build", "state": "success", "started": 0, "finished": age}],
+        )
+        with store.connect() as db:
+            persist_run_timings(db, rid)
+
+    url = f"/api/agent/v1/analytics/{path}"
+    short = http.get(url, params={"repo": "o/r", "days": 14}).json()
+    default = http.get(url, params={"repo": "o/r"}).json()
+    full = http.get(url, params={"repo": "o/r", "days": 90}).json()
+    assert default["days"] == 30
+    if path == "timing":
+        assert (short["runs"], default["runs"], full["runs"]) == (1, 2, 3)
+        assert default["rates"]["failed"] == 1
+        assert default["duration"]["p50_seconds"] == 23
+        assert default["queue"]["p50_seconds"] == 11.5
+    else:
+        assert [x["steps"][0]["samples"] for x in (short, default, full)] == [1, 2, 3]
+        assert full["steps"][0]["total_seconds"] == 83
+
+    store.prune_history(now, now - 14 * 86400)
+    assert len(store.rows("SELECT id FROM runs")) == 1
+    for params, expected in [({"repo": "o/r"}, default), ({"repo": "o/r", "days": 90}, full)]:
+        assert http.get(url, params=params).json() == expected
+        result = mcp_call(http, controller, token, tool, params)
+        assert not result.get("isError"), result
+        assert json.loads(result["content"][0]["text"]) == expected
+    assert http.get(url, params={"days": 91}).status_code == 400
+    assert mcp_call(http, controller, token, tool, {"days": 91}).get("isError")
 
 
 def test_timing_empty_window(env):

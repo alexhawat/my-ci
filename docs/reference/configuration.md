@@ -15,7 +15,7 @@
 These are read from `.env`. The following are internal container paths and image names. `compose.yaml` sets only `LOCALCI_REVIEW_IMAGE`; the others use the defaults built into the code, so they matter only when running the services outside Compose:
 
 - `LOCALCI_DATA`: data directory, default `/data`. Per-repository bare git mirrors for run checkouts live under `<LOCALCI_DATA>/mirrors/`.
-- `LOCALCI_GIT_MIRRORS` (optional): `0`/`false` disables bare mirrors and restores a full-network `git clone --no-checkout` per run; enabled by default. Per-repository `execution.git_mirrors: false` in the dashboard config also disables mirrors for that repo.
+- `LOCALCI_GIT_MIRRORS` (optional): `0`/`false` disables bare mirrors and restores a full-network `git clone --no-checkout` per run; enabled by default. Set it in the Compose environment and recreate the worker for the change to take effect across all repositories.
 - `LOCALCI_TOKEN_FILE`: GitHub token file, default `/run/secrets/github-token`.
 - `LOCALCI_WORKER_IMAGE`: disposable CI worker image, default `localci-worker:1`. Set this alongside `LOCALCI_WORKER_RUNTIME` to select a custom Sysbox-compatible image and runtime pair.
 - `LOCALCI_REVIEW_IMAGE`: review image. Compose sets `localci-review:1`; outside Compose it is required when review is enabled.

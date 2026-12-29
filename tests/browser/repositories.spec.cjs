@@ -253,3 +253,25 @@ test('dependency cache changes require discard confirmation', async ({page}) => 
   await openRepo(page, 'example/atlas');
   await expect(settings.locator('#repo-dependency-cache')).not.toBeChecked();
 });
+
+test('switching repositories resets a pending audit refresh', async ({page}) => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await openDashboard(page, {setup: async page => {
+    await page.route('**/repos/*/*/workflow-audit', async route => {
+      if (route.request().method() === 'POST') await pending;
+      await route.fulfill({json: {}});
+    });
+  }});
+  const settings = await openRepo(page, 'example/atlas');
+  const refresh = settings.locator('#workflow-audit-refresh');
+  try {
+    await refresh.click();
+    await expect(refresh).toBeDisabled();
+    await settings.getByRole('button',{name:'Close',exact:true}).last().click();
+    await openRepo(page, 'example/relay');
+    await expect(refresh).toBeEnabled();
+  } finally {
+    release();
+  }
+});

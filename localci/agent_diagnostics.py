@@ -8,6 +8,7 @@ import re
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from typing import Literal, get_args
 
 from fastapi import HTTPException
 
@@ -22,7 +23,7 @@ MAX_LOG_BYTES = 131_072
 STEP_SCAN_BYTES = 32 * 1024 * 1024
 OMITTED = b"[part of a line longer than the limit omitted]\n"
 
-ANALYTICS_DAY_CHOICES = {1, 7, 14, 30, 90}
+AnalyticsDays = Literal[1, 7, 14, 30, 90]
 
 
 def _percentile(values: list[float], p: float) -> float | None:
@@ -188,41 +189,38 @@ def read_run_log(
     }
 
 
-def _finished_runs(store, *, repo: str | None, days: int):
-    cutoff = time.time() - days * 86400
-    sql = (
-        "SELECT r.id,r.repo,r.created,r.started,r.finished,r.state,r.steps,"
-        "u.duration_seconds FROM runs r "
-        "LEFT JOIN run_usage u ON u.run_id=r.id WHERE r.created>=?"
+def _cutoff(days: int, now: float) -> float:
+    if days not in get_args(AnalyticsDays):
+        raise HTTPException(400, "Choose 1, 7, 14, 30, or 90 days")
+    return now - days * 86400
+
+
+def _timing_runs(store, *, repo: str | None, days: int):
+    # Raw runs expire after 14 days. Usage starts when a worker claims a run
+    # and survives for 90 days, as do the optional queue and workflow samples.
+    # Read both sources in one snapshot so pruning cannot cause a gap or duplicate.
+    now = time.time()
+    return store.rows(
+        """SELECT r.repo, r.state, r.started IS NOT NULL AS ran,
+                  MAX(0, r.started - r.created) AS queue_seconds,
+                  CASE WHEN r.started IS NULL THEN NULL
+                       WHEN r.finished IS NOT NULL THEN MAX(0, r.finished - r.started)
+                       WHEN r.state = 'running' THEN MAX(0, ?3 - r.started)
+                       ELSE NULLIF(u.duration_seconds, 0) END AS duration_seconds
+           FROM runs r LEFT JOIN run_usage u ON u.run_id = r.id
+           WHERE r.created >= ?1 AND (?2 IS NULL OR r.repo = ?2)
+           UNION ALL
+           SELECT u.repo, u.state, 1, q.duration_seconds, u.duration_seconds
+           FROM run_usage u
+           LEFT JOIN run_timings q ON q.run_id = u.run_id AND q.level = 'queue'
+           WHERE u.created >= ?1 AND (?2 IS NULL OR u.repo = ?2)
+             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = u.run_id)""",
+        (_cutoff(days, now), repo or None, now),
     )
-    args: list = [cutoff]
-    if repo:
-        sql += " AND r.repo=?"
-        args.append(repo)
-    sql += " ORDER BY r.created"
-    return store.rows(sql, tuple(args))
-
-
-def _run_duration(row: dict, now: float) -> float | None:
-    if row["started"] is None:
-        return None
-    if row["finished"]:
-        return max(0.0, row["finished"] - row["started"])
-    if row["state"] == "running":
-        return max(0.0, now - row["started"])
-    if row.get("duration_seconds"):
-        return float(row["duration_seconds"])
-    return None
-
-
-def _queue_seconds(row: dict) -> float | None:
-    if row["started"] is None:
-        return None
-    return max(0.0, row["started"] - row["created"])
 
 
 def _rates(rows: list[dict]) -> dict:
-    terminal = [r for r in rows if r["state"] not in ("queued", "running") and r["started"] is not None]
+    terminal = [r for r in rows if r["state"] not in ("queued", "running") and r["ran"]]
     passed = sum(1 for r in terminal if r["state"] == "success")
     failed = sum(1 for r in terminal if r["state"] in {"failure", "error", "blocked"})
     denom = len(terminal)
@@ -236,18 +234,15 @@ def _rates(rows: list[dict]) -> dict:
 
 
 def timing_stats(store, *, repo: str | None = None, days: int = 30) -> dict:
-    if days not in ANALYTICS_DAY_CHOICES:
-        raise HTTPException(400, "Choose 1, 7, 14, 30, or 90 days")
-    rows = _finished_runs(store, repo=repo, days=days)
-    now = time.time()
+    rows = _timing_runs(store, repo=repo, days=days)
     durations: list[float] = []
     queues: list[float] = []
     by_repo: dict[str, dict] = {}
     for row in rows:
-        duration = _run_duration(row, now)
+        duration = row["duration_seconds"]
         if duration is not None:
             durations.append(duration)
-        queue = _queue_seconds(row)
+        queue = row["queue_seconds"]
         if queue is not None:
             queues.append(queue)
         bucket = by_repo.setdefault(
@@ -284,12 +279,26 @@ def timing_stats(store, *, repo: str | None = None, days: int = 30) -> dict:
 
 
 def slowest_steps(store, *, repo: str | None = None, days: int = 30, limit: int = 10) -> dict:
-    if days not in ANALYTICS_DAY_CHOICES:
-        raise HTTPException(400, "Choose 1, 7, 14, 30, or 90 days")
     limit = max(1, min(int(limit), 50))
-    rows = _finished_runs(store, repo=repo, days=days)
+    # A run's top-level steps are persisted at workflow level. Job and act
+    # step rows measure nested work and must not enter this ranking.
+    rows = store.rows(
+        """SELECT r.created, r.steps, NULL AS workflow, NULL AS duration_seconds
+           FROM runs r WHERE r.created >= ?1 AND (?2 IS NULL OR r.repo = ?2)
+           UNION ALL
+           SELECT t.created, NULL, t.workflow, t.duration_seconds
+           FROM run_timings t
+           WHERE t.created >= ?1 AND (?2 IS NULL OR t.repo = ?2)
+             AND t.level = 'workflow' AND t.gating = 1
+             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = t.run_id)
+           ORDER BY created""",
+        (_cutoff(days, time.time()), repo or None),
+    )
     per_step: dict[str, list[float]] = defaultdict(list)
     for row in rows:
+        if row["workflow"]:
+            per_step[row["workflow"]].append(row["duration_seconds"])
+            continue
         try:
             steps = json.loads(row["steps"]) if isinstance(row["steps"], str) else row["steps"]
         except (TypeError, ValueError):

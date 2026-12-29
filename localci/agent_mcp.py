@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
+from localci.agent_diagnostics import AnalyticsDays
 from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, VerifiedToken
 
@@ -162,14 +163,14 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         name="get_timing_stats",
         description="Timing summary for recent runs: durations, queue times, pass rates, per repo.",
     )
-    async def get_timing_stats(repo: str | None = None, days: int = 30) -> str:
+    async def get_timing_stats(repo: str | None = None, days: AnalyticsDays = 30) -> str:
         return json.dumps(_service(controller).get_timing_stats(repo=repo, days=days))
 
     @server.tool(
         name="get_slowest_steps",
         description="Slowest check/workflow steps ranked by p95 and total duration.",
     )
-    async def get_slowest_steps(repo: str | None = None, days: int = 30, limit: int = 10) -> str:
+    async def get_slowest_steps(repo: str | None = None, days: AnalyticsDays = 30, limit: int = 10) -> str:
         return json.dumps(_service(controller).get_slowest_steps(repo=repo, days=days, limit=limit))
 
     @server.tool(name="get_queue", description="Queued/running counts and worker status.")
