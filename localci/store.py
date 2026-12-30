@@ -23,7 +23,11 @@ ACTIVE = ("queued", "running")
 NESTED_DOCKER_FAULT = "nested_docker_fault"
 RECOVERABLE = ("pr_inactive", "repo_disabled", "worker_interrupted", NESTED_DOCKER_FAULT)
 MAX_RECOVERIES = 3  # Unbilled automatic re-runs per PR revision; bounds crash loops.
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
+# Failure records and review summaries outlive their runs. The age is the worker's
+# LOCALCI_FAILURE_MEMORY_DAYS; the row limit of each table is fixed.
+FAILURE_MEMORY_DAYS = 365
+FAILURE_RECORD_LIMIT = 20_000
 WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
 # never runs in the dashboard process that writes them.
@@ -36,6 +40,61 @@ DASHBOARD_LATEST_RUNS = """SELECT r.* FROM runs r JOIN (
     ) AS position FROM runs
 ) ranked ON ranked.id=r.id WHERE ranked.position=1
 ORDER BY r.created DESC,r.rowid DESC LIMIT 100"""
+FAILURE_MEMORY_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS failure_records (
+        id INTEGER PRIMARY KEY,
+        repo TEXT NOT NULL, source TEXT NOT NULL,
+        pr INTEGER NOT NULL, head TEXT NOT NULL,
+        run_id TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '',
+        workflow TEXT NOT NULL DEFAULT '', job TEXT NOT NULL DEFAULT '', step TEXT NOT NULL DEFAULT '',
+        klass TEXT NOT NULL DEFAULT '', checks TEXT NOT NULL DEFAULT '[]',
+        signature TEXT NOT NULL, signature_version INTEGER NOT NULL,
+        scope TEXT NOT NULL DEFAULT '', anchors TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL DEFAULT '',
+        same_repo INTEGER NOT NULL DEFAULT 0,
+        outcome TEXT NOT NULL DEFAULT 'unresolved',
+        fix_kind TEXT NOT NULL DEFAULT '', fix_ref TEXT NOT NULL DEFAULT '',
+        fix_commit TEXT NOT NULL DEFAULT '', fix_summary TEXT NOT NULL DEFAULT '',
+        occurrences INTEGER NOT NULL DEFAULT 1,
+        created REAL NOT NULL, last_seen REAL NOT NULL, resolved REAL,
+        UNIQUE(repo, source, pr, head, signature)
+    );
+    CREATE INDEX IF NOT EXISTS failure_records_signature ON failure_records(repo, signature);
+    CREATE INDEX IF NOT EXISTS failure_records_pr ON failure_records(repo, pr);
+    CREATE INDEX IF NOT EXISTS failure_records_created ON failure_records(created);
+    CREATE TABLE IF NOT EXISTS review_summaries (
+        run_id TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
+        verdict TEXT NOT NULL DEFAULT '', finding_count INTEGER NOT NULL DEFAULT 0,
+        severities TEXT NOT NULL DEFAULT '{}', fingerprints TEXT NOT NULL DEFAULT '[]',
+        created REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS failure_captured (
+        kind TEXT NOT NULL, ref TEXT NOT NULL, at REAL NOT NULL, note TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (kind, ref)
+    );
+"""
+# One statement each: a trigger body holds semicolons, so ``_schema`` cannot split them.
+FAILURE_INDEX_SCHEMA = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS failure_records_fts USING fts5(
+        scope, anchors, excerpt, fix_summary,
+        content='failure_records', content_rowid='id',
+        tokenize="unicode61 remove_diacritics 2 tokenchars '_'"
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS failure_records_fts_insert AFTER INSERT ON failure_records BEGIN
+        INSERT INTO failure_records_fts(rowid,scope,anchors,excerpt,fix_summary)
+        VALUES(new.id,new.scope,new.anchors,new.excerpt,new.fix_summary);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS failure_records_fts_delete AFTER DELETE ON failure_records BEGIN
+        INSERT INTO failure_records_fts(failure_records_fts,rowid,scope,anchors,excerpt,fix_summary)
+        VALUES('delete',old.id,old.scope,old.anchors,old.excerpt,old.fix_summary);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS failure_records_fts_update
+    AFTER UPDATE OF scope,anchors,excerpt,fix_summary ON failure_records BEGIN
+        INSERT INTO failure_records_fts(failure_records_fts,rowid,scope,anchors,excerpt,fix_summary)
+        VALUES('delete',old.id,old.scope,old.anchors,old.excerpt,old.fix_summary);
+        INSERT INTO failure_records_fts(rowid,scope,anchors,excerpt,fix_summary)
+        VALUES(new.id,new.scope,new.anchors,new.excerpt,new.fix_summary);
+    END""",
+)
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
 UPSERT_LANE_PR = """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
@@ -111,6 +170,13 @@ def _schema(db: sqlite3.Connection, script: str):
     for statement in script.split(";"):
         if statement.strip():
             db.execute(statement)
+
+
+def has_fts5(db: sqlite3.Connection) -> bool:
+    try:
+        return bool(db.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
+    except sqlite3.OperationalError:
+        return False  # A build without compile-option diagnostics.
 
 
 class Store:
@@ -452,6 +518,17 @@ class Store:
                 from localci.timing_analytics import backfill_run_timings
 
                 backfill_run_timings(db)
+            if version < 17:
+                _schema(db, FAILURE_MEMORY_SCHEMA)
+                if has_fts5(db):
+                    for statement in FAILURE_INDEX_SCHEMA:
+                        db.execute(statement)
+                else:
+                    # Failures are still recorded; they can only be matched by signature.
+                    db.execute(
+                        "INSERT INTO settings VALUES('failure_memory_index','unavailable') "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                    )
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def __del__(self):
@@ -533,7 +610,9 @@ class Store:
         with self.connect() as db:
             db.execute(sql, args)
 
-    def prune_history(self, now: float, cutoff: float) -> tuple[list[str], dict[str, float]]:
+    def prune_history(
+        self, now: float, cutoff: float, failure_memory_days: int = FAILURE_MEMORY_DAYS
+    ) -> tuple[list[str], dict[str, float]]:
         """Commit linked history before releasing any corresponding files."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -624,7 +703,118 @@ class Store:
                     ON l.repo=p.repo AND l.lane=p.lane AND l.number=i.value))""",
                 (cutoff, cutoff),
             )
+            # The failure memory must never keep a run, a log or an attempt from going.
+            db.execute("SAVEPOINT failure_memory")
+            try:
+                self._prune_failure_memory(db, now, cutoff, failure_memory_days)
+            except Exception:
+                db.execute("ROLLBACK TO failure_memory")
+                log.warning("Could not prune the failure memory", exc_info=True)
+            db.execute("RELEASE failure_memory")
             return expired, finished
+
+    @staticmethod
+    def _prune_failure_memory(db: sqlite3.Connection, now: float, cutoff: float, days: int):
+        if not days:
+            for table in ("failure_records", "review_summaries", "failure_captured"):
+                db.execute(f"DELETE FROM {table}")
+            return
+        oldest = now - days * 86400
+        # ``created`` is never later than ``last_seen``, and it is indexed.
+        db.execute("DELETE FROM failure_records WHERE created<? AND last_seen<?", (oldest, oldest))
+        db.execute("DELETE FROM review_summaries WHERE created<?", (oldest,))
+        # A marker outlives its source: without it a retained source would count twice.
+        db.execute(
+            """DELETE FROM failure_captured WHERE at<?
+            AND NOT (kind='run' AND EXISTS(SELECT 1 FROM runs WHERE runs.id=ref))
+            AND NOT (kind='attempt' AND EXISTS(SELECT 1 FROM lane_attempts AS a WHERE a.id=ref))""",
+            (cutoff - 86400,),
+        )
+        for table, order in (
+            ("failure_records", "outcome='resolved',last_seen,rowid"),
+            ("review_summaries", "created,rowid"),
+        ):
+            excess = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] - FAILURE_RECORD_LIMIT
+            if excess > 0:
+                db.execute(
+                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY {order} LIMIT ?)",
+                    (excess,),
+                )
+
+    def uncaptured_runs(self, limit: int) -> list[dict]:
+        """Finished runs the failure memory has not read, oldest first: those that failed,
+        and those with a mergeCraft step, whose review summary is kept."""
+        return self.rows(
+            """SELECT * FROM runs WHERE finished IS NOT NULL AND (state IN ('failure','error')
+                OR (state NOT IN ('queued','running') AND steps LIKE '%"mergeCraft"%'))
+            AND NOT EXISTS(SELECT 1 FROM failure_captured WHERE kind='run' AND ref=runs.id)
+            ORDER BY finished,rowid LIMIT ?""",
+            (limit,),
+        )
+
+    def uncaptured_attempts(self, limit: int) -> list[dict]:
+        return self.rows(
+            """SELECT * FROM lane_attempts WHERE finished IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM failure_captured AS c WHERE c.kind='attempt' AND c.ref=lane_attempts.id)
+            ORDER BY finished,rowid LIMIT ?""",
+            (limit,),
+        )
+
+    @staticmethod
+    def add_failure_records(db: sqlite3.Connection, records: list[dict]):
+        """Insert records in the caller's transaction. The same failure of the same head is
+        one record; seen again after it was resolved, it is unresolved again."""
+        for record in records:
+            names = ",".join(record)
+            values = ",".join(f":{name}" for name in record)
+            db.execute(
+                f"""INSERT INTO failure_records({names}) VALUES({values})
+                ON CONFLICT(repo,source,pr,head,signature) DO UPDATE SET
+                    occurrences=occurrences+1,
+                    run_id=excluded.run_id,attempt_id=excluded.attempt_id,
+                    created=MIN(created,excluded.created),last_seen=MAX(last_seen,excluded.last_seen),
+                    outcome=CASE WHEN excluded.last_seen>resolved THEN 'unresolved' ELSE outcome END,
+                    fix_kind=CASE WHEN excluded.last_seen>resolved THEN '' ELSE fix_kind END,
+                    fix_ref=CASE WHEN excluded.last_seen>resolved THEN '' ELSE fix_ref END,
+                    fix_commit=CASE WHEN excluded.last_seen>resolved THEN '' ELSE fix_commit END,
+                    fix_summary=CASE WHEN excluded.last_seen>resolved THEN '' ELSE fix_summary END,
+                    resolved=CASE WHEN excluded.last_seen>resolved THEN NULL ELSE resolved END""",
+                record,
+            )
+
+    @staticmethod
+    def add_review_summary(db: sqlite3.Connection, summary: dict):
+        db.execute(
+            """INSERT OR REPLACE INTO review_summaries
+                (run_id,repo,pr,head,verdict,finding_count,severities,fingerprints,created)
+            VALUES(:run_id,:repo,:pr,:head,:verdict,:finding_count,:severities,:fingerprints,:created)""",
+            summary,
+        )
+
+    @staticmethod
+    def mark_failure_captured(db: sqlite3.Connection, kind: str, ref: str, at: float, note: str = ""):
+        """Record that a ``run`` or ``attempt`` was read, with why it left nothing."""
+        db.execute("INSERT OR REPLACE INTO failure_captured VALUES(?,?,?,?)", (kind, ref, at, note))
+
+    def resolve_failure_records(self, fixes: list[dict]):
+        """Store what fixed each record (``id``, ``kind``, ``ref``, ``commit``, ``summary``,
+        ``resolved``). A record already resolved keeps its fix."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                """UPDATE failure_records SET outcome='resolved',fix_kind=:kind,fix_ref=:ref,
+                fix_commit=:commit,fix_summary=:summary,resolved=:resolved
+                WHERE id=:id AND outcome='unresolved'""",
+                fixes,
+            )
+
+    def purge_failure_records(self, repo: str) -> int:
+        """Delete a repository's records and review summaries, and return how many records
+        went. The capture markers stay, so a run still retained is not recorded again."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM review_summaries WHERE repo=?", (repo,))
+            return db.execute("DELETE FROM failure_records WHERE repo=?", (repo,)).rowcount
 
     def reclaim_space(self):
         """Best effort, only for small idle databases with substantial free pages."""

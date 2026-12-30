@@ -70,7 +70,6 @@ def schema_16(path) -> None:
 # ---------------------------------------------------------------- schema
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_fresh_database_is_schema_17_with_tables(tmp_path):
     path = tmp_path / "localci.db"
     store = Store(path)
@@ -86,7 +85,6 @@ def test_fresh_database_is_schema_17_with_tables(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_upgrade_from_16_keeps_rows_and_writes_pre_v17_copy(tmp_path):
     path = tmp_path / "localci.db"
     schema_16(path)
@@ -102,7 +100,6 @@ def test_upgrade_from_16_keeps_rows_and_writes_pre_v17_copy(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_fts_table_follows_inserts_updates_deletes(tmp_path):
     store = Store(tmp_path / "localci.db")
     first = add_record(store, signature="1" * 16, excerpt="frobnicate_widget exploded")
@@ -119,7 +116,6 @@ def test_fts_table_follows_inserts_updates_deletes(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_without_fts5_migration_succeeds_and_marks_index_unavailable(tmp_path, monkeypatch):
     path = tmp_path / "localci.db"
     schema_16(path)
@@ -155,7 +151,6 @@ def summary(store, run: str, created: float):
     )
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_prune_removes_records_older_than_setting(tmp_path):
     store = Store(tmp_path / "localci.db")
     edge = NOW - 60 * DAY
@@ -171,7 +166,6 @@ def test_prune_removes_records_older_than_setting(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_retention_defaults_to_365_days(tmp_path):
     store = Store(tmp_path / "localci.db")
     kept = add_record(store, signature="1" * 16, last_seen=NOW - 365 * DAY)
@@ -181,7 +175,6 @@ def test_retention_defaults_to_365_days(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_setting_zero_removes_all(tmp_path):
     store = Store(tmp_path / "localci.db")
     add_record(store)
@@ -192,7 +185,6 @@ def test_setting_zero_removes_all(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_markers_go_a_day_after_the_run_cutoff_once_their_source_is_gone(tmp_path):
     store = Store(tmp_path / "localci.db")
     assert has_tables(store), "no capture markers"
@@ -211,7 +203,6 @@ def test_markers_go_a_day_after_the_run_cutoff_once_their_source_is_gone(tmp_pat
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_row_limit_removes_oldest_unresolved_first(tmp_path, monkeypatch):
     monkeypatch.setattr(store_module, "FAILURE_RECORD_LIMIT", 3, raising=False)
     store = Store(tmp_path / "localci.db")
@@ -230,7 +221,6 @@ def test_row_limit_removes_oldest_unresolved_first(tmp_path, monkeypatch):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_row_limit_applies_to_review_summaries(tmp_path, monkeypatch):
     monkeypatch.setattr(store_module, "FAILURE_RECORD_LIMIT", 2, raising=False)
     store = Store(tmp_path / "localci.db")
@@ -245,7 +235,6 @@ def test_row_limit_applies_to_review_summaries(tmp_path, monkeypatch):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_a_failing_memory_prune_does_not_stop_the_history_prune(tmp_path):
     store = Store(tmp_path / "localci.db")
     kept = add_record(store, last_seen=NOW - 400 * DAY)
@@ -257,7 +246,6 @@ def test_a_failing_memory_prune_does_not_stop_the_history_prune(tmp_path):
     store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_purge_removes_one_repository_and_keeps_its_markers(tmp_path):
     store = Store(tmp_path / "localci.db")
     add_record(store)
@@ -297,7 +285,6 @@ def test_prune_of_runs_and_attempts_is_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize("value", ["", "abc", "-1", "29", "1096", "30.5", "3_65"])
-@pytest.mark.xfail(reason="pending: storage")
 def test_invalid_retention_setting_stops_worker_start(tmp_path, monkeypatch, value):
     monkeypatch.setenv("LOCALCI_FAILURE_MEMORY_DAYS", value)
 
@@ -316,7 +303,6 @@ def test_invalid_retention_setting_stops_worker_start(tmp_path, monkeypatch, val
 
 
 @pytest.mark.parametrize(("value", "days"), [(None, 365), ("0", 0), ("30", 30), ("1095", 1095)])
-@pytest.mark.xfail(reason="pending: storage")
 def test_valid_retention_settings(monkeypatch, value, days):
     monkeypatch.delenv("LOCALCI_FAILURE_MEMORY_DAYS", raising=False)
     if value is not None:
@@ -324,7 +310,6 @@ def test_valid_retention_settings(monkeypatch, value, days):
     assert memory().retention_days() == days
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_the_workers_setting_reaches_the_prune_and_the_dashboard(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
@@ -351,7 +336,6 @@ def test_the_workers_setting_reaches_the_prune_and_the_dashboard(tmp_path, monke
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: storage")
 def test_compose_passes_the_setting_to_the_worker():
     from pathlib import Path
 

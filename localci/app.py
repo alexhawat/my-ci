@@ -299,6 +299,8 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
             "integrations": controller.store.integrations(),
             "host": controller.host_label,
             "retention_days": 14,
+            # Unknown until the worker, which owns the setting, has reported it.
+            "failure_memory_days": worker.get("failure_memory_days"),
             "queue": queue,
             "execution": controller.store.settings(worker["capacity"]),
             "capacity": worker["capacity"],

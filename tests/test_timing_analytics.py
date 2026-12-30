@@ -110,7 +110,7 @@ def test_migration_backfill_and_api_repo_filter(tmp_path, monkeypatch):
     )
     store.finish(rid, "success", "ok")
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 17
         assert db.execute("SELECT COUNT(*) FROM run_timings WHERE run_id=?", (rid,)).fetchone()[0] >= 2
 
     remigrated = Store(path)

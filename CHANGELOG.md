@@ -14,6 +14,8 @@ The schema 14 migration requires id:NUMBER for individual OAuth allowlist entrie
 
 Schema 15 separates credential and agent token keys. Backups now require an independent private key file. Rehearse [encrypted backup recovery](README.md#backup-and-recovery) before upgrading.
 
+Schema 17 adds failure records, review summaries and their search index. Existing rows do not change. The first start copies the previous database to `localci.pre-v17.sqlite`; to go back, restore that copy with the previous release. Records are kept for 365 days unless [`LOCALCI_FAILURE_MEMORY_DAYS`](docs/reference/configuration.md#configuration) says otherwise.
+
 ### Rollback
 
 Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.

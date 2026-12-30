@@ -145,10 +145,10 @@ def add_record(store, **fields) -> int:
         "signature": "0" * 16,
         "signature_version": 1,
         "excerpt": "example",
-        "created": NOW,
         "last_seen": NOW,
         **fields,
     }
+    values.setdefault("created", values["last_seen"])
     columns = ",".join(values)
     marks = ",".join("?" * len(values))
     with store.connect() as db:

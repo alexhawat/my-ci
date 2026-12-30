@@ -24,7 +24,7 @@ from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.run_limits import has_space
 from localci.runner import Runner, discard_credentials, redaction_values
-from localci.store import PR_PAUSED, Store
+from localci.store import FAILURE_MEMORY_DAYS, PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +45,10 @@ def worker_instance() -> str:
 
 
 class Controller:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, failure_memory_days: int = FAILURE_MEMORY_DAYS):
         self.root = root
+        # The execution worker's setting; the dashboard reads it from the worker's status.
+        self.failure_memory_days = failure_memory_days
         root.mkdir(parents=True, exist_ok=True)
         self.store = Store(root / "localci.db")
         self.github = GitHub(Path(os.environ.get("LOCALCI_TOKEN_FILE", "/run/secrets/github-token")))
@@ -216,6 +218,7 @@ class Controller:
                         "update_unavailable": self.update_unavailable,
                         "update_protocol": 1,
                         "review_image": self.review_image,
+                        "failure_memory_days": self.failure_memory_days,
                         "heartbeat": time.time(),
                         "instance": worker_instance(),
                     }
@@ -501,7 +504,7 @@ class Controller:
     def prune(self):
         now = time.time()
         cutoff = now - 14 * 86400
-        expired, finished = self.store.prune_history(now, cutoff)
+        expired, finished = self.store.prune_history(now, cutoff, self.failure_memory_days)
         for rid in expired:
             self.publish_retries.pop(rid, None)
             self.publish_backoff.pop(rid, None)
