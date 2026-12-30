@@ -20,6 +20,10 @@ Schema 17 adds failure records, review summaries and their search index. Existin
 
 A failed run and a lane attempt show [earlier failures like them and what fixed them](docs/reference/operations.md#seen-before). Agents with the `read` scope can ask through `GET /api/agent/v1/failures/similar` and the MCP tool [`find_similar_failures`](docs/agent-access.md#failure-memory). The operator can delete a repository's failure records from its settings.
 
+### Precedents for lane fixes
+
+A lane can look for [earlier fixed failures](docs/lanes.md#precedents) like the one its fix agent works on and hand up to three to the agent. The new lane setting `fix.precedents` is `off` by default. Try `shadow` and [measure the search](docs/reference/operations.md#measuring-the-search-for-precedents) before `on`. What the guard accepts does not change.
+
 ### Rollback
 
 Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.

@@ -526,7 +526,7 @@ test('sync branches my-ci left alone are listed in a notice until they are gone'
   }
 });
 
-test('an attempt says how many precedents it had, and whether the agent got them', {todo:'pending: precedents'}, () => {
+test('an attempt says how many precedents it had, and whether the agent got them', () => {
   const text = value => String(lanes.precedentText?.(value));
   assert.equal(text({mode: 'on', count: 2}), '2 given to the agent');
   assert.equal(text({mode: 'on', count: 0}), 'None matched');

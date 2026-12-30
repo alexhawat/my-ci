@@ -115,6 +115,8 @@ class LaneFix(BaseModel):
     max_files: int = Field(default=30, ge=1, le=100)
     max_bytes: int = Field(default=200_000, ge=1, le=1_000_000)  # sum of new file contents
     base_wide_threshold: int = Field(default=3, ge=2, le=20)
+    # Earlier fixed failures beside the evidence: shadow finds them, on also hands them over.
+    precedents: Literal["off", "shadow", "on"] = "off"
 
     @field_validator("deny_paths")
     @classmethod

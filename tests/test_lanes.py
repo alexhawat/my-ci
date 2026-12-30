@@ -80,6 +80,7 @@ def test_a_minimal_lane_takes_the_spec_defaults():
             "max_files": 30,
             "max_bytes": 200_000,
             "base_wide_threshold": 3,
+            "precedents": "off",
         },
         "promote": {"enabled": False, "every_hours": 6, "method": "merge", "auto_merge": False},
     }

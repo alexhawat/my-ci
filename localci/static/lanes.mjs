@@ -24,6 +24,14 @@ export function matcherPhrase(match) {
   return parts.join(' and ');
 }
 
+// The earlier fixed failures an attempt had (`precedents` of the attempt), or "" when it
+// looked for none.
+export function precedentText(precedents) {
+  if (!precedents) return '';
+  if (!precedents.count) return 'None matched';
+  return precedents.mode === 'on' ? `${precedents.count} given to the agent` : `${precedents.count} found, not given to the agent (shadow)`;
+}
+
 export function laneTarget(lane, defaultBranch = '') {
   return lane.target_branch || defaultBranch || 'the default branch';
 }

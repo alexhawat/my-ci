@@ -10,7 +10,7 @@ import {
 
 const matcher = (fields = {}) => ({authors: [], labels: [], title_regex: '', head_prefix: '', ...fields});
 
-test('a new lane has every field the server stores, with its defaults, in its order', {todo:'pending: precedents'}, () => {
+test('a new lane has every field the server stores, with its defaults, in its order', () => {
   assert.deepEqual(Object.keys(newLane()), ['id', 'enabled', 'paused', 'staging_branch', 'target_branch', 'create_branch',
     'match', 'green', 'merge', 'fix', 'promote']);
   assert.deepEqual(newLane().fix, {enabled: false, max_attempts: 3, max_usd_per_attempt: 2, daily_usd: 10,
@@ -19,7 +19,7 @@ test('a new lane has every field the server stores, with its defaults, in its or
   assert.notEqual(newLane().match, newLane().match, 'each lane gets its own matcher list');
 });
 
-test('the editor shows the precedent setting and keeps what a lane has', {todo:'pending: precedents'}, () => {
+test('the editor shows the precedent setting and keeps what a lane has', () => {
   const app = readFileSync(new URL('../localci/static/app.js', import.meta.url), 'utf8');
   const page = readFileSync(new URL('../localci/static/index.html', import.meta.url), 'utf8');
   assert.match(app, /\['lane-fix-precedents', \['fix', 'precedents'\], 'text'\]/);

@@ -19,7 +19,7 @@ import {createPoller} from './polling.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
 import {seenBefore} from './failure-memory.mjs';
-import {laneView, ruleSentence} from './lanes.mjs';
+import {laneView, precedentText, ruleSentence} from './lanes.mjs';
 import {MAX_LANES, MAX_MATCHERS, addValues, authorSuggestions, emptyMatcher, labelSuggestions, laneStatus, laneSummary, laneTemplates, prefixSuggestions, splitValues, stagingNote, targetOptions, templateLane} from './lane-editor.mjs';
 import {mergecraftPrSummary, reviewThresholdLabel} from './mergecraft-ui.mjs';
 import {editorRows, explorer, groupName, reviewersSentence} from './editor-list.mjs';
@@ -424,6 +424,7 @@ async function openLaneAttempt(id) {
       '<h2 tabindex="-1">' + esc(a.kind) + ' attempt · ' + esc(a.outcome) + '</h2><p class="evidence-meta">' + esc(a.id) + '</p>' +
       '<dl>' + fact('Summary', esc(a.summary || 'No summary recorded')) + fact('Lane', esc(a.lane)) + fact('Outcome', esc(a.outcome)) +
       fact('Class', esc(a.klass || '—')) + fact('Failing checks', checks) + fact('Cost', esc(laneCost(a.cost_usd))) +
+      (a.precedents ? fact('Earlier failures', esc(precedentText(a.precedents))) : '') +
       fact('Head before', '<code>' + esc(a.head_before || '—') + '</code>') + fact('Head after', '<code>' + esc(a.head_after || '—') + '</code>') +
       fact('Started', esc(date(a.started))) + fact('Finished', esc(a.finished ? date(a.finished) : 'Not finished')) + '</dl>' +
       '<div class="evidence-block"><h3>Agent log</h3><p class="evidence-note">The end of the log, with this repository’s credentials redacted.</p>' +
@@ -2360,6 +2361,7 @@ const laneFields = [
   ['lane-fix-usd', ['fix', 'max_usd_per_attempt'], 'number'], ['lane-fix-daily', ['fix', 'daily_usd'], 'number'],
   ['lane-fix-files', ['fix', 'max_files'], 'number'], ['lane-fix-bytes', ['fix', 'max_bytes'], 'number'],
   ['lane-fix-base-wide', ['fix', 'base_wide_threshold'], 'number'], ['lane-deny-paths', ['fix', 'deny_paths'], 'lines'],
+  ['lane-fix-precedents', ['fix', 'precedents'], 'text'],
 ];
 // The author and label boxes hold a list of chosen values ("tokens") and a box to add more.
 const tokenKinds = {
@@ -2503,7 +2505,7 @@ function renderLaneEditor() {
     const value = fieldValue(lane, path);
     if (kind === 'check') $(id).checked = !!value;
     else if (kind === 'lines') $(id).value = (value || []).join('\n');
-    else $(id).value = value ?? '';
+    else $(id).value = value ?? $(id).options?.[0]?.value ?? '';
   }
   const hourly = !!lane.hourly_dependabot;
   $('lane-hourly-options').hidden = !hourly;

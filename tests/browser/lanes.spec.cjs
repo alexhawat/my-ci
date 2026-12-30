@@ -322,10 +322,15 @@ test('editing a lane in the dialog saves every field of the rule, the advanced o
   await expect(section.locator('#lane-effect')).toContainText('dep_test');
   await expect(section.locator('#lane-effect')).toContainText(/watch/i);
   await section.getByLabel('Fix attempts per pull request', {exact: true}).fill('2');
+  await section.locator('#lane-advanced summary').click();
+  // A lane saved before the setting existed has none: it reads as Off.
+  const precedents = section.getByLabel('Earlier fixed failures', {exact: true});
+  await expect(precedents).toHaveValue('off');
+  await precedents.selectOption('shadow');
   await settings.locator('#repo-save').click();
   await expect(settings).toBeHidden();
   expect(saves).toHaveLength(1);
-  expect(saves[0].lanes).toEqual([exampleLane({fix: {...exampleLane().fix, max_attempts: 2}})]);
+  expect(saves[0].lanes).toEqual([exampleLane({fix: {...exampleLane().fix, max_attempts: 2, precedents: 'shadow'}})]);
 });
 
 // ------------------------------------------------------------ app bar with dashboard login
@@ -731,7 +736,7 @@ test("fix attempts, my-ci's fix of the staging branch and today's fix spending a
   );
   repo.staging_attempts = [refused];
   repo.fix_spent_today = {deps: 6, tooling: 0, refactors: 0};
-  const attempts = [ownFix, pushed, refused];
+  const attempts = [{...ownFix, precedents: {mode: 'shadow', count: 2}}, pushed, refused];
   await openLanes(page, {fixture, setup: async page => {
     await page.route('**/api/lanes/attempts/*', route => {
       const id = new URL(route.request().url()).pathname.split('/').pop();
@@ -759,10 +764,12 @@ test("fix attempts, my-ci's fix of the staging branch and today's fix spending a
   const inspector = page.locator('#lane-inspector');
   await expect(inspector).toContainText('staging branch');
   await expect(inspector).toContainText('fix refused: a changed path is under .github/workflows/');
+  await expect(inspector).not.toContainText('Earlier failures');
   await expect(inspector).not.toContainText('#0');
   await page.locator('[data-lane-inspector-close]').click();
   await list.getByRole('button', {name: `View fix attempt on ${REPO} #153`, exact: true}).click();
   await expect(inspector).toContainText('fix attempt · running');
+  await expect(inspector).toContainText('2 found, not given to the agent (shadow)');
   const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
   expect(fits, 'the Lanes view fits the viewport').toBe(true);
   expect(writes(fixture)).toEqual([]);

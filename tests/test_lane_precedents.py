@@ -89,7 +89,6 @@ def attached(made: Case) -> list[int]:
 # ---------------------------------------------------------------- the setting
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_lane_config_accepts_only_off_shadow_on():
     from localci.lanes import LaneFix
 
@@ -125,7 +124,6 @@ def test_off_leaves_control_byte_identical(tmp_path, mode):
     assert result(made) == {"reported_cost_usd": 0.25}
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_off_reads_no_record(tmp_path, monkeypatch):
     precedents()
     monkeypatch.setattr(RETRIEVAL, lambda *args, **kwargs: pytest.fail("a precedent was looked for"))
@@ -134,7 +132,6 @@ def test_off_reads_no_record(tmp_path, monkeypatch):
     assert made.attempt()["outcome"] == "pushed"
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_shadow_writes_ids_to_result_json_and_no_file(tmp_path):
     made = case(tmp_path, "shadow")
     record = earlier(made.store)
@@ -143,7 +140,6 @@ def test_shadow_writes_ids_to_result_json_and_no_file(tmp_path):
     assert result(made) == {"reported_cost_usd": 0.25, "precedents": "shadow", "precedent_ids": [record]}
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_on_writes_precedents_json_with_envelope(tmp_path):
     made = case(tmp_path)
     record = earlier(made.store)
@@ -162,7 +158,6 @@ def test_on_writes_precedents_json_with_envelope(tmp_path):
 # ---------------------------------------------------------------- who can be one
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 @pytest.mark.parametrize(
     "fields",
     [
@@ -183,7 +178,6 @@ def test_only_resolved_same_repository_same_repo_records_qualify(tmp_path, field
     assert attached(made) == [good]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_records_that_cannot_qualify_do_not_use_up_the_places(tmp_path):
     made = case(tmp_path)
     for index in range(12):
@@ -193,7 +187,6 @@ def test_records_that_cannot_qualify_do_not_use_up_the_places(tmp_path):
     assert attached(made) == [good]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_a_commit_that_failed_again_is_not_a_fix(tmp_path):
     """Merged by hand while red: the record says a push resolved it, and the failure recorded
     for that very commit says it did not."""
@@ -205,7 +198,6 @@ def test_a_commit_that_failed_again_is_not_a_fix(tmp_path):
     assert attached(made) == []
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_a_fix_whose_commit_only_needed_a_rerun_still_counts(tmp_path):
     made = case(tmp_path)
     good = earlier(made.store, pr=72, fix_kind="push", fix_commit=sha("5"))
@@ -214,7 +206,6 @@ def test_a_fix_whose_commit_only_needed_a_rerun_still_counts(tmp_path):
     assert attached(made) == [good]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_a_failure_without_output_has_no_precedent(tmp_path):
     """Its signature is the class and the check names only: every failure of the check."""
     made = case(tmp_path)
@@ -225,7 +216,6 @@ def test_a_failure_without_output_has_no_precedent(tmp_path):
     assert attached(made) == []
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_signature_match_qualifies_and_weak_text_match_does_not(tmp_path):
     made = case(tmp_path)
     same = earlier(made.store)
@@ -234,7 +224,6 @@ def test_signature_match_qualifies_and_weak_text_match_does_not(tmp_path):
     assert attached(made) == [same]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_no_candidate_gives_empty_list(tmp_path):
     made = case(tmp_path)
     made.run()
@@ -243,7 +232,6 @@ def test_no_candidate_gives_empty_list(tmp_path):
     assert result(made)["precedent_ids"] == []
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_a_fix_of_the_staging_branch_leaves_out_the_pull_requests_it_is_for(tmp_path):
     from localci.failure_memory import failure_signature
 
@@ -266,7 +254,6 @@ def test_a_fix_of_the_staging_branch_leaves_out_the_pull_requests_it_is_for(tmp_
 # ---------------------------------------------------------------- bounds and redaction
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_budget(tmp_path):
     made = case(tmp_path)
     for index in range(5):
@@ -292,7 +279,6 @@ def test_budget(tmp_path):
         assert len(item["fix"]["summary"].encode()) <= 600
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_at_most_three_short_precedents(tmp_path):
     made = case(tmp_path)
     for index in range(5):
@@ -301,7 +287,6 @@ def test_at_most_three_short_precedents(tmp_path):
     assert len(attached(made)) == 3
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_credential_in_a_record_is_absent_from_the_file(tmp_path):
     made = case(tmp_path)
     earlier(made.store, excerpt=f"{LOG}token {CI_VALUE}", fix_summary=f"Use {CI_VALUE}")
@@ -315,7 +300,6 @@ def test_credential_in_a_record_is_absent_from_the_file(tmp_path):
 # ---------------------------------------------------------------- what stays as it was
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_prompt_is_identical_with_and_without_precedents():
     from localci import lane_agent
 
@@ -341,7 +325,6 @@ def both(tmp_path, text: str = LOG, **kwargs) -> tuple[Case, Case]:
     return found[0], found[1]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_task_json_and_evidence_json_unchanged(tmp_path, monkeypatch):
     for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
         monkeypatch.setenv(name, "2026-01-01T00:00:00Z")  # The same head in both.
@@ -350,7 +333,6 @@ def test_task_json_and_evidence_json_unchanged(tmp_path, monkeypatch):
         assert off.stub.calls[0]["control_files"][name] == on.stub.calls[0]["control_files"][name]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_engine_env_and_limits_unchanged(tmp_path):
     off, on = both(tmp_path)
     assert off.stub.calls[0]["env"] == on.stub.calls[0]["env"]
@@ -362,7 +344,6 @@ def remove_test(work):
     (work / "tests/test_a.py").unlink()
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 @pytest.mark.parametrize(
     ("edit", "outcome"),
     [
@@ -386,7 +367,6 @@ def test_guard_functions_take_no_precedent():
         assert list(inspect.signature(guard).parameters) == ["changes", "lane", "head_tree", "secrets"]
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_precedent_text_reaches_no_commit_message_pr_body_or_lane_reason(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     _, on = both(tmp_path, HOSTILE)
@@ -402,7 +382,6 @@ def test_precedent_text_reaches_no_commit_message_pr_body_or_lane_reason(tmp_pat
 # ---------------------------------------------------------------- when it fails
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_retrieval_error_starts_the_attempt_without_a_file(tmp_path, monkeypatch, caplog):
     precedents()
 
@@ -418,7 +397,6 @@ def test_retrieval_error_starts_the_attempt_without_a_file(tmp_path, monkeypatch
     assert "RuntimeError" in line and ERROR not in line
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_retrieval_timeout_starts_the_attempt_without_a_file(tmp_path, monkeypatch, caplog):
     precedents()
     monkeypatch.setattr("localci.lane_engine.PRECEDENT_SECONDS", 0.05)
@@ -440,7 +418,6 @@ def test_an_attempt_that_left_no_record_gets_no_file(tmp_path):
 # ---------------------------------------------------------------- the attempt's page
 
 
-@pytest.mark.xfail(reason="pending: precedents")
 def test_attempt_view_counts_the_precedents(tmp_path):
     from failure_support import add_attempt, make_controller
 
