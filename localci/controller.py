@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from cryptography.fernet import Fernet
 
-from localci import backup_ci, key_backups, updater
+from localci import backup_ci, failure_memory, key_backups, updater
 from localci.dependency_cache import apply_purges
 from localci.github import GitHub
 from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
@@ -24,7 +24,7 @@ from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.run_limits import has_space
 from localci.runner import Runner, discard_credentials, redaction_values
-from localci.store import PR_PAUSED, Store
+from localci.store import FAILURE_MEMORY_DAYS, PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +45,10 @@ def worker_instance() -> str:
 
 
 class Controller:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, failure_memory_days: int = FAILURE_MEMORY_DAYS):
         self.root = root
+        # The execution worker's setting; the dashboard reads it from the worker's status.
+        self.failure_memory_days = failure_memory_days
         root.mkdir(parents=True, exist_ok=True)
         self.store = Store(root / "localci.db")
         self.github = GitHub(Path(os.environ.get("LOCALCI_TOKEN_FILE", "/run/secrets/github-token")))
@@ -216,6 +218,7 @@ class Controller:
                         "update_unavailable": self.update_unavailable,
                         "update_protocol": 1,
                         "review_image": self.review_image,
+                        "failure_memory_days": self.failure_memory_days,
                         "heartbeat": time.time(),
                         "instance": worker_instance(),
                     }
@@ -360,13 +363,17 @@ class Controller:
 
         await asyncio.gather(*map(check, candidates))
 
+    def redaction(self, repo: str) -> list[str]:
+        """What to redact from the repository's output: its credentials and the host's token."""
+        values = redaction_values(self.secrets(repo, "ci"), self.secrets(repo, "review"))
+        if self.github.token_path.is_file():
+            values.append(self.github.token())
+        return values
+
     def reports(self, run):
         if run["end_reason"] == "awaiting_approval":
             return {}  # Nothing ran; the commit status alone explains the hold.
-        values = redaction_values(self.secrets(run["repo"], "ci"), self.secrets(run["repo"], "review"))
-        if self.github.token_path.is_file():
-            values.append(self.github.token())
-        return reports(run, self.root, self.store, values)
+        return reports(run, self.root, self.store, self.redaction(run["repo"]))
 
     async def publish(self):
         async with self.publish_lock:
@@ -489,6 +496,7 @@ class Controller:
             self.wake.clear()
             try:
                 await self.poll()
+                await self.capture_failures()  # Before the prune deletes what it reads.
                 await asyncio.to_thread(self.prune)
                 await self.sync_dashboard_pr_statuses()
             except Exception as exc:
@@ -498,10 +506,20 @@ class Controller:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), 60)
 
+    async def capture_failures(self):
+        try:
+            await asyncio.to_thread(failure_memory.capture, self, time.time())
+        except Exception as exc:
+            log.warning(
+                "The failure memory sweep failed (%s)",
+                type(exc).__name__,
+                extra=log_context("failure-memory"),
+            )
+
     def prune(self):
         now = time.time()
         cutoff = now - 14 * 86400
-        expired, finished = self.store.prune_history(now, cutoff)
+        expired, finished = self.store.prune_history(now, cutoff, self.failure_memory_days)
         for rid in expired:
             self.publish_retries.pop(rid, None)
             self.publish_backoff.pop(rid, None)
