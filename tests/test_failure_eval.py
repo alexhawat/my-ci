@@ -128,7 +128,6 @@ def test_near_misses_share_the_step_of_a_family():
 # ---------------------------------------------------------------- the measures
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_metrics_on_a_hand_computed_ranking():
     toy = [
         {"id": "a", "family": "x", "relevant": [1], "results": [1, 9]},
@@ -152,7 +151,6 @@ def test_metrics_on_a_hand_computed_ranking():
     assert report["recall_at_3_by_family"] == {"x": 0.75, "y": 0.0}
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_queries_without_relevant_records_count_only_toward_false_precedent_rate():
     answered = [{"id": "a", "family": "x", "relevant": [1], "results": [1]}]
     empty = [
@@ -165,7 +163,6 @@ def test_queries_without_relevant_records_count_only_toward_false_precedent_rate
     assert both["false_precedent_rate"] == 0.25
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_search_sees_only_records_older_than_the_query():
     error = "error: the total of the cart is wrong"
     rows = [
@@ -178,7 +175,6 @@ def test_search_sees_only_records_older_than_the_query():
     assert found["results"] == ["before"]
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_vocabulary_miss_count():
     rows = [
         record("same-words", 100, "error: cart total mismatch", checks=["unit"]),
@@ -194,7 +190,6 @@ def test_vocabulary_miss_count():
 # ---------------------------------------------------------------- the command
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_report_is_one_json_object_with_all_fields(capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALCI_DATA", str(tmp_path / "untouched"))
     assert evaluation().main(["--set", str(SET)]) == 0
@@ -236,7 +231,6 @@ def host(tmp_path, monkeypatch):
     return tmp_path, ids, other
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_replay_sheet_and_score_round_trip(host, capsys):
     root, (first, second, third), other = host
     sheet = root / "sheet.jsonl"
@@ -268,7 +262,6 @@ def test_replay_sheet_and_score_round_trip(host, capsys):
     assert report["false_precedent_rate"] == 0.0
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_a_labelled_sheet_is_never_overwritten(host):
     root, *_ = host
     sheet = root / "sheet.jsonl"
@@ -278,7 +271,6 @@ def test_a_labelled_sheet_is_never_overwritten(host):
     assert sheet.read_text() == "labels"
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_a_label_that_is_no_record_is_an_error(host, capsys):
     root, (first, *_), _ = host
     sheet = root / "sheet.jsonl"
@@ -290,7 +282,6 @@ def test_a_label_that_is_no_record_is_an_error(host, capsys):
     assert "999" in capsys.readouterr().err
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_a_repository_with_unreadable_credentials_is_left_out(host, capsys):
     root, *_ = host
     with sqlite3.connect(root / "localci.db") as db:
@@ -300,7 +291,6 @@ def test_a_repository_with_unreadable_credentials_is_left_out(host, capsys):
     assert sheet.read_text() == ""
 
 
-@pytest.mark.xfail(reason="pending: evaluation")
 def test_harness_opens_no_write_connection(host, monkeypatch):
     root, *_ = host
     module = evaluation()

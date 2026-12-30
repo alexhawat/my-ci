@@ -109,6 +109,27 @@ A pull request that was merged by hand while its lane checks were red also count
 
 To delete a repository's records and review summaries, open **Repositories → Configure → Delete failure records**. The worker deletes them at its next pass, also when failure records are turned off, and does not record the runs it has already read again. Failures that happen later are recorded as before, and [backups](#backup-and-recovery) keep what they hold.
 
+### Measuring the search for precedents
+
+A lane can give its fix agent [precedents](../lanes.md#what-an-attempt-does): fixed failures of the same repository that look like the one it works on. `localci.failure_eval` measures whether the search finds the right ones. It uses no model and only reads the database. Run it in the worker's container, where `LOCALCI_DATA` points at the data volume:
+
+1. `python -m localci.failure_eval --replay --out /data/replay.jsonl` writes the newest 100 failures that a commit fixed (`--limit` changes that), one JSON object per line, oldest first. Each has the first ten records that were fixed before it. The file holds redacted CI output: keep it on the host and delete it afterwards. An existing file is never replaced. A repository whose credentials cannot be read is left out.
+2. In each line, replace `"relevant": null` with the list of `record_id`s that are the same failure with a fix that applies, or with `[]` when none is. You may add a record the search did not find. Lines left at `null` are not counted. A pull request merged by hand while red is no fix, even when its record says so.
+3. `python -m localci.failure_eval --score /data/replay.jsonl` prints the report.
+
+| Field | Meaning |
+|---|---|
+| `recall_at_1`, `recall_at_3`, `recall_at_5` | The share of a failure's labelled records among its first 1, 3 or 5 results. An attempt gets at most 3 |
+| `ndcg_at_10`, `mrr` | How near the top the labelled records are; 1 is best |
+| `false_precedent_rate` | The share of failures without a labelled record that would still get a precedent |
+| `attached`, `attached_irrelevant` | How many precedents all attempts together would get, and how many of those are not labelled |
+| `misses`, `vocabulary_misses` | Labelled records outside the first five results, and those of them that share fewer than two words with the failure |
+| `text_floor` | The score from which a text match counts |
+
+Label at least 30 failures. Set `precedents` to `on` only when `recall_at_3` is at least 0.70 and `false_precedent_rate` at most 0.20.
+
+**The false precedent rate depends on how many records there are.** The floor for text matches was set on the [synthetic set](../../tests/fixtures/failure-memory/eval-set.jsonl) of about 180 failures, where the rate is 0.10. In the same set among 500 unrelated generated records it was 0.17, among 2,000 it was 0.63 and among 5,000 it was 0.83, because a text score grows with the number of records. Matches by signature do not depend on it. Measure again as the history grows. `--set tests/fixtures/failure-memory/eval-set.jsonl` prints the report for the synthetic set from a source checkout.
+
 ## Backup and recovery
 
 Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.

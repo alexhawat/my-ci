@@ -53,19 +53,20 @@ class UnknownReference(LookupError):
 # ---------------------------------------------------------------- the query
 
 
-def _words(text: str) -> list[str]:
+def words(text: str) -> list[str]:
+    """The words of a text that can find a record: none of its numbers, times and ids."""
     return re.findall(r"\w+", PLACEHOLDER.sub(" ", normalize_line(text)))
 
 
-def _match(words) -> str:
+def _match(found) -> str:
     """Each word as a quoted string, so FTS5 reads none of them as query syntax."""
-    words = list(dict.fromkeys(words))[:QUERY_TOKENS]
-    return " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
+    found = list(dict.fromkeys(found))[:QUERY_TOKENS]
+    return " OR ".join('"' + word.replace('"', '""') + '"' for word in found)
 
 
 def match_query(text: str) -> str:
     """The FTS5 query for a caller's text, or ``""`` when it has no word to search for."""
-    return _match(_words("\n".join(anchor_lines(text[-QUERY_CHARS:]))))
+    return _match(words("\n".join(anchor_lines(text[-QUERY_CHARS:]))))
 
 
 def _index(store) -> str:
@@ -114,6 +115,7 @@ def similar(
     signature: str | None = None,
     outcome: str | None = None,
     limit: int = 5,
+    only: tuple[str, tuple] = ("1", ()),
 ) -> list[dict]:
     """Stored records in rank order, each with ``match`` and ``score``.
 
@@ -122,7 +124,10 @@ def similar(
     resolved before unresolved and then newest (``match: signature``); then those that share
     words with the reference or ``text``, best bm25 score first and lower is better (``match:
     text``). With no reference, text or signature the filters alone list records (``match:
-    filter``). Text in the result is as stored: pass it through ``answer`` before it leaves."""
+    filter``). Text in the result is as stored: pass it through ``answer`` before it leaves.
+
+    ``only`` is a further condition on the record ``f`` and its arguments, written by the
+    calling module: never anything a caller of the API sent."""
     if reference is not None and not reference:
         return []
     limit = max(1, min(limit, MAX_RESULTS))
@@ -144,6 +149,8 @@ def similar(
         if value:
             where.append(f"f.{column}=?")
             args.append(value)
+    where.append(only[0])
+    args += only[1]
     clauses = " AND ".join(where)
 
     found: list[dict] = []
@@ -163,8 +170,8 @@ def similar(
 
     if reference:
         # A word of each failing step in turn, so that the first step does not use them all.
-        words = (_words(f"{record['scope']}\n{record['anchors']}") for record in reference)
-        query = _match(word for word in chain(*zip_longest(*words)) if word)
+        steps = (words(f"{record['scope']}\n{record['anchors']}") for record in reference)
+        query = _match(word for word in chain(*zip_longest(*steps)) if word)
     else:
         query = match_query(text)
     if query and len(found) < limit and _index(store) == "fts5":
