@@ -18,6 +18,7 @@ import {createDashboardApi} from './dashboard-api.mjs';
 import {createPoller} from './polling.mjs';
 import {historyRunActions} from './selection.mjs';
 import {controlSelector, replaceHTML} from './render.mjs';
+import {seenBefore} from './failure-memory.mjs';
 import {laneView, ruleSentence} from './lanes.mjs';
 import {MAX_LANES, MAX_MATCHERS, addValues, authorSuggestions, emptyMatcher, labelSuggestions, laneStatus, laneSummary, laneTemplates, prefixSuggestions, splitValues, stagingNote, targetOptions, templateLane} from './lane-editor.mjs';
 import {mergecraftPrSummary, reviewThresholdLabel} from './mergecraft-ui.mjs';
@@ -426,13 +427,19 @@ async function openLaneAttempt(id) {
       fact('Head before', '<code>' + esc(a.head_before || '—') + '</code>') + fact('Head after', '<code>' + esc(a.head_after || '—') + '</code>') +
       fact('Started', esc(date(a.started))) + fact('Finished', esc(a.finished ? date(a.finished) : 'Not finished')) + '</dl>' +
       '<div class="evidence-block"><h3>Agent log</h3><p class="evidence-note">The end of the log, with this repository’s credentials redacted.</p>' +
-      '<pre class="lane-log" tabindex="0" aria-label="Agent log of this attempt">' + esc(a.log || 'No log was kept for this attempt.') + '</pre></div>';
+      '<pre class="lane-log" tabindex="0" aria-label="Agent log of this attempt">' + esc(a.log || 'No log was kept for this attempt.') + '</pre></div>' +
+      '<div class="evidence-block" id="lane-similar-failures"><h3>Seen before</h3><p class="muted">Loading…</p></div>';
   } catch (error) {
     if (request !== laneAttemptRequest) return;
     html = '<h2 tabindex="-1">Attempt unavailable</h2><p class="evidence-note">' + esc(error.message) + '</p>';
   }
   updatePanel(panel, html + '<div class="button-row"><button type="button" class="button" data-lane-inspector-close>Close attempt</button></div>');
   panel.querySelector('h2').focus();
+  const seen = panel.querySelector('#lane-similar-failures');
+  if (!seen) return;
+  try { html = seenBefore(await api('/lanes/attempts/' + encodeURIComponent(id) + '/similar-failures'), {esc, date}); }
+  catch (error) { html = '<p class="muted">Unable to look for earlier failures. ' + esc(error.message) + '</p>'; }
+  if (request === laneAttemptRequest) replaceHTML(seen, '<h3>Seen before</h3>' + html);
 }
 function showLaneSection() {
   const section = $('lane-settings');
@@ -2061,6 +2068,12 @@ $('add-variable').addEventListener('click',()=>addVariable());
 $('repo-dependency-cache-purge')?.addEventListener('click',async()=>{
   if(!selectedRepo||!confirm(`Clear all dependency cache data for ${selectedRepo.name}?`))return;
   try{await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice('The worker clears this cache once no run of the repository is in progress.');await dependencyCacheSize(selectedRepo.name);}
+  catch(e){notice(e.message);}
+});
+$('repo-failure-memory-delete').addEventListener('click',async()=>{
+  const name=selectedRepo?.name;
+  if(!name||!await confirmAction('Delete failure records',`Delete every failure record and review summary of ${name}. Runs, logs and artifacts stay. This cannot be undone.`))return;
+  try{await api(`/repos/${name}/failure-memory`,{method:'DELETE'});notice(`The worker deletes the failure records of ${name} at its next pass.`);}
   catch(e){notice(e.message);}
 });
 $('apply-vars').addEventListener('click',()=>{try{const v=JSON.parse($('repo-vars').value);if(!v||Array.isArray(v)||typeof v!=='object'||Object.values(v).some(x=>typeof x!=='string'))throw new Error('Use a JSON object with string values, for example {"RUN_CODEQL":"false"}.');variableRows(v);}catch(e){notice(e.message);}});

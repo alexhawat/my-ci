@@ -1,6 +1,5 @@
 const {test, expect, openDashboard, makeFixture, makeLanesFixture, lanePr} = require('./fixture.cjs');
 
-test.fixme(true, 'pending: panel');
 const REPO = 'example/atlas';
 const HOSTILE = 'E   AssertionError: expected 3 rows\n<script>window.hostile = 1</script><img src="x" onerror="window.hostile = 1">';
 const LONG = 'x'.repeat(400);

@@ -87,6 +87,28 @@ Records never copy the raw log file, the CI artifacts, a pull request's diff or 
 
 Records and review summaries are deleted after 365 days, counted from the last time the failure was seen. [`LOCALCI_FAILURE_MEMORY_DAYS`](configuration.md#configuration) changes that, and `0` turns them off. At most 20,000 of each are kept; the oldest unresolved records go first. Nothing else is kept longer because of them: runs, logs and artifacts still go after 14 days, and so do finished lane attempts that no open pull request, run or running attempt refers to. An error while recording is logged with the `failure-memory` tag and never delays a run, a fix or the cleanup.
 
+### Seen before
+
+A failed run and a lane attempt show **Seen before**: up to five earlier failures of the same repository, each with the end of its output and what followed. The failure's own commit is left out. A run gets its record a short time after it ends; choose **Refresh attempt** to look again.
+
+- **Same failure** has the same signature: the same step, or lane class and checks, with the same normalized error lines. These come first, resolved ones before unresolved ones. A lane record without output has only its class and check names to compare.
+- **Similar text** shares words with this failure and may have nothing to do with it.
+
+What turned the pull request green is one of these:
+
+| Shown as | Meaning |
+|---|---|
+| Fixed by a pushed commit | A later commit of the pull request went green. my-ci does not know which part of it was the fix |
+| Fixed by the lane's fix agent | The commit that a lane fix attempt pushed went green, with the agent's own summary |
+| Fixed by a branch update | The commit that a lane made by updating the branch went green |
+| Passed on a re-run of the same commit | Nothing changed, so the failure may be flaky |
+
+A pull request that was merged by hand while its lane checks were red also counts as resolved, so read the change before you rely on it. The run of a record is linked while it is retained. The excerpt is untrusted CI output, shown as text and redacted again with the credentials stored now.
+
+`GET /api/failure-memory` searches from a dashboard session, over all repositories unless `repo` names one. It takes `q` (free text), `repo`, `workflow`, `signature`, `outcome` (`resolved` or `unresolved`) and `limit` (1–10, default 5). Numbers, times, ids and temporary paths in `q` are ignored. Agents have [their own route and tool](../agent-access.md#failure-memory). If SQLite has no FTS5, only failures with the same signature are found and the answer says so.
+
+To delete a repository's records and review summaries, open **Repositories → Configure → Delete failure records**. The worker deletes them at its next pass, also when failure records are turned off, and does not record the runs it has already read again. Failures that happen later are recorded as before, and [backups](#backup-and-recovery) keep what they hold.
+
 ## Backup and recovery
 
 Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.

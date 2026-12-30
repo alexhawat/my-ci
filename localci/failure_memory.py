@@ -17,7 +17,7 @@ from pathlib import Path
 from localci.log_context import log_context
 from localci.review_evidence import SEVERITY_RANK, primary_evidence, read_json
 from localci.runner import sanitize
-from localci.store import FAILURE_MEMORY_DAYS
+from localci.store import FAILURE_DELETE, FAILURE_MEMORY_DAYS
 
 log = logging.getLogger(__name__)
 
@@ -334,16 +334,35 @@ def _fix_summary(text: str, repo: str, redaction: Callable[[str], list[str]]) ->
     return clean.encode(errors="replace")[:SUMMARY_BYTES].decode(errors="ignore")
 
 
+# ---------------------------------------------------------------- the operator's delete
+
+
+def request_delete(store, repo: str):
+    """Ask the worker, the only writer of records, to delete those of ``repo``."""
+    store.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,'1')", (FAILURE_DELETE + repo,))
+
+
+def apply_deletes(store):
+    for row in store.rows(
+        "SELECT key FROM settings WHERE substr(key,1,?)=?", (len(FAILURE_DELETE), FAILURE_DELETE)
+    ):
+        repo = row["key"].removeprefix(FAILURE_DELETE)
+        count = store.purge_failure_records(repo)
+        log.info("Deleted %s failure records", count, extra=log_context("failure-memory", repo=repo))
+
+
 # ---------------------------------------------------------------- the sweep
 
 
 def capture(controller, now: float) -> int:
     """Record the finished runs and lane attempts not read yet, before the prune can delete
     them, then what fixed the earlier ones. Returns how many sources were read. One that
-    cannot be read is marked with the kind of error and logged once; its text is in neither."""
+    cannot be read is marked with the kind of error and logged once; its text is in neither.
+    The operator's deletes come first, and also apply when the memory is off."""
+    store = controller.store
+    apply_deletes(store)
     if not controller.failure_memory_days:
         return 0
-    store = controller.store
     sources = [
         *(("run", run) for run in store.uncaptured_runs(SWEEP)),
         *(("attempt", attempt) for attempt in store.uncaptured_attempts(SWEEP)),

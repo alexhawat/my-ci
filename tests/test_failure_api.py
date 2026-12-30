@@ -52,6 +52,10 @@ def seen(env):
     http, controller = env
     store = controller.store
     add_run(store, RUN, pr=1, head=sha("f"))
+    store.execute(
+        "INSERT INTO revision_attempts(repo,pr,head,base,attempts) VALUES(?,1,?,?,1)",
+        (REPO, sha("f"), sha("b")),
+    )
     add_failure(store, pr=1, head=sha("f"), run_id=RUN, last_seen=NOW + DAY)
     add_attempt(store, "attempt-1", number=9, head=sha("e"))
     add_failure(store, source="lane", pr=9, head=sha("e"), klass="own", attempt_id="attempt-1")
@@ -80,7 +84,6 @@ def record_ids(response) -> list[int]:
 # ---------------------------------------------------------------- dashboard
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_run_similar_failures_route(seen):
     http, controller, earlier = seen
     response = http.get(f"/api/runs/{RUN}/similar-failures")
@@ -88,13 +91,11 @@ def test_run_similar_failures_route(seen):
     assert response.json()["notice"] == search_module().NOTICE
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_attempt_similar_failures_route(seen):
     http, controller, earlier = seen
     assert record_ids(http.get("/api/lanes/attempts/attempt-1/similar-failures"))[0] == earlier
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 @pytest.mark.parametrize(
     "path",
     [
@@ -111,7 +112,6 @@ def test_unknown_run_or_attempt_is_404(seen, path):
     assert http.get(path).status_code == 404
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_a_search_that_fails_leaves_the_run_readable(seen):
     http, controller, _ = seen
     with controller.store.connect() as db:
@@ -122,7 +122,6 @@ def test_a_search_that_fails_leaves_the_run_readable(seen):
     assert http.get(f"/api/runs/{RUN}").status_code == 200
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_search_route_filters(seen):
     http, controller, earlier = seen
     other = add_failure(controller.store, repo="o/other", names=("nightly.yml", "a", "b"), head=sha("3"))
@@ -142,7 +141,6 @@ def test_search_route_filters(seen):
 # ---------------------------------------------------------------- delete
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_delete_stores_a_request_and_worker_applies_it(seen, caplog):
     http, controller, earlier = seen
     store = controller.store
@@ -166,7 +164,6 @@ def test_delete_stores_a_request_and_worker_applies_it(seen, caplog):
     assert len(store.rows("SELECT id FROM failure_records")) == 2
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_delete_is_applied_with_the_memory_off(seen):
     http, controller, _ = seen
     controller.failure_memory_days = 0
@@ -175,7 +172,6 @@ def test_delete_is_applied_with_the_memory_off(seen):
     assert controller.store.rows("SELECT 1 FROM failure_records") == []
 
 
-@pytest.mark.xfail(reason="pending: dashboard")
 def test_delete_is_refused_without_the_dashboard_write_guard(seen):
     http, controller, _ = seen
     settings = controller.store.rows("SELECT * FROM settings ORDER BY key")

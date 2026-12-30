@@ -24,7 +24,7 @@ function render(results, fields = {}) {
 const links = html => [...html.matchAll(/<a\b[^>]*\bhref="([^"]*)"/g)].map(match => match[1]);
 const tags = html => new Set([...html.matchAll(/<\/?([a-z0-9-]+)/gi)].map(match => match[1].toLowerCase()));
 
-test('text of a record is never markup, an attribute or a link', {todo: 'pending: panel'}, () => {
+test('text of a record is never markup, an attribute or a link', () => {
   const hostile = '<script>alert(1)</script><img src=x onerror=alert(1)>" onclick="alert(1) javascript:alert(1)';
   const plain = render([record(), record({source: 'lane'})]);
   const text = {workflow: hostile, job: hostile, step: hostile, klass: hostile, checks: [hostile], excerpt: hostile, attempt_id: hostile};
@@ -41,18 +41,18 @@ test('text of a record is never markup, an attribute or a link', {todo: 'pending
   assert.match(render([record({excerpt: '<b>x</b>'})]), /<pre[^>]*>&lt;b&gt;x&lt;\/b&gt;<\/pre>/);
 });
 
-test('a commit link needs a 40-hex id and a valid repository', {todo: 'pending: panel'}, () => {
+test('a commit link needs a 40-hex id and a valid repository', () => {
   const url = 'https://github.com/example/atlas/commit/' + 'b'.repeat(40);
   assert.ok(links(render([record()])).includes(url));
   for (const commit of ['b'.repeat(39), 'b'.repeat(41), 'B'.repeat(40), 'b'.repeat(39) + '/', 'b'.repeat(40) + '\n', '../settings', '']) {
-    const html = render([record({fix: {kind: 'push', ref: '', commit, summary: ''}})]);
+    const html = render([record({head: commit, fix: {kind: 'push', ref: '', commit, summary: ''}})]);
     assert.ok(!links(html).some(href => href.includes('/commit/')), JSON.stringify(commit));
   }
   for (const repo of ['example', 'example/..', 'a/b/c', 'example/atlas?x', 'example/atlas"'])
     assert.ok(!links(render([record({repo})])).some(href => href.startsWith('https:')), repo);
 });
 
-test('a run is linked only while it is retained', {todo: 'pending: panel'}, () => {
+test('a run is linked only while it is retained', () => {
   const id = '1'.repeat(32);
   assert.ok(links(render([record()])).includes('?view=runs&amp;run=' + id) || links(render([record()])).includes('?view=runs&run=' + id));
   const gone = render([record({run_retained: false})]);
@@ -63,7 +63,7 @@ test('a run is linked only while it is retained', {todo: 'pending: panel'}, () =
   assert.doesNotMatch(render([record({source: 'lane', run_id: '', run_retained: false})]), /no longer retained/i);
 });
 
-test('each way of being fixed is named, with its summary', {todo: 'pending: panel'}, () => {
+test('each way of being fixed is named, with its summary', () => {
   const fixed = (kind, summary = '') => render([record({fix: {kind, ref: 'attempt-1', commit: 'b'.repeat(40), summary}})]);
   assert.match(fixed('push'), /pushed commit/i);
   assert.match(fixed('rerun'), /re-run/i);
@@ -72,20 +72,20 @@ test('each way of being fixed is named, with its summary', {todo: 'pending: pane
   assert.match(render([record({outcome: 'unresolved', fix: null})]), /not resolved/i);
 });
 
-test('a text match is not presented as the same failure', {todo: 'pending: panel'}, () => {
+test('a text match is not presented as the same failure', () => {
   assert.match(render([record()]), /same failure/i);
   const similar = render([record({match: 'text', score: -3})]);
   assert.doesNotMatch(similar, /same failure/i);
   assert.match(similar, /similar text/i);
 });
 
-test('a lane record shows its class and checks', {todo: 'pending: panel'}, () => {
+test('a lane record shows its class and checks', () => {
   const html = render([record({source: 'lane', run_id: '', workflow: '', job: '', step: '', klass: 'own', checks: ['lint', 'unit']})]);
   assert.match(html, /own/);
   assert.match(html, /lint, unit/);
 });
 
-test('the empty state, the reason and the unavailable index are said', {todo: 'pending: panel'}, () => {
+test('the empty state, the reason and the unavailable index are said', () => {
   assert.match(render([]), /no earlier failure/i);
   assert.match(render([], {reason: 'The records could not be read.'}), /The records could not be read\./);
   assert.match(render([], {index: 'unavailable'}), /search index is unavailable/i);
