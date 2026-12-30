@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel
 
 from localci.agent_service import AgentService
 from localci.agent_tokens import AgentTokenStore, AuditAction, VerifiedToken
+from localci.failure_search import QUERY_CHARS
 
 MOUNT = "/api/agent/v1"
 EDITOR_MOUNT = f"{MOUNT}/editor"
@@ -264,6 +265,30 @@ def register_agent_api(main_app, controller, token_store: AgentTokenStore) -> No
     ):
         audit(token, request, "read")
         return svc.get_lane_attempt(attempt_id)
+
+    @router.get("/failures/similar")
+    def find_similar_failures(
+        request: Request,
+        run_id: str | None = None,
+        attempt_id: str | None = None,
+        query: str | None = Query(None, max_length=QUERY_CHARS),
+        repo: str | None = None,
+        workflow: str | None = None,
+        outcome: Literal["resolved", "unresolved"] | None = None,
+        limit: int = 5,
+        svc: AgentService = Depends(service),
+        token: VerifiedToken = Depends(require_token),
+    ):
+        audit(token, request, "read")
+        return svc.find_similar_failures(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            query=query,
+            repo=repo,
+            workflow=workflow,
+            outcome=outcome,
+            limit=limit,
+        )
 
     @router.post("/repos/{owner}/{repo}/lanes/{lane_id}/promote")
     def promote_lane(

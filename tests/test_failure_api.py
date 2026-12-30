@@ -189,7 +189,6 @@ def test_delete_is_refused_without_the_dashboard_write_guard(seen):
 # ---------------------------------------------------------------- agents
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_tool_is_listed_with_fixed_description(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
@@ -209,7 +208,6 @@ def test_tool_is_listed_with_fixed_description(seen):
     }
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_route_and_tool_need_read_scope(seen):
     http, controller, _ = seen
     writer, _ = tokens(controller, "write-runs")
@@ -221,7 +219,6 @@ def test_route_and_tool_need_read_scope(seen):
     assert http.get(AGENT, params={"run_id": RUN}).status_code == 401
 
 
-@pytest.mark.xfail(reason="pending: agents")
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -241,7 +238,6 @@ def test_route_and_tool_return_the_same_envelope(seen, arguments):
     assert json.loads(result["content"][0]["text"]) == response.json()
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_envelope_has_untrusted_true_and_the_fixed_notice(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
@@ -256,7 +252,6 @@ def test_envelope_has_untrusted_true_and_the_fixed_notice(seen):
     }
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_exactly_one_reference_is_required(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
@@ -269,7 +264,6 @@ def test_exactly_one_reference_is_required(seen):
         assert "Give exactly one of run_id, attempt_id or query" in result["content"][0]["text"]
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_an_unknown_reference_is_404_for_agents(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
@@ -279,7 +273,6 @@ def test_an_unknown_reference_is_404_for_agents(seen):
         assert refused.json()["detail"].startswith("Unknown ")
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_hostile_excerpt_stays_inside_results(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
@@ -298,7 +291,6 @@ def test_hostile_excerpt_stays_inside_results(seen):
     assert listed_tools(http, controller, reader)[TOOL]["description"] == description
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_call_is_audited_as_read(seen):
     http, controller, _ = seen
     reader, token_id = tokens(controller, "read")
@@ -309,7 +301,6 @@ def test_call_is_audited_as_read(seen):
     assert reads == [("read", "/agent/mcp/", TOOL)]
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_no_agent_route_or_tool_deletes_records(seen):
     http, controller, _ = seen
     token, _ = tokens(controller, "read", "write-config", "write-runs")
@@ -324,7 +315,6 @@ def test_no_agent_route_or_tool_deletes_records(seen):
     assert len(controller.store.rows("SELECT 1 FROM failure_records")) >= count
 
 
-@pytest.mark.xfail(reason="pending: agents")
 def test_no_secret_shaped_key_in_payload(seen):
     http, controller, _ = seen
     reader, _ = tokens(controller, "read")
