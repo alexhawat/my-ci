@@ -335,16 +335,19 @@ def register_dashboard(app, controller, repo_name, get_run):
     # ------------------------------------------------------------------ failure memory
     # The records' text is CI output: every answer is the envelope of ``failure_search``.
 
+    def similar_failures(**reference: str):
+        try:
+            return failure_search.find(controller, **reference)
+        except failure_search.UnknownReference as exc:
+            raise HTTPException(404, str(exc)) from None
+
     @app.get("/api/runs/{rid}/similar-failures")
     def run_similar_failures(rid: str):
-        return failure_search.find(controller, run_id=get_run(rid)["id"])
+        return similar_failures(run_id=get_run(rid)["id"])
 
     @app.get("/api/lanes/attempts/{attempt_id}/similar-failures")
     def attempt_similar_failures(attempt_id: str):
-        try:
-            return failure_search.find(controller, attempt_id=attempt_id)
-        except failure_search.UnknownReference as exc:
-            raise HTTPException(404, str(exc)) from None
+        return similar_failures(attempt_id=attempt_id)
 
     @app.get("/api/failure-memory")
     def search_failures(

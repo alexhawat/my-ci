@@ -169,13 +169,15 @@ def similar(
         query = match_query(text)
     if query and len(found) < limit and _index(store) == "fts5":
         listed = {record["id"] for record in found}
+        # Ties go by id: ``last_seen`` is stored after the excerpt, so reading it for every
+        # match would load all of their text.
         ranked = store.rows(
             f"""SELECT f.*,m.score FROM (
                 SELECT f.id,bm25(failure_records_fts,4.0,3.0,1.0,2.0) AS score
                 FROM failure_records_fts JOIN failure_records AS f ON f.id=failure_records_fts.rowid
                 WHERE failure_records_fts MATCH ? AND {clauses}
-                ORDER BY score,f.last_seen DESC,f.id DESC LIMIT ?
-            ) AS m JOIN failure_records AS f ON f.id=m.id ORDER BY m.score,f.last_seen DESC,f.id DESC""",
+                ORDER BY score,f.id DESC LIMIT ?
+            ) AS m JOIN failure_records AS f ON f.id=m.id ORDER BY m.score,f.id DESC""",
             (query, *args, limit + len(found)),
         )
         found += [{**record, "match": "text"} for record in ranked if record["id"] not in listed]
