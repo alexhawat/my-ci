@@ -21,7 +21,6 @@ from failure_support import (
     sha,
 )
 
-pytestmark = pytest.mark.xfail(reason="pending: search")
 RUN = "1" * 32
 OTHER = "E   KeyError: 'invoice'"
 
@@ -225,7 +224,8 @@ def test_match_query_quotes_at_most_32_distinct_tokens():
     query = search.match_query('Expected "rows" OR rows NEAR(x)')
     assert query == '"expected" OR "rows" OR "or" OR "near" OR "x"'
     assert search.match_query("  - * ") == ""
-    query = search.match_query(" ".join(f"word_{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(90)))
+    lines = "\n".join(f"error word_{line}a word_{line}b word_{line}c word_{line}d" for line in "abcdefghijkl")
+    query = search.match_query(lines)
     assert query.count(" OR ") == 31
     # A placeholder of the normalizer stands for any value, so it would match everything.
     assert search.match_query("took 3.2s at 2026-01-02T03:04:05Z in /tmp/a/b") == '"took" OR "at" OR "in"'
