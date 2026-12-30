@@ -51,7 +51,6 @@ def swept(tmp_path):
 # ---------------------------------------------------------------- runs
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_green_rerun_of_the_same_head_resolves_as_rerun(swept):
     add_run(swept.store, "red", events=FAILING)
     swept.sweep(NOW)
@@ -63,7 +62,6 @@ def test_a_green_rerun_of_the_same_head_resolves_as_rerun(swept):
     assert row["resolved"] == NOW + 100
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_green_run_of_another_head_resolves_as_push(swept):
     add_run(swept.store, "red", events=FAILING)
     add_run(swept.store, "green", state="success", head=sha("c"), finished=NOW + 100)
@@ -72,7 +70,6 @@ def test_a_green_run_of_another_head_resolves_as_push(swept):
     assert fix_of(record(swept.store)) == ("resolved", "push", "green", sha("c"), "")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_an_earlier_green_run_resolves_nothing(swept):
     add_run(swept.store, "green", state="success", head=sha("c"), finished=NOW - 100)
     add_run(swept.store, "red", events=FAILING)
@@ -80,7 +77,6 @@ def test_an_earlier_green_run_resolves_nothing(swept):
     assert fix_of(record(swept.store)) == UNRESOLVED
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_failure_that_comes_back_is_unresolved_again(swept):
     add_run(swept.store, "red", events=FAILING)
     add_run(swept.store, "green", state="success", attempt=2, finished=NOW + 100)
@@ -93,7 +89,6 @@ def test_a_failure_that_comes_back_is_unresolved_again(swept):
     assert (row["occurrences"], row["resolved"]) == (2, None)
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_green_run_of_another_pull_request_resolves_nothing(swept):
     add_run(swept.store, "red", events=FAILING)
     add_run(swept.store, "green", state="success", pr=8, finished=NOW + 100)
@@ -107,7 +102,6 @@ def test_green_run_of_another_pull_request_resolves_nothing(swept):
 
 @pytest.mark.parametrize("state", ["green", "merged"])
 @pytest.mark.parametrize("kind", ["fix", "base-fix"])
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_head_a_fix_pushed_resolves_as_agent_fix(swept, state, kind):
     add_attempt(swept.store, "a1", kind=kind, head_after=sha("c"), summary="Sort the imports")
     set_lane_pr(swept.store, 9, "waiting", sha("c"))
@@ -118,7 +112,6 @@ def test_a_head_a_fix_pushed_resolves_as_agent_fix(swept, state, kind):
     assert fix_of(record(swept.store)) == ("resolved", "agent-fix", "a1", sha("c"), "Sort the imports")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_every_failure_of_the_pull_request_is_resolved_by_the_fix_that_went_green(swept):
     add_attempt(swept.store, "a1", head_after=sha("c"))
     add_attempt(swept.store, "a2", head=sha("c"), head_after=sha("d"), klass="own", finished=NOW + 50)
@@ -127,7 +120,6 @@ def test_every_failure_of_the_pull_request_is_resolved_by_the_fix_that_went_gree
     assert [fix_of(r)[1:4] for r in records(swept.store)] == [("agent-fix", "a2", sha("d"))] * 2
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_the_fix_summary_is_redacted_and_cut_to_600_bytes(swept):
     add_attempt(swept.store, "a1", head_after=sha("c"), summary=f"\x1b[1mUse {SECRET} " + "é" * 600)
     set_lane_pr(swept.store, 9, "green", sha("c"))
@@ -137,7 +129,6 @@ def test_the_fix_summary_is_redacted_and_cut_to_600_bytes(swept):
     assert 590 < len(summary.encode()) <= 600
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_green_at_its_own_head_after_a_rerun_resolves_as_rerun(swept):
     add_attempt(swept.store, "a1", kind="rerun", klass="flaky", outcome="rerun-requested")
     set_lane_pr(swept.store, 9, "green", sha("a"))
@@ -145,7 +136,6 @@ def test_green_at_its_own_head_after_a_rerun_resolves_as_rerun(swept):
     assert fix_of(record(swept.store)) == ("resolved", "rerun", "a1", "", "")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_rerun_followed_by_another_attempt_on_the_head_fixed_nothing(swept):
     add_attempt(swept.store, "a1", kind="rerun", klass="flaky", outcome="rerun-requested")
     add_attempt(swept.store, "a2", outcome="error", finished=NOW + 60)
@@ -154,7 +144,6 @@ def test_a_rerun_followed_by_another_attempt_on_the_head_fixed_nothing(swept):
     assert [fix_of(r) for r in records(swept.store)] == [UNRESOLVED] * 2
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_green_at_an_updates_head_resolves_as_update(swept):
     add_attempt(swept.store, "a1", kind="update", klass="stale", head_after=sha("c"), outcome="updated")
     set_lane_pr(swept.store, 9, "green", sha("c"))
@@ -162,7 +151,6 @@ def test_green_at_an_updates_head_resolves_as_update(swept):
     assert fix_of(record(swept.store)) == ("resolved", "update", "a1", sha("c"), "")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_green_at_a_head_no_attempt_made_resolves_as_push(swept):
     add_attempt(swept.store, "a1", outcome="no-change")
     set_lane_pr(swept.store, 9, "green", sha("c"))
@@ -170,7 +158,6 @@ def test_green_at_a_head_no_attempt_made_resolves_as_push(swept):
     assert fix_of(record(swept.store)) == ("resolved", "push", sha("c"), sha("c"), "")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_agent_fix_wins_over_push_for_the_same_head(swept):
     # The attempt's end was never read, but the head it was about to push is recorded.
     add_attempt(swept.store, "a1", head_after=sha("c"), outcome="no-verdict", summary="")
@@ -179,7 +166,6 @@ def test_agent_fix_wins_over_push_for_the_same_head(swept):
     assert fix_of(record(swept.store))[1:4] == ("agent-fix", "a1", sha("c"))
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_red_head_a_fix_made_is_not_its_own_fix(swept):
     add_attempt(swept.store, "a1", head_after=sha("c"))
     add_attempt(swept.store, "a2", kind="fix", head=sha("c"), outcome="error", finished=NOW + 60)
@@ -190,7 +176,6 @@ def test_a_red_head_a_fix_made_is_not_its_own_fix(swept):
     assert fix_of(second) == UNRESOLVED
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_a_staging_fix_is_followed_to_the_pull_request_it_opened(swept):
     fm = memory()
     add_attempt(
@@ -206,7 +191,6 @@ def test_a_staging_fix_is_followed_to_the_pull_request_it_opened(swept):
     assert (row["pr"], row["fix_kind"], row["fix_ref"]) == (12, "agent-fix", "a1")
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_unresolved_stays_unresolved_when_pull_request_closes(swept):
     add_attempt(swept.store, "a1", outcome="error")
     set_lane_pr(swept.store, 9, "released", sha("c"))
@@ -216,7 +200,6 @@ def test_unresolved_stays_unresolved_when_pull_request_closes(swept):
     assert [fix_of(r) for r in records(swept.store)] == [UNRESOLVED] * 2
 
 
-@pytest.mark.xfail(reason="pending: resolution")
 def test_resolution_is_idempotent(swept):
     add_run(swept.store, "red", events=FAILING)
     add_run(swept.store, "green", state="success", attempt=2, finished=NOW + 100)

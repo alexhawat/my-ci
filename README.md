@@ -105,6 +105,7 @@ Review image source revision: `367adc9618feb1d19d307cda87d6316a64ad2a46` (editor
 **Recover data**
 
 - <a id="logs-artifacts-and-retention"></a>[Logs, artifacts, and retention](docs/reference/operations.md#logs-artifacts-and-retention)
+- <a id="failure-records"></a>[Failure records](docs/reference/operations.md#failure-records)
 - <a id="backup-and-recovery"></a>[Backup and recovery](docs/reference/operations.md#backup-and-recovery)
 - <a id="create-an-encrypted-backup"></a>[Create an encrypted backup](docs/reference/operations.md#create-an-encrypted-backup)
 - <a id="rehearse-recovery"></a>[Rehearse recovery](docs/reference/operations.md#rehearse-recovery)

@@ -49,7 +49,6 @@ def case(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_summary_from_primary_report(case, tmp_path):
     findings = [finding(), finding("major", "e" * 64), finding("Trivial", "d" * 64), finding("odd", "c" * 64)]
     write_review(tmp_path, "r1", findings, verdict="approve")
@@ -69,7 +68,6 @@ def test_summary_from_primary_report(case, tmp_path):
     assert note(case.store) == ""
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_a_failed_review_run_keeps_its_summary_too(case, tmp_path):
     case.store.execute("DELETE FROM runs")
     add_run(case.store, "r2", state="failure", review={"state": "failure"}, message="mergeCraft: failure")
@@ -78,7 +76,6 @@ def test_a_failed_review_run_keeps_its_summary_too(case, tmp_path):
     assert [(r["run_id"], r["verdict"]) for r in summaries(case.store)] == [("r2", "request_changes")]
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_a_report_without_an_evidence_packet_has_no_verdict(case, tmp_path):
     write_review(tmp_path, "r1", [], verdict=None)
     case.sweep()
@@ -86,7 +83,6 @@ def test_a_report_without_an_evidence_packet_has_no_verdict(case, tmp_path):
     assert (row["verdict"], row["finding_count"], row["severities"]) == ("", 0, "{}")
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_at_most_100_fingerprints(case, tmp_path):
     write_review(tmp_path, "r1", [finding(fingerprint=f"{n:064x}") for n in range(130)])
     case.sweep()
@@ -95,7 +91,6 @@ def test_at_most_100_fingerprints(case, tmp_path):
     assert json.loads(row["fingerprints"]) == [f"{n:064x}" for n in range(100)]
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_no_finding_text_is_stored(case, tmp_path):
     findings = [
         finding(severity="SEVERITY MARKER"),
@@ -112,7 +107,6 @@ def test_no_finding_text_is_stored(case, tmp_path):
 
 
 @pytest.mark.parametrize("report", ["missing", "oversized", "invalid"])
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_missing_or_oversized_report_stores_nothing_and_marks_source(case, tmp_path, report):
     if report != "missing":
         path = write_review(tmp_path, "r1", [finding()]) / "mergecraft.json"
@@ -123,7 +117,6 @@ def test_missing_or_oversized_report_stores_nothing_and_marks_source(case, tmp_p
     assert case.sweep() == 0
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_a_missing_report_does_not_lose_the_failure_record(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -135,7 +128,6 @@ def test_a_missing_report_does_not_lose_the_failure_record(tmp_path):
 
 
 @pytest.mark.parametrize("review", [{"state": "skipped"}, {"state": "error", "never_started": True}])
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_a_review_that_never_ran_is_not_a_capture_error(tmp_path, review):
     fm = memory()
     c = make_controller(tmp_path)
@@ -145,7 +137,6 @@ def test_a_review_that_never_ran_is_not_a_capture_error(tmp_path, review):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: review summaries")
 def test_summary_survives_prune(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)

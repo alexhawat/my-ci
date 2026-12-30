@@ -10,9 +10,12 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Callable
+from pathlib import Path
 
 from localci.log_context import log_context
+from localci.review_evidence import SEVERITY_RANK, primary_evidence, read_json
 from localci.runner import sanitize
 from localci.store import FAILURE_MEMORY_DAYS
 
@@ -30,6 +33,8 @@ FALLBACK_ANCHORS = 5
 RUN_RECORDS = 20
 NAME_CHARS = 200
 CHECK_NAMES = 50
+SUMMARY_BYTES = 600
+FINGERPRINTS = 100
 
 # A line that matches one of these says what went wrong.
 ERROR_LINES = tuple(
@@ -220,47 +225,170 @@ def attach_lane_excerpt(
         store.mark_failure_captured(db, "attempt", attempt_id, now)
 
 
+def review_summary(directory: Path, secrets: list[str]) -> dict:
+    """The verdict, counts and fingerprints of the review in ``directory``. Only values of a
+    known form are kept, so no text of a finding is. Raises when there is no readable report."""
+    findings, _ = primary_evidence(directory)
+    try:
+        packet = read_json(directory / "mergecraft-evidence.json", 10_000_000)
+    except (ValueError, OSError):
+        packet = None
+    verdict = str((packet if isinstance(packet, dict) else {}).get("agent_terminal_verdict") or "")
+    severities = Counter(
+        severity if severity in SEVERITY_RANK else "unknown"
+        for severity in (str(item.get("severity")).casefold() for item in findings)
+    )
+    fingerprints = [str(item.get("fingerprint")) for item in findings]
+    return {
+        "verdict": sanitize(verdict, secrets) if re.fullmatch(r"[A-Za-z_-]{1,40}", verdict) else "",
+        "finding_count": len(findings),
+        "severities": json.dumps(severities, sort_keys=True),
+        "fingerprints": json.dumps(
+            [value for value in fingerprints if re.fullmatch(r"[0-9a-f]{16,128}", value)][:FINGERPRINTS]
+        ),
+    }
+
+
+# ---------------------------------------------------------------- what fixed it
+
+
+def resolve(store, now: float, redaction: Callable[[str], list[str]]):
+    """Mark the records whose pull request has since gone green, from stored rows only."""
+    fixes = _run_fixes(store)
+    # A fix of the staging branch gets its pull request's number only when it is pushed.
+    store.execute(
+        """UPDATE OR IGNORE failure_records SET pr=(SELECT number FROM lane_attempts WHERE id=attempt_id)
+        WHERE id IN (SELECT f.id FROM lane_attempts AS a CROSS JOIN failure_records AS f
+            ON f.repo=a.repo AND f.pr=0 AND f.source='lane' AND f.attempt_id=a.id
+            WHERE a.kind='base-fix' AND a.number>0)"""
+    )
+    for record in store.rows(
+        # From the pull requests to their records: a record's own columns are not indexed.
+        """SELECT f.id,f.repo,f.pr,f.head,p.head AS green FROM lane_prs AS p CROSS JOIN failure_records AS f
+        ON f.repo=p.repo AND f.pr=p.number
+        WHERE p.state IN ('green','merged') AND p.head!='' AND f.source='lane' AND f.outcome='unresolved'"""
+    ):
+        attempts = store.rows(
+            "SELECT * FROM lane_attempts WHERE repo=? AND number=? AND outcome!='retry' ORDER BY started,rowid",
+            (record["repo"], record["pr"]),
+        )
+        fix = lane_fix(record["head"], record["green"], attempts)
+        if fix:
+            summary = _fix_summary(fix.pop("summary"), record["repo"], redaction)
+            fixes.append({"id": record["id"], **fix, "summary": summary, "resolved": now})
+    if fixes:
+        store.resolve_failure_records(fixes)
+
+
+def _run_fixes(store) -> list[dict]:
+    """The first green run after each failure decides: the same head means a re-run."""
+    return [
+        {
+            "id": row["id"],
+            "kind": "rerun" if row["green"] == row["head"] else "push",
+            "ref": row["run_id"],
+            "commit": "" if row["green"] == row["head"] else row["green"],
+            "summary": "",
+            "resolved": row["finished"],
+        }
+        for row in store.rows(
+            """SELECT f.id,f.head,r.id AS run_id,r.head AS green,r.finished
+            FROM (SELECT DISTINCT repo,pr FROM runs WHERE state='success') AS g
+            CROSS JOIN failure_records AS f ON f.repo=g.repo AND f.pr=g.pr
+            JOIN runs AS r ON r.id=(SELECT id FROM runs WHERE repo=f.repo AND pr=f.pr AND state='success'
+                AND finished>f.last_seen ORDER BY finished,rowid LIMIT 1)
+            WHERE f.source='run' AND f.outcome='unresolved'"""
+        )
+    ]
+
+
+def lane_fix(head: str, green: str, attempts: list[dict]) -> dict | None:
+    """What turned a lane pull request that failed at ``head`` green at ``green``."""
+    if green == head:
+        # Only a re-run that nothing else followed can have fixed the same head.
+        last = next((item for item in reversed(attempts) if item["head_before"] == head), None)
+        if last and last["kind"] == "rerun" and last["outcome"] != "error":
+            return {"kind": "rerun", "ref": last["id"], "commit": "", "summary": ""}
+        return None
+    made = [item for item in attempts if item["head_after"] == green]
+    for kind, kinds in (("agent-fix", ("fix", "base-fix")), ("update", ("update",))):
+        for item in made:
+            if item["kind"] in kinds:
+                summary = item["summary"] if kind == "agent-fix" else ""
+                return {"kind": kind, "ref": item["id"], "commit": green, "summary": summary}
+    return {"kind": "push", "ref": green, "commit": green, "summary": ""}
+
+
+def _fix_summary(text: str, repo: str, redaction: Callable[[str], list[str]]) -> str:
+    if not text:
+        return ""
+    try:
+        clean = sanitize(text, redaction(repo))
+    except Exception as exc:
+        log.warning(
+            "No fix summary for a failure record (%s)",
+            type(exc).__name__,
+            extra=log_context("failure-memory", repo=repo),
+        )
+        return ""
+    return clean.encode(errors="replace")[:SUMMARY_BYTES].decode(errors="ignore")
+
+
 # ---------------------------------------------------------------- the sweep
 
 
 def capture(controller, now: float) -> int:
     """Record the finished runs and lane attempts not read yet, before the prune can delete
-    them, and return how many were read. A source that cannot be read is marked with the
-    kind of error and logged once; its text is in neither."""
+    them, then what fixed the earlier ones. Returns how many sources were read. One that
+    cannot be read is marked with the kind of error and logged once; its text is in neither."""
     if not controller.failure_memory_days:
         return 0
     store = controller.store
-    sources: list[tuple[str, dict, Callable]] = [
-        *(("run", run, _capture_run) for run in store.uncaptured_runs(SWEEP)),
-        *(("attempt", attempt, _capture_attempt) for attempt in store.uncaptured_attempts(SWEEP)),
+    sources = [
+        *(("run", run) for run in store.uncaptured_runs(SWEEP)),
+        *(("attempt", attempt) for attempt in store.uncaptured_attempts(SWEEP)),
     ]
     sources = sorted(sources, key=lambda source: source[1]["finished"])[:SWEEP]
-    for kind, row, read in sources:
+    for kind, row in sources:
         try:
-            records = read(controller, row)
+            if kind == "run":
+                records, summary, note = _read_run(controller, row)
+            else:
+                secrets = controller.redaction(row["repo"])
+                records, summary, note = [attempt_record(row, secrets, row["finished"])], None, ""
             with store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 store.add_failure_records(db, records)
-                store.mark_failure_captured(db, kind, row["id"], now)
+                if summary:
+                    store.add_review_summary(db, summary)
+                store.mark_failure_captured(db, kind, row["id"], now, note)
         except Exception as exc:
             note = type(exc).__name__
+            with store.connect() as db:
+                store.mark_failure_captured(db, kind, row["id"], now, note)
+        if note:
             log.warning(
-                "No failure record for %s %s (%s)",
+                "The failure memory could not read all of %s %s (%s)",
                 kind,
                 row["id"],
                 note,
                 extra=log_context("failure-memory", repo=row["repo"]),
             )
-            with store.connect() as db:
-                store.mark_failure_captured(db, kind, row["id"], now, note)
+    resolve(store, now, controller.redaction)
     return len(sources)
 
 
-def _capture_run(controller, run: dict) -> list[dict]:
-    if run["state"] not in ("failure", "error"):
-        return []
-    return run_records(run, controller.reports(run), controller.redaction(run["repo"]))
-
-
-def _capture_attempt(controller, attempt: dict) -> list[dict]:
-    return [attempt_record(attempt, controller.redaction(attempt["repo"]), attempt["finished"])]
+def _read_run(controller, run: dict) -> tuple[list[dict], dict | None, str]:
+    secrets = controller.redaction(run["repo"])
+    records = []
+    if run["state"] in ("failure", "error"):
+        records = run_records(run, controller.reports(run), secrets)
+    review = next((step for step in json.loads(run["steps"]) if step["name"] == "mergeCraft"), None)
+    if review is None or review["state"] == "skipped" or review.get("never_started"):
+        return records, None, ""
+    try:
+        summary = review_summary(controller.root / "artifacts" / run["id"], secrets)
+    except (ValueError, TypeError, OSError) as exc:
+        return records, None, f"review: {type(exc).__name__}"
+    fields = {name: run[name] for name in ("repo", "pr", "head")}
+    return records, {**summary, **fields, "run_id": run["id"], "created": run["finished"]}, ""
