@@ -925,7 +925,7 @@ test('Add lane offers templates; Dependency updates fills a lane that saves in t
     id: 'deps-2', enabled: true, paused: false, staging_branch: 'deps-staging', target_branch: '', create_branch: true,
     match: [{authors: ['dependabot[bot]', 'renovate[bot]'], labels: [], title_regex: '', head_prefix: ''}],
     green: {ignore_checks: []}, merge: {method: 'squash', delete_branch: true},
-    fix: {enabled: false, max_attempts: 3, max_usd_per_attempt: 2, daily_usd: 10, deny_paths: ['.github/workflows/'], max_files: 30, max_bytes: 200000, base_wide_threshold: 3},
+    fix: {enabled: false, max_attempts: 3, max_usd_per_attempt: 2, daily_usd: 10, deny_paths: ['.github/workflows/'], max_files: 30, max_bytes: 200000, base_wide_threshold: 3, precedents: 'off'},
     promote: {enabled: true, every_hours: 6, method: 'merge', auto_merge: false},
   }]);
   expect(writes(fixture).map(r => r.method + ' ' + r.path)).toEqual([`PUT /api/repos/${REPO}`]);

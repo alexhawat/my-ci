@@ -525,3 +525,11 @@ test('sync branches my-ci left alone are listed in a notice until they are gone'
     assert.deepEqual(only(laneView(plain, {now: NOW})).notices, []);
   }
 });
+
+test('an attempt says how many precedents it had, and whether the agent got them', {todo:'pending: precedents'}, () => {
+  const text = value => String(lanes.precedentText?.(value));
+  assert.equal(text({mode: 'on', count: 2}), '2 given to the agent');
+  assert.equal(text({mode: 'on', count: 0}), 'None matched');
+  assert.equal(text({mode: 'shadow', count: 1}), '1 found, not given to the agent (shadow)');
+  assert.equal(text(undefined), '');
+});
