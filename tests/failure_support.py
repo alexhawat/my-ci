@@ -175,3 +175,53 @@ def write_review(root, rid: str, findings: list, *, verdict: str | None = "reque
     if verdict is not None:
         (directory / "mergecraft-evidence.json").write_text(json.dumps({"agent_terminal_verdict": verdict}))
     return directory
+
+
+def search_module():
+    """The search under test; its absence is a failed assertion, not an import error."""
+    assert importlib.util.find_spec("localci.failure_search"), "my-ci cannot search its failure records"
+    from localci import failure_search
+
+    return failure_search
+
+
+def add_failure(store, text: str = ERROR, *, names=("ci.yml", "test", "pytest"), **fields) -> int:
+    """A stored record of ``text`` failing at ``names``, with the signature capture gives it."""
+    scope = " / ".join(names)
+    signature, anchors = memory().failure_signature(scope, text)
+    workflow, job, step = names
+    return add_record(
+        store,
+        **{
+            "workflow": workflow,
+            "job": job,
+            "step": step,
+            "scope": scope,
+            "signature": signature,
+            "anchors": "\n".join(anchors),
+            "excerpt": text,
+            "same_repo": 1,
+            **fields,
+        },
+    )
+
+
+def resolved(kind: str = "push", **fields) -> dict:
+    """The columns of a record that something fixed."""
+    return {
+        "outcome": "resolved",
+        "fix_kind": kind,
+        "fix_ref": sha("9"),
+        "fix_commit": sha("9"),
+        "resolved": NOW + 60,
+        **fields,
+    }
+
+
+def drop_index(store):
+    """The database as a SQLite build without FTS5 leaves it."""
+    with store.connect() as db:
+        for name in ("insert", "delete", "update"):
+            db.execute(f"DROP TRIGGER failure_records_fts_{name}")
+        db.execute("DROP TABLE failure_records_fts")
+        db.execute("INSERT OR REPLACE INTO settings VALUES('failure_memory_index','unavailable')")
