@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from localci import failure_search
 from localci.agent_diagnostics import read_run_log, slowest_steps, timing_stats
 from localci.agent_operations import persist_repo_config, retry_pull_request_run
 from localci.dashboard import enrich_run
@@ -286,6 +287,38 @@ class AgentService:
         log content (as ``logs_metadata`` for runs)."""
         self._need("read")
         return self.public_view(lane_attempt(self.controller, attempt_id, with_log=False))
+
+    def find_similar_failures(
+        self,
+        *,
+        run_id: str | None = None,
+        attempt_id: str | None = None,
+        query: str | None = None,
+        repo: str | None = None,
+        workflow: str | None = None,
+        outcome: str | None = None,
+        limit: int = 5,
+    ) -> dict:
+        """Earlier failures like a run's, a lane attempt's or a text, as untrusted excerpts.
+        Reading is all an agent can do with the records: only the dashboard deletes them."""
+        self._need("read")
+        text = (query or "").strip()
+        if sum(map(bool, (run_id, attempt_id, text))) != 1:
+            raise HTTPException(400, "Give exactly one of run_id, attempt_id or query")
+        try:
+            found = failure_search.find(
+                self.controller,
+                run_id=run_id or "",
+                attempt_id=attempt_id or "",
+                text=text,
+                repo=repo,
+                workflow=workflow,
+                outcome=outcome,
+                limit=limit,
+            )
+        except failure_search.UnknownReference as exc:
+            raise HTTPException(404, str(exc)) from None
+        return self.public_view(found)
 
     def promote_lane(self, repo: str, lane: str) -> dict:
         """Ask the worker to promote the lane at its next pass. Pausing, resuming and

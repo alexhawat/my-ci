@@ -4,6 +4,7 @@ import {observedIntervals, runInspector, runObservation} from './investigator.mj
 import {prLink} from './pr-link.mjs';
 import {hasMergecraftVerdict, verdictCardMarkup} from './mergecraft-ui.mjs';
 import {replaceHTML} from './render.mjs';
+import {seenBefore} from './failure-memory.mjs';
 
 export function investigationView({get, api, host, refreshDashboard, esc, badge, date, elapsed, fixed, memory,
   mergecraft = () => false, mergecraftHref = () => '?view=mergecraft'}) {
@@ -61,6 +62,9 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     show('run-steps',dataTable('steps','<tbody>' + list + '</tbody>'));
   }
 
+  // The worker records a run that ended in failure or error, and no other.
+  const recorded = run => run && ['failure','error'].includes(run.state);
+
   function paintRecord(run) {
     record = run;
     get('run-title').textContent = run.title || run.repo + ' #' + run.pr;
@@ -94,6 +98,7 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     ]) + field('Workflow definitions',(run.workflow_sources || []).map(w => esc(w.path) + '<br>' +
       (w.version ? 'Local v' + esc(w.version) : 'GitHub base') + ' · ' + esc(w.source_ref?.slice(0,12) || 'Source unrecorded')).join('<br>') || 'No workflow definitions recorded');
     show('run-metadata',meta);
+    get('run-similar-failures-panel').hidden = !recorded(run);
     paintTiming(run);
     paintObservation();
   }
@@ -191,12 +196,13 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
     record = undefined; reports = {}; events = null; observation = null;
     get('run-title').textContent = 'Run ' + id.slice(0,8);
     get('run-verdict').hidden = true;
-    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-verdict','run-mergecraft-link','run-metadata','run-reports','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
+    for (const name of ['run-observation','run-summary','run-steps','run-timing-context','run-verdict','run-mergecraft-link','run-metadata','run-reports','run-similar-failures','run-artifacts','run-resources','run-log','run-events','log-feedback']) {
       const el = get(name);
       el.replaceChildren();
       htmlByPanel.delete(el);
     }
     get('run-mergecraft-link').hidden = true;
+    get('run-similar-failures-panel').hidden = true;
     for (const panel of get('run-detail').querySelectorAll('details')) panel.open = false;
     get('run-content').hidden = true;
     get('run-detail').scrollTop = 0;
@@ -209,6 +215,7 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
   function visiblePanels() {
     // The reports endpoint also supplies the short diagnostic in the primary observation.
     const panels = ['reports'];
+    if (recorded(record)) panels.push('similar-failures');
     for (const name of ['artifacts','resources']) if (get('run-' + name + '-panel').open) panels.push(name);
     if (get('run-output-panel').open) panels.push(get('log-view').value === 'raw' ? 'log' : 'events');
     return panels;
@@ -216,6 +223,7 @@ export function investigationView({get, api, host, refreshDashboard, esc, badge,
   const inspector = runInspector({get, api, refreshDashboard, visiblePanels, paint:{
     reset, record(run) { paintRecord(run); get('run-content').hidden = false; },
     reports:paintReports, resources:resourceChart,
+    'similar-failures':answer => show('run-similar-failures',seenBefore(answer,{esc,date})),
     events(rows) { events = rows; paintEvents(); },
     log(text) {
       const panel = get('run-log');

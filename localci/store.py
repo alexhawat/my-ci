@@ -95,6 +95,8 @@ FAILURE_INDEX_SCHEMA = (
         VALUES(new.id,new.scope,new.anchors,new.excerpt,new.fix_summary);
     END""",
 )
+# ``settings`` key of a dashboard request to delete a repository's failure records.
+FAILURE_DELETE = "failure_memory_delete:"
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
 UPSERT_LANE_PR = """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
@@ -810,10 +812,12 @@ class Store:
 
     def purge_failure_records(self, repo: str) -> int:
         """Delete a repository's records and review summaries, and return how many records
-        went. The capture markers stay, so a run still retained is not recorded again."""
+        went. The capture markers stay, so a run still retained is not recorded again. The
+        operator's request to do so, if there is one, is spent in the same transaction."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM review_summaries WHERE repo=?", (repo,))
+            db.execute("DELETE FROM settings WHERE key=?", (FAILURE_DELETE + repo,))
             return db.execute("DELETE FROM failure_records WHERE repo=?", (repo,)).rowcount
 
     def reclaim_space(self):
