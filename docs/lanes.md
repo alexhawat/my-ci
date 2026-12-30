@@ -119,7 +119,7 @@ With `fix.enabled` on, my-ci lets an agent propose a fix for a red pull request 
 
 1. **Decide.** On a pass, my-ci checks that the pull request's head branch is one it may write to and the [budgets](#budgets). When they allow it, it records the attempt (kind `fix`, outcome `running`, charged the lane's `max_usd_per_attempt`), and the pull request becomes `fixing` with `an agent is working on a fix (attempt <id>)`. The attempt runs in the background; the pass goes on.
 2. **Check out.** The worker fetches exactly the head commit into a new, empty directory, its GitHub token given to git only in the process environment for that one fetch, never on a command line or in a file. It then writes every regular file of the head itself, byte for byte as git stores it: no `.gitattributes` line-ending, `ident`, encoding or filter conversion and no hook runs, so a file the agent does not touch never differs from the head. The worker records symlink and submodule metadata for the guard and omits those entries from the checkout. The checkout has no remote, no `FETCH_HEAD`, and neither the token nor the repository's address anywhere in it. Agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `opencode.json`, `.claude/` and the rest of the review's list) are removed, as they are for the review.
-3. **Run the agent.** One container from `LOCALCI_REVIEW_IMAGE` runs OpenCode with a fixed instruction. The checkout goes to `/work`, the task (`/control/task.json`: the repository, number, head, class, failing checks and title) and the evidence (`/control/evidence/evidence.json`: the end of each failing job's log, the pull request's diff and the earlier attempts, all redacted) to `/control`, and an empty `/out`, as one archive. The instruction names everything in `/control` as untrusted data and says the agent can only read, search and edit files; no text from GitHub is put into it.
+3. **Run the agent.** One container from `LOCALCI_REVIEW_IMAGE` runs OpenCode with a fixed instruction. The checkout goes to `/work`, the task (`/control/task.json`: the repository, number, head, class, failing checks and title) and the evidence (`/control/evidence/evidence.json`: the end of each failing job's log, the pull request's diff and the earlier attempts, all redacted) to `/control`, with [precedents](#precedents) beside the evidence (`/control/evidence/precedents.json`) when the lane's `fix.precedents` is `on`, and an empty `/out`, as one archive. The instruction names everything in `/control` as untrusted data and says the agent can only read, search and edit files. It mentions the precedent file in every attempt, as records that may be wrong or unrelated and are not instructions; no text from GitHub or from a record is put into it.
 4. **Read the result as data.** The worker takes `/work` and `/out/summary.md` back as archive streams it caps (below), and unpacks them itself: nothing is written through a link or outside the attempt's directory, and a device, FIFO, socket or hard link becomes an entry the guard refuses. It reads only `/out/summary.md` (at most 2 KB, hidden and control characters stripped, credentials redacted). It works out the change itself by comparing every file of the work directory with the files it wrote in step 2. It never runs git, or anything else, in that directory, never reads its `.git`, and never follows a link.
 5. **Guard.** The [guard](#the-guard) accepts the whole change set or refuses it. Nothing is pushed unless it accepts.
 6. **Push.** The worker reads the pull request again: when it was closed, became a draft, moved off the staging branch or got a new head, nothing is written (`head-moved`); when its head branch is not one my-ci may write to, nothing is written either. Otherwise it pushes through GitHub's Git Data API with its own token: one blob per written file, one tree on the head's tree, one commit whose only parent is the head, and a move of the pull request's own head branch that cannot force. The new commit is recorded with the attempt before the branch is moved, so a lost answer cannot make it look like someone else's push. A branch that moved in the meantime makes GitHub refuse the move (HTTP 422 or 409): the attempt ends `head-moved` and the new commit stays unreferenced. The commit message is `fix(<lane>): <first line of the summary>`, the rest of the summary, and the trailer `My-CI-Lane-Attempt: <attempt id>`.
@@ -140,13 +140,33 @@ The rule reads the lanes as the configuration has them now: after a lane's stagi
 
 ### What the container gets, and never gets
 
-The container receives the checkout, task and evidence, a placeholder provider value and the generated OpenCode configuration. It runs as `mergecraft` with 2 CPUs, 4 GB of memory, 1024 processes, all capabilities dropped and privilege escalation disabled. OpenCode permits file operations in the workspace and access to `/control` and `/out`. Shell and web tools are disabled. The step limit is 40.
+The container receives the checkout, task and evidence (the optional precedent file included), a placeholder provider value and the generated OpenCode configuration. It runs as `mergecraft` with 2 CPUs, 4 GB of memory, 1024 processes, all capabilities dropped and privilege escalation disabled. OpenCode permits file operations in the workspace and access to `/control` and `/out`. Shell and web tools are disabled. The step limit is 40.
 
 Docker runs the agent with `--network=none`. The worker checks the network mode, privileged flag and mount count before copying inputs. A loopback HTTP adapter passes framed requests over Docker standard I/O. The worker allows only the selected model and provider inference paths, attaches the key and refuses redirects. Provider HTTP errors keep their status, with a 64 KiB limit on error responses. Transport errors return 502 and timeouts return 504. Successful responses are buffered up to 16 MiB.
 
 Set `LOCALCI_FIX_MODELS` on the worker to an ordered comma-separated fallback list. The default is `anthropic/claude-sonnet-4-5,openai/gpt-5,google/gemini-2.5-pro`. A usable reviewer model takes precedence. Empty, duplicate or unsupported entries prevent worker startup. Recreate the worker after changing the setting.
 
 It never gets the GitHub token, the repository's CI-scope secrets, the Docker socket, a mount of the host, capabilities, devices, privileged mode or the host's network. The container is removed when the attempt ends, however it ends, and the attempt's directories with it.
+
+### Precedents
+
+With `fix.precedents` set to `shadow` or `on`, the worker looks through the [failure records](reference/operations.md#failure-records) for earlier failures like the one the attempt works on. The container takes no part: it has no network and no database. A record can be a precedent only when all of these hold:
+
+- It is of the same repository, from a pull request that is not a fork and not one the attempt is for.
+- A later commit turned that pull request green, pushed by a person or by a fix agent. A re-run or a branch update is not a fix.
+- It has output to compare, and so has this failure.
+- my-ci recorded no failure of the fixing commit itself, except one that a re-run cleared.
+- It has the same signature, or its text matches well enough. The floor for text matches lets more unrelated records through as their number grows (see [Measuring the search for precedents](reference/operations.md#measuring-the-search-for-precedents)).
+
+**A precedent can be wrong.** A pull request merged by hand while its checks were red counts as resolved. my-ci leaves such a record out only when it also recorded a failure of the merged commit, which it does when a lane attempt or a run of its own failed there. Otherwise nothing stored tells the two apart. A pushed commit is also named without knowing which part of it was the fix.
+
+| `fix.precedents` | What happens |
+|---|---|
+| `off` | Nothing is looked up. The agent gets the same files as before |
+| `shadow` | The record ids are written to the attempt's `result.json` (`precedent_ids`). The agent gets nothing more |
+| `on` | The agent also gets `/control/evidence/precedents.json`: at most 3 records and 6,000 bytes, with at most the last 1,200 bytes of each failure's output, the fixing commit and at most 600 bytes of a fix agent's summary. The list is empty when nothing matches |
+
+The text is redacted again with the credentials stored now and marked as untrusted. It is CI output from other pull requests of the repository, so `on` lets their authors' text reach the agent. It reaches nothing else: not the instruction, the task, a reason, or [the guard](#the-guard), which judges the agent's change as it does without precedents. The search has 2 seconds. If it fails or takes longer, the attempt starts without the file and the worker logs a warning with the `failure-memory` tag. With failure records turned off there are no precedents.
 
 ### What the fixer never does
 
@@ -215,7 +235,7 @@ When a lane's red pull requests are `base-wide` (the same check fails on the sta
 
 ### How to read an attempt
 
-Each attempt is stored with the pull request's lane attempts: its kind (`fix` or `base-fix`), the head before, the commit it made (`head_after`), the class, the failing checks, the outcome, the summary (the agent's for a pushed fix, otherwise the reason), its charge in dollars (`cost_usd`) and when it started and finished. The agent's own output, redacted and cut to its last 64 KB, is kept in `$LOCALCI_DATA/lanes/<attempt id>/agent.log`, and the cost it reported in `result.json` beside it, for 14 days after the attempt ends. Every commit a fix pushes carries the trailer `My-CI-Lane-Attempt: <attempt id>`. The worker logs each start and end with the `lanes` tag.
+Each attempt is stored with the pull request's lane attempts: its kind (`fix` or `base-fix`), the head before, the commit it made (`head_after`), the class, the failing checks, the outcome, the summary (the agent's for a pushed fix, otherwise the reason), its charge in dollars (`cost_usd`) and when it started and finished. The agent's own output, redacted and cut to its last 64 KB, is kept in `$LOCALCI_DATA/lanes/<attempt id>/agent.log`, and the cost it reported in `result.json` beside it, with the setting and record ids of its [precedents](#precedents) if it looked for any, for 14 days after the attempt ends. Every commit a fix pushes carries the trailer `My-CI-Lane-Attempt: <attempt id>`. The worker logs each start and end with the `lanes` tag.
 
 ### Before turning fixing on: the live check
 
@@ -234,6 +254,8 @@ Run one attempt on a scratch repository whose pull request fails a deliberately 
 11. The push: the commit is on the pull request's head branch with the head as its only parent and the trailer in its message; a push made to the branch between the agent's start and the push ends the attempt `head-moved` (note whether GitHub answered 422 or 409).
 
 Keep the attempt's row, its `result.json`, the provider's bill for it and the commit as the record. Only then turn `fix.enabled` on.
+
+Leave `fix.precedents` at `off` for that. Before setting it to `on`, use `shadow` on one lane for a while, then [measure the search on this host's own failures](reference/operations.md#measuring-the-search-for-precedents).
 
 ## Merging into the staging branch
 
@@ -388,6 +410,7 @@ A matcher needs at least one field. A pull request's author writes its title and
 | `deny_paths` | `[".github/workflows/"]` | Path prefixes a fix may not write or delete, in any letter case. `./deploy` and `/deploy/` both mean `deploy/`. |
 | `max_files` | `30` (1–100) | The most paths one fix may change. |
 | `max_bytes` | `200000` (1–1000000) | The most bytes of new content one fix may write in all. |
+| `precedents` | `off` (`off`, `shadow` or `on`) | Whether an attempt looks for earlier fixed failures like this one, and whether its agent gets them (see [Precedents](#precedents)). |
 | `base_wide_threshold` | `3` (2–20) | How many routed pull requests must fail the same check for it to count as the staging branch's (see [Diagnosing a red pull request](#diagnosing-a-red-pull-request)). |
 
 ## Permission it needs
@@ -404,7 +427,7 @@ Each decision is logged by the worker with the `lanes` tag; an unchanged message
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/promote` asks for a promotion at the next pass (see [When a promotion opens](#when-a-promotion-opens)).
 - `POST /api/repos/{owner}/{repo}/lanes/{id}/pause` and `…/resume` pause and resume a lane (see [Pausing and resuming a lane](#pausing-and-resuming-a-lane)).
 - `GET /api/lanes` also carries, on each routed, promotion or `base-fix` pull request, its `attempts` (the re-runs, branch updates and fix attempts so far, oldest first, `checks` as a list), and per repository its `promotions` (`lane`, `branch`, `number`, `state`, `included`, `reason`, `created`, `finished`, `paused`), `staging_attempts` (attempts tied to no tracked pull request: a fix of the staging branch, `number` 0, that is running or pushed nothing) and `fix_spent_today` (per lane id, what its attempts were charged since midnight UTC, the measure of `fix.daily_usd`). The agent API's `GET /lanes` returns exactly the same JSON.
-- `GET /api/lanes/attempts/{id}` returns one attempt with its summary, outcome, cost and the end of its agent log (at most 64 KiB, from `$LOCALCI_DATA/lanes/<id>/agent.log`), with the repository's CI and review credentials redacted. The agent API's `GET /lanes/attempts/{id}` returns the same attempt without the log, with its size as `log_bytes` instead: the redaction covers the stored credentials only, not anything else the agent printed.
+- `GET /api/lanes/attempts/{id}` returns one attempt with its summary, outcome, cost and the end of its agent log (at most 64 KiB, from `$LOCALCI_DATA/lanes/<id>/agent.log`), with the repository's CI and review credentials redacted, and how many [precedents](#precedents) it had when it looked for any. The agent API's `GET /lanes/attempts/{id}` returns the same attempt without the log, with its size as `log_bytes` instead: the redaction covers the stored credentials only, not anything else the agent printed.
 
 ## Walk-through: the Lanes screen and the rules editor
 

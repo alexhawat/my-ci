@@ -38,6 +38,7 @@ from localci.lane_agent import EngineResult as EngineResult
 from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory, reap
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
+from localci.lane_precedents import render
 from localci.lanes import unsafe_branch
 from localci.runner import (
     MIN_SECRET_FRAGMENT,
@@ -916,11 +917,12 @@ class Fixer:
         evidence: dict,
         model: str,
         env: dict[str, str],
+        precedents: dict | None = None,
     ) -> Outcome:
         """Let the agent work on ``head`` and judge the result: ``accepted`` with the patch
         and the agent's summary, or the outcome that ends the attempt here, its summary
         redacted (:func:`redacted`). The work, control and out directories are removed on
-        every path."""
+        every path. ``precedents`` is what :func:`localci.lane_precedents.select` found."""
         secrets = await asyncio.to_thread(self.redaction, repo)
         outcome = await self.attempt(
             attempt,
@@ -932,6 +934,7 @@ class Fixer:
             model=model,
             env=env,
             secrets=secrets,
+            precedents=precedents,
         )
         return redacted(outcome, secrets)
 
@@ -947,6 +950,7 @@ class Fixer:
         model: str,
         env: dict[str, str],
         secrets: list[str],
+        precedents: dict | None = None,
     ) -> Outcome:
         directory = self.directory(attempt)
         work, control, out = directory / "work", directory / "control", directory / "out"
@@ -966,6 +970,8 @@ class Fixer:
             (control / "evidence").mkdir(parents=True)
             (control / "task.json").write_text(json.dumps(task))
             (control / "evidence" / "evidence.json").write_text(json.dumps(evidence))
+            if precedents is not None and lane["fix"]["precedents"] == "on":
+                (control / "evidence" / "precedents.json").write_text(render(precedents), encoding="utf-8")
             out.mkdir()
             limits = Limits(
                 seconds=FIX_SECONDS,
@@ -985,8 +991,11 @@ class Fixer:
             text = sanitize(result.log, secrets).encode()[-LOG_BYTES:]
             await asyncio.to_thread((directory / "agent.log").write_bytes, text)
             # Shown to people only: the container wrote it, so it never lowers a charge.
-            reported = json.dumps({"reported_cost_usd": result.cost_usd})
-            await asyncio.to_thread((directory / "result.json").write_text, reported)
+            reported: dict[str, object] = {"reported_cost_usd": result.cost_usd}
+            if precedents is not None:
+                reported["precedents"] = lane["fix"]["precedents"]
+                reported["precedent_ids"] = [item["record_id"] for item in precedents["results"]]
+            await asyncio.to_thread((directory / "result.json").write_text, json.dumps(reported))
             judged = await self.judge(result, work, out, manifest, lane, secrets)
             return dataclasses.replace(judged, charge_usd=result.charge_usd)
         finally:
