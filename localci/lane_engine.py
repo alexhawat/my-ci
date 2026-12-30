@@ -28,6 +28,7 @@ from typing import Any
 
 import httpx
 
+from localci import failure_memory
 from localci.auto_merge import (
     ADMIN_WARNING,
     MERGE_ALLOWED,
@@ -216,8 +217,11 @@ class LaneEngine:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock: Callable[[], float] = time.time,
+        failure_memory: bool = True,
     ):
         self.store, self.github = store, github
+        # Whether the evidence of a fix also leaves a failure record.
+        self.failure_memory = failure_memory
         # Every promotion time (stamp, interval, created, finished) comes from it.
         self.wall_clock = wall_clock
         # Unused: the fixer starts the fix containers.
@@ -1272,6 +1276,25 @@ class LaneEngine:
         secrets = await asyncio.to_thread(self.fixer.redaction, name)
         return await failure_evidence(self.github, name, pr, failed, secrets=secrets, attempts=history)
 
+    async def remember_failure(self, name: str, attempt: str, evidence: dict):
+        """Keep an excerpt of the failing logs, which are on the host only now. An error
+        here never stops the fix."""
+        if not self.failure_memory:
+            return
+        assert self.fixer is not None
+        try:
+            secrets = [*await asyncio.to_thread(self.fixer.redaction, name), self.fixer.token()]
+            await asyncio.to_thread(
+                failure_memory.attach_lane_excerpt, self.store, attempt, evidence, secrets=secrets
+            )
+        except Exception as exc:
+            log.warning(
+                "No failure excerpt for lane attempt %s (%s)",
+                attempt,
+                type(exc).__name__,
+                extra=log_context("failure-memory", repo=name),
+            )
+
     async def fix_proposal(
         self,
         name: str,
@@ -1295,6 +1318,7 @@ class LaneEngine:
             return Outcome(
                 "error", f"reading the failing checks for the fix failed ({failure(exc)})", started=False
             )
+        await self.remember_failure(name, attempt, evidence)
         return await self.fixer.propose(
             attempt,
             repo=name,

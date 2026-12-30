@@ -85,6 +85,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
                     runner_factory=None,
                     fixer=lane_fixer(controller),
                     on_merged=controller.wake.set,
+                    failure_memory=controller.failure_memory_days > 0,
                 ).loop()
             ),
         ]

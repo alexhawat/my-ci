@@ -63,7 +63,6 @@ def notes(store) -> dict[str, str]:
         ("test_case_3 failed on py312", "test_case_3 failed on py312"),
     ],
 )
-@pytest.mark.xfail(reason="pending: capture")
 def test_normalize_line_replaces_each_volatile_part(line, normalized):
     assert memory().normalize_line(line) == normalized
 
@@ -82,19 +81,16 @@ def test_normalize_line_replaces_each_volatile_part(line, normalized):
         "exitcode '1': failure",
     ],
 )
-@pytest.mark.xfail(reason="pending: capture")
 def test_each_error_pattern_selects_an_anchor(line):
     text = "\n".join(["plain one", line, "plain two"])
     assert memory().anchor_lines(text) == [line]
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_anchor_lines_fall_back_to_last_five():
     text = "\n".join(["one", "two", "", "three", "four", "  ", "five", "six", ""])
     assert memory().anchor_lines(text) == ["two", "three", "four", "five", "six"]
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_anchor_lines_are_at_most_twelve_of_200_characters():
     anchors = memory().anchor_lines("\n".join(f"error: {n} " + "x" * 300 for n in range(20)))
     assert len(anchors) == 12
@@ -105,7 +101,6 @@ def test_anchor_lines_are_at_most_twelve_of_200_characters():
 # ---------------------------------------------------------------- signature
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_signature_is_stable_across_volatile_parts():
     fm = memory()
     first, anchors = fm.failure_signature(
@@ -121,7 +116,6 @@ def test_signature_is_stable_across_volatile_parts():
     assert anchors == ["<time> valueerror: <hex> in <tmp> after <duration>", "line <n>: error: <num>"]
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_signature_differs_for_another_step_or_error():
     fm = memory()
     signatures = {
@@ -135,7 +129,6 @@ def test_signature_differs_for_another_step_or_error():
 # ---------------------------------------------------------------- run records
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_failed_run_leaves_one_record_per_failing_step(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -170,7 +163,6 @@ def test_failed_run_leaves_one_record_per_failing_step(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_fork_run_is_not_marked_same_repository(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -181,7 +173,6 @@ def test_a_fork_run_is_not_marked_same_repository(tmp_path):
 
 
 @pytest.mark.parametrize("state", ["error", "failure"])
-@pytest.mark.xfail(reason="pending: capture")
 def test_setup_error_leaves_one_record_from_the_message(tmp_path, state):
     fm = memory()
     c = make_controller(tmp_path)
@@ -195,7 +186,6 @@ def test_setup_error_leaves_one_record_from_the_message(tmp_path, state):
 
 
 @pytest.mark.parametrize("state", ["cancelled", "blocked", "skipped", "success", "running"])
-@pytest.mark.xfail(reason="pending: capture")
 def test_cancelled_blocked_skipped_runs_leave_none(tmp_path, state):
     fm = memory()
     c = make_controller(tmp_path)
@@ -215,7 +205,6 @@ def encodings() -> list[str]:
 
 @pytest.mark.parametrize("form", encodings(), ids=["plain", "base64", "url"])
 @pytest.mark.parametrize("offset", [6, 15, 24])
-@pytest.mark.xfail(reason="pending: capture")
 def test_excerpt_is_redacted_before_it_is_cut(tmp_path, form, offset):
     fm = memory()
     c = make_controller(tmp_path, secrets={"DEPLOY": SECRET})
@@ -230,7 +219,6 @@ def test_excerpt_is_redacted_before_it_is_cut(tmp_path, form, offset):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_secret_in_a_step_name_or_the_message_is_redacted(tmp_path):
     fm = memory()
     c = make_controller(tmp_path, secrets={"DEPLOY": SECRET})
@@ -242,7 +230,6 @@ def test_a_secret_in_a_step_name_or_the_message_is_redacted(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_control_characters_are_stripped(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -256,7 +243,6 @@ def test_control_characters_are_stripped(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_bounds(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -276,7 +262,6 @@ def test_bounds(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_retry_of_same_head_increments_occurrences(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -298,7 +283,6 @@ def test_retry_of_same_head_increments_occurrences(tmp_path):
 # ---------------------------------------------------------------- the sweep
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_record_survives_controller_prune(tmp_path, monkeypatch):
     fm = memory()
     now = NOW
@@ -340,7 +324,6 @@ def monitor(c: Controller) -> list[str]:
     return order
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_monitor_captures_an_expiring_run_before_it_is_pruned(tmp_path):
     memory()
     c = make_controller(tmp_path)
@@ -351,7 +334,6 @@ def test_monitor_captures_an_expiring_run_before_it_is_pruned(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_capture_error_marks_source_and_prune_still_runs(tmp_path, monkeypatch, caplog):
     memory()
     c = make_controller(tmp_path)
@@ -377,7 +359,6 @@ def test_capture_error_marks_source_and_prune_still_runs(tmp_path, monkeypatch, 
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_failing_sweep_does_not_stop_the_prune(tmp_path, monkeypatch, caplog):
     fm = memory()
     c = make_controller(tmp_path)
@@ -392,7 +373,6 @@ def test_a_failing_sweep_does_not_stop_the_prune(tmp_path, monkeypatch, caplog):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_unreadable_credentials_store_nothing(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -406,7 +386,6 @@ def test_unreadable_credentials_store_nothing(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_sweep_is_idempotent_across_restart(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -421,7 +400,6 @@ def test_sweep_is_idempotent_across_restart(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_pass_takes_the_fifty_oldest_sources(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -434,7 +412,6 @@ def test_a_pass_takes_the_fifty_oldest_sources(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_setting_zero_captures_nothing(tmp_path):
     fm = memory()
     c = make_controller(tmp_path, days=0)
@@ -447,7 +424,6 @@ def test_setting_zero_captures_nothing(tmp_path):
 # ---------------------------------------------------------------- lane records
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_lane_attempt_leaves_record_with_class_and_checks(tmp_path):
     fm = memory()
     c = make_controller(tmp_path, secrets={"DEPLOY": SECRET})
@@ -471,7 +447,6 @@ def test_lane_attempt_leaves_record_with_class_and_checks(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_repeated_attempts_on_one_head_are_one_record(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -483,7 +458,6 @@ def test_repeated_attempts_on_one_head_are_one_record(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_fix_evidence_attaches_excerpt_and_never_the_agent_log(tmp_path):
     fm = memory()
     from tests.test_lane_fix import Case
@@ -508,7 +482,6 @@ def test_fix_evidence_attaches_excerpt_and_never_the_agent_log(tmp_path):
     case.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_log_that_could_not_be_read_is_not_an_excerpt(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -520,7 +493,6 @@ def test_a_log_that_could_not_be_read_is_not_an_excerpt(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_each_failing_job_has_its_share_of_the_lane_excerpt(tmp_path):
     fm = memory()
     c = make_controller(tmp_path)
@@ -534,7 +506,6 @@ def test_each_failing_job_has_its_share_of_the_lane_excerpt(tmp_path):
     c.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_failing_excerpt_never_stops_the_fix(tmp_path, monkeypatch):
     fm = memory()
     from tests.test_lane_fix import Case
@@ -550,7 +521,6 @@ def test_a_failing_excerpt_never_stops_the_fix(tmp_path, monkeypatch):
     case.store.close()
 
 
-@pytest.mark.xfail(reason="pending: capture")
 def test_a_lane_engine_with_the_memory_off_attaches_nothing(tmp_path):
     memory()
     from tests.test_lane_fix import Case

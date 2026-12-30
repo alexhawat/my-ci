@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from cryptography.fernet import Fernet
 
-from localci import backup_ci, key_backups, updater
+from localci import backup_ci, failure_memory, key_backups, updater
 from localci.dependency_cache import apply_purges
 from localci.github import GitHub
 from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
@@ -363,13 +363,17 @@ class Controller:
 
         await asyncio.gather(*map(check, candidates))
 
+    def redaction(self, repo: str) -> list[str]:
+        """What to redact from the repository's output: its credentials and the host's token."""
+        values = redaction_values(self.secrets(repo, "ci"), self.secrets(repo, "review"))
+        if self.github.token_path.is_file():
+            values.append(self.github.token())
+        return values
+
     def reports(self, run):
         if run["end_reason"] == "awaiting_approval":
             return {}  # Nothing ran; the commit status alone explains the hold.
-        values = redaction_values(self.secrets(run["repo"], "ci"), self.secrets(run["repo"], "review"))
-        if self.github.token_path.is_file():
-            values.append(self.github.token())
-        return reports(run, self.root, self.store, values)
+        return reports(run, self.root, self.store, self.redaction(run["repo"]))
 
     async def publish(self):
         async with self.publish_lock:
@@ -492,6 +496,7 @@ class Controller:
             self.wake.clear()
             try:
                 await self.poll()
+                await self.capture_failures()  # Before the prune deletes what it reads.
                 await asyncio.to_thread(self.prune)
                 await self.sync_dashboard_pr_statuses()
             except Exception as exc:
@@ -500,6 +505,16 @@ class Controller:
                 self.poll_error = str(exc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), 60)
+
+    async def capture_failures(self):
+        try:
+            await asyncio.to_thread(failure_memory.capture, self, time.time())
+        except Exception as exc:
+            log.warning(
+                "The failure memory sweep failed (%s)",
+                type(exc).__name__,
+                extra=log_context("failure-memory"),
+            )
 
     def prune(self):
         now = time.time()

@@ -72,6 +72,21 @@ The **Timeline** combines system events and workflow runs. Filter by level, tag,
 
 The dashboard provides structured output, raw output, redacted log export, failure excerpts, run metadata, resource usage, and retained artifacts. The closed-PR view shows only the 200 most recently updated closed PRs per repository. Raw log writing stops after 8 MB. Published run rows, events, resource samples, logs, and artifacts are deleted after 14 days; compact usage totals retain 90 days. PR comments contain bounded excerpts rather than complete logs. Known credential values are redacted from logs and PR comments, together with their base64, JSON-escaped, and URL-encoded forms on a best-effort basis: base64 that a tool wraps across lines is redacted line by line, but a few characters at the very edge of an encoding can remain when the block is interrupted by another job's output or a log flush. CI artifacts are copied without redaction.
 
+### Failure records
+
+The worker keeps a small record of each failure after its run is deleted. It writes one for every failing step of a run that ended in failure or error, one from the run's message when no step failed, and one for every finished lane attempt. A record holds:
+
+- the repository, pull request, commit, workflow, job and step, or the lane attempt's failure class and check names;
+- a signature, which is the same for two failures that differ only in times, ids, numbers and temporary paths, with the normalized error lines it was made from;
+- the last 2,000 bytes of the failing output. For a lane attempt this is present only when a fix agent was started, because the job logs are on the host only then;
+- how often the same commit failed the same way, and what later turned the pull request green: a re-run, a branch update, a fix agent's commit and its summary, or the commit someone pushed.
+
+A review summary holds the verdict, the number of findings by severity and at most 100 finding fingerprints. It holds no message, path or evidence of a finding.
+
+Records never copy the raw log file, the CI artifacts, a pull request's diff or the fix agent's own log. Known credential values are redacted before an excerpt is cut and stored, on the same best-effort basis as in logs. If a repository's credentials cannot be read, nothing is recorded for it. The text still comes from CI output that a pull request's author controls, so treat it as untrusted. Records are part of the database and of its [backups](#backup-and-recovery).
+
+Records and review summaries are deleted after 365 days, counted from the last time the failure was seen. [`LOCALCI_FAILURE_MEMORY_DAYS`](configuration.md#configuration) changes that, and `0` turns them off. At most 20,000 of each are kept; the oldest unresolved records go first. Nothing else is kept longer because of them: runs, logs and artifacts still go after 14 days, and so do finished lane attempts that no open pull request, run or running attempt refers to. An error while recording is logged with the `failure-memory` tag and never delays a run, a fix or the cleanup.
+
 ## Backup and recovery
 
 Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.
