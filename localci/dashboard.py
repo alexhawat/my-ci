@@ -39,6 +39,7 @@ from localci.policy import (
     workflow,
 )
 from localci.results import check_summary
+from localci.run_limits import fits_host
 from localci.service_logs import (
     PREVIEW_BYTES,
     SERVICES,
@@ -56,7 +57,7 @@ PR_TRIGGER_HELP = "my-ci runs workflows for pull requests; keep an on: pull_requ
 
 
 class ExecutionSettings(BaseModel):
-    max_parallel_runs: int = Field(default=1, ge=1, le=8)
+    max_parallel_runs: int = Field(default=1, ge=1, le=16)
     cpus_per_run: int = Field(default=8, ge=1, le=24)
     memory_gb_per_run: int = Field(default=24, ge=2, le=96)
     paused: bool = False
@@ -688,11 +689,12 @@ def register_dashboard(app, controller, repo_name, get_run):
         capacity = controller.status()["capacity"]
         if not capacity:
             raise HTTPException(503, "Host capacity is not available yet")
-        if value.max_parallel_runs * value.cpus_per_run > max(1, capacity["cpus"] - 2):
+        cpus_fit, memory_fits = fits_host(capacity, [value.model_dump()] * value.max_parallel_runs)
+        if not cpus_fit:
             raise HTTPException(
                 400, "Combined CPU limits must leave 2 host CPUs free. Reduce runs or CPUs per run."
             )
-        if value.max_parallel_runs * value.memory_gb_per_run > max(2, capacity["memory_gb"] - 4):
+        if not memory_fits:
             raise HTTPException(400, "Combined memory limits must leave host memory free where possible.")
         store.save_settings(value.model_dump())
         return execution()

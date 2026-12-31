@@ -24,6 +24,10 @@ A failed run and a lane attempt show [earlier failures like them and what fixed 
 
 A lane can look for [earlier fixed failures](docs/lanes.md#precedents) like the one its fix agent works on and hand up to three to the agent. The new lane setting `fix.precedents` is `off` by default. Try `shadow` and [measure the search](docs/reference/operations.md#measuring-the-search-for-precedents) before `on`. What the guard accepts does not change.
 
+### Hybrid job storage
+
+`LOCALCI_JOB_STORAGE=hybrid` clones one unpacked job image for every run and [keeps job volumes in memory](docs/reference/configuration.md#hybrid-job-storage), so more runs fit on one drive. `LOCALCI_CPU_OVERCOMMIT` lets their CPU limits overlap. Both are off by default. The dashboard accepts up to 16 simultaneous runs instead of 8.
+
 ### Rollback
 
 Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.

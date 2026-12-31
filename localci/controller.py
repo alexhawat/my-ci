@@ -16,13 +16,14 @@ from localci import backup_ci, failure_memory, key_backups, updater
 from localci.dependency_cache import apply_purges
 from localci.github import GitHub
 from localci.github_snapshot import GITHUB_CHECKS_REFRESH_SECONDS, compact_github_checks
+from localci.job_storage import job_storage
 from localci.lane_fix import attempt_directories, remove_scratch
 from localci.log_context import log_context
 from localci.log_timeline import index_legacy_run
 from localci.policy import BOT_HOLD, bot_pr, eligible
 from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
-from localci.run_limits import has_space
+from localci.run_limits import fits_host, has_memory, has_space
 from localci.runner import Runner, discard_credentials, redaction_values
 from localci.store import FAILURE_MEMORY_DAYS, HISTORY_SECONDS, PR_PAUSED, Store
 
@@ -590,7 +591,11 @@ class Controller:
         if code:
             raise RuntimeError("Could not read Docker capacity")
         info = json.loads(output)
-        self.capacity = {"cpus": info["NCPU"], "memory_gb": int(info["MemTotal"] / 2**30)}
+        self.capacity = {
+            "cpus": info["NCPU"],
+            "memory_gb": int(info["MemTotal"] / 2**30),
+            **job_storage().capacity(),
+        }
         log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
         await runner.cleanup_networks(startup=True)
         self.containers_swept.set()
@@ -665,15 +670,12 @@ class Controller:
                     await updater.reconcile(self.store)
                 unfit = False
                 low_disk = False
+                low_memory = False
                 # Lowering the limit drains existing runs; it never kills them. A requested
                 # update drains them the same way before it restarts the services.
                 while updater.admits_runs(settings, update) and len(active) < settings["max_parallel_runs"]:
                     # In-flight runs retain their old limits after a settings change.
-                    if sum(v["cpus_per_run"] for v in active.values()) + settings["cpus_per_run"] > max(
-                        1, self.capacity["cpus"] - 2
-                    ) or sum(v["memory_gb_per_run"] for v in active.values()) + settings[
-                        "memory_gb_per_run"
-                    ] > max(2, self.capacity["memory_gb"] - 4):
+                    if not all(fits_host(self.capacity, [*active.values(), settings])):
                         unfit = bool(
                             await asyncio.to_thread(
                                 self.store.rows,
@@ -683,6 +685,18 @@ class Controller:
                         break
                     if not await asyncio.to_thread(has_space, self.root):
                         low_disk = True
+                        break
+                    # With hybrid storage more runs share the host, and other programs use
+                    # its memory too. A run with the host to itself always starts.
+                    job_memory = self.capacity.get("job_memory_gb", 0)
+                    if (
+                        active
+                        and job_memory
+                        and not await asyncio.to_thread(
+                            has_memory, settings["memory_gb_per_run"] + job_memory
+                        )
+                    ):
+                        low_memory = True
                         break
                     run = await asyncio.to_thread(self.store.claim, settings)
                     if not run:
@@ -695,6 +709,8 @@ class Controller:
                     else "Queued run does not fit configured host capacity; reduce CPU/memory limits "
                     "or free an active run"
                     if unfit
+                    else "Waiting for free host memory before starting another run."
+                    if low_memory
                     else ""
                 )
                 await self.heartbeat(seen)

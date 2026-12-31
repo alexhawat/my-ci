@@ -1,13 +1,13 @@
 export function allocation(capacity, settings) {
   if (!Number.isFinite(capacity?.cpus) || !Number.isFinite(capacity?.memory_gb)) return null;
-  const budget = (total, reserve, floor, perRun) => {
-    const available=Math.max(floor,total-reserve);
+  const budget = (total, reserve, floor, perRun, overcommit=1) => {
+    const available=Math.max(floor,(total-reserve)*overcommit);
     const requested=settings.max_parallel_runs*perRun;
     return {total,available,requested,reserved:Math.max(0,total-available),remaining:available-requested};
   };
   return {
-    cpu:budget(capacity.cpus,2,1,settings.cpus_per_run),
-    ram:budget(capacity.memory_gb,4,2,settings.memory_gb_per_run),
+    cpu:budget(capacity.cpus,2,1,settings.cpus_per_run,capacity.cpu_overcommit),
+    ram:budget(capacity.memory_gb,4,2,settings.memory_gb_per_run+(capacity.job_memory_gb||0)),
   };
 }
 

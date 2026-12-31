@@ -3,6 +3,7 @@
 import shutil
 import tarfile
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,33 @@ class ArchiveTooLarge(RuntimeError):
 
 def has_space(path: Path, size: int = 0) -> bool:
     return shutil.disk_usage(path).free >= DISK_FLOOR + size
+
+
+def has_memory(gib: int, meminfo: Path = Path("/proc/meminfo")) -> bool:
+    """Whether the host has ``gib`` GiB available. True where that cannot be told."""
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) >= gib * 1024**2
+    except (OSError, ValueError, IndexError):
+        pass
+    return True
+
+
+def fits_host(capacity: dict, runs: Iterable[dict]) -> tuple[bool, bool]:
+    """Whether the CPU and the memory limits of ``runs`` together fit the host.
+
+    2 CPUs and 4 GiB stay free. ``cpu_overcommit`` lets CPU limits, which are ceilings and
+    not reservations, exceed the CPUs left. Memory limits never do; a run's limit includes
+    ``job_memory_gb``, the part of its files that hybrid storage keeps in memory.
+    """
+    runs = list(runs)
+    cpus = sum(run["cpus_per_run"] for run in runs)
+    memory = sum(run["memory_gb_per_run"] + capacity.get("job_memory_gb", 0) for run in runs)
+    return (
+        cpus <= max(1, (capacity["cpus"] - 2) * capacity.get("cpu_overcommit", 1)),
+        memory <= max(2, capacity["memory_gb"] - 4),
+    )
 
 
 def write_archive(path: Path, chunk: bytes):

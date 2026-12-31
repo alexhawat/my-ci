@@ -12,6 +12,9 @@ test('host reserve, equality, overflowing budgets and small host floors',()=>{
   assert.equal(allocation({cpus:1,memory_gb:2},settings).ram.available,2);
   assert.equal(allocation({cpus:1,memory_gb:2},settings).cpu.reserved,0);
   assert.equal(allocation({},settings),null);
+  const shared=allocation({cpus:32,memory_gb:125,cpu_overcommit:2,job_memory_gb:4},{max_parallel_runs:10,cpus_per_run:6,memory_gb_per_run:8});
+  assert.deepEqual([shared.cpu.available,shared.cpu.remaining,shared.cpu.reserved],[60,0,0]);
+  assert.deepEqual([shared.ram.requested,shared.ram.remaining],[120,1]);
 });
 test('UTC buckets include partial endpoints and distinguish unmeasured runs from silent days',()=>{
   const result=usageDays([{day:'2026-05-03',runs:3,measured_runs:0,minutes:3}],2,Date.parse('2026-05-03T02:00:00Z'));

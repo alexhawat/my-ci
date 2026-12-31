@@ -17,6 +17,7 @@ from localci.agent_sandbox import fallback_models
 from localci.auto_merge import AutoMerger
 from localci.controller import Controller, worker_instance
 from localci.failure_memory import retention_days
+from localci.job_storage import job_storage
 from localci.lane_agent import OpenCodeEngine, run_command
 from localci.lane_engine import LaneEngine
 from localci.lane_fix import Fixer, sweep_attempts
@@ -60,6 +61,7 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
             retain_logs(root, "worker")
         log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
         fallback_models()  # Validate worker configuration before starting any tasks.
+        job_storage()
         controller = Controller(root, failure_memory_days=retention_days())
         if not controller.failure_memory_days:
             # Now, not at the first prune: that waits for GitHub, and records are served until then.

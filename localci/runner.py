@@ -26,6 +26,7 @@ from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
 from localci.dependency_cache import docker_host_path, merge_container_options, wiring_for_run
 from localci.git_mirror import checkout_from_mirror, checkout_from_network, git_mirrors_enabled
 from localci.github import GitHub
+from localci.job_storage import IMAGES, job_storage, mount_job_memory
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
     DEPENDABOT_SKIP,
@@ -60,7 +61,7 @@ from localci.review_evidence import (
     primary_findings,
     terminal_event,
 )
-from localci.run_limits import ArchiveTooLarge, ArtifactBudget, has_space, write_archive
+from localci.run_limits import ArchiveTooLarge, ArtifactBudget, has_memory, has_space, write_archive
 from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
 from localci.runtime_users_init import share_outputs
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
@@ -1663,10 +1664,26 @@ class Runner:
                     "localci.worker=true",
                     network,
                 )
-                await self.command(
-                    "docker",
-                    "run",
-                    "-d",
+                # Use the same per-run Docker isolation with either runner archive.
+                job_image, job_archive = "localci-jobs:1", STANDARD_JOB_ARCHIVE
+                if use_lightweight_jobs:
+                    if LIGHTWEIGHT_JOB_ARCHIVE.is_file():
+                        job_image, job_archive = "localci-jobs-lightweight:1", LIGHTWEIGHT_JOB_ARCHIVE
+                        await asyncio.to_thread(
+                            self.log, "Using lightweight CI job image after review policy match.\n"
+                        )
+                    else:
+                        await asyncio.to_thread(
+                            self.log,
+                            "Lightweight CI job archive is unavailable; using the standard image.\n",
+                        )
+                worker_image = os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1")
+                storage = job_storage()
+                # Without enough free memory the job's files stay on disk.
+                job_memory = (
+                    storage.memory_gb if await asyncio.to_thread(has_memory, storage.memory_gb) else 0
+                )
+                worker_args = [
                     "--name",
                     name,
                     "--label",
@@ -1674,17 +1691,38 @@ class Runner:
                     "--network",
                     network,
                     *WORKER_RUNTIMES[runtime],
-                    f"--memory={ci_memory}g",
+                    f"--memory={ci_memory + job_memory}g",
                     f"--cpus={ci_cpus}",
                     "--pids-limit=8192",
                     "-e",
                     "DOCKER_TLS_CERTDIR=",
                     *(cache_wiring.worker_volumes if cache_wiring else ()),
-                    os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1"),
+                    worker_image,
                     "--host=unix:///var/run/docker.sock",
                     *nested_network_arguments(),
                     *nested_dns_arguments(),
-                )
+                ]
+                cloned = False
+                if storage.hybrid:
+                    problem = await IMAGES.start_worker(
+                        self.command,
+                        name=name,
+                        worker_args=worker_args,
+                        worker_image=worker_image,
+                        runtime_args=WORKER_RUNTIMES[runtime],
+                        archive=job_archive,
+                        data_root=self.root,
+                        cancelled=self.cancelled,
+                    )
+                    cloned = not problem
+                    await asyncio.to_thread(
+                        self.log,
+                        "CI job image cloned from the shared copy.\n"
+                        if cloned
+                        else f"Hybrid job storage unavailable ({problem}). Loading the job image from disk.\n",
+                    )
+                if not cloned:
+                    await self.command("docker", "run", "-d", *worker_args)
                 for _ in range(60):
                     code, _ = await self.command(
                         "docker", "exec", name, "docker", "info", capture=True, check=False, quiet=True
@@ -1708,21 +1746,30 @@ class Runner:
                 )
                 await self.copy_to_worker(name, checkout, "/workspace", sysbox)
                 await self.copy_to_worker(name, control, "/control", sysbox)
-                # Use the same per-run Docker isolation with either runner archive.
-                job_image, job_archive = "localci-jobs:1", STANDARD_JOB_ARCHIVE
-                if use_lightweight_jobs:
-                    if LIGHTWEIGHT_JOB_ARCHIVE.is_file():
-                        job_image, job_archive = "localci-jobs-lightweight:1", LIGHTWEIGHT_JOB_ARCHIVE
-                        await asyncio.to_thread(
-                            self.log, "Using lightweight CI job image after review policy match.\n"
-                        )
-                    else:
-                        await asyncio.to_thread(
-                            self.log,
-                            "Lightweight CI job archive is unavailable; using the standard image.\n",
-                        )
+                if cloned:
+                    code, _ = await self.command(
+                        "docker",
+                        "exec",
+                        name,
+                        "docker",
+                        "image",
+                        "inspect",
+                        job_image,
+                        capture=True,
+                        check=False,
+                        quiet=True,
+                    )
+                    cloned = code == 0
+                if storage.hybrid and not (
+                    job_memory and await mount_job_memory(self.command, name, job_memory)
+                ):
+                    await asyncio.to_thread(
+                        self.log, "Job volumes stay on disk: not enough free memory, or the mount failed.\n"
+                    )
                 # Seed the local runner image before starting act.
-                if sysbox:
+                if cloned:
+                    pass
+                elif sysbox:
                     await self.command(
                         "docker",
                         "exec",
