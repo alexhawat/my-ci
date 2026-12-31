@@ -61,6 +61,36 @@ async def emit(runner, script, **kwargs):
 # 1. Command output reader -------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("status", [0, 1])
+async def test_checkout_drains_inherited_git_pipes_and_preserves_status(tmp_path, monkeypatch, status):
+    runner = log_runner(tmp_path)
+    runner.phase = "Checkout"
+    monkeypatch.setattr("localci.runner.OUTPUT_DRAIN_SECONDS", 0.1)
+    # A real Git subprocess exits with a helper still holding both pipes.
+    alias = f"alias.fixture=!sleep 30 & echo revision; echo warning >&2; exit {status}"
+    result = await runner.command("git", "-c", alias, "fixture", capture=True, check=False)
+    assert result == (status, "revision\n")
+    assert logged_lines(runner) == ["warning"]
+
+
+async def test_checkout_still_fails_if_git_output_never_closes(tmp_path, monkeypatch):
+    runner = log_runner(tmp_path)
+    runner.phase = "Checkout"
+    monkeypatch.setattr("localci.runner.OUTPUT_DRAIN_SECONDS", 0.1)
+    # Simulate a helper outside the process group. Allow normal cleanup on error.
+    killpg = os.killpg
+    calls = []
+
+    def miss_first_signal(pid, sig):
+        if calls:
+            killpg(pid, sig)
+        calls.append(pid)
+
+    monkeypatch.setattr(os, "killpg", miss_first_signal)
+    with pytest.raises(TimeoutError, match="draining git output during Checkout"):
+        await runner.command("git", "-c", "alias.fixture=!sleep 30 & echo revision", "fixture")
+
+
 async def test_oversized_line_is_omitted_and_every_following_line_survives_in_order(tmp_path):
     runner = log_runner(tmp_path)
     script = (
