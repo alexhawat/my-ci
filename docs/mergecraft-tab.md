@@ -127,7 +127,16 @@ Pipeline and review share one editor session. Back and Forward between those vie
 keep the selection, unsaved edits and undo history. The dashboard address identifies
 the repository. A replacement editor document cannot resume the previous session.
 
-Retry starts a new session. Switching repositories retires the old session, so delayed replies
+When there are unsaved changes, leaving the repository with Back, Forward, a dashboard
+link, a repository switch or **Reload editor** asks for confirmation. Cancel to continue
+editing. Cancelling Back or Forward restores the repository address and focuses the
+editor. A browser reload uses the browser's own leave warning.
+
+If the frame reloads unexpectedly or disappears, the panel says **The editor session
+ended**. It warns that edits cannot be recovered only if the editor had reported unsaved
+changes. **Try again** starts a fresh session without repeating a write.
+
+Switching repositories retires the old session, so delayed replies
 cannot change the next editor. Selecting an already connected repository keeps the draft intact.
 
 If **Try again** never helps, the usual cause is a dashboard opened under a hostname that is not

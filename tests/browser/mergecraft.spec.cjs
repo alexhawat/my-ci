@@ -415,10 +415,18 @@ test('the dirty guard asks before a nav click and before Back', async ({page}) =
   await expect(page.locator('#mergecraft')).toBeVisible();
   await page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]').click();
   await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThanOrEqual(2);
+  const url = page.url();
+  const original = await page.locator('#mergecraft-panel iframe').elementHandle();
   await page.goBack();
   await expect(page.locator('#confirm-action')).toBeVisible();
   await page.locator('#confirmation-cancel').click();
   await expect(page.locator('#mergecraft')).toBeVisible();
+  await expect(page).toHaveURL(url);
+  await expect(page.locator('#mergecraft-panel iframe')).toBeFocused();
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await page.goBack();
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(0);
 });
 
 test('switching repositories while dirty asks before dropping the frame', async ({page}) => {

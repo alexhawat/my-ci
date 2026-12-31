@@ -43,7 +43,7 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 
 let state = {repos: [], runs: [], execution: {}}, selectedRepo = null, selectedRun = null;
-let mergecraftData = {editor: null, repos: [], rows: [], routeRepo: null, selected: null, error: '', request: 0,
+let mergecraftData = {editor: null, repos: [], rows: [], routeRepo: null, entry: null, selected: null, error: '', request: 0,
   shell: null, frame: null, ready: false, readyTimer: null, frameRepo: null, panelMode: null};
 let openPRs = [], prMode = 'open', prRequest = 0;
 const defaultRunSort = {key:'created', direction:'desc'};
@@ -1027,7 +1027,6 @@ function mergecraftDirty(flag) {
 }
 function mergecraftBeforeUnload(event) { event.preventDefault(); event.returnValue = ''; }
 function mergecraftLeave() {
-  mergecraftDirty(false);
   if (mergecraftData.shell) mergecraftData.shell.closing();
   mergecraftDropFrame();
 }
@@ -1035,11 +1034,8 @@ async function mergecraftCanLeave(nextRepo = null, leavingView = false) {
   if (currentView !== 'mergecraft' || !mergecraftData.shell?.dirty) return true;
   const switching = leavingView || (nextRepo !== null && nextRepo !== mergecraftData.selected);
   if (!switching) return true;
-  const leave = await confirmAction('Leave the editor',
+  return confirmAction('Leave the editor',
     'Leave the mergeCraft editor? Changes in the editor that were not saved are lost.');
-  if (!leave) return false;
-  mergecraftDirty(false);
-  return true;
 }
 function mergecraftAskKey(name) {
   const dialog = $('mergecraft-key-dialog');
@@ -1159,8 +1155,9 @@ function renderMergecraftPanel() {
 function mergecraftLostFrame() {
   ++mergecraftData.request;
   $('mergecraft-status').textContent = '';
+  const warning = mergecraftData.shell?.dirty ? ' Unsaved changes cannot be recovered.' : '';
   mergecraftDropFrame();
-  replaceHTML($('mergecraft-panel'), `<p>The editor session ended. Unsaved changes cannot be recovered.</p>
+  replaceHTML($('mergecraft-panel'), `<p>The editor session ended.${warning}</p>
     <button type="button" class="button" data-mergecraft-retry>Try again</button>`);
 }
 new MutationObserver(() => {
@@ -2810,6 +2807,9 @@ async function applyRoute({initial = false, restore = false} = {}) {
     name = 'overview'; repo = null;
     history.replaceState({...history.state}, '', routeHref('overview'));
   }
+  if (name === 'mergecraft') {
+    mergecraftData.entry = {key: window.navigation?.currentEntry?.key, url: location.href, state: history.state};
+  }
   if (!run && $('run-detail').open) $('run-detail').close();
   let viewResult;
   const change = currentView !== name || initial || (name === 'mergecraft' && repo !== mergecraftData.routeRepo);
@@ -2838,7 +2838,8 @@ async function navigate(name,run = null,invoker) {
   const current = routeFrom(location.search);
   if (current.view === name && current.run === run) { closeMenus(); if (!run) $('heading').focus(); return; }
   history.replaceState({...history.state,dashboardContext:snapshot(invoker)},'');
-  history.pushState({dashboardRunEntry:!!run},'',routeHref(name,run));
+  const repo = name === 'mergecraft' && currentView === name ? mergecraftData.selected : null;
+  history.pushState({dashboardRunEntry:!!run},'',routeHref(name,run,repo));
   await applyRoute();
 }
 document.addEventListener('click', async event => {
@@ -2856,8 +2857,27 @@ document.addEventListener('click', async event => {
 window.addEventListener('popstate', async () => {
   const {view, repo} = routeFrom(location.search);
   const leaving = view !== 'mergecraft' || repo !== mergecraftData.selected;
+  const entry = mergecraftData.entry;
+  // Returning after a cancelled exit must not let route restoration focus
+  // the dashboard heading over the still-mounted editor.
+  if (!leaving && mergecraftData.frame && entry?.key && entry.key === window.navigation.currentEntry.key) {
+    mergecraftData.frame.focus();
+    return;
+  }
   if (!await mergecraftCanLeave(repo, leaving)) {
-    history.pushState({}, '', routeHref('mergecraft', null, mergecraftData.selected));
+    // Traverse to the exact dashboard entry. Pushing a new one would erase
+    // Forward, and counting history steps would include child navigations.
+    if (entry.key) {
+      try {
+        await window.navigation.traverseTo(entry.key).finished;
+        return;
+      } catch {
+        if (entry !== mergecraftData.entry) return;
+      }
+    }
+    // Older browsers or a missing entry can still restore the exact URL.
+    history.pushState(entry.state, '', entry.url);
+    mergecraftData.frame?.focus();
     return;
   }
   applyRoute({restore:true}).catch(error => notice(error.message));
@@ -2866,7 +2886,7 @@ $('run-detail').addEventListener('close', () => {
   if ($('run-detail').open || !routeFrom(location.search).run) return;
   if (history.state?.dashboardRunEntry) history.back();
   else {
-    history.replaceState({},'',routeHref(currentView));
+    history.replaceState({},'',routeHref(currentView, null, currentView === 'mergecraft' ? mergecraftData.selected : null));
     applyRoute().catch(error => notice(error.message));
   }
 });
