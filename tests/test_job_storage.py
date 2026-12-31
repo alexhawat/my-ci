@@ -39,9 +39,16 @@ class Docker:
         self.loads = self.clones = 0
         self.calls: list[tuple] = []
         self.fail_clone = False
+        self.interrupt: BaseException | None = None  # Raised while a clone runs.
 
     async def __call__(self, *args, check=True, **kwargs):
         self.calls.append(args)
+        if self.interrupt and "/clone/" in args[-1]:
+            # As in Runner.command: only the client is stopped, the container runs on.
+            self.containers.add(args[args.index("--name") + 1] if "--name" in args else "unnamed")
+            raise self.interrupt
+        if self.interrupt and args[1] == "rm":
+            assert kwargs["honor_cancel"] is False  # The run is already cancelled.
         code, output = self.answer(args)
         if code and check:
             raise RuntimeError(f"docker exited {code}; see run log")
@@ -203,6 +210,29 @@ async def test_a_cancelled_run_does_not_pause_the_others(start):
     assert not docker.containers
     docker.fail_clone = False
     assert await start(docker) == ""
+
+
+@pytest.mark.parametrize("interrupt", [Cancelled("stopped"), TimeoutError(), asyncio.CancelledError()])
+async def test_an_interrupted_clone_stops_its_helper_before_the_worker_is_removed(start, interrupt):
+    docker = Docker()
+    await start(docker, "localci-run-0")
+    docker.interrupt = interrupt
+    before = len(docker.calls)
+
+    def cancelled():
+        if isinstance(interrupt, Cancelled):
+            raise interrupt
+
+    if isinstance(interrupt, TimeoutError):
+        await start(docker, cancelled=cancelled)
+    else:
+        with pytest.raises(type(interrupt)):
+            await start(docker, cancelled=cancelled)
+    removed = [args[-1] for args in docker.calls[before:] if args[1] == "rm"]
+    assert removed[0].startswith("localci-job-image-helper-")
+    # A stopped service leaves the worker itself to the runner's own cleanup.
+    assert removed[1:] == ([] if isinstance(interrupt, asyncio.CancelledError) else ["localci-run-1"])
+    assert docker.containers == {"localci-run-0"} | (set() if removed[1:] else {"localci-run-1"})
 
 
 async def test_memory_is_mounted_over_the_nested_volumes():

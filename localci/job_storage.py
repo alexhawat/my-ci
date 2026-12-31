@@ -17,6 +17,7 @@ import hashlib
 import logging
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -304,31 +305,50 @@ async def _own_image(command: Command) -> str:
 
 async def _run_helper(command: Command, image: str, script: str, *volumes: str, check: bool = True):
     """Run a fixed script on image volumes. It never sees a volume that a job has used."""
-    code, output = await command(
-        "docker",
-        "run",
-        "--rm",
-        "--label",
-        "localci.worker=true",
-        "--network",
-        "none",
-        "--user",
-        "0",
-        # With a privileged worker, overlayfs marks replaced directories with trusted.*
-        # attributes, which cp can neither see nor copy without this capability.
-        "--cap-add",
-        "SYS_ADMIN",
-        *(part for volume in volumes for part in ("-v", volume)),
-        "--entrypoint",
-        "sh",
-        image,
-        "-c",
-        script,
-        capture=True,
-        check=False,
-        quiet=True,
-        max_seconds=300,
-    )
+    name = f"localci-job-image-helper-{uuid.uuid4().hex}"
+    try:
+        code, output = await command(
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--label",
+            "localci.worker=true",
+            "--network",
+            "none",
+            "--user",
+            "0",
+            # With a privileged worker, overlayfs marks replaced directories with trusted.*
+            # attributes, which cp can neither see nor copy without this capability.
+            "--cap-add",
+            "SYS_ADMIN",
+            *(part for volume in volumes for part in ("-v", volume)),
+            "--entrypoint",
+            "sh",
+            image,
+            "-c",
+            script,
+            capture=True,
+            check=False,
+            quiet=True,
+            max_seconds=300,
+        )
+    except BaseException:
+        # A cancelled or overdue command stops only the Docker client. Left running, the
+        # helper would keep the worker's volume in use, and removing the worker would leave it.
+        await command(
+            "docker",
+            "rm",
+            "-fv",
+            name,
+            capture=True,
+            check=False,
+            quiet=True,
+            max_seconds=60,
+            honor_cancel=False,
+        )
+        raise
     if code and check:
         raise RuntimeError("the filesystem could not clone the job image")
     return code, output
