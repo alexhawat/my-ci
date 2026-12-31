@@ -30,6 +30,9 @@ addEventListener('message', event => {
 
 function drive(ready) {
   switch (scenario) {
+    case 'history':
+      historyEditor();
+      break;
     case 'ready-only':
       break;
     case 'dirty-loaded':
@@ -119,3 +122,41 @@ if (scenario !== 'never-ready') send('ready', {contract: 2});
   try { await fetch('/api/state'); fetchError = 'resolved'; } catch (error) { fetchError = 'rejected:' + error.name; }
   console.log('MERGE_PROBE ' + JSON.stringify({probe: PROBE, cookie, fetchError, origin: self.origin}));
 })();
+
+// Seed the editor route in the child document, leaving the dashboard URL alone.
+function historyEditor() {
+  let models = ['primary', 'backup'];
+  let selection = 'primary';
+  const undo = [];
+  const order = document.createElement('output');
+  const button = (label, action) => {
+    const control = document.createElement('button');
+    control.textContent = label;
+    control.onclick = action;
+    return control;
+  };
+  const reorder = button('Move backup up', () => {
+    undo.push(models);
+    models = [...models].reverse();
+    selection = models[0];
+    send('dirty', {dirty: true});
+    render();
+  });
+  const review = button('Review and save', () => { location.hash = 'review'; });
+  const back = button('Back to editor', () => history.back());
+  const restore = button('Undo', () => {
+    models = undo.pop();
+    send('dirty', {dirty: undo.length > 0});
+    render();
+  });
+  function render() {
+    const reviewing = location.hash === '#review';
+    order.textContent = models.join(', ') + ' / selected ' + selection;
+    restore.disabled = !undo.length;
+    document.body.replaceChildren(order, ...(reviewing ? [back] : [reorder, review, restore]));
+    (reviewing ? back : review).focus();
+  }
+  location.replace('#pipeline');
+  addEventListener('hashchange', render);
+  render();
+}
