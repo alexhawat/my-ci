@@ -24,7 +24,7 @@ from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.run_limits import has_space
 from localci.runner import Runner, discard_credentials, redaction_values
-from localci.store import FAILURE_MEMORY_DAYS, PR_PAUSED, Store
+from localci.store import FAILURE_MEMORY_DAYS, HISTORY_SECONDS, PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +49,10 @@ class Controller:
         self.root = root
         # The execution worker's setting; the dashboard reads it from the worker's status.
         self.failure_memory_days = failure_memory_days
+        # Whether the prune leaves what the failure memory has yet to read, and since when
+        # its sweep has failed.
+        self.hold_uncaptured = False
+        self.capture_failing_since: float | None = None
         root.mkdir(parents=True, exist_ok=True)
         self.store = Store(root / "localci.db")
         self.github = GitHub(Path(os.environ.get("LOCALCI_TOKEN_FILE", "/run/secrets/github-token")))
@@ -507,19 +511,28 @@ class Controller:
                 await asyncio.wait_for(self.wake.wait(), 60)
 
     async def capture_failures(self):
+        now = time.time()
         try:
-            await asyncio.to_thread(failure_memory.capture, self, time.time())
+            await asyncio.to_thread(failure_memory.capture, self, now)
+            self.capture_failing_since = None
         except Exception as exc:
+            if self.capture_failing_since is None:
+                self.capture_failing_since = now
             log.warning(
                 "The failure memory sweep failed (%s)",
                 type(exc).__name__,
                 extra=log_context("failure-memory"),
             )
+        # A sweep that works catches up. One that keeps failing must not keep history for good.
+        failing = self.capture_failing_since
+        self.hold_uncaptured = self.failure_memory_days > 0 and (failing is None or now - failing < 86400)
 
     def prune(self):
         now = time.time()
-        cutoff = now - 14 * 86400
-        expired, finished = self.store.prune_history(now, cutoff, self.failure_memory_days)
+        cutoff = now - HISTORY_SECONDS
+        expired, finished = self.store.prune_history(
+            now, cutoff, self.failure_memory_days, hold_uncaptured=self.hold_uncaptured
+        )
         for rid in expired:
             self.publish_retries.pop(rid, None)
             self.publish_backoff.pop(rid, None)

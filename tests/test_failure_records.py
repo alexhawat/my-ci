@@ -531,3 +531,112 @@ def test_a_lane_engine_with_the_memory_off_attaches_nothing(tmp_path):
     assert case.attempt()["outcome"] == "pushed"
     assert records(case.store) == []
     case.store.close()
+
+
+# ---------------------------------------------------------------- more than one sweep can read
+
+
+def backlog(c: Controller, count: int = 60) -> list[str]:
+    """Failed runs and lane attempts that all expired while no worker ran."""
+    old = time.time() - 20 * DAY
+    for n in range(count):
+        add_run(c.store, f"r{n}", pr=100 + n, finished=old + n, events=FAILING)
+        add_attempt(c.store, f"a{n}", number=1000 + n, finished=old + n, outcome="error")
+    return sorted([*(f"r{n}" for n in range(count)), *(f"a{n}" for n in range(count))])
+
+
+def sources(c: Controller) -> list[str]:
+    return sorted(row["run_id"] or row["attempt_id"] for row in records(c.store))
+
+
+def test_an_expired_backlog_is_recorded_before_it_is_pruned(tmp_path):
+    memory()
+    c = make_controller(tmp_path)
+    expected = backlog(c)
+    monitor(c)
+    assert sources(c) == expected
+    assert c.store.rows("SELECT id FROM runs UNION ALL SELECT id FROM lane_attempts") == []
+    c.store.close()
+
+
+def test_a_sweep_out_of_time_leaves_the_rest_for_the_next_pass(tmp_path, monkeypatch):
+    fm = memory()
+    monkeypatch.setattr(fm, "DRAIN_SECONDS", 0, raising=False)
+    c = make_controller(tmp_path)
+    expected = backlog(c)
+    log = tmp_path / "logs" / "r59.log"
+    log.parent.mkdir(exist_ok=True)
+    log.write_text("raw")
+    prune = c.prune
+    monitor(c)
+    # One batch was read, and only what was read is gone.
+    assert len(sources(c)) == 50
+    kept = c.store.rows("SELECT id FROM runs UNION ALL SELECT id FROM lane_attempts")
+    assert sorted([*sources(c), *(row["id"] for row in kept)]) == expected
+    assert log.exists() and c.store.rows("SELECT 1 FROM run_events WHERE run_id='r59'")
+    for _ in range(2):
+        c.prune = prune
+        monitor(c)
+    assert sources(c) == expected
+    assert c.store.rows("SELECT id FROM runs UNION ALL SELECT id FROM lane_attempts") == []
+    assert not log.exists()
+    c.store.close()
+
+
+def test_what_fixed_a_waiting_failure_waits_with_it(tmp_path, monkeypatch):
+    fm = memory()
+    monkeypatch.setattr(fm, "DRAIN_SECONDS", 0, raising=False)
+    monkeypatch.setattr(fm, "SWEEP", 1)
+    c = make_controller(tmp_path)
+    old = time.time() - 20 * DAY
+    add_run(c.store, "first", pr=6, finished=old, events=FAILING)
+    add_run(c.store, "failed", pr=7, finished=old + 1, events=FAILING)
+    add_run(c.store, "green", pr=7, head=sha("c"), state="success", finished=old + 2)
+    add_run(c.store, "unrelated", pr=8, state="success", finished=old + 3)
+    prune = c.prune
+    monitor(c)
+    assert [row["id"] for row in c.store.rows("SELECT id FROM runs ORDER BY id")] == ["failed", "green"]
+    c.prune = prune
+    monitor(c)
+    assert record(c.store, run_id="failed")["fix_commit"] == sha("c")
+    assert c.store.rows("SELECT id FROM runs") == []
+    c.store.close()
+
+
+def test_a_sweep_reads_one_batch_when_nothing_is_about_to_expire(tmp_path):
+    fm = memory()
+    c = make_controller(tmp_path)
+    for n in range(60):
+        add_run(c.store, f"r{n}", pr=100 + n, finished=time.time() - 60 + n / 10, events=FAILING)
+    assert fm.capture(c, time.time()) == 50
+    c.store.close()
+
+
+def test_a_failed_sweep_holds_the_sources_for_a_day_only(tmp_path, monkeypatch):
+    fm = memory()
+    c = make_controller(tmp_path)
+    backlog(c, 2)
+
+    def broken(controller, now):
+        raise RuntimeError("no sweep")
+
+    monkeypatch.setattr(fm, "capture", broken)
+    prune = c.prune
+    monitor(c)
+    assert len(c.store.rows("SELECT id FROM runs")) == 2
+    now = time.time() + DAY + 60
+    monkeypatch.setattr(time, "time", lambda: now)
+    c.prune = prune
+    monitor(c)
+    assert c.store.rows("SELECT id FROM runs UNION ALL SELECT id FROM lane_attempts") == []
+    c.store.close()
+
+
+def test_with_the_memory_off_nothing_waits(tmp_path):
+    memory()
+    c = make_controller(tmp_path, days=0)
+    backlog(c)
+    monitor(c)
+    assert records(c.store) == []
+    assert c.store.rows("SELECT id FROM runs UNION ALL SELECT id FROM lane_attempts") == []
+    c.store.close()

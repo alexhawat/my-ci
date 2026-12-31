@@ -415,6 +415,19 @@ def test_an_attempt_that_left_no_record_gets_no_file(tmp_path):
     assert given(made) is None and "precedent_ids" not in result(made)
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_records_left_from_before_the_memory_was_off_are_no_precedents(tmp_path, mode):
+    made = case(tmp_path, mode)
+    earlier(made.store)
+    # An earlier attempt at this very head was recorded, so the failure has a reference.
+    open_still = {"outcome": "unresolved", "fix_kind": "", "resolved": None}
+    earlier(made.store, pr=1, head=made.sha, attempt_id="d" * 32, **open_still)
+    made.engine.failure_memory = False
+    made.run()
+    assert given(made) is None
+    assert result(made) == {"reported_cost_usd": 0.25}
+
+
 # ---------------------------------------------------------------- the attempt's page
 
 
