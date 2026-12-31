@@ -7,7 +7,9 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from localci.dependency_cache import docker_host_path
 from localci.github import GitHub
+from localci.job_storage import OWNER, deployment, job_storage
 from localci.runner import Runner
 from localci.store import Store
 from smoke import git
@@ -86,6 +88,7 @@ async def main():
         worker = f"localci-run-{rid}"
         original = runner.command
         observed = []
+        hybrid = job_storage().hybrid
 
         async def fixture_command(*args, **kwargs):
             args = tuple(
@@ -102,6 +105,11 @@ async def main():
                     capture=True,
                 )
                 assert config.strip() == "sysbox-runc false", config
+                if hybrid:
+                    _, mounted = await original(
+                        "docker", "exec", worker, "df", "-T", "/var/lib/docker/volumes", capture=True
+                    )
+                    assert mounted.splitlines()[-1].split()[1] == "tmpfs", mounted
                 if filename == "second.yml":
                     await original(
                         "docker",
@@ -115,11 +123,23 @@ async def main():
             return await original(*args, **kwargs)
 
         runner.command = fixture_command
-        await runner.execute(store.claim())
+        try:
+            await runner.execute(store.claim())
+        finally:
+            if hybrid:  # The shared image belongs to this fixture's data directory only.
+                owner = deployment(await docker_host_path(original, data) or data)
+                _, volumes = await original(
+                    "docker", "volume", "ls", "-q", "--filter", f"label={OWNER}={owner}", capture=True
+                )
+                for volume in volumes.split():
+                    await original("docker", "volume", "rm", volume, capture=True)
         row = store.rows("SELECT state,message FROM runs WHERE id=?", (rid,))[0]
         if row["state"] != "success":
             raise RuntimeError(f"{row}\n{(data / 'logs' / f'{rid}.log').read_text()[-8000:]}")
         assert observed == ["first.yml", "second.yml"]
+        if hybrid:  # Not the fallback, which would pass every other check.
+            log = (data / "logs" / f"{rid}.log").read_text()
+            assert "cloned from the shared copy" in log and "stay on disk" not in log, log[:4000]
         archives = [
             p for p in (data / "artifacts" / rid / "ci").rglob("*") if p.is_file() and zipfile.is_zipfile(p)
         ]

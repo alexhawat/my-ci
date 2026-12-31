@@ -1389,7 +1389,7 @@ class Store:
     def settings(self, capacity: dict | None = None) -> dict:
         capacity = capacity or {}
         available_cpus = max(1, int(capacity.get("cpus", 10)) - 2)
-        available_memory = max(2, int(capacity.get("memory_gb", 28)) - 4)
+        available_memory = max(2, int(capacity.get("memory_gb", 28)) - 4 - capacity.get("job_memory_gb", 0))
         defaults = {
             "max_parallel_runs": 1,
             "cpus_per_run": min(8, available_cpus),

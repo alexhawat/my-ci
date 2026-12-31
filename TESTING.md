@@ -34,6 +34,8 @@ Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to test an existing local Chromium or 
 
 On a host with Sysbox registered, run `docker compose run --rm --no-deps worker python smoke_sysbox.py` after building the images and saving the jobs image as described in the README. This fixture selects Sysbox, uses synthetic credentials, checks the outer container's runtime and privilege flag, and runs two workflows as the jobs image's unprivileged user. It checks the PR checkout, the per-workflow secret file, artifact contents, and worker and network cleanup.
 
+Add `-e LOCALCI_JOB_STORAGE=hybrid` to that command to run the fixture on [hybrid job storage](docs/reference/configuration.md#hybrid-job-storage). It then also checks that the job image was cloned and that job volumes are in memory, and removes its image volume.
+
 The parallel smoke test also checks that repository variables with shell metacharacters reach jobs unchanged. To pass a value literally, bind it with step-level `env:` and expand the quoted shell variable. GitHub Actions substitutes expressions in `run:` before the shell executes the script.
 
 ```yaml

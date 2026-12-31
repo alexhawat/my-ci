@@ -11,6 +11,9 @@
 
 - `LOCALCI_NESTED_BIP` and `LOCALCI_NESTED_ADDRESS_POOL` (optional): the nested Docker daemon's `--bip` (an IPv4 address with prefix) and `--default-address-pool` base (an IPv4 network of /24 or larger, split into /24 networks). When unset, the nested daemon uses Docker's default bridge range. Set both to ranges unused on the host and its networks when the host's Docker daemon sends container DNS to a resolver on the host's own `docker0` (its `daemon.json` `"dns"` set to the `docker0` address): the nested `docker0` otherwise takes that same address, the worker's lookups reach its own bridge, and every image pull inside CI fails with `lookup … on 127.0.0.11:53: server misbehaving`.
 - `LOCALCI_WORKER_RUNTIME` (optional): `privileged` (default) runs CI workers as `--privileged` Docker-in-Docker; `sysbox-runc` runs them as [Sysbox](https://github.com/nestybox/sysbox) system containers, which the host must have installed and registered as a Docker runtime. Sysbox workers run in a user namespace without `--privileged`. `docker cp` cannot write into them, so the controller streams files with tar instead. Use Sysbox 0.7.2 or later: earlier versions can break a worker's Docker mid-run. [SECURITY.md](../../SECURITY.md) says what this does and does not change.
+- `LOCALCI_JOB_STORAGE` (optional): `disk` (default) or `hybrid`; see [Hybrid job storage](#hybrid-job-storage). Any other value stops the worker at start, as do invalid values of the next two.
+- `LOCALCI_JOB_MEMORY_GB` (optional): with `hybrid`, how much memory each run's Docker volumes may use, a whole number from `1` to `64`, default `4`. It is added to the run's memory limit.
+- `LOCALCI_CPU_OVERCOMMIT` (optional): how far the CPU limits of simultaneous runs may exceed the host's CPUs, from `1` (default, not at all) to `4`. CPU limits are ceilings, not reservations: with `2`, a host with 32 CPUs accepts 10 runs of 6 CPUs, which share the CPUs when all are busy. It works with either storage mode.
 - `LOCALCI_FAILURE_MEMORY_DAYS` (optional): how many days the worker keeps [failure records](operations.md#failure-records) and review summaries, default `365`. Use a whole number from `30` to `1095`, or `0` to record nothing and delete what is stored when the worker starts, so that the dashboard, agents and lane fixes find nothing either. Any other value stops the worker at start. It does not change the 14-day retention of runs, logs and artifacts.
 
 These are read from `.env`. The following are internal container paths and image names. `compose.yaml` sets only `LOCALCI_REVIEW_IMAGE`; the others use the defaults built into the code, so they matter only when running the services outside Compose:
@@ -201,6 +204,20 @@ Failed runs are not retried automatically, and manual retries share the configur
 Sysbox up to 0.7.1 can lose a container's seccomp listener mid-run ([nestybox/sysbox#1046](https://github.com/nestybox/sysbox/issues/1046), fixed in 0.7.2). Docker inside that CI worker then fails every mount with `function not implemented`, while other containers keep working. my-ci reports such a run as an infrastructure error and re-queues it in a fresh container, within the same limit of 3. It does so only if every failed step printed that error for a mount or `openat2` and the worker's own Docker, asked by my-ci afterwards, fails the same way. Text in test output is never enough, and if any other step, workflow or the review failed, the run keeps its result and is not re-queued.
 
 A workflow in which no job ran is reported as skipped and named in the run summary rather than counted as passed. If CI workflows are selected and none of them runs any job, the run ends blocked, even when the review passes. A run with neither a CI workflow nor a review to run also ends blocked.
+
+### Hybrid job storage
+
+By default every run unpacks the job image into its own CI worker, which writes several gigabytes to the drive before the first step. With many simultaneous runs the drive is busy long before the CPUs are. `LOCALCI_JOB_STORAGE=hybrid` changes where a run's files go:
+
+- The job image is unpacked once, into a Docker volume named `localci-job-image-…`. Each run gets a copy-on-write clone of it in seconds. A new job or worker image gets a new volume, and the old one is removed. The first run after that waits for the unpacking.
+- The volumes of the worker's nested Docker, which hold workspaces and tool caches, are in memory, up to `LOCALCI_JOB_MEMORY_GB`. A job that needs more fails with "no space left on device"; raise the limit then.
+- Container layers, and images that a job pulls or builds, stay on the drive.
+
+Requirements: Docker's data directory on a filesystem with reflinks (Btrfs, or XFS created with `reflink=1`), and enough memory for every run's limit plus `LOCALCI_JOB_MEMORY_GB`. The dashboard's capacity table includes both. my-ci also waits for that much free host memory before it starts another run next to active ones.
+
+When cloning fails, the run log says why, the run continues with `disk` storage, and my-ci tries hybrid storage again after 15 minutes. When the host is short of memory as a run starts, that run's volumes stay on the drive.
+
+Raise **Simultaneous PR runs** in steps and compare run times: up to 16 are accepted if the limits fit. To go back, clear the setting and recreate the worker, then remove the image volumes with `docker volume ls -q --filter label=localci.job-image` and `docker volume rm`.
 
 ### Updating from the dashboard
 
