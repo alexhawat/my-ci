@@ -405,8 +405,13 @@ def _read_run(controller, run: dict) -> tuple[list[dict], dict | None, str]:
     review = next((step for step in json.loads(run["steps"]) if step["name"] == "mergeCraft"), None)
     if review is None or review["state"] == "skipped" or review.get("never_started"):
         return records, None, ""
+    directory = controller.root / "artifacts" / run["id"]
+    # Blocked is a review without a credential, which never ran, and also an inconclusive one,
+    # which may have a report. The runner writes this file as soon as the container has ended.
+    if review["state"] == "blocked" and not (directory / "mergecraft-runtime.json").is_file():
+        return records, None, ""
     try:
-        summary = review_summary(controller.root / "artifacts" / run["id"], secrets)
+        summary = review_summary(directory, secrets)
     except (ValueError, TypeError, OSError) as exc:
         return records, None, f"review: {type(exc).__name__}"
     fields = {name: run[name] for name in ("repo", "pr", "head")}

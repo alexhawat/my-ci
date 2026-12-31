@@ -262,6 +262,59 @@ def test_replay_sheet_and_score_round_trip(host, capsys):
     assert report["false_precedent_rate"] == 0.0
 
 
+@pytest.mark.parametrize(
+    ("value", "parts"),
+    [
+        ("FixtureOnlyMixedCaseKey", ["fixtureonlymixedcasekey"]),
+        ("fixture-only/Pass phrase+NotReal", ["fixture", "phrase", "notreal"]),
+    ],
+    ids=["mixed case", "punctuation and spaces"],
+)
+def test_a_credential_added_after_capture_is_in_no_field_of_the_sheet(tmp_path, monkeypatch, value, parts):
+    """The stored error lines are lower-cased, so they cannot be redacted any more."""
+    monkeypatch.setenv("LOCALCI_DATA", str(tmp_path))
+    monkeypatch.setenv("LOCALCI_TOKEN_FILE", str(tmp_path / "no-token"))
+    controller = make_controller(tmp_path)
+    for n in (1, 2):
+        text = f"error: login with {value} was refused"
+        fixed = resolved(resolved=NOW + n * DAY + 60, fix_summary=f"Replace {value}")
+        names = ("ci.yml", "test", f"login {value}")
+        seen = NOW + n * DAY
+        add_failure(controller.store, text, names=names, pr=n, head=sha(str(n)), last_seen=seen, **fixed)
+    controller.store.execute(
+        "INSERT INTO secrets VALUES(?,?,?)",
+        (REPO, "ci:LATER", controller.cipher.encrypt(value.encode()).decode()),
+    )
+    controller.store.close()
+    sheet = tmp_path / "sheet.jsonl"
+    assert evaluation().main(["--replay", "--out", str(sheet)]) == 0
+    text = sheet.read_text()
+    assert len(json.loads(text.splitlines()[1])["results"]) == 1
+    assert "[redacted]" in text
+    assert [part for part in parts if part in text.lower()] == []
+
+
+def test_a_label_the_search_did_not_find_is_counted_from_the_stored_records(host, capsys):
+    root, (first, second, _), other = host
+    sheet = root / "sheet.jsonl"
+    row = {"query": second, "repo": REPO, "scope": "s", "results": [], "relevant": [first, other]}
+    sheet.write_text(json.dumps(row) + "\n")
+    assert evaluation().main(["--score", str(sheet)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    # The first has the query's own words, the other none of them.
+    assert (report["misses"], report["vocabulary_misses"]) == (2, 1)
+
+
+def test_a_query_that_is_no_longer_stored_is_an_error(host, capsys):
+    root, (first, *_), _ = host
+    sheet = root / "sheet.jsonl"
+    row = {"query": 998, "repo": REPO, "scope": "s", "results": [], "relevant": [first]}
+    sheet.write_text(json.dumps(row) + "\n")
+    with pytest.raises(SystemExit):
+        evaluation().main(["--score", str(sheet)])
+    assert "998" in capsys.readouterr().err
+
+
 def test_a_labelled_sheet_is_never_overwritten(host):
     root, *_ = host
     sheet = root / "sheet.jsonl"
@@ -275,7 +328,7 @@ def test_a_label_that_is_no_record_is_an_error(host, capsys):
     root, (first, *_), _ = host
     sheet = root / "sheet.jsonl"
     sheet.write_text(
-        json.dumps({"query": first, "scope": "s", "words": [], "results": [], "relevant": [999]}) + "\n"
+        json.dumps({"query": first, "repo": REPO, "scope": "s", "results": [], "relevant": [999]}) + "\n"
     )
     with pytest.raises(SystemExit):
         evaluation().main(["--score", str(sheet)])

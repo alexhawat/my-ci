@@ -127,13 +127,45 @@ def test_a_missing_report_does_not_lose_the_failure_record(tmp_path):
     c.store.close()
 
 
-@pytest.mark.parametrize("review", [{"state": "skipped"}, {"state": "error", "never_started": True}])
+@pytest.mark.parametrize(
+    "review",
+    [
+        {"state": "skipped"},
+        {"state": "error", "never_started": True},
+        # No credential, or a configuration that cannot run: the runner ends the step here.
+        {"state": "blocked"},
+    ],
+)
 def test_a_review_that_never_ran_is_not_a_capture_error(tmp_path, review):
     fm = memory()
     c = make_controller(tmp_path)
     add_run(c.store, "r1", state="success", review=review)
     assert fm.capture(c, NOW) == 1
     assert summaries(c.store) == [] and note(c.store) == ""
+    c.store.close()
+
+
+def test_a_blocked_review_that_ran_keeps_its_summary(tmp_path):
+    """An inconclusive review is blocked too, and can have reported findings."""
+    fm = memory()
+    c = make_controller(tmp_path)
+    add_run(c.store, "r1", state="blocked", review={"state": "blocked"})
+    directory = write_review(tmp_path, "r1", [finding()])
+    (directory / "mergecraft-runtime.json").write_text("{}")
+    fm.capture(c, NOW)
+    assert [row["finding_count"] for row in summaries(c.store)] == [1] and note(c.store) == ""
+    c.store.close()
+
+
+def test_a_blocked_review_that_ran_without_a_report_is_noted(tmp_path):
+    fm = memory()
+    c = make_controller(tmp_path)
+    add_run(c.store, "r1", state="blocked", review={"state": "blocked"})
+    directory = tmp_path / "artifacts" / "r1"
+    directory.mkdir(parents=True)
+    (directory / "mergecraft-runtime.json").write_text("{}")
+    fm.capture(c, NOW)
+    assert summaries(c.store) == [] and note(c.store).startswith("review: ")
     c.store.close()
 
 

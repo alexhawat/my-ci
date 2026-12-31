@@ -47,6 +47,8 @@ text is synthetic. None starts Docker, calls a model or contacts github.com. Run
 | A query sees only failures that were recorded and fixed before it | `test_search_sees_only_records_older_than_the_query` |
 | The report is one JSON object | `test_report_is_one_json_object_with_all_fields` |
 | The replay reads the database read-only, writes one private sheet and never replaces one | `test_replay_sheet_and_score_round_trip`, `test_harness_opens_no_write_connection`, `test_a_labelled_sheet_is_never_overwritten` |
+| No field of the sheet holds a credential added after capture, not even in the lower-cased form of the stored error lines | `test_a_credential_added_after_capture_is_in_no_field_of_the_sheet` |
+| A label the search did not find is compared with the stored query | `test_a_label_the_search_did_not_find_*`, `test_a_query_that_is_no_longer_stored_is_an_error` |
 | A label must name a record; a repository whose credentials cannot be read is left out | `test_a_label_that_is_no_record_is_an_error`, `test_a_repository_with_unreadable_credentials_is_left_out` |
 
 The set is fixed. A change to the search is measured on it; the set is not changed to make a
