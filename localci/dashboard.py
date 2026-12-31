@@ -13,7 +13,7 @@ from fastapi import HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from localci import github_status, lane_operations, updater
+from localci import failure_search, github_status, lane_operations, updater
 from localci.auto_merge import PASSING, check_outcomes
 from localci.dependency_cache import (
     purge_pending,
@@ -21,6 +21,7 @@ from localci.dependency_cache import (
     request_purge,
     validate_repo_name,
 )
+from localci.failure_memory import request_delete
 from localci.github import CHECK_NAME, LEGACY_CHECK_NAME, GitHubError
 from localci.lane_operations import (
     lane_attempt,
@@ -330,6 +331,48 @@ def register_dashboard(app, controller, repo_name, get_run):
     @app.get("/api/runs/{rid}/reports")
     def run_reports(rid: str):
         return controller.reports(get_run(rid))
+
+    # ------------------------------------------------------------------ failure memory
+    # The records' text is CI output: every answer is the envelope of ``failure_search``.
+
+    def similar_failures(**reference: str):
+        try:
+            return failure_search.find(controller, **reference)
+        except failure_search.UnknownReference as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.get("/api/runs/{rid}/similar-failures")
+    def run_similar_failures(rid: str):
+        return similar_failures(run_id=get_run(rid)["id"])
+
+    @app.get("/api/lanes/attempts/{attempt_id}/similar-failures")
+    def attempt_similar_failures(attempt_id: str):
+        return similar_failures(attempt_id=attempt_id)
+
+    @app.get("/api/failure-memory")
+    def search_failures(
+        q: str = Query(default="", max_length=failure_search.QUERY_CHARS),
+        repo: str | None = None,
+        workflow: str | None = None,
+        signature: str | None = None,
+        outcome: Literal["resolved", "unresolved"] | None = None,
+        limit: int = 5,
+    ):
+        return failure_search.find(
+            controller,
+            text=q,
+            repo=repo,
+            workflow=workflow,
+            signature=signature,
+            outcome=outcome,
+            limit=limit,
+        )
+
+    @app.delete("/api/repos/{owner}/{repo}/failure-memory")
+    def delete_failures(owner: str, repo: str):
+        request_delete(store, repo_name(owner, repo))
+        controller.notify()
+        return {"ok": True, "delete_pending": True}
 
     # Per repository: time of the last attempt, PRs, error of that attempt, time of the
     # last successful fetch.

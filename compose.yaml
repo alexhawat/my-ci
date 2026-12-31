@@ -105,6 +105,8 @@ services:
       LOCALCI_NESTED_ADDRESS_POOL: ${LOCALCI_NESTED_ADDRESS_POOL:-}
       # Ordered fallback after the stored review pipeline. Empty or invalid settings stop startup.
       LOCALCI_FIX_MODELS: ${LOCALCI_FIX_MODELS-anthropic/claude-sonnet-4-5,openai/gpt-5,google/gemini-2.5-pro}
+      # Days to keep failure records: 0 (off) or 30 to 1095. An invalid value stops startup.
+      LOCALCI_FAILURE_MEMORY_DAYS: ${LOCALCI_FAILURE_MEMORY_DAYS:-365}
       LOCALCI_WORKER_IMAGE: ${LOCALCI_WORKER_IMAGE:-localci-worker:1}
       LOCALCI_GIT_MIRRORS: ${LOCALCI_GIT_MIRRORS:-}
       LOCALCI_WORKER_RUNTIME: ${LOCALCI_WORKER_RUNTIME:-}

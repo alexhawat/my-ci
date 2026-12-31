@@ -72,6 +72,64 @@ The **Timeline** combines system events and workflow runs. Filter by level, tag,
 
 The dashboard provides structured output, raw output, redacted log export, failure excerpts, run metadata, resource usage, and retained artifacts. The closed-PR view shows only the 200 most recently updated closed PRs per repository. Raw log writing stops after 8 MB. Published run rows, events, resource samples, logs, and artifacts are deleted after 14 days; compact usage totals retain 90 days. PR comments contain bounded excerpts rather than complete logs. Known credential values are redacted from logs and PR comments, together with their base64, JSON-escaped, and URL-encoded forms on a best-effort basis: base64 that a tool wraps across lines is redacted line by line, but a few characters at the very edge of an encoding can remain when the block is interrupted by another job's output or a log flush. CI artifacts are copied without redaction.
 
+### Failure records
+
+The worker keeps a small record of each failure after its run is deleted. It writes one for every failing step of a run that ended in failure or error, one from the run's message when no step failed, and one for every finished lane attempt. A record holds:
+
+- the repository, pull request, commit, workflow, job and step, or the lane attempt's failure class and check names;
+- a signature, which is the same for two failures that differ only in times, ids, numbers and temporary paths, with the normalized error lines it was made from;
+- the last 2,000 bytes of the failing output. For a lane attempt this is present only when a fix agent was started, because the job logs are on the host only then;
+- how often the same commit failed the same way, and what later turned the pull request green: a re-run, a branch update, a fix agent's commit and its summary, or the commit someone pushed.
+
+A review summary holds the verdict, the number of findings by severity and at most 100 finding fingerprints. It holds no message, path or evidence of a finding.
+
+Records never copy the raw log file, the CI artifacts, a pull request's diff or the fix agent's own log. Known credential values are redacted before an excerpt is cut and stored, on the same best-effort basis as in logs. If a repository's credentials cannot be read, nothing is recorded for it. The text still comes from CI output that a pull request's author controls, so treat it as untrusted. Records are part of the database and of its [backups](#backup-and-recovery).
+
+Records and review summaries are deleted after 365 days, counted from the last time the failure was seen. [`LOCALCI_FAILURE_MEMORY_DAYS`](configuration.md#configuration) changes that. `0` turns them off: nothing is recorded, and the worker deletes what is stored when it starts, so nothing shows, searches or uses a record any more. At most 20,000 of each are kept; the oldest unresolved records go first. Nothing else is normally kept longer because of them: runs, logs and artifacts still go after 14 days, and so do finished lane attempts that no open pull request, run or running attempt refers to. After the worker was stopped or could not reach GitHub for a long time, more runs and attempts can have reached that age than it can read at once. It then reads for up to about 20 seconds in each pass, and what is still unread, with the other runs or attempts of the same pull request, stays until a later pass has read it. If reading fails as a whole for a day, the cleanup no longer waits. An error while recording is logged with the `failure-memory` tag and never delays a run, a fix or the cleanup.
+
+### Seen before
+
+A failed run and a lane attempt show **Seen before**: up to five earlier failures of the same repository, each with the end of its output and what followed. The failure's own commit is left out. A run gets its record a short time after it ends; choose **Refresh attempt** to look again.
+
+- **Same failure** has the same signature: the same step, or lane class and checks, with the same normalized error lines. These come first, resolved ones before unresolved ones. A lane record without output has only its class and check names to compare.
+- **Similar text** shares words with this failure and may have nothing to do with it.
+
+What turned the pull request green is one of these:
+
+| Shown as | Meaning |
+|---|---|
+| Fixed by a pushed commit | A later commit of the pull request went green. my-ci does not know which part of it was the fix |
+| Fixed by the lane's fix agent | The commit that a lane fix attempt pushed went green, with the agent's own summary |
+| Fixed by a branch update | The commit that a lane made by updating the branch went green |
+| Passed on a re-run of the same commit | Nothing changed, so the failure may be flaky |
+
+A pull request that was merged by hand while its lane checks were red also counts as resolved, so read the change before you rely on it. The run of a record is linked while it is retained. The excerpt is untrusted CI output, shown as text and redacted again with the credentials stored now.
+
+`GET /api/failure-memory` searches from a dashboard session, over all repositories unless `repo` names one. It takes `q` (free text), `repo`, `workflow`, `signature`, `outcome` (`resolved` or `unresolved`) and `limit` (1–10, default 5). Numbers, times, ids and temporary paths in `q` are ignored. Agents have [their own route and tool](../agent-access.md#failure-memory). If SQLite has no FTS5, only failures with the same signature are found and the answer says so.
+
+To delete a repository's records and review summaries, open **Repositories → Configure → Delete failure records**. The worker deletes them at its next pass, also when failure records are turned off, and does not record the runs it has already read again. Failures that happen later are recorded as before, and [backups](#backup-and-recovery) keep what they hold.
+
+### Measuring the search for precedents
+
+A lane can give its fix agent [precedents](../lanes.md#what-an-attempt-does): fixed failures of the same repository that look like the one it works on. `localci.failure_eval` measures whether the search finds the right ones. It uses no model and only reads the database. Run it in the worker's container, where `LOCALCI_DATA` points at the data volume:
+
+1. `python -m localci.failure_eval --replay --out /data/replay.jsonl` writes the newest 100 failures that a commit fixed (`--limit` changes that), one JSON object per line, oldest first. Each has the first ten records that were fixed before it. The file holds redacted CI output: keep it on the host and delete it afterwards. An existing file is never replaced. A repository whose credentials cannot be read is left out.
+2. In each line, replace `"relevant": null` with the list of `record_id`s that are the same failure with a fix that applies, or with `[]` when none is. You may add a record the search did not find. Lines left at `null` are not counted. A pull request merged by hand while red is no fix, even when its record says so.
+3. `python -m localci.failure_eval --score /data/replay.jsonl` prints the report.
+
+| Field | Meaning |
+|---|---|
+| `recall_at_1`, `recall_at_3`, `recall_at_5` | The share of a failure's labelled records among its first 1, 3 or 5 results. An attempt gets at most 3 |
+| `ndcg_at_10`, `mrr` | How near the top the labelled records are; 1 is best |
+| `false_precedent_rate` | The share of failures without a labelled record that would still get a precedent |
+| `attached`, `attached_irrelevant` | How many precedents all attempts together would get, and how many of those are not labelled |
+| `misses`, `vocabulary_misses` | Labelled records outside the first five results, and those of them that share fewer than two words with the failure |
+| `text_floor` | The score from which a text match counts |
+
+Label at least 30 failures. Set `precedents` to `on` only when `recall_at_3` is at least 0.70 and `false_precedent_rate` at most 0.20.
+
+**The false precedent rate depends on how many records there are.** The floor for text matches was set on the [synthetic set](../../tests/fixtures/failure-memory/eval-set.jsonl) of about 180 failures, where the rate is 0.10. In the same set among 500 unrelated generated records it was 0.17, among 2,000 it was 0.63 and among 5,000 it was 0.83, because a text score grows with the number of records. Matches by signature do not depend on it. Measure again as the history grows. `--set tests/fixtures/failure-memory/eval-set.jsonl` prints the report for the synthetic set from a source checkout.
+
 ## Backup and recovery
 
 Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.

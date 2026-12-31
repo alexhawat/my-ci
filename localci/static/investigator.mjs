@@ -55,7 +55,7 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
     } catch (error) {
       if (!active(visit)) return;
       const last = visit.loaded.get(name);
-      panelStatus(name, 'Unable to refresh ' + name + '. ' + error.message +
+      panelStatus(name, 'Unable to refresh ' + name.replaceAll('-', ' ') + '. ' + error.message +
         (last ? ' Showing data from ' + last.toLocaleTimeString() + '.' : ''), true);
     } finally {
       visit.pending.delete(name);
@@ -102,7 +102,7 @@ export function runInspector({get, api, paint, refreshDashboard, visiblePanels})
     current = visit;
     paint.reset(id);
     hideActions();
-    for (const name of ['reports','artifacts','resources','events','log']) panelStatus(name, '');
+    for (const name of ['reports','similar-failures','artifacts','resources','events','log']) panelStatus(name, '');
     get('run-reload').hidden = true;
     status('Loading attempt…');
     if (!dialog.open) dialog.showModal();

@@ -102,6 +102,7 @@ const descriptions = {
   'lane-fix-files':'The most files one fix may change; a larger patch is refused.',
   'lane-fix-bytes':'The most bytes of new file content one fix may write; a larger patch is refused.',
   'lane-fix-base-wide':'How many routed pull requests failing the same check make the failure count as the staging branch’s own, fixed once on the staging branch instead of on each pull request.',
+  'lane-fix-precedents':'Whether a fix attempt looks for earlier failures of this repository that look the same and were fixed. Shadow only records which ones it found. On also gives up to three to the agent, as untrusted text that may be wrong.',
   'lane-deny-paths':'Path prefixes a fix may never change, one per line. Workflow files are denied by default so a fix cannot change what the checks are; removing that prefix is your decision.',
   'lane-done':'Close the lane editor. The lane stays in the draft until you save or discard repository settings.',
   'lane-remove':'Remove this lane from the draft. Once saved, its routed pull requests are released and stay on the staging branch.',

@@ -28,6 +28,7 @@ from typing import Any
 
 import httpx
 
+from localci import failure_memory, lane_precedents
 from localci.auto_merge import (
     ADMIN_WARNING,
     MERGE_ALLOWED,
@@ -120,6 +121,8 @@ WITHHELD = (
 # An attempt that could not start (its head unfetchable, its evidence unreadable) is not
 # tried again for the same head sooner than this.
 START_RETRY_AFTER = 3600
+# How long a fix waits for its precedents before it starts without them.
+PRECEDENT_SECONDS = 2
 
 
 def failure(exc: Exception) -> str:
@@ -216,8 +219,11 @@ class LaneEngine:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock: Callable[[], float] = time.time,
+        failure_memory: bool = True,
     ):
         self.store, self.github = store, github
+        # Whether the evidence of a fix also leaves a failure record.
+        self.failure_memory = failure_memory
         # Every promotion time (stamp, interval, created, finished) comes from it.
         self.wall_clock = wall_clock
         # Unused: the fixer starts the fix containers.
@@ -1272,6 +1278,49 @@ class LaneEngine:
         secrets = await asyncio.to_thread(self.fixer.redaction, name)
         return await failure_evidence(self.github, name, pr, failed, secrets=secrets, attempts=history)
 
+    async def remember_failure(self, name: str, attempt: str, evidence: dict):
+        """Keep an excerpt of the failing logs, which are on the host only now. An error
+        here never stops the fix."""
+        if not self.failure_memory:
+            return
+        assert self.fixer is not None
+        try:
+            secrets = [*await asyncio.to_thread(self.fixer.redaction, name), self.fixer.token()]
+            await asyncio.to_thread(
+                failure_memory.attach_lane_excerpt, self.store, attempt, evidence, secrets=secrets
+            )
+        except Exception as exc:
+            log.warning(
+                "No failure excerpt for lane attempt %s (%s)",
+                attempt,
+                type(exc).__name__,
+                extra=log_context("failure-memory", repo=name),
+            )
+
+    async def precedents(self, name: str, lane: dict, attempt: str, pulls: set[int]) -> dict | None:
+        """The fixed failures like the one ``attempt`` works on (``fix.precedents``), looked
+        for here because the fix container has no database. An error or a slow search never
+        stops the fix: it starts without them."""
+        if not self.failure_memory or lane["fix"]["precedents"] == "off":
+            return None
+        fixer = self.fixer
+        assert fixer is not None
+
+        def redaction(repo: str) -> list[str]:
+            return [*fixer.redaction(repo), fixer.token()]
+
+        try:
+            search = asyncio.to_thread(lane_precedents.select, self.store, redaction, attempt, pulls=pulls)
+            return await asyncio.wait_for(search, PRECEDENT_SECONDS)
+        except Exception as exc:
+            log.warning(
+                "No precedents for lane attempt %s (%s)",
+                attempt,
+                type(exc).__name__,
+                extra=log_context("failure-memory", repo=name),
+            )
+            return None
+
     async def fix_proposal(
         self,
         name: str,
@@ -1295,6 +1344,9 @@ class LaneEngine:
             return Outcome(
                 "error", f"reading the failing checks for the fix failed ({failure(exc)})", started=False
             )
+        await self.remember_failure(name, attempt, evidence)
+        pulls = {pr["number"], *task.get("pull_requests", ())}
+        precedents = await self.precedents(name, lane, attempt, pulls)
         return await self.fixer.propose(
             attempt,
             repo=name,
@@ -1304,6 +1356,7 @@ class LaneEngine:
             evidence=evidence,
             model=model,
             env=env,
+            precedents=precedents,
         )
 
     async def run_attempt(

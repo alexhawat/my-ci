@@ -17,7 +17,7 @@ export const emptyMatcher = () => ({authors:[], labels:[], title_regex:'', head_
 // Every field of a lane, in the order the server stores it, with the server's defaults.
 export const newLane = () => ({id:'', enabled:false, paused:false, staging_branch:'', target_branch:'', create_branch:true,
   match:[emptyMatcher()], green:{ignore_checks:[]}, merge:{method:'squash', delete_branch:true},
-  fix:{enabled:false, max_attempts:3, max_usd_per_attempt:2, daily_usd:10, deny_paths:['.github/workflows/'], max_files:30, max_bytes:200000, base_wide_threshold:3},
+  fix:{enabled:false, max_attempts:3, max_usd_per_attempt:2, daily_usd:10, deny_paths:['.github/workflows/'], max_files:30, max_bytes:200000, base_wide_threshold:3, precedents:'off'},
   promote:{enabled:false, every_hours:6, method:'merge', auto_merge:false}});
 
 // "deps", then "deps-2", "deps-3"… until one is free.

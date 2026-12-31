@@ -202,10 +202,24 @@ def lane_attempt(controller, attempt_id: str, *, with_log: bool = True) -> dict:
         **row,
         "summary": redact(row["summary"] or "", secrets),
         "checks": checks if isinstance(checks, list) else [],
+        **precedent_count(folder / attempt_id / "result.json"),
     }
     if not with_log:
         return {**attempt, "log_bytes": path.stat().st_size if readable else 0}
     return {**attempt, "log": bounded_log(path, secrets) if readable else ""}
+
+
+def precedent_count(path) -> dict:
+    """How many earlier failures the attempt had, and whether its agent was given them
+    (``on``) or not (``shadow``); nothing when the attempt did not look for any."""
+    try:
+        result = json.loads(path.read_text())
+        mode, ids = result["precedents"], result["precedent_ids"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if mode not in ("shadow", "on") or not isinstance(ids, list):
+        return {}
+    return {"precedents": {"mode": mode, "count": len(ids)}}
 
 
 def bounded_log(path, secrets: list[str]) -> str:
