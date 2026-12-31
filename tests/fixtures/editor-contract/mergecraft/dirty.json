@@ -1,0 +1,107 @@
+{
+  "source": "mergeCraft 79a1d05f4371b6a74210f87fae7726d877673c63 tests/friend/browser/check_editor.py",
+  "analyzer": [
+    {
+      "friend": 1,
+      "id": 1,
+      "type": "ready",
+      "payload": {
+        "contract": 2
+      }
+    },
+    {
+      "friend": 1,
+      "id": 8,
+      "type": "dirty",
+      "payload": {
+        "dirty": true
+      }
+    },
+    {
+      "friend": 1,
+      "id": 17,
+      "type": "dirty",
+      "payload": {
+        "dirty": false
+      }
+    },
+    {
+      "friend": 1,
+      "id": 23,
+      "type": "dirty",
+      "payload": {
+        "dirty": true
+      }
+    },
+    {
+      "friend": 1,
+      "id": 30,
+      "type": "dirty",
+      "payload": {
+        "dirty": false
+      }
+    }
+  ],
+  "timeout": [
+    {
+      "friend": 1,
+      "id": 1,
+      "type": "ready",
+      "payload": {
+        "contract": 2
+      }
+    },
+    {
+      "friend": 1,
+      "id": 8,
+      "type": "dirty",
+      "payload": {
+        "dirty": true
+      }
+    },
+    {
+      "friend": 1,
+      "id": 9,
+      "type": "compute",
+      "payload": {
+        "name": "stage-parse",
+        "body": {
+          "stage": "my-ci",
+          "text": "{\"ciRequiresReview\":true,\"failureThreshold\":\"major\",\"publishWorkflowReview\":false,\"review\":true,\"runBotPrs\":false,\"timeoutSeconds\":3000,\"tokenCeiling\":null}"
+        }
+      }
+    },
+    {
+      "friend": 1,
+      "id": 13,
+      "type": "compute",
+      "payload": {
+        "name": "stage-parse",
+        "body": {
+          "stage": "my-ci",
+          "text": "{\"ciRequiresReview\":true,\"failureThreshold\":\"major\",\"publishWorkflowReview\":false,\"review\":true,\"runBotPrs\":false,\"timeoutSeconds\":3060,\"tokenCeiling\":null}"
+        }
+      }
+    },
+    {
+      "friend": 1,
+      "id": 19,
+      "type": "compute",
+      "payload": {
+        "name": "stage-parse",
+        "body": {
+          "stage": "my-ci",
+          "text": "{\"ciRequiresReview\":true,\"failureThreshold\":\"major\",\"publishWorkflowReview\":false,\"review\":true,\"runBotPrs\":false,\"timeoutSeconds\":600,\"tokenCeiling\":null}"
+        }
+      }
+    },
+    {
+      "friend": 1,
+      "id": 22,
+      "type": "dirty",
+      "payload": {
+        "dirty": false
+      }
+    }
+  ]
+}
