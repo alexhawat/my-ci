@@ -27,6 +27,8 @@ from localci.dependency_cache import docker_host_path
 NESTED_DATA = "/var/lib/docker"
 NESTED_VOLUMES = f"{NESTED_DATA}/volumes"
 RETRY_SECONDS = 15 * 60
+PAUSED = "paused after an earlier failure"
+FAILURES = (RuntimeError, TimeoutError, OSError)
 
 _READY = ".localci-ready"  # Written last: an image volume without it is incomplete.
 _KIND = "localci.job-image"
@@ -84,6 +86,11 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _reason(exc: BaseException) -> str:
+    """Never empty: the caller takes an empty reason for success."""
+    return str(exc) or type(exc).__name__
+
+
 @dataclass
 class JobImages:
     """The unpacked job images. One instance serves every run of the worker service."""
@@ -109,8 +116,8 @@ class JobImages:
         Returns "" on success, else why the caller must start the worker itself. Nothing
         named ``name`` is left behind then. A cancelled run raises, as everywhere else.
         """
-        if time.monotonic() < self.paused_until:
-            return "paused after an earlier failure"
+        if self._paused():
+            return PAUSED
         try:
             helper = await _own_image(command)
             # Clone into the volume that the worker image declares for its Docker data. It
@@ -128,27 +135,54 @@ class JobImages:
             if not mounted.strip():
                 raise RuntimeError(f"the worker image declares no volume for {NESTED_DATA}")
             # One at a time: clones that compete for the drive all finish late.
-            async with self.lock:
-                volume = await self._image_volume(
-                    command, helper, worker_image, runtime_args, archive, data_root
-                )
-                await _run_helper(
-                    command,
-                    helper,
-                    f"test -f /image/{_READY} && cp -a --reflink=always /image/. /clone/ && rm /clone/{_READY}",
-                    f"{volume}:/image:ro",
-                    f"{mounted.strip()}:/clone",
-                )
+            await self._wait_for_turn(cancelled)
+            try:
+                if self._paused():  # The run before this one failed: do not repeat its work.
+                    raise RuntimeError(PAUSED)
+                try:
+                    volume = await self._image_volume(
+                        command, helper, worker_image, runtime_args, archive, data_root
+                    )
+                    await _run_helper(
+                        command,
+                        helper,
+                        f"test -f /image/{_READY} && cp -a --reflink=always /image/. /clone/ && rm /clone/{_READY}",
+                        f"{volume}:/image:ro",
+                        f"{mounted.strip()}:/clone",
+                    )
+                except FAILURES as exc:
+                    await asyncio.to_thread(cancelled)
+                    self._pause(exc)  # Before the next run gets its turn.
+                    raise
+            finally:
+                self.lock.release()
             await command("docker", "start", name, capture=True, quiet=True)
             return ""
-        except (RuntimeError, TimeoutError, OSError) as exc:
+        except FAILURES as exc:
             await command(
                 "docker", "rm", "-fv", name, capture=True, check=False, quiet=True, honor_cancel=False
             )
             await asyncio.to_thread(cancelled)  # A cancelled run is no fault of the storage.
+            self._pause(exc)
+            return _reason(exc)
+
+    async def _wait_for_turn(self, cancelled: Callable[[], None]):
+        """Take the lock. Another run may be unpacking the image, so cancelling still works."""
+        while True:
+            try:
+                async with asyncio.timeout(1):
+                    await self.lock.acquire()
+                return
+            except TimeoutError:
+                await asyncio.to_thread(cancelled)
+
+    def _paused(self) -> bool:
+        return time.monotonic() < self.paused_until
+
+    def _pause(self, exc: BaseException):
+        if not self._paused():
             self.paused_until = time.monotonic() + RETRY_SECONDS
-            log.warning("Hybrid job storage failed; using disk storage for now: %s", exc)
-            return str(exc)
+            log.warning("Hybrid job storage failed; using disk storage for now: %s", _reason(exc))
 
     async def _image_volume(
         self,

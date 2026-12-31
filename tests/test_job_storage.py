@@ -198,6 +198,30 @@ async def test_a_failure_leaves_nothing_behind_and_pauses(start, fault):
     assert await start(docker) == ""
 
 
+@pytest.mark.parametrize("fault", ["load", "clone"])
+async def test_runs_that_wait_for_a_failing_one_do_not_repeat_its_work(start, fault):
+    docker = Docker(load_fails=fault == "load")
+    docker.fail_clone = fault == "clone"
+    results = await asyncio.gather(*(start(docker, f"localci-run-{n}") for n in range(5)))
+    assert all(results) and results.count("paused after an earlier failure") == 4
+    assert (docker.loads, docker.clones) == (1, int(fault == "clone"))
+    assert not docker.containers
+
+
+async def test_a_run_can_be_cancelled_while_it_waits_for_another(start):
+    docker = Docker()
+
+    def cancelled():
+        raise Cancelled("stopped")
+
+    async with start.images.lock:  # Another run is unpacking the image.
+        with pytest.raises(Cancelled):
+            async with asyncio.timeout(10):
+                await start(docker, cancelled=cancelled)
+    assert not docker.containers and not docker.loads
+    assert await start(docker) == ""  # Neither paused nor left locked.
+
+
 async def test_a_cancelled_run_does_not_pause_the_others(start):
     docker = Docker()
     docker.fail_clone = True
@@ -224,7 +248,8 @@ async def test_an_interrupted_clone_stops_its_helper_before_the_worker_is_remove
             raise interrupt
 
     if isinstance(interrupt, TimeoutError):
-        await start(docker, cancelled=cancelled)
+        # Not "", which the runner would take for success.
+        assert await start(docker, cancelled=cancelled) == "TimeoutError"
     else:
         with pytest.raises(type(interrupt)):
             await start(docker, cancelled=cancelled)
