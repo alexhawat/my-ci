@@ -215,7 +215,9 @@ class History:
 
 
 def _shown(record: dict, secrets: list[str]) -> dict[str, Any]:
-    """What a person needs to tell whether two records are the same failure."""
+    """What a person needs to tell whether two records are the same failure. Not the words of
+    the search: they come from the stored error lines, which are lower-cased, so a credential
+    that was added after capture is no longer recognised in them."""
     return {
         **{name: record[name] for name in ("pr", "head")},
         "scope": redact(record["scope"], secrets),
@@ -252,7 +254,6 @@ def replay(history: History, out: Path, limit: int = QUERIES) -> int:
                 "relevant": None,
                 "repo": record["repo"],
                 **_shown(record, values),
-                "words": sorted(redact(word, values) for word in query),
                 "results": [
                     {
                         "record_id": item["id"],
@@ -275,19 +276,25 @@ def replay(history: History, out: Path, limit: int = QUERIES) -> int:
 
 
 def score(sheet: Path, history: History) -> dict[str, Any]:
-    """The report on a labelled sheet. A label may name a record the search did not find."""
+    """The report on a labelled sheet. A label may name a record the search did not find,
+    which is then compared with the stored query."""
+
+    def stored(rid: int, repo: str, what: str) -> dict:
+        found = history.rows("SELECT * FROM failure_records WHERE id=? AND repo=?", (rid, repo))
+        if not found:
+            raise ValueError(f"record {rid}, {what}, does not exist")
+        return found[0]
+
     rows = [json.loads(line) for line in sheet.read_text().splitlines() if line.strip()]
     labelled = [row for row in rows if row["relevant"] is not None]
     made = []
     for row in labelled:
         shared = {item["record_id"]: item["shared_words"] for item in row["results"]}
-        for rid in set(row["relevant"]) - set(shared):
-            found = history.rows(
-                "SELECT * FROM failure_records WHERE id=? AND repo=?", (rid, row.get("repo"))
-            )
-            if not found:
-                raise ValueError(f"record {rid}, a label of query {row['query']}, does not exist")
-            shared[rid] = _shared(set(row["words"]), found[0])
+        if added := set(row["relevant"]) - set(shared):
+            query = _query_words(stored(row["query"], row["repo"], "a query of the sheet"))
+            for rid in added:
+                label = stored(rid, row["repo"], f"a label of query {row['query']}")
+                shared[rid] = _shared(query, label)
         made.append(
             {
                 "id": row["query"],
