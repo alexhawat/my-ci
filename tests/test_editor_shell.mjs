@@ -834,3 +834,22 @@ test('credential storage refusals never relay server echoes to the editor', asyn
   assert.ok(!JSON.stringify(h.frame.messages).includes(value));
   assertRefusal(reply(h).message, 41, 'request-failed');
 });
+
+test('a late repository load cannot set the new revision or answer a reused request id', async () => {
+  let resolveLoad;
+  const revisions = [];
+  const old = makeShell({api: () => new Promise(resolve => { resolveLoad = resolve; }),
+    ui: {loaded: (_, revision) => revisions.push(revision)}});
+  const pending = send(old, data('load', {}));
+  old.shell.dispose();
+  const next = makeShell({repo: 'example/relay', api: async () => LOADED,
+    ui: {loaded: (_, revision) => revisions.push(revision)}});
+  old.ui.frameWindow = () => next.frame;
+  await send(next, data('load', {}));
+  resolveLoad({...LOADED, revision: 'previous'});
+  await pending;
+  assert.deepEqual(revisions, [REVISION]);
+  assert.equal(next.frame.messages.length, 1);
+  assert.equal(reply(next).message.payload.revision, REVISION);
+  assert.deepEqual(old.frame.messages, []);
+});

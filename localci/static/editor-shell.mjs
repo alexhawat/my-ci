@@ -62,6 +62,7 @@ function pullMessage(repo, answer) {
 
 export function createShell({repo, origin = 'null', api, ui}) {
   let disposed = false;
+  let connected = false;
   const window = () => disposed ? null : ui.frameWindow();
   let dirty = false;
   let pending = false;
@@ -106,7 +107,14 @@ export function createShell({repo, origin = 'null', api, ui}) {
       return refuse(id, 'contract-mismatch',
         `my-ci speaks editor contract ${EDITOR_CONTRACT} and the editor speaks ${payload.contract}`);
     }
-    // A contract-1 frame is working: the page may cancel its no-answer timer.
+    // A replacement can send ready before its load event. Its WindowProxy
+    // still matches the old source, but it must never inherit that session.
+    if (connected) {
+      disposed = true;
+      ui.lost?.();
+      return;
+    }
+    connected = true;
     const reply = succeed(id, {contract: EDITOR_CONTRACT, theme: ui.theme?.() || 'light', repo, readOnly: readOnly()});
     ui.ready?.();
     return reply;

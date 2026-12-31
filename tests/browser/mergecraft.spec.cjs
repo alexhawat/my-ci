@@ -415,11 +415,18 @@ test('the dirty guard asks before a nav click and before Back', async ({page}) =
   await expect(page.locator('#mergecraft')).toBeVisible();
   await page.locator('#mergecraft-list [data-mergecraft-repo="example/atlas"]').click();
   await expect.poll(() => seen.filter(reply => reply.id === 2).length).toBeGreaterThanOrEqual(2);
-  await page.evaluate(() => history.pushState({}, '', '?view=mergecraft&repo=example/atlas'));
+  const url = page.url();
+  const original = await page.locator('#mergecraft-panel iframe').elementHandle();
   await page.goBack();
   await expect(page.locator('#confirm-action')).toBeVisible();
   await page.locator('#confirmation-cancel').click();
   await expect(page.locator('#mergecraft')).toBeVisible();
+  await expect(page).toHaveURL(url);
+  await expect(page.locator('#mergecraft-panel iframe')).toBeFocused();
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await page.goBack();
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#mergecraft-panel iframe')).toHaveCount(0);
 });
 
 test('switching repositories while dirty asks before dropping the frame', async ({page}) => {
@@ -612,4 +619,125 @@ test('a service outage preserves the dirty frame and offers explicit reload', as
   await expect(page.locator('#mergecraft-panel')).toContainText('not running');
   expect(await frame.evaluate(node => node.isConnected)).toBe(false);
   expect(seen.filter(reply => reply.id === 3)).toHaveLength(1);
+});
+
+test('review hash history preserves the repository document, selection and undo', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'history');
+  const fixture = await openTab(page);
+  const url = page.url();
+  const frame = page.locator('#mergecraft-panel iframe');
+  const editor = frame.contentFrame();
+  const original = await frame.elementHandle();
+  const review = editor.getByRole('button', {name: 'Review and save'});
+  const back = editor.getByRole('button', {name: 'Back to editor'});
+  const order = editor.locator('output');
+  await editor.getByText('Move backup up').click();
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+  const identity = await order.evaluate(() => (window.sessionId = crypto.randomUUID()));
+  await review.click();
+  await expect(back).toBeVisible();
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await page.evaluate(() => history.back());
+    await expect(review).toBeVisible();
+    await expect(order).toHaveText('backup, primary / selected backup');
+    await expect(page).toHaveURL(url);
+    await page.evaluate(() => history.forward());
+    await expect(back).toBeVisible();
+    await expect(page).toHaveURL(url);
+  }
+  await back.click();
+  await expect(review).toBeFocused();
+  await expect(order).toHaveText('backup, primary / selected backup');
+  expect(await order.evaluate(() => window.sessionId)).toBe(identity);
+  await editor.getByText('Undo').click();
+  await expect(order).toContainText('primary, backup');
+  await expect(page.locator('#mergecraft-connection')).toHaveText('Connected');
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await expect(frame).toHaveCount(1);
+  await expect(page.locator('#mergecraft-panel')).not.toContainText('session ended');
+  await expect(page.locator('[data-mergecraft-retry]')).toHaveCount(0);
+  expect(seen.filter(reply => reply.id === 1)).toHaveLength(1);
+  expect(editorRequests(fixture).filter(row => row.method !== 'GET')).toEqual([]);
+});
+
+for (const dirty of [false, true]) {
+  test(`a real iframe reload ends a ${dirty ? 'dirty' : 'clean'} session and retries once`, async ({page}) => {
+    const seen = replies(page);
+    await script(page, dirty ? 'dirty' : 'ready-only');
+    const fixture = await openTab(page);
+    const panel = page.locator('#mergecraft-panel');
+    const connection = page.locator('#mergecraft-connection');
+    await expect(connection).toHaveText(dirty ? 'Connected · Unsaved changes' : 'Connected');
+    await panel.locator('iframe').contentFrame().locator('body').evaluate(() => location.reload());
+    await expect(panel).toContainText('session ended');
+    expect((await panel.textContent()).includes('cannot be recovered')).toBe(dirty);
+    await expect(panel.locator('iframe')).toHaveCount(0);
+    const retry = panel.locator('[data-mergecraft-retry]');
+    await expect(retry).toHaveCount(1);
+    await retry.click();
+    await expect(connection).toContainText('Connected');
+    await expect.poll(() => seen.filter(reply => reply.id === 1).length).toBe(2);
+    await expect(panel.locator('iframe')).toHaveCount(1);
+    expect(editorRequests(fixture).filter(row => row.method !== 'GET')).toEqual([]);
+  });
+}
+
+test('same repository history does not ask to discard the draft', async ({page}) => {
+  await script(page, 'dirty');
+  await openTab(page);
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+  const url = page.url();
+  await page.evaluate(() => history.pushState({}, '', '?view=mergecraft&repo=example/atlas'));
+  await page.goBack();
+  await expect(page).toHaveURL(url);
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+});
+
+test('cancelled Forward restores the exact entry and focus and allows another Forward', async ({page}) => {
+  await script(page, 'history');
+  await openTab(page, {query: '?repo=example%2Fatlas&view=mergecraft'});
+  const url = page.url();
+  const frame = page.locator('#mergecraft-panel iframe');
+  const child = frame.contentFrame();
+  await expect(child.getByText('Move backup up')).toBeVisible();
+  await navClick(page, 'prs');
+  await expect(page.locator('#prs')).toBeVisible();
+  await page.goBack();
+  await child.getByText('Move backup up').click();
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+  await page.goForward();
+  await page.locator('#confirmation-cancel').click();
+  await expect(page).toHaveURL(url);
+  await expect(frame).toBeFocused();
+  await expect(child.locator('output')).toContainText('backup, primary');
+  await page.goForward();
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#prs')).toBeVisible();
+  await expect(frame).toHaveCount(0);
+});
+
+test('a replacement handshake cannot reuse the dirty session before iframe load', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'dirty');
+  await openTab(page);
+  await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
+  // Delay load so a new document can send ready through the same WindowProxy first.
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  await page.route('**/hosted.js', async route => {
+    await blocked;
+    await route.fallback();
+  });
+  await page.addInitScript(() => {
+    if (window !== parent) parent.postMessage({friend: 1, id: 42, type: 'ready', payload: {contract: 2}}, '*');
+  });
+  try {
+    await page.frameLocator('#mergecraft-panel iframe').locator('body').evaluate(() => location.reload());
+    await expect(page.locator('#mergecraft-panel')).toContainText('cannot be recovered');
+    expect(seen.some(reply => reply.id === 42)).toBe(false);
+  } finally {
+    release();
+  }
 });

@@ -28,6 +28,12 @@ A lane can look for [earlier fixed failures](docs/lanes.md#precedents) like the 
 
 `LOCALCI_JOB_STORAGE=hybrid` clones one unpacked job image for every run and [keeps job volumes in memory](docs/reference/configuration.md#hybrid-job-storage), so more runs fit on one drive. `LOCALCI_CPU_OVERCOMMIT` lets their CPU limits overlap. Both are off by default. The dashboard accepts up to 16 simultaneous runs instead of 8.
 
+### mergeCraft editor history
+
+Back and Forward within a repository keep the editor draft and undo history. Cancelling
+a dashboard history exit restores the editor address and focus. If the editor session
+ends unexpectedly, the recovery panel warns about lost work only for an unsaved draft.
+
 ### Rollback
 
 Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.

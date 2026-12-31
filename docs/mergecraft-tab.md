@@ -123,7 +123,20 @@ and token ceiling without forwarding the submitted input to the editor.
 | `contract-mismatch` | my-ci speaks editor contract N and the review image speaks M. Update my-ci, or rebuild the review image, so that they match. |
 | no answer | The editor did not answer. It may still be starting, or the connection was interrupted. **Try again** loads it once more; if it keeps failing, check that the dashboard is open at the address in `LOCALCI_URL`. |
 
-Retry starts a new session. Switching repositories retires the old session, so delayed replies
+Pipeline and review share one editor session. Back and Forward between those views
+keep the selection, unsaved edits and undo history. The dashboard address identifies
+the repository. A replacement editor document cannot resume the previous session.
+
+When there are unsaved changes, leaving the repository with Back, Forward, a dashboard
+link, a repository switch or **Reload editor** asks for confirmation. Cancel to continue
+editing. Cancelling Back or Forward restores the repository address and focuses the
+editor. A browser reload uses the browser's own leave warning.
+
+If the frame reloads unexpectedly or disappears, the panel says **The editor session
+ended**. It warns that edits cannot be recovered only if the editor had reported unsaved
+changes. **Try again** starts a fresh session without repeating a write.
+
+Switching repositories retires the old session, so delayed replies
 cannot change the next editor. Selecting an already connected repository keeps the draft intact.
 
 If **Try again** never helps, the usual cause is a dashboard opened under a hostname that is not
