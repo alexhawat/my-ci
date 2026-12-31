@@ -17,12 +17,14 @@ from pathlib import Path
 from localci.log_context import log_context
 from localci.review_evidence import SEVERITY_RANK, primary_evidence, read_json
 from localci.runner import sanitize
-from localci.store import FAILURE_DELETE, FAILURE_MEMORY_DAYS
+from localci.store import FAILURE_DELETE, FAILURE_MEMORY_DAYS, HISTORY_SECONDS
 
 log = logging.getLogger(__name__)
 
 SETTING = "LOCALCI_FAILURE_MEMORY_DAYS"
-SWEEP = 50  # Runs and lane attempts read per pass.
+SWEEP = 50  # Runs and lane attempts read at a time.
+# How long one pass goes on reading while what it reads is old enough to be deleted.
+DRAIN_SECONDS = 20
 
 # Raise the version whenever the patterns, the placeholders or the hash input change.
 SIGNATURE_VERSION = 1
@@ -358,43 +360,60 @@ def capture(controller, now: float) -> int:
     """Record the finished runs and lane attempts not read yet, before the prune can delete
     them, then what fixed the earlier ones. Returns how many sources were read. One that
     cannot be read is marked with the kind of error and logged once; its text is in neither.
-    The operator's deletes come first, and also apply when the memory is off."""
+    The operator's deletes come first, and also apply when the memory is off.
+
+    A pass reads one batch, and goes on for ``DRAIN_SECONDS`` while there are sources that
+    have reached the prune's age. The prune leaves those that are still unread."""
     store = controller.store
     apply_deletes(store)
     if not controller.failure_memory_days:
         return 0
+    deadline, count = time.monotonic() + DRAIN_SECONDS, 0
+    while sources := _unread(store):
+        for kind, row in sources:
+            _read(controller, kind, row, now)
+        count += len(sources)
+        if sources[-1][1]["finished"] >= now - HISTORY_SECONDS or time.monotonic() >= deadline:
+            break
+    resolve(store, now, controller.redaction)
+    return count
+
+
+def _unread(store) -> list[tuple[str, dict]]:
+    """The oldest finished runs and lane attempts that were not read yet."""
     sources = [
         *(("run", run) for run in store.uncaptured_runs(SWEEP)),
         *(("attempt", attempt) for attempt in store.uncaptured_attempts(SWEEP)),
     ]
-    sources = sorted(sources, key=lambda source: source[1]["finished"])[:SWEEP]
-    for kind, row in sources:
-        try:
-            if kind == "run":
-                records, summary, note = _read_run(controller, row)
-            else:
-                secrets = controller.redaction(row["repo"])
-                records, summary, note = [attempt_record(row, secrets, row["finished"])], None, ""
-            with store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                store.add_failure_records(db, records)
-                if summary:
-                    store.add_review_summary(db, summary)
-                store.mark_failure_captured(db, kind, row["id"], now, note)
-        except Exception as exc:
-            note = type(exc).__name__
-            with store.connect() as db:
-                store.mark_failure_captured(db, kind, row["id"], now, note)
-        if note:
-            log.warning(
-                "The failure memory could not read all of %s %s (%s)",
-                kind,
-                row["id"],
-                note,
-                extra=log_context("failure-memory", repo=row["repo"]),
-            )
-    resolve(store, now, controller.redaction)
-    return len(sources)
+    return sorted(sources, key=lambda source: source[1]["finished"])[:SWEEP]
+
+
+def _read(controller, kind: str, row: dict, now: float):
+    store = controller.store
+    try:
+        if kind == "run":
+            records, summary, note = _read_run(controller, row)
+        else:
+            secrets = controller.redaction(row["repo"])
+            records, summary, note = [attempt_record(row, secrets, row["finished"])], None, ""
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            store.add_failure_records(db, records)
+            if summary:
+                store.add_review_summary(db, summary)
+            store.mark_failure_captured(db, kind, row["id"], now, note)
+    except Exception as exc:
+        note = type(exc).__name__
+        with store.connect() as db:
+            store.mark_failure_captured(db, kind, row["id"], now, note)
+    if note:
+        log.warning(
+            "The failure memory could not read all of %s %s (%s)",
+            kind,
+            row["id"],
+            note,
+            extra=log_context("failure-memory", repo=row["repo"]),
+        )
 
 
 def _read_run(controller, run: dict) -> tuple[list[dict], dict | None, str]:

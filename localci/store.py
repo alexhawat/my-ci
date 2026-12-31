@@ -27,6 +27,8 @@ SCHEMA_VERSION = 17
 # Failure records and review summaries outlive their runs. The age is the worker's
 # LOCALCI_FAILURE_MEMORY_DAYS; the row limit of each table is fixed.
 FAILURE_MEMORY_DAYS = 365
+# A finished run and lane attempt, with its events, log and artifacts, goes at this age.
+HISTORY_SECONDS = 14 * 86400
 FAILURE_RECORD_LIMIT = 20_000
 WORKFLOW_HISTORY_SECONDS = 90 * 86400
 # The mergeCraft editor's audit rows are pruned on insert; the worker's prune pass
@@ -97,6 +99,13 @@ FAILURE_INDEX_SCHEMA = (
 )
 # ``settings`` key of a dashboard request to delete a repository's failure records.
 FAILURE_DELETE = "failure_memory_delete:"
+# The finished sources the failure memory has not read: runs that failed and those with a
+# mergeCraft step, whose review summary is kept, and every lane attempt.
+UNCAPTURED_RUN = """finished IS NOT NULL AND (state IN ('failure','error')
+        OR (state NOT IN ('queued','running') AND steps LIKE '%"mergeCraft"%'))
+    AND NOT EXISTS(SELECT 1 FROM failure_captured WHERE kind='run' AND ref=runs.id)"""
+UNCAPTURED_ATTEMPT = """finished IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM failure_captured AS c WHERE c.kind='attempt' AND c.ref=lane_attempts.id)"""
 _SELECT = re.compile(r"\s*SELECT\b", re.IGNORECASE)
 UPSERT_LANE_PR = """INSERT INTO lane_prs(repo,number,lane,kind,state,head,base,reason,title,author,created,updated)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
@@ -613,9 +622,22 @@ class Store:
             db.execute(sql, args)
 
     def prune_history(
-        self, now: float, cutoff: float, failure_memory_days: int = FAILURE_MEMORY_DAYS
+        self,
+        now: float,
+        cutoff: float,
+        failure_memory_days: int = FAILURE_MEMORY_DAYS,
+        *,
+        hold_uncaptured: bool = False,
     ) -> tuple[list[str], dict[str, float]]:
-        """Commit linked history before releasing any corresponding files."""
+        """Commit linked history before releasing any corresponding files. With
+        ``hold_uncaptured`` the runs and lane attempts of a pull request stay while the
+        failure memory has yet to read one of them: the others can say what fixed it."""
+        held_runs = held_attempts = ""
+        if hold_uncaptured:
+            held_runs = f"AND (repo,pr) NOT IN (SELECT repo,pr FROM runs WHERE {UNCAPTURED_RUN})"
+            held_attempts = (
+                f"AND (repo,number) NOT IN (SELECT repo,number FROM lane_attempts WHERE {UNCAPTURED_ATTEMPT})"
+            )
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
@@ -628,7 +650,8 @@ class Store:
             expired = [
                 r[0]
                 for r in db.execute(
-                    "SELECT id FROM runs WHERE finished<? AND state NOT IN ('queued','running')", (cutoff,)
+                    f"SELECT id FROM runs WHERE finished<? AND state NOT IN ('queued','running') {held_runs}",
+                    (cutoff,),
                 )
             ]
             # run_timings outlives its run, as run_usage does: analytics cover 90 days.
@@ -683,7 +706,7 @@ class Store:
                 (cutoff,),
             )
             db.execute(
-                """DELETE FROM lane_attempts AS a WHERE finished<?
+                f"""DELETE FROM lane_attempts AS a WHERE finished<? {held_attempts}
                 AND NOT (kind IN ('fix','base-fix') AND outcome='pushed' AND head_after='')
                 AND NOT EXISTS(SELECT 1 FROM prs WHERE repo=a.repo AND number=a.number)
                 AND NOT EXISTS(SELECT 1 FROM runs WHERE repo=a.repo AND pr=a.number)
@@ -705,7 +728,7 @@ class Store:
                     ON l.repo=p.repo AND l.lane=p.lane AND l.number=i.value))""",
                 (cutoff, cutoff),
             )
-            # The failure memory must never keep a run, a log or an attempt from going.
+            # An error in the failure memory must never keep a run, a log or an attempt.
             db.execute("SAVEPOINT failure_memory")
             try:
                 self._prune_failure_memory(db, now, cutoff, failure_memory_days)
@@ -718,8 +741,7 @@ class Store:
     @staticmethod
     def _prune_failure_memory(db: sqlite3.Connection, now: float, cutoff: float, days: int):
         if not days:
-            for table in ("failure_records", "review_summaries", "failure_captured"):
-                db.execute(f"DELETE FROM {table}")
+            Store._clear_failure_memory(db)
             return
         oldest = now - days * 86400
         # ``created`` is never later than ``last_seen``, and it is indexed.
@@ -743,22 +765,26 @@ class Store:
                     (excess,),
                 )
 
+    @staticmethod
+    def _clear_failure_memory(db: sqlite3.Connection):
+        for table in ("failure_records", "review_summaries", "failure_captured"):
+            db.execute(f"DELETE FROM {table}")
+
+    def clear_failure_memory(self):
+        """Delete everything the failure memory holds: it is turned off."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._clear_failure_memory(db)
+
     def uncaptured_runs(self, limit: int) -> list[dict]:
-        """Finished runs the failure memory has not read, oldest first: those that failed,
-        and those with a mergeCraft step, whose review summary is kept."""
+        """Finished runs the failure memory has not read, oldest first."""
         return self.rows(
-            """SELECT * FROM runs WHERE finished IS NOT NULL AND (state IN ('failure','error')
-                OR (state NOT IN ('queued','running') AND steps LIKE '%"mergeCraft"%'))
-            AND NOT EXISTS(SELECT 1 FROM failure_captured WHERE kind='run' AND ref=runs.id)
-            ORDER BY finished,rowid LIMIT ?""",
-            (limit,),
+            f"SELECT * FROM runs WHERE {UNCAPTURED_RUN} ORDER BY finished,rowid LIMIT ?", (limit,)
         )
 
     def uncaptured_attempts(self, limit: int) -> list[dict]:
         return self.rows(
-            """SELECT * FROM lane_attempts WHERE finished IS NOT NULL
-            AND NOT EXISTS(SELECT 1 FROM failure_captured AS c WHERE c.kind='attempt' AND c.ref=lane_attempts.id)
-            ORDER BY finished,rowid LIMIT ?""",
+            f"SELECT * FROM lane_attempts WHERE {UNCAPTURED_ATTEMPT} ORDER BY finished,rowid LIMIT ?",
             (limit,),
         )
 

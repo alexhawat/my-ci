@@ -27,6 +27,9 @@ Run the [project checks](../../README.md#development) for the current result.
 | The row limit removes the oldest unresolved records first and also bounds summaries | `test_row_limit_removes_oldest_unresolved_first`, `test_row_limit_applies_to_review_summaries` |
 | The prune of runs and lane attempts is unchanged, even when the memory's own prune fails | `test_prune_of_runs_and_attempts_is_unchanged` (passes before and after), `test_a_failing_memory_prune_does_not_stop_the_history_prune` |
 | Deleting a repository's records does not let a retained source bring them back | `test_purge_removes_one_repository_and_keeps_its_markers` |
+| A backlog older than the cleanup age is read before it is deleted, in as many passes as it takes; what fixed a failure waits with it | `test_an_expired_backlog_is_recorded_before_it_is_pruned`, `test_a_sweep_out_of_time_leaves_the_rest_for_the_next_pass`, `test_what_fixed_a_waiting_failure_waits_with_it` |
+| Reading that keeps failing holds the cleanup for a day only, and never with the memory off | `test_a_failed_sweep_holds_the_sources_for_a_day_only`, `test_with_the_memory_off_nothing_waits` |
+| Turned off, the worker deletes every record when it starts | `test_a_worker_with_the_memory_off_deletes_the_records_when_it_starts` |
 | An invalid `LOCALCI_FAILURE_MEMORY_DAYS` stops the worker before it opens the database | `test_invalid_retention_setting_stops_worker_start`, `test_valid_retention_settings` |
 | The setting reaches the worker, the prune and `/api/state` | `test_compose_passes_the_setting_to_the_worker`, `test_the_workers_setting_reaches_the_prune_and_the_dashboard` |
 

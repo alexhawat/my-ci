@@ -61,6 +61,9 @@ async def serve(root: Path, stop: asyncio.Event | None = None):
         log.info("Execution worker starting", extra=log_context("worker-lifecycle"))
         fallback_models()  # Validate worker configuration before starting any tasks.
         controller = Controller(root, failure_memory_days=retention_days())
+        if not controller.failure_memory_days:
+            # Now, not at the first prune: that waits for GitHub, and records are served until then.
+            await asyncio.to_thread(controller.store.clear_failure_memory)
         # No fix runs yet: remove what a crashed one left, its decrypted env file included.
         await asyncio.to_thread(sweep_attempts, root)
         stopped = stop or asyncio.Event()

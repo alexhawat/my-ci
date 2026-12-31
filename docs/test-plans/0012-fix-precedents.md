@@ -37,6 +37,7 @@ text is synthetic. None starts Docker, calls a model or contacts github.com. Run
 | The guard gives the same verdict beside a precedent that asks for a refused change | `test_guard_verdict_is_the_same_with_a_hostile_precedent`, `test_guard_functions_take_no_precedent` |
 | No text of a precedent reaches GitHub, a lane reason, `result.json` or the log | `test_precedent_text_reaches_no_commit_message_pr_body_or_lane_reason` |
 | An error or a slow search starts the attempt without the file | `test_retrieval_error_*`, `test_retrieval_timeout_*`, `test_an_attempt_that_left_no_record_gets_no_file` |
+| With failure records turned off, records left from before are not used | `test_records_left_from_before_the_memory_was_off_are_no_precedents` |
 
 ## The evaluation
 

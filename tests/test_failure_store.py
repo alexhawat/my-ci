@@ -302,6 +302,41 @@ def test_invalid_retention_setting_stops_worker_start(tmp_path, monkeypatch, val
     assert not (tmp_path / "localci.db").exists()
 
 
+@pytest.mark.parametrize(("value", "left"), [("0", 0), ("365", 1)])
+def test_a_worker_with_the_memory_off_deletes_the_records_when_it_starts(tmp_path, monkeypatch, value, left):
+    """No reader finds a record then, also when GitHub cannot be read and nothing is pruned."""
+    monkeypatch.setenv("LOCALCI_FAILURE_MEMORY_DAYS", value)
+    store = Store(tmp_path / "localci.db")
+    add_record(store)
+    summary(store, "r", NOW)
+    store.close()
+    found = []
+
+    async def monitor(self):
+        found.extend(self.store.rows("SELECT id FROM failure_records"))
+        found.extend(self.store.rows("SELECT run_id FROM review_summaries"))
+        await asyncio.Event().wait()
+
+    async def idle(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def start():
+        stop = asyncio.Event()
+        serving = asyncio.create_task(worker.serve(tmp_path, stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        await serving
+
+    monkeypatch.setattr(worker.Controller, "monitor", monitor)
+    for name in ("worker", "index_legacy_logs"):
+        monkeypatch.setattr(worker.Controller, name, idle)
+    monkeypatch.setattr(worker.github_status, "monitor", idle)
+    monkeypatch.setattr(worker.AutoMerger, "loop", idle)
+    monkeypatch.setattr(worker.LaneEngine, "loop", idle)
+    asyncio.run(start())
+    assert len(found) == 2 * left
+
+
 @pytest.mark.parametrize(("value", "days"), [(None, 365), ("0", 0), ("30", 30), ("1095", 1095)])
 def test_valid_retention_settings(monkeypatch, value, days):
     monkeypatch.delenv("LOCALCI_FAILURE_MEMORY_DAYS", raising=False)
@@ -319,7 +354,9 @@ def test_the_workers_setting_reaches_the_prune_and_the_dashboard(tmp_path, monke
     c = make_controller(tmp_path, days=90)
     seen = []
     prune = c.store.prune_history
-    monkeypatch.setattr(c.store, "prune_history", lambda *args: seen.append(args[2:]) or prune(*args))
+    monkeypatch.setattr(
+        c.store, "prune_history", lambda *args, **hold: seen.append(args[2:]) or prune(*args, **hold)
+    )
     c.prune()
     assert seen == [(90,)]
 

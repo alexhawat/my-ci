@@ -1301,7 +1301,7 @@ class LaneEngine:
         """The fixed failures like the one ``attempt`` works on (``fix.precedents``), looked
         for here because the fix container has no database. An error or a slow search never
         stops the fix: it starts without them."""
-        if lane["fix"]["precedents"] == "off":
+        if not self.failure_memory or lane["fix"]["precedents"] == "off":
             return None
         fixer = self.fixer
         assert fixer is not None
