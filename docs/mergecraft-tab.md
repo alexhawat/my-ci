@@ -51,6 +51,11 @@ and no `local-review-pipeline` file.
 ## Where a save goes
 
 The workspace shows the selected repository, loaded branch and short settings revision.
+The editor tells the dashboard when the current draft has **Unsaved changes**. The
+badge and the warnings for leaving, switching repositories and reloading follow that
+same signal. For example, turn on an inherited analyzer and reset it. If that was the
+only edit, the warning clears. Undo brings it back and Redo clears it again.
+
 Resizing the window or toggling Repositories keeps the editor and undo history mounted.
 If a refresh fails while a draft is open, **Return to draft** focuses that same session.
 **Reload editor** starts over from the server and asks before discarding unsaved changes.
