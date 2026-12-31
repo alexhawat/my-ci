@@ -1090,6 +1090,7 @@ function mergecraftUi() {
     },
     configure: name => { configure(name).catch(error => notice(error.message)); },
     docs: () => window.open(MERGECRAFT_DOCS, '_blank', 'noopener,noreferrer'),
+    lost: mergecraftLostFrame,
     ready: () => {
       if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
       mergecraftData.ready = true;
@@ -1137,6 +1138,8 @@ function renderMergecraftPanel() {
   frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.setAttribute('src', '/mergecraft/static/hosted.html');
   frame.setAttribute('title', 'mergeCraft pipeline editor');
+  // Child hash traversal keeps the document. A second document load
+  // ends the session even when the replacement never sends ready.
   let loaded = false;
   frame.addEventListener('load', () => {
     if (loaded && mergecraftData.frame === frame) mergecraftLostFrame();
@@ -2851,7 +2854,9 @@ document.addEventListener('click', async event => {
   navigate(link.dataset.view || currentView,link.dataset.run || null,link).catch(error => notice(error.message));
 });
 window.addEventListener('popstate', async () => {
-  if (currentView === 'mergecraft' && !await mergecraftCanLeave(null, true)) {
+  const {view, repo} = routeFrom(location.search);
+  const leaving = view !== 'mergecraft' || repo !== mergecraftData.selected;
+  if (!await mergecraftCanLeave(repo, leaving)) {
     history.pushState({}, '', routeHref('mergecraft', null, mergecraftData.selected));
     return;
   }
