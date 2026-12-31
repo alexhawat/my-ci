@@ -96,6 +96,7 @@ MIN_SECRET_FRAGMENT = 8
 MIN_SECRET_LINE = 12
 _PEM_ARMOR = re.compile(r"-----(?:BEGIN|END) [A-Z0-9 ]+-----")
 OUTPUT_LINE_LIMIT = 100_000
+OUTPUT_DRAIN_SECONDS = 10
 OVERSIZED_LINE = "[oversized output line omitted]\n"
 CAPTURE_LIMIT = 2_000_000  # Bytes of captured stdout (workflow files, review.patch).
 STANDARD_JOB_ARCHIVE = Path("/opt/localci/runner-image.tar")
@@ -949,8 +950,22 @@ class Runner:
                     if reader.done() and reader.exception():
                         raise reader.exception()  # type: ignore[misc]
                 await asyncio.sleep(0.4)
-            # Descendants may inherit the pipe after the command exits.
-            await asyncio.wait_for(asyncio.gather(*readers), timeout=10)
+            # A Git helper can inherit the pipes and outlive Git. Keep the readers
+            # alive while stopping leftover helpers so buffered output and the
+            # actual exit status still reach the checkout and merge checks.
+            drain_seconds = OUTPUT_DRAIN_SECONDS
+            if self.phase == "Checkout" and args[0] == "git" and readers:
+                _, pending = await asyncio.wait(readers, timeout=drain_seconds)
+                if pending:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, 9)
+                    drain_seconds = 2
+            try:
+                await asyncio.wait_for(asyncio.gather(*readers), timeout=drain_seconds)
+            except TimeoutError as exc:
+                if str(exc):
+                    raise
+                raise TimeoutError(f"Timed out draining {args[0]} output during {self.phase}") from exc
         except BaseException:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, 9)
@@ -2254,7 +2269,7 @@ class Runner:
         except Blocked as exc:
             final_state, message = "blocked", str(exc)
         except Exception as exc:
-            final_state, message = "error", redact(str(exc), self.sensitive)
+            final_state, message = "error", redact(str(exc) or type(exc).__name__, self.sensitive)
         finally:
             await self._finalize(
                 run["id"], work, (review_name, name), metrics, final_state, message, end_reason
