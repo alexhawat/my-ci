@@ -14,6 +14,7 @@ again after a pause.
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import time
@@ -386,6 +387,18 @@ async def _run_helper(command: Command, image: str, script: str, *volumes: str, 
     if code and check:
         raise RuntimeError("the filesystem could not clone the job image")
     return code, output
+
+
+async def bounded_image(command: Command, image: str, *, nested: bool) -> str:
+    """Pin the inspected local image. Extra VOLUME declarations bypass layer quotas."""
+    _, output = await command(
+        "docker", "image", "inspect", "--format", "{{json .}}", image, capture=True, quiet=True
+    )
+    metadata = json.loads(output)
+    volumes = set(metadata["Config"].get("Volumes") or ())
+    if volumes - ({NESTED_DATA} if nested else set()):
+        raise RuntimeError("Storage policy forbids additional anonymous image volumes")
+    return metadata["Id"]
 
 
 async def mount_job_memory(command: Command, name: str, memory_gb: int) -> bool:

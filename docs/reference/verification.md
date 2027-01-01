@@ -128,7 +128,10 @@ PY
 
 1. Stop writers, preserve images and rehearse [encrypted recovery](operations.md#backup-and-recovery).
    Check [GitHub identity migration](configuration.md#optional-dashboard-login)
-   before starting schema 15. Keep a tested local administrator. Never infer
+   from schema 14 and key separation from schema 15 before upgrading to schema 17.
+   Verify the source version and integrity on an isolated copy. Expect version 15
+   in `localci.pre-v16.sqlite` or 16 in `localci.pre-v17.sqlite`. A pre-existing
+   file can be stale. Follow the [restore rehearsal](operations.md#backup-and-recovery). Keep a tested local administrator. Never infer
    ownership from a reused login. Review signup grants and agent limits.
 2. Run stock Compose with its networkless runtime initializer. It prepares the
    volume for the non-root dashboard. Recreate runtime-init, app and worker

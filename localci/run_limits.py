@@ -15,7 +15,10 @@ class ArchiveTooLarge(RuntimeError):
 
 
 def has_space(path: Path, size: int = 0) -> bool:
-    return shutil.disk_usage(path).free >= DISK_FLOOR + size
+    try:
+        return shutil.disk_usage(path).free >= DISK_FLOOR + size
+    except OSError:
+        return False
 
 
 def has_memory(gib: int, meminfo: Path = Path("/proc/meminfo")) -> bool:

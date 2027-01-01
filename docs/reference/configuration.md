@@ -206,6 +206,100 @@ Sysbox up to 0.7.1 can lose a container's seccomp listener mid-run ([nestybox/sy
 
 A workflow in which no job ran is reported as skipped and named in the run summary rather than counted as passed. If CI workflows are selected and none of them runs any job, the run ends blocked, even when the review passes. A run with neither a CI workflow nor a review to run also ends blocked.
 
+### Storage limits
+
+`LOCALCI_STORAGE_POLICY=advisory` is the compatibility default. It leaves Docker
+layers, job data, mirrors and enabled caches **unbounded**. The worker warns on
+startup and checks the data volume before each claim, allowing 1 GiB per active
+and incoming run above the existing 1 GiB floor. This check alone cannot protect
+SQLite or detect a full daemon on another device. Use `LOCALCI_GIT_MIRRORS=0`
+and leave dependency caching off to disable both optional stores.
+
+`LOCALCI_STORAGE_POLICY=required` is an opt-in Linux configuration for a dedicated
+worker and local Docker Engine with classic overlay2 on XFS with enforced project
+quotas. It requires operator-provisioned storage. Docker Desktop, remote daemons,
+containerd snapshotters, thin or sparse backing stores and other storage drivers
+are unsupported. Validate on a disposable deployment before use. The existing
+privileged runtime still grants host-root-equivalent access. Storage controls
+cannot defend against a job that can alter the host or its mounts.
+
+All sizes below are integer GiB (2³⁰ bytes), from 1 to 4096. Empty values select
+the defaults. Invalid values stop startup. Filesystem ceilings include filesystem
+overhead and apply to the whole mounted filesystem, not each repository.
+
+| Worker variable | Default | Scope |
+| --- | ---: | --- |
+| `LOCALCI_SLOT_GIB` | 32 | Maximum size of each scratch filesystem, including checkout, review staging and nested Docker |
+| `LOCALCI_LAYER_GIB` | 8 | Docker project quota for each of the CI and review writable layers |
+| `LOCALCI_MIRRORS_GIB` | 16 | Combined mirror filesystem |
+| `LOCALCI_CACHES_GIB` | 16 | Combined dependency cache filesystem, across repositories and trust tiers |
+
+Provide one fully allocated, dedicated ext4 or XFS filesystem per simultaneous
+run. A bind of an ordinary directory is insufficient. Each filesystem must exceed
+1 GiB, have at least 90% free after cleanup and be distinct from all other job
+filesystems, Docker and the data volume. Reserve `localci-work` and
+`localci-nested` at each slot root exclusively for worker cleanup. Never mount
+operator data there. Keep sources stable until all services have stopped.
+
+For example, provision the indicated filesystems and an empty `localci-probe`
+directory directly under the actual Docker root. Add these mounts in a local
+Compose override, adjusting source paths for the host. The probe must be on the
+same XFS filesystem as Docker's writable layers.
+
+```yaml
+services:
+  worker:
+    environment:
+      LOCALCI_STORAGE_POLICY: required
+    volumes:
+      - /var/lib/docker/localci-probe:/localci-daemon:ro
+      - /srv/ci/slot0:/localci-slots/0
+      - /srv/ci/slot1:/localci-slots/1
+      - /srv/ci/mirrors:/data/mirrors
+      - /srv/ci/caches:/data/caches
+  app:
+    volumes:
+      - /srv/ci/caches:/data/caches:ro
+```
+
+The cache mount on the app lets the dashboard report usage. Preserve existing
+ownership and grant the dashboard UID read and traversal access where needed.
+Omit optional mounts to disable persistence. Missing, invalid or low-space
+optional stores cause network checkout or uncached execution for new runs.
+Mirror locks still serialize updates. Repository and trust-tier isolation still
+applies to caches. Drain before mounting over old data, which remains on disk.
+
+For a small host use a single 12 GiB slot, `LOCALCI_SLOT_GIB=12`,
+`LOCALCI_LAYER_GIB=4` and no optional mounts, provided the image archive and
+workflow fit. For shared data and daemon storage the defaults reserve 18 GiB
+per run plus a single 1 GiB floor. Two simultaneous runs need at least 37 GiB
+free before either starts. On separate devices allow 17 GiB per run on Docker
+(two layers and 1 GiB metadata slack) and 1 GiB per run on data, plus a floor
+on each. Reservations conservatively retain the full charge until finalization.
+Leave additional capacity for unrelated host writes, images, database growth
+and backups. Limits on artifacts remain 256 MiB, 10,000 entries and 288 MiB
+on the wire.
+
+Both modes bind the slot's nested directory over the worker image's
+`/var/lib/docker` volume in required deployments. Other anonymous image volumes
+are refused. Required hybrid mode skips shared image volumes entirely, so no
+clone or replacement can consume unreserved space. Each run loads its archive
+on reserved storage. Hybrid still attempts the memory mount, with the same disk
+boundary on low memory or mount failure. A full slot can fail its own job.
+
+Per-device debug logs report bytes above reserve. Warnings below 10% headroom,
+on refusal and on cleanup trouble repeat at most every five minutes per source,
+with a recovery message. The exclusive worker checks Docker inventory at startup
+and before reuse. Surviving labeled containers block further claims until removed.
+Inspect the containers and free the affected device before retrying. Never delete
+an active mount, lock, backup or slot marker. Use the dashboard to request a
+cache purge, or drain and stop the worker before running
+`python -m localci.dependency_cache purge owner/repo`. Remove a stale mirror only
+with all users stopped. To change quotas or roll back, drain all runs, verify
+container removal and backup integrity, stop the services, restore the previous
+mounts and settings and recreate both services. Reverting to advisory removes
+hard limits.
+
 ### Hybrid job storage
 
 By default every run unpacks the job image into its own CI worker, which writes several gigabytes to the drive before the first step. With many simultaneous runs the drive is busy long before the CPUs are. `LOCALCI_JOB_STORAGE=hybrid` changes where a run's files go:
