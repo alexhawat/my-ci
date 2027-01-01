@@ -1297,7 +1297,9 @@ class LaneEngine:
                 extra=log_context("failure-memory", repo=name),
             )
 
-    async def precedents(self, name: str, lane: dict, attempt: str, pulls: set[int]) -> dict | None:
+    async def precedents(
+        self, name: str, lane: dict, attempt: str, pulls: set[int]
+    ) -> lane_precedents.Selection | None:
         """The fixed failures like the one ``attempt`` works on (``fix.precedents``), looked
         for here because the fix container has no database. An error or a slow search never
         stops the fix: it starts without them."""
