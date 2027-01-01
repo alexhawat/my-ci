@@ -79,3 +79,52 @@ test('typing during a save leaves a draft protected on session expiry', async ({
     { content: 'name: second', expected_version: 1 },
   ]);
 });
+
+test('failed rediscovery preserves draft selections and cannot resurrect a deleted workflow', async ({
+  page,
+}) => {
+  const local = 'local:check.yml',
+    kept = '.github/workflows/ci.yml',
+    draft = 'custom.yml';
+  let payload;
+  await openDashboard(page, { query: '?view=repositories' });
+  await page.route('**/repos/example/atlas/workflows', (route) =>
+    route.fulfill({
+      json: [kept, local, draft].map((path) => ({ path, name: path, pr: true })),
+    }),
+  );
+  await page.route('**/repos/example/atlas/workflow?*', (route) =>
+    route.fulfill({
+      json:
+        route.request().method() === 'DELETE'
+          ? {}
+          : { path: local, version: 1, versions: [], content: 'name: test', source_ref: 'local' },
+    }),
+  );
+  await page.route('**/repos/example/atlas/workflow', (route) => route.fulfill({ json: { version: 2 } }));
+  await page.route('**/repos/example/atlas', async (route) => {
+    payload = route.request().postDataJSON();
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.getByRole('button', { name: 'Configure example/atlas' }).click();
+  const checkbox = (path) => page.locator(`input[name=workflow][value="${path}"]`);
+  await checkbox(local).check();
+  await checkbox(draft).check();
+  await page.route('**/repos/example/atlas/workflows', (route) =>
+    route.fulfill({ status: 503, json: { detail: 'Discovery offline' } }),
+  );
+  await page.locator(`[data-edit-workflow="${local}"]`).click();
+  await page.locator('#workflow-save').click();
+  await expect(page.locator('#editor-result')).toContainText('Saved local v2');
+  await expect(page.locator('#workflow-save')).toBeEnabled();
+  await expect(checkbox(draft)).toBeChecked({ timeout: 1500 });
+  await page.locator('#workflow-reset').click();
+  await page.locator('#confirmation-accept').click();
+  await expect(page.locator('#workflow-editor')).toBeHidden();
+  await expect(page.locator('#settings-error')).toContainText('Discovery offline');
+  await expect(checkbox(local)).toHaveCount(0);
+  await expect(checkbox(draft)).toBeChecked();
+  await page.locator('#repo-save').click();
+  await expect(page.locator('#settings')).toBeHidden();
+  expect(payload.workflows).toEqual([kept, draft]);
+});

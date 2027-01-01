@@ -51,6 +51,7 @@ export function createWorkflows({
   confirmAction,
   confirmPurge,
   saved,
+  updateDraft,
 }) {
   let selectedRepo,
     repoSession = 0,
@@ -228,9 +229,14 @@ export function createWorkflows({
         .map((v) => `<option value="${esc(v)}"></option>`)
         .join('');
       credentialChoices();
-    } catch (e) {
-      if (session === repoSession && request === workflowRequest)
-        $('workflow-options').textContent = e.message;
+      return true;
+    } catch (error) {
+      if (session !== repoSession || request !== workflowRequest) return;
+      // The visible checkboxes are the draft. Replacing them on refresh failure
+      // would turn the next repository save into an empty workflow selection.
+      if (workflowsLoaded) notice(`Could not refresh workflows: ${error.message}`);
+      else $('workflow-options').textContent = error.message;
+      return false;
     }
   }
   function workflowSource() {
@@ -295,8 +301,9 @@ export function createWorkflows({
       });
     }
     if (session !== repoSession) return;
-    await loadWorkflowChoices([...selected, path]);
-    if (session !== repoSession) return;
+    if (source !== 'repository') saved('local workflow');
+    const refreshed = await loadWorkflowChoices([...selected, path]);
+    if (session !== repoSession || !refreshed) return;
     const added = workflowChoices.find((w) => w.path === path);
     if (!added) {
       addedPaths.delete(path);
@@ -309,9 +316,7 @@ export function createWorkflows({
       added.error || !added.pr
         ? `${path} was added but cannot run: ${added.error || 'it has no on: pull_request trigger'}.`
         : `Added and selected ${path}. Save repository settings to use it in new runs.`;
-    if (source !== 'repository') {
-      saved('local workflow');
-    }
+    updateDraft();
     if (source === 'repository' && !added.error) $('add-path').value = '';
     if (source !== 'repository') {
       for (const id of ['add-name', 'add-yaml', 'add-file']) $(id).value = '';
@@ -417,16 +422,25 @@ export function createWorkflows({
       await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}`, {
         method: 'DELETE',
       });
-      if (editor !== active || session !== repoSession) return;
-      if (local)
+      if (session !== repoSession) return;
+      if (local) {
         selectedRepo.config.workflows = (selectedRepo.config.workflows || []).filter(
           (path) => path !== active.path,
         );
+        workflowChoices = workflowChoices.filter((w) => w.path !== active.path);
+        addedPaths.delete(active.path);
+        // Deletion has already succeeded, even if discovery is now offline.
+        for (const input of $('workflow-options').querySelectorAll('input[name=workflow]')) {
+          if (input.value === active.path) input.closest('.workflow-row').remove();
+        }
+        credentialChoices();
+      }
       const selected = selectedWorkflows().filter((path) => path !== active.path);
-      $('workflow-editor').close();
-      await loadWorkflowChoices(selected);
-      if (session === repoSession) {
-        saved('workflow revision');
+      if (editor === active) $('workflow-editor').close();
+      saved('workflow revision');
+      const refreshed = await loadWorkflowChoices(selected);
+      if (session === repoSession && refreshed) {
+        updateDraft();
         notice(
           local
             ? `Deleted ${active.path}.`

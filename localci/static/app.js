@@ -1416,7 +1416,7 @@ async function configure(name) {
 let draftBase=null, savingRepo=false;
 const immediateActions = new Set();
 const workflows = createWorkflows({
-  get:$, root:document, api, esc, date, replaceHTML, credentialChoices, notice, confirmAction,
+  get:$, root:document, api, esc, date, replaceHTML, credentialChoices, notice, confirmAction, updateDraft,
   confirmPurge:message => confirm(message),
   saved(action) { immediateActions.add(action); updateDraft(); },
 });
