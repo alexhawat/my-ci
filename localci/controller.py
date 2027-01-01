@@ -25,6 +25,7 @@ from localci.reporting import comment_body, reports
 from localci.review_reconcile import reconcile_legacy_reviews
 from localci.run_limits import fits_host, has_memory, has_space
 from localci.runner import Runner, discard_credentials, redaction_values
+from localci.storage_budget import GIB, Lease, Pressure, Storage
 from localci.store import FAILURE_MEMORY_DAYS, HISTORY_SECONDS, PR_PAUSED, Store
 
 log = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ def worker_instance() -> str:
 class Controller:
     def __init__(self, root: Path, *, failure_memory_days: int = FAILURE_MEMORY_DAYS):
         self.root = root
+        self.storage = Storage(root)
+        self.leases: dict[str, Lease] = {}
         # The execution worker's setting; the dashboard reads it from the worker's status.
         self.failure_memory_days = failure_memory_days
         # Whether the prune leaves what the failure memory has yet to read, and since when
@@ -598,6 +601,7 @@ class Controller:
         }
         log.info("Docker capacity: %s CPUs, %s GiB RAM", self.capacity["cpus"], self.capacity["memory_gb"])
         await runner.cleanup_networks(startup=True)
+        await self.storage.configure(info)
         self.containers_swept.set()
         self.deployment, self.update_unavailable = await updater.detect()
         await updater.reconcile(self.store)  # The helper that replaced the previous worker.
@@ -615,9 +619,14 @@ class Controller:
 
     async def execute_run(self, run):
         runner = Runner(self.store, self.github, self.root, self.secrets)
+        runner.lease = self.leases.get(run["id"])
         log.info("Execution started", extra=log_context("run-start", run=run))
         try:
-            await runner.execute(run)
+            try:
+                await runner.execute(run)
+            finally:
+                if lease := self.leases.get(run["id"]):
+                    await self.storage.clean(lease.slot)
         except Exception:
             log.exception("Run execution failed", extra=log_context("run-failure", run=run))
             await asyncio.to_thread(
@@ -651,6 +660,8 @@ class Controller:
                         rid = run["id"]
                         log.exception("Could not finalize the run", extra=log_context("run-failure", run=run))
                         self.run_errors[rid] = (f"Run {rid[:8]} finalization failed: {exc}", time.time())
+                    if lease := self.leases.pop(active[task]["run"]["id"], None):
+                        self.storage.budget.release(lease.slot)
                     del active[task]
                 await asyncio.to_thread(self.expire_run_errors)
                 if time.monotonic() - swept > NETWORK_SWEEP_SECONDS and sweep.done():
@@ -670,6 +681,7 @@ class Controller:
                     await updater.reconcile(self.store)
                 unfit = False
                 low_disk = False
+                storage_error = ""
                 low_memory = False
                 # Lowering the limit drains existing runs; it never kills them. A requested
                 # update drains them the same way before it restarts the services.
@@ -683,9 +695,11 @@ class Controller:
                             )
                         )
                         break
-                    if not await asyncio.to_thread(has_space, self.root):
+                    if not await asyncio.to_thread(has_space, self.root, GIB * (1 + len(active))):
+                        self.storage.budget.report("data", "Insufficient free space on the data volume")
                         low_disk = True
                         break
+                    self.storage.budget.report("data", "")
                     # With hybrid storage more runs share the host, and other programs use
                     # its memory too. A run with the host to itself always starts.
                     job_memory = self.capacity.get("job_memory_gb", 0)
@@ -698,9 +712,27 @@ class Controller:
                     ):
                         low_memory = True
                         break
-                    run = await asyncio.to_thread(self.store.claim, settings)
-                    if not run:
+                    if self.storage.policy.required and not await asyncio.to_thread(
+                        self.store.rows, "SELECT id FROM runs WHERE state='queued' AND cancel=0 LIMIT 1"
+                    ):
                         break
+                    try:
+                        lease = await self.storage.acquire()
+                    except (Pressure, OSError):
+                        storage_error = "Check storage mounts, disk space and surviving worker containers."
+                        self.storage.budget.report("admission", storage_error)
+                        break
+                    self.storage.budget.report("admission", "")
+                    try:
+                        run = await asyncio.to_thread(self.store.claim, settings)
+                        if not run:
+                            break
+                        if lease:
+                            self.leases[run["id"]] = lease
+                            lease = None
+                    finally:
+                        if lease:
+                            self.storage.budget.release(lease.slot)
                     active[asyncio.create_task(self.execute_run(run))] = {**settings, "run": run}
                 # Recheck on each pass so the warning clears when capacity recovers.
                 self.capacity_error = (
@@ -711,7 +743,7 @@ class Controller:
                     if unfit
                     else "Waiting for free host memory before starting another run."
                     if low_memory
-                    else ""
+                    else storage_error
                 )
                 await self.heartbeat(seen)
                 await asyncio.sleep(1)
@@ -720,3 +752,6 @@ class Controller:
             for task in active:
                 task.cancel()
             await asyncio.gather(sweep, *active, return_exceptions=True)
+            for lease in self.leases.values():
+                self.storage.budget.release(lease.slot)
+            self.leases.clear()
