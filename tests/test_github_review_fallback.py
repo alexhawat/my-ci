@@ -298,6 +298,7 @@ def test_missing_openai_key_moves_to_the_last_backup(tmp_path):
 
 
 DIRECT = {"SDK_RESULT": "skipped", "SECONDARY_RESULT": "skipped"}
+SKIPPED = DIRECT | {"PRIMARY_RESULT": "skipped", "REVIEWER": ""}
 OPENAI = {"REVIEWER": "sdk", "SDK_RESULT": "success", "SECONDARY_RESULT": "skipped"}
 LAST = OPENAI | {"SDK_UNAVAILABLE": "true", "SECONDARY_RESULT": "success"}
 
@@ -306,6 +307,17 @@ LAST = OPENAI | {"SDK_UNAVAILABLE": "true", "SECONDARY_RESULT": "success"}
     "settings,passes",
     [
         *[(DIRECT | {"REVIEWER": r}, True) for r in ("primary", "ignored", "policy", "skipped", "manual")],
+        # Drafts skip the review jobs; cancelled runs leave them unfinished.
+        (SKIPPED, False),
+        (SKIPPED | {"IS_DRAFT": "true"}, False),
+        (SKIPPED | {"PRIMARY_RESULT": "cancelled"}, False),
+        (OPENAI | {"SDK_RESULT": "cancelled"}, False),
+        (LAST | {"SECONDARY_RESULT": "cancelled"}, False),
+        # A draft fails even if a review result is present.
+        (DIRECT | {"REVIEWER": "primary", "IS_DRAFT": "true"}, False),
+        # Only CI gates Dependabot, draft or not.
+        (SKIPPED | {"IS_DEPENDABOT": "true"}, True),
+        (SKIPPED | {"IS_DEPENDABOT": "true", "IS_DRAFT": "true"}, True),
         *[(DIRECT | {"REVIEWER": r}, False) for r in ("", "other", "sdk")],
         (DIRECT | {"REVIEWER": "primary", "PRIMARY_RESULT": "failure"}, False),
         (OPENAI | {"SDK_VERDICT": "success"}, True),
@@ -321,6 +333,29 @@ LAST = OPENAI | {"SDK_UNAVAILABLE": "true", "SECONDARY_RESULT": "success"}
 )
 def test_required_job_accepts_only_a_completed_review(settings, passes):
     unset = ("SDK_UNAVAILABLE", "SDK_VERDICT", "SECONDARY_REVIEWER")
-    env = os.environ | dict.fromkeys(unset, "") | {"PRIMARY_RESULT": "success"} | settings
+    event = {"IS_DEPENDABOT": "false", "IS_DRAFT": "false"}
+    env = os.environ | dict.fromkeys(unset, "") | event | {"PRIMARY_RESULT": "success"} | settings
     enforce = job_step("review", "Enforce the review result")
     assert (subprocess.run(["bash", "-c", enforce], env=env, capture_output=True).returncode == 0) == passes
+
+
+def test_required_job_is_never_skipped():
+    # GitHub counts a skipped required check as passing.
+    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["review"]
+    assert job["if"] == "always()"
+    step = next(s for s in job["steps"] if s["name"] == "Enforce the review result")
+    assert "if" not in step and "continue-on-error" not in step and "continue-on-error" not in job
+    assert step["env"]["IS_DRAFT"] == "${{ github.event.pull_request.draft == true }}"
+    assert step["env"]["IS_DEPENDABOT"] == "${{ github.event.pull_request.user.login == 'dependabot[bot]' }}"
+
+
+def test_manual_run_does_not_report_the_required_check():
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    assert jobs["review"]["name"] == (
+        "${{ github.event_name == 'workflow_dispatch' && 'mergeCraft manual review' || 'mergeCraft review' }}"
+    )
+    # A crashed manual review has no reviewer, which the final step rejects.
+    assert (
+        "(github.event_name == 'workflow_dispatch' && steps.mergecraft.outcome == 'success' && 'manual')"
+        in jobs["primary"]["outputs"]["reviewer"]
+    )
