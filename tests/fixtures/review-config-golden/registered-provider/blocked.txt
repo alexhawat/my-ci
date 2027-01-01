@@ -1,1 +1,1 @@
-Unsupported isolated review provider or model. Choose OpenAI, Anthropic, Google or OpenCode Go.
+Unsupported isolated review provider or model. Choose OpenAI, Anthropic, Google, OpenCode Go or Mistral.

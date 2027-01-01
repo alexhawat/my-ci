@@ -7,7 +7,7 @@ import re
 import tarfile
 from pathlib import Path
 
-from localci.agent_sandbox import BASES, DEFAULT_MODELS, REVIEW_PROVIDERS, ProviderRelay, provider
+from localci.agent_sandbox import BASES, DEFAULT_MODELS, RELAY_KEYS, REVIEW_PROVIDERS, ProviderRelay, provider
 from localci.review_pipeline import BUILTIN_KEYS
 
 INSPECT = (
@@ -44,8 +44,34 @@ def registered_keys(config: dict) -> dict[str, str]:
         and isinstance(entry.get("envIndex"), int | str)
         and entry.get("authKind", "api_key") == "api_key"
         # The relay calls fixed endpoints, so a key meant for another host is never used.
-        and not entry.get("url")
+        and (not entry.get("url") or own_endpoint(entry))
     }
+
+
+def own_endpoint(entry: dict) -> bool:
+    """Whether a registered URL is exactly the endpoint the relay calls for that provider."""
+    url, base = entry.get("url"), BASES.get(entry["label"])
+    return isinstance(url, str) and base is not None and url.rstrip("/") == "".join(base)
+
+
+def mistral_registered(config: dict) -> bool:
+    """Whether mergeCraft can run Mistral models with this configuration.
+
+    It has no built-in Mistral provider, runs a registered one only through OpenCode and
+    with no harness set for the whole configuration, and the review image picks OpenCode's
+    Mistral adapter by the registered URL. Otherwise the review would fail instead of using
+    its next model. mergeCraft ignores the case of a label, so a second spelling is ambiguous.
+    """
+    entries = [
+        entry for entry in provider_entries(config) if str(entry.get("label")).strip().lower() == "mistral"
+    ]
+    return (
+        len(entries) == 1
+        and "mistral" in registered_keys(config)
+        and own_endpoint(entries[0])
+        and entries[0].get("harness") == "opencode"
+        and config.get("harness") is None
+    )
 
 
 def labelled_key(label: str, config: dict, credentials: dict[str, str]) -> str | None:
@@ -76,16 +102,25 @@ class ReviewRelay:
                     agent.get("modelChain", []), agent.get("credentialEnv", []), strict=True
                 ):
                     if name.startswith("LOCALCI_REVIEW_KEY_"):
+                        if model.startswith("mistral/") and not mistral_registered(config):
+                            raise ValueError(
+                                "Register mistral in the trusted base mergeCraft configuration with "
+                                "harness opencode, authKind api_key and url https://api.mistral.ai/v1"
+                            )
                         self.add(model, name, credentials)
         else:
             models = config.get("models") or DEFAULT_MODELS.split(",")
             registered = registered_keys(config)
             for model in models:
                 label = model.split("/", 1)[0]
-                if label not in REVIEW_PROVIDERS:
+                key = registered.get(label)
+                if label not in REVIEW_PROVIDERS or (
+                    # mergeCraft reads a Mistral key only from the registered slot.
+                    label == "mistral"
+                    and not (mistral_registered(config) and key and credentials.get(key, "").strip())
+                ):
                     self.skipped.append(model)
                     continue
-                key = registered.get(label)
                 if key not in credentials:
                     key = BUILTIN_KEYS.get(label)
                 if key not in credentials:
@@ -99,7 +134,8 @@ class ReviewRelay:
                 config["models"] = list(self.routes)
         if not self.routes:
             raise ValueError(
-                "Configure an isolated review model and credential for OpenAI, Anthropic, Google or OpenCode Go"
+                "Configure an isolated review model and credential for OpenAI, Anthropic, Google, "
+                "OpenCode Go or Mistral"
             )
 
     def drop_skipped(self, config: dict):
@@ -114,11 +150,11 @@ class ReviewRelay:
 
     def add(self, model: str, name: str, credentials: dict[str, str]):
         try:
-            key = BUILTIN_KEYS[provider(model, REVIEW_PROVIDERS)]
+            key = RELAY_KEYS[provider(model, REVIEW_PROVIDERS)]
         except ValueError:
             raise ValueError(
                 "Unsupported isolated review provider or model. "
-                "Choose OpenAI, Anthropic, Google or OpenCode Go."
+                "Choose OpenAI, Anthropic, Google, OpenCode Go or Mistral."
             ) from None
         if model in self.routes and credentials[self.names[model]] != credentials[name]:
             raise ValueError("Use one credential per isolated review model")
