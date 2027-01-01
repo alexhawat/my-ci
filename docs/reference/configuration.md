@@ -224,9 +224,19 @@ Raise **Simultaneous PR runs** in steps and compare run times: up to 16 are acce
 
 **Execution settings → my-ci version** compares the running revision with the latest published stable GitHub release. Verify a current backup before updating. Confirm the full commit shown in the dialog. The server checks the repository, tag, source SHA, running revision and both GHCR image digests again before queuing. New runs pause while active runs finish. You can cancel until the helper starts.
 
-Self-update requires the standard Compose file and image names, a clean tracked checkout, public HTTPS Git and GHCR access, and a release produced by the protected release workflow. Missing release metadata disables the button. The detached helper uses the configured repository independently of the checkout remote. It checks the release tag against the confirmed commit, verifies both images by digest and revision, and requires a fast-forward with the same database schema version. Use the offline upgrade procedure for schema changes or custom Compose overlays.
+Self-update requires the standard `compose.yaml`, optionally with the tracked `compose.lightweight.yaml` overlay, and the standard image names, a clean tracked checkout, public HTTPS Git and GHCR access, and for release updates a release produced by the protected release workflow. Missing release metadata disables the button. The detached helper uses the configured repository independently of the checkout remote. It checks the release tag against the confirmed commit, verifies both images by digest and revision, and requires a fast-forward with the same database schema version. Use the offline upgrade procedure for schema changes or custom Compose overlays.
 
 The helper recreates the dashboard and worker with their runtime initializer, waits for both health checks and checks the running image IDs. The dashboard is temporarily unavailable. On failure it attempts to restore the previous checkout and running image IDs and repeats the health checks. If recovery fails, inspect the helper log and recover manually from your verified backup before resuming work. Self-update does not restore data or rebuild the CI worker, jobs or review images.
+
+#### Updating from a branch
+
+Select **Update from the latest commit on a branch** and choose `main` or `test`. The page then compares the running revision with the newest commit of that branch. The helper builds the dashboard and executor images on this host from the exact commit you confirmed, even if the branch gains commits while runs finish. Everything else works as for a release: runs pause, both services are checked and a failure restores the previous version.
+
+- `test` holds changes that have not reached `main`. Anyone who can push to the chosen branch can run code with Docker access on this host at the next update, so follow a branch only in a repository you trust.
+- The branches can diverge, so switching between them can leave out changes you were running. The helper refuses a commit with a different database schema version, and refuses to leave a running revision that is on neither upstream branch.
+- Each update keeps its images as `localci-controller:<commit>` and `localci-executor:<commit>`. Remove the ones you no longer need with `docker image rm`.
+
+#### After updating
 
 For the optional hosted editor, rebuild older review images after updating. Run `bash scripts/build_review.sh` and then `docker compose --profile mergecraft up -d editor`. Until then the mergeCraft tab says the review image is older than the editor, and reviews keep running on the old image.
 

@@ -221,7 +221,7 @@ class Controller:
                         "capacity": self.capacity,
                         "version": updater.version(),
                         "update_unavailable": self.update_unavailable,
-                        "update_protocol": 1,
+                        "update_protocol": updater.PROTOCOL,
                         "review_image": self.review_image,
                         "failure_memory_days": self.failure_memory_days,
                         "heartbeat": time.time(),

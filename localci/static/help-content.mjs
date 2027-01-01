@@ -52,6 +52,8 @@ const descriptions = {
   'queue-paused':'Pause the start of new runs when you save. Active runs can finish.',
   'auto-merge-interval':'Set how often the worker checks repositories that have auto-merge enabled.',
   'update-now':'Queue an update of the dashboard and execution worker. The updater waits for active runs before restarting.',
+  'update-from-branch':'Install the newest commit of a branch instead of the latest published release.',
+  'update-branch':'Choose the branch to update from. test holds changes that have not reached main yet.',
   'update-cancel':'Request cancellation of the pending update while cancellation is available.',
   'analytics-days':'Choose the reporting window used by the chart, totals and usage tables.',
   'analytics-measure':'Plot elapsed minutes or measured CPU core-minutes for each UTC day.',

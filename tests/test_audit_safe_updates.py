@@ -110,8 +110,14 @@ async def test_stalled_scheduler_expires_then_recovers(tmp_path, monkeypatch):
         controller.store.close()
 
 
-@pytest.mark.parametrize("failure", ["", "health", "tag", "image", "schema", "dirty", "pull", "override"])
-def test_disposable_release_install(tmp_path, failure):
+INSTALLS = [
+    *[("release", f) for f in ("", "health", "tag", "image", "schema", "dirty", "pull", "override")],
+    *[("branch", f) for f in ("", "health", "image", "schema", "dirty", "build", "rewritten", "local")],
+]
+
+
+@pytest.mark.parametrize("source,failure", INSTALLS)
+def test_disposable_install(tmp_path, source, failure):
     """Run the shipped helper against a moving Git branch and a recording Docker double."""
     repo = tmp_path / "upstream"
     checkout = tmp_path / "checkout"
@@ -130,6 +136,27 @@ def test_disposable_release_install(tmp_path, failure):
     git("commit", "-qm", "previous")
     before = git("rev-parse", "HEAD")
     git("clone", "-q", str(repo), str(checkout))
+    if source == "branch":
+        # main gains a commit that test never gets, and the deployment runs it: the
+        # branches have diverged, as they do after every promotion merge.
+        git("branch", "test")
+        git("commit", "--allow-empty", "-qm", "promotion")
+        git("pull", "-q", "--ff-only", cwd=checkout)
+        before = git("rev-parse", "HEAD")
+        git("checkout", "-q", "test")
+    if failure == "local":
+        git(
+            "-c",
+            "user.name=F",
+            "-c",
+            "user.email=ci@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "x",
+            cwd=checkout,
+        )
+        before = git("rev-parse", "HEAD", cwd=checkout)
     store.write_text("SCHEMA_VERSION = 16\n" if failure == "schema" else "SCHEMA_VERSION = 15\n# release\n")
     git("commit", "-qam", "release")
     sha = git("rev-parse", "HEAD")
@@ -137,6 +164,8 @@ def test_disposable_release_install(tmp_path, failure):
     git("commit", "--allow-empty", "-qm", "later")
     if failure == "tag":
         git("tag", "-f", "v1.2.3")
+    if failure == "rewritten":
+        git("reset", "-q", "--hard", "HEAD~2")
     if failure == "dirty":
         (checkout / "localci/store.py").write_text("# local edit")
 
@@ -173,10 +202,13 @@ case "$1" in
   wait) echo 0 ;;
   inspect) cat "$4" ;;
   pull) [ "$FAILURE" != pull ] || exit 1 ;;
+  build) [ "$FAILURE" != build ] || exit 1 ;;
   image)
     case "$3" in
       */dashboard@*) service=app ;;
       */executor@*) service=worker ;;
+      localci-controller:$SHA) service=app ;;
+      localci-executor:$SHA) service=worker ;;
       *) exit 99 ;;
     esac
     printf '[{"Id":"new-%s","RepoDigests":["%s"],"Config":{"Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"https://github.com/example/project"},"Env":["LOCALCI_VERSION=%s"]}}]' "$service" "$3" "$REVISION" "$REVISION" ;;
@@ -194,7 +226,10 @@ esac
         dashboard="sha256:" + "d" * 64,
         executor="sha256:" + "e" * 64,
     )
+    if source == "branch":
+        candidate = dict(repo="example/project", branch="test", sha=sha)
     env = dict(
+        SHA=sha,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         LOCALCI_CHECKOUT=str(checkout),
         LOCALCI_RUNNING_VERSION=before,
@@ -229,6 +264,13 @@ esac
         )
     if failure == "health":
         assert "Restored previous" in result.stdout
+    if source == "branch" and not failure:
+        # Built from the confirmed commit, although the branch has moved on since.
+        assert sha != git("rev-parse", "test")
+        for target in ("dashboard", "executor"):
+            assert f"--target={target} --build-arg=LOCALCI_VERSION={sha}" in commands
+        assert commands.count(f"https://github.com/example/project.git#{sha}") == 2
+        assert "pull" not in [line.split()[0] for line in commands.splitlines()]
 
 
 async def test_image_probe_reaps_inherited_pipe(tmp_path, monkeypatch):

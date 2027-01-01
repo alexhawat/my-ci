@@ -10,10 +10,17 @@ def validate(ref: str, protected: str, source: str, tested: str) -> str:
     if protected != "true" or not re.fullmatch(r"[a-f0-9]{40}", source) or source != tested:
         raise ValueError("expected protected ref and identical full source and tested commits")
     version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
-    if not re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", version) or ref != f"refs/tags/v{version}":
-        raise ValueError("expected tag vX.Y.Z matching package version")
+    if (
+        not re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:(?:a|b|rc)\d*)?", version)
+        or ref != f"refs/tags/v{version}"
+    ):
+        raise ValueError(
+            "expected tag vX.Y.Z, optionally with an a, b or rc suffix, matching package version"
+        )
     packages = tomllib.loads(Path("uv.lock").read_text())["package"]
-    if [p["version"] for p in packages if p["name"] == "localci"] != [version]:
+    # uv writes a bare pre-release suffix with its implicit number: 0.0.1a becomes 0.0.1a0.
+    locked = version if version[-1].isdigit() else version + "0"
+    if [p["version"] for p in packages if p["name"] == "localci"] != [locked]:
         raise ValueError("stale package lock")
     sections = re.split(r"^## ", Path("CHANGELOG.md").read_text(), flags=re.M)[1:]
     notes = [s for s in sections if s.startswith(f"v{version}\n")]

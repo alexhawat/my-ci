@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.2.0
+## v0.0.1a
 
-Unpublished. Wait for the OAuth migration and recovery checks on combined main before the first tag. First release candidate with separate dashboard and executor images and a digest-pinned Compose overlay.
+First published release, an alpha, with separate dashboard and executor images and a digest-pinned Compose overlay.
 
 ### Upgrade
 
@@ -27,6 +27,10 @@ A lane can look for [earlier fixed failures](docs/lanes.md#precedents) like the 
 ### Hybrid job storage
 
 `LOCALCI_JOB_STORAGE=hybrid` clones one unpacked job image for every run and [keeps job volumes in memory](docs/reference/configuration.md#hybrid-job-storage), so more runs fit on one drive. `LOCALCI_CPU_OVERCOMMIT` lets their CPU limits overlap. Both are off by default. The dashboard accepts up to 16 simultaneous runs instead of 8.
+
+### Update source
+
+**Execution settings → my-ci version** can [update from the latest commit on `main` or `test`](docs/reference/configuration.md#updating-from-a-branch) as well as from the latest release. Self-update also accepts the tracked `compose.lightweight.yaml` overlay.
 
 ### Rollback
 

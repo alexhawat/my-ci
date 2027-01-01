@@ -76,3 +76,38 @@ test('operator confirms the full release revision before submitting pinned ident
   await page.locator('#confirmation-accept').click();
   await expect.poll(()=>submitted).toEqual({...latest,from:current});
 });
+
+test('a branch can be chosen as the update source',async({page})=>{
+  await openDashboard(page);
+  const current='c'.repeat(40);
+  const tips={main:'a'.repeat(40),test:'b'.repeat(40)};
+  let submitted,update={};
+  await page.route(/\/api\/update(\?|$)/,async route=>{
+    const branch=new URL(route.request().url()).searchParams.get('branch');
+    if(route.request().method()==='POST') submitted=route.request().postDataJSON();
+    const latest=branch?{repo:'example/project',branch,sha:tips[branch],url:'https://example.com',date:1}:{error:'No verified release available.'};
+    await route.fulfill({json:{current,latest,update}});
+  });
+  await navigate(page,'execution');
+  await expect(page.locator('#update-versions')).toContainText('No verified release available');
+  await expect(page.locator('#update-now')).toBeDisabled();
+  await expect(page.locator('#update-branch')).toBeDisabled();
+  await page.getByLabel('Update from the latest commit on a branch').check();
+  await expect(page.locator('#update-now')).toHaveText('Update to latest main');
+  await page.locator('#update-branch').selectOption('test');
+  await expect(page.locator('#update-versions')).toContainText('Latest commit on test from example/project: bbbbbbb');
+  await page.locator('#update-now').click();
+  await expect(page.locator('#confirmation-message')).toContainText(`branch test at commit ${tips.test}`);
+  await page.locator('#confirmation-accept').click();
+  await expect.poll(()=>submitted).toEqual({repo:'example/project',branch:'test',sha:tips.test,from:current});
+  await page.locator('#update-from-branch').uncheck();
+  await expect(page.locator('#update-now')).toHaveText('Update to release');
+  await expect(page.locator('#update-now')).toBeDisabled();
+
+  // After an update from a branch, a fresh page starts on that branch.
+  update={state:'succeeded',finished:1,to:tips.test,release:{repo:'example/project',branch:'test',sha:tips.test}};
+  await page.reload();
+  await expect(page.locator('#update-from-branch')).toBeChecked();
+  await expect(page.locator('#update-branch')).toHaveValue('test');
+  await expect(page.locator('#update-now')).toHaveText('Update to latest test');
+});
