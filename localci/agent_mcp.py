@@ -164,8 +164,9 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         tail: int | None = None,
         step: str | None = None,
     ) -> str:
-        return json.dumps(
-            _service(controller).get_run_log(run_id, offset=offset, limit=limit, tail=tail, step=step)
+        read = _service(controller).get_run_log
+        return await asyncio.to_thread(
+            lambda: json.dumps(read(run_id, offset=offset, limit=limit, tail=tail, step=step))
         )
 
     @server.tool(
@@ -173,14 +174,16 @@ def build_mcp_app(controller, token_store: AgentTokenStore, addon_enabled):
         description="Timing summary for recent runs: durations, queue times, pass rates, per repo.",
     )
     async def get_timing_stats(repo: str | None = None, days: AnalyticsDays = 30) -> str:
-        return json.dumps(_service(controller).get_timing_stats(repo=repo, days=days))
+        read = _service(controller).get_timing_stats
+        return await asyncio.to_thread(lambda: json.dumps(read(repo=repo, days=days)))
 
     @server.tool(
         name="get_slowest_steps",
         description="Slowest check/workflow steps ranked by p95 and total duration.",
     )
     async def get_slowest_steps(repo: str | None = None, days: AnalyticsDays = 30, limit: int = 10) -> str:
-        return json.dumps(_service(controller).get_slowest_steps(repo=repo, days=days, limit=limit))
+        read = _service(controller).get_slowest_steps
+        return await asyncio.to_thread(lambda: json.dumps(read(repo=repo, days=days, limit=limit)))
 
     @server.tool(name="get_queue", description="Queued/running counts and worker status.")
     async def get_queue() -> str:

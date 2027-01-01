@@ -146,7 +146,7 @@ async def _sync_mirror(
                 raise MirrorSyncError(f"mirror fetch of {sha[:7]} failed")
     else:
         if mirror.exists():
-            shutil.rmtree(mirror, ignore_errors=True)
+            await _remove_tree(mirror)
         mirror.parent.mkdir(parents=True, exist_ok=True)
         code, _ = await command(
             "git",
@@ -178,17 +178,23 @@ async def _sync_mirror(
     await scrub_mirror_credentials(command, mirror)
 
 
-def _enter_file_lock(mirror: Path):
+async def _remove_tree(path: Path) -> None:
+    """Finish deletion before cancellation can release a lock or reuse a checkout."""
+    worker = asyncio.get_running_loop().run_in_executor(None, shutil.rmtree, path)
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError as cancelled:
+        while not worker.done():
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                continue
+        raise cancelled from worker.exception()
+
+
+def _open_lock(mirror: Path):
     mirror.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = mirror.parent / f".{mirror.name}.lock"
-    handle = lock_path.open("a+")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-    return handle
-
-
-def _exit_file_lock(handle) -> None:
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    handle.close()
+    return (mirror.parent / f".{mirror.name}.lock").open("a+")
 
 
 async def ensure_mirror(
@@ -209,29 +215,26 @@ async def ensure_mirror(
     remote = (remote_url or github_remote_url)(repo)
     mirror = mirror_path(data_root, repo)
 
-    async def locked_sync() -> None:
-        handle = await asyncio.to_thread(_enter_file_lock, mirror)
-        try:
-            await _sync_mirror(
-                command,
-                mirror=mirror,
-                remote_url=remote,
-                head=head,
-                base=base,
-                git_env=git_env,
-            )
-            if use:
-                await use(mirror)
-        finally:
-            await asyncio.to_thread(_exit_file_lock, handle)
+    async def sync() -> None:
+        await _sync_mirror(command, mirror=mirror, remote_url=remote, head=head, base=base, git_env=git_env)
 
     async with _async_lock(repo):
-        try:
-            await locked_sync()
-        except MirrorSyncError:
-            if mirror.exists():
-                shutil.rmtree(mirror, ignore_errors=True)
-            await locked_sync()
+        with await asyncio.to_thread(_open_lock, mirror) as handle:
+            # Never occupy an executor thread waiting for another process.
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.05)
+            try:
+                await sync()
+            except MirrorSyncError:
+                if mirror.exists():
+                    await _remove_tree(mirror)
+                await sync()
+            if use:
+                await use(mirror)
     return mirror
 
 
@@ -250,7 +253,7 @@ async def checkout_from_mirror(
 
     async def clone(mirror: Path) -> None:
         if checkout.exists():
-            shutil.rmtree(checkout, ignore_errors=True)
+            await _remove_tree(checkout)
         await command(
             "git",
             "clone",
@@ -290,7 +293,7 @@ async def checkout_from_network(
     """Legacy full-network ``git clone --no-checkout`` path."""
     remote = (remote_url or github_remote_url)(repo)
     if checkout.exists():
-        shutil.rmtree(checkout, ignore_errors=True)
+        await _remove_tree(checkout)
     await command(
         "git",
         "clone",
