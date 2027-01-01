@@ -123,9 +123,18 @@ def main():
         print(f"verdict={verdict}", file=output)
 
 
-if __name__ == "__main__":
+def run():
     try:
         main()
-    except (APIError, AgentsException) as exc:
+    except APIError as exc:
+        # OpenAI gave no review, so the workflow may ask the next reviewer.
         # Provider exceptions can quote the request or the model's raw response.
+        print(f"::warning::OpenAI is unavailable ({type(exc).__name__}).")
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            print("unavailable=true", file=output)
+    except AgentsException as exc:
         raise SystemExit(f"OpenAI SDK review failed ({type(exc).__name__}).") from None
+
+
+if __name__ == "__main__":
+    run()
