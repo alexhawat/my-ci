@@ -62,7 +62,7 @@ function pullMessage(repo, answer) {
 
 export function createShell({repo, origin = 'null', api, ui}) {
   let disposed = false;
-  let connected = false;
+  let readyWindow = null;
   const window = () => disposed ? null : ui.frameWindow();
   let dirty = false;
   let pending = false;
@@ -98,7 +98,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     }
   }
 
-  function ready(id, payload) {
+  function ready(id, payload, source) {
     if (!exact(payload, ['contract'])) return refuse(id, 'bad-payload', 'ready takes exactly {contract}');
     if (!Number.isInteger(payload.contract) || payload.contract <= 0) {
       return refuse(id, 'bad-payload', 'contract must be a positive integer');
@@ -109,12 +109,12 @@ export function createShell({repo, origin = 'null', api, ui}) {
     }
     // A replacement can send ready before its load event. Its WindowProxy
     // still matches the old source, but it must never inherit that session.
-    if (connected) {
+    if (readyWindow) {
       disposed = true;
       ui.lost?.();
       return;
     }
-    connected = true;
+    readyWindow = source;
     const reply = succeed(id, {contract: EDITOR_CONTRACT, theme: ui.theme?.() || 'light', repo, readOnly: readOnly()});
     ui.ready?.();
     return reply;
@@ -124,7 +124,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     if (!exact(payload, [])) return refuse(id, 'bad-payload', 'load takes an empty payload');
     try {
       const answer = await api(`/editor/v1/repos/${repoPath(repo)}`);
-      if (!disposed) ui.loaded?.(answer.base?.branch, answer.revision);
+      if (!disposed) ui.loaded?.(answer.base?.branch, answer.revision, answer.base?.commit);
       const reply = succeed(id, Object.fromEntries(LOAD_KEYS.map(key => [key, answer[key]])));
       if (wrote && !disposed) {
         wrote = false;
@@ -342,6 +342,17 @@ export function createShell({repo, origin = 'null', api, ui}) {
     return refuse(id, 'bad-payload', 'Unknown open target');
   }
 
+  function workspace(id, payload) {
+    if (origin !== 'null' || !Number.isSafeInteger(id) || (readyWindow && readyWindow !== window())) return null;
+    if (!readyWindow) return refuse(id, 'not-ready', 'Connect the editor first');
+    if (!exact(payload, ['action']) || !['search', 'expand', 'restore'].includes(payload.action)) {
+      return refuse(id, 'bad-payload', 'Unknown workspace action');
+    }
+    if (!ui.workspace) return refuse(id, 'unknown-type', 'Unknown message type');
+    if (ui.workspace(payload.action) === false) return refuse(id, 'busy', 'Workspace unavailable');
+    return succeed(id, {handled: true});
+  }
+
   function markDirty(id, payload) {
     if (!exact(payload, ['dirty']) || typeof payload.dirty !== 'boolean') {
       return refuse(id, 'bad-payload', 'dirty takes exactly {dirty}');
@@ -361,7 +372,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
     const {id, type, payload} = message;
     try {
       switch (type) {
-        case 'ready': return ready(id, payload);
+        case 'ready': return ready(id, payload, event.source);
         case 'load': return await load(id, payload);
         case 'effective': return await effective(id, payload);
         case 'preview': return await preview(id, payload);
@@ -371,6 +382,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         case 'save-base': return await saveBase(id, payload);
         case 'set-key': return await setKey(id, payload);
         case 'open': return open(id, payload);
+        case 'workspace': return workspace(id, payload);
         case 'dirty': return markDirty(id, payload);
         default: return refuse(id, 'unknown-type', 'Unknown message type');
       }
@@ -381,7 +393,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
 
   return {
     handle,
-    dispose() { disposed = true; },
+    dispose() { disposed = true; readyWindow = null; },
     get dirty() { return dirty; },
     sendTheme: theme => post({friend: 1, type: 'theme', payload: {theme}}),
     reload: () => post({friend: 1, type: 'reload', payload: {}}),

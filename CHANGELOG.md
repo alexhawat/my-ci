@@ -34,6 +34,13 @@ Back and Forward within a repository keep the editor draft and undo history. Can
 a dashboard history exit restores the editor address and focus. If the editor session
 ends unexpectedly, the recovery panel warns about lost work only for an unsaved draft.
 
+### mergeCraft workspace
+
+Use **Expand editor** to give the current draft more space and **Exit focus** to
+restore the repository list to its previous state. Compatible editors can open the
+dashboard repository search with Ctrl+K or Cmd+K. The toolbar now labels the my-ci
+settings revision separately from the base branch and commit.
+
 ### Rollback
 
 Stop the candidate and restore the matching pre-upgrade snapshot, configuration and previous image pair together. The first upgrade from a source build requires the original source revision and saved local images.

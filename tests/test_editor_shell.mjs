@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -895,4 +896,69 @@ test('a late settings save cannot mark a newer edit clean', async () => {
   assert.equal(h.shell.dirty, true);
   await send(h, data('dirty', {dirty: false}, 5));
   assert.equal(h.shell.dirty, false);
+});
+
+const workspace = JSON.parse(readFileSync(new URL('./fixtures/editor-contract/mergecraft/workspace.json', import.meta.url)));
+
+test('workspace requires a live contract-2 handshake and only accepts the three recorded actions', async () => {
+  const actions = [];
+  const h = makeShell({ui: {workspace: action => actions.push(action)}});
+  const [search] = workspace.requests;
+  await send(h, search);
+  assertRefusal(reply(h).message, search.id, 'not-ready');
+  await send(h, data('ready', {contract: 1}));
+  await send(h, search);
+  assert.deepEqual(actions, []);
+  await send(h, data('ready', {contract: 2}));
+  for (const message of workspace.requests) {
+    await send(h, message);
+    assert.deepEqual(h.frame.messages.at(-1).message, {...workspace.success, id: message.id});
+  }
+  assert.deepEqual(actions, ['search', 'expand', 'restore']);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.shell.dirty, false);
+});
+
+test('workspace refuses extra fields and never acts on foreign, invalid or retired requests', async () => {
+  const actions = [];
+  const h = makeShell({ui: {workspace: action => actions.push(action)}});
+  await send(h, data('ready', {contract: 2}));
+  const [search] = workspace.requests;
+  for (const payload of [{}, {action: 'open'}, {action: ['search']}, {action: 'search', text: 'repo'},
+    {action: 'expand', selector: 'body'}, {action: 'restore', repo: REPO}]) {
+    await send(h, {...search, payload});
+    assertRefusal(h.frame.messages.at(-1).message, search.id, 'bad-payload');
+  }
+  const count = h.frame.messages.length;
+  for (const id of [0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1]) await send(h, {...search, id});
+  await send(h, {...search, extra: true});
+  await send(h, search, {origin: 'https://dashboard.example.com'});
+  await send(h, search, {source: fakeFrame()});
+  h.shell.dispose();
+  await send(h, search);
+  assert.equal(h.frame.messages.length, count);
+  assert.deepEqual(actions, []);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a shell without workspace support preserves the recorded refusal and existing session', async () => {
+  const h = makeShell();
+  await send(h, data('ready', {contract: 2}));
+  await send(h, workspace.requests[0]);
+  assert.deepEqual(reply(h, 1).message, workspace.refusal);
+  await send(h, data('dirty', {dirty: true}, 3));
+  assert.equal(h.shell.dirty, true);
+});
+
+test('workspace readiness cannot transfer to another window or a non-opaque origin', async () => {
+  const calls = [];
+  for (const origin of ['null', 'https://dashboard.example.com']) {
+    let source = fakeFrame();
+    const ui = {frameWindow: () => source, workspace: action => calls.push(action)};
+    const shell = createShell({repo: REPO, origin, api: assert.fail, ui});
+    await shell.handle(event(source, origin, data('ready', {contract: 2})));
+    if (origin === 'null') source = fakeFrame();
+    await shell.handle(event(source, origin, workspace.requests[0]));
+  }
+  assert.deepEqual(calls, []);
 });

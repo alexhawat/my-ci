@@ -30,6 +30,23 @@ addEventListener('message', event => {
 
 function drive(ready) {
   switch (scenario) {
+    case 'workspace': {
+      const graph = document.createElement('button');
+      graph.textContent = 'Graph';
+      const reviewer = document.createElement('input');
+      reviewer.setAttribute('aria-label', 'Reviewer');
+      reviewer.addEventListener('input', () => send('dirty', {dirty: true}));
+      document.body.replaceChildren(graph, reviewer);
+      // Stand in for M3. Only a fixed action crosses the sandbox boundary.
+      addEventListener('keydown', event => {
+        if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey ||
+            event.key.toLowerCase() !== 'k' || event.defaultPrevented) return;
+        event.preventDefault();
+        if (!event.repeat) send('workspace', {action: 'search'});
+      });
+      send('load', {});
+      break;
+    }
     case 'history':
       historyEditor();
       break;
