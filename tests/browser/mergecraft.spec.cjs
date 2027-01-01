@@ -582,7 +582,8 @@ test('resizing and cancelling reload keep the same draft, a lost session cannot 
   await script(page, 'dirty-loaded');
   await openTab(page);
   await expect.poll(() => seen.some(reply => reply.id === 3)).toBe(true);
-  await expect(page.locator('#mergecraft-revision')).toContainText('main · a4ff1559');
+  await expect(page.locator('#mergecraft-revision')).toContainText('Settings a4ff1559');
+  await expect(page.locator('#mergecraft-revision')).toContainText('Base main · cccccccc');
   await expect(page.locator('#mergecraft-connection')).toContainText('Unsaved');
   const frame = await page.locator('#mergecraft-panel iframe').elementHandle();
   for (const width of [1280, 768, 320, 1280]) {
@@ -1106,4 +1107,15 @@ test('workspace focus mode exits on frame loss and stays available with a legacy
   await expect(page.locator('.app-bar')).toBeVisible();
   await expect(page.locator('#mergecraft-focus')).toBeHidden();
   await expect(page.locator('[data-mergecraft-retry]')).toBeVisible();
+});
+
+test('workspace keeps the footer below the open drawer and editor on short screens', async ({page}) => {
+  await page.setViewportSize({width: 740, height: 320});
+  await script(page, 'dirty-loaded');
+  await openTab(page);
+  await expectGuard(page, true);
+  await openExplorer(page);
+  const frame = await page.locator(editorFrame).boundingBox();
+  const footer = await page.locator('.app-main > footer').boundingBox();
+  expect(footer.y).toBeGreaterThanOrEqual(frame.y + frame.height);
 });

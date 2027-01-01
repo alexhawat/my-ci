@@ -36,18 +36,30 @@
 <p class="muted lanes-intro">Each lane moves matching pull requests to its staging branch, follows their checks and merges the green ones there. Controls here are requests: the execution worker applies them at the lane's next pass. Rules are edited in Repositories → Configure → Lanes.</p>
 <p id="lanes-status" class="muted" role="status"></p><p id="lanes-announce" class="lanes-announce" role="status" aria-live="polite"></p><div id="lanes-list"></div><section id="lane-inspector" class="evidence-panel" aria-label="Selected lane attempt" hidden></section></section>
 <section id="mergecraft" class="view" hidden>
-<div class="section-head"><button type="button" class="button" id="mergecraft-toggle" aria-controls="mergecraft-nav" aria-keyshortcuts="Control+k Meta+k">Repositories</button><strong id="mergecraft-current"></strong>
-<small class="muted" id="mergecraft-revision"></small>
-<span id="mergecraft-connection" role="status"></span>
-<button type="button" class="text-button" id="mergecraft-reload" hidden>Reload editor</button></div>
-<button type="button" class="button" id="mergecraft-return" hidden>Return to draft</button>
+<div class="section-head">
+<div id="mergecraft-tools">
+<button type="button" class="button" id="mergecraft-toggle" aria-controls="mergecraft-nav" aria-keyshortcuts="Control+k Meta+k"
+ data-help-title="Repositories" data-help-detail="Show or hide the list. Ctrl+K or Cmd+K opens search. Escape closes it.">Repositories</button>
+<button type="button" class="button" id="mergecraft-focus" aria-controls="mergecraft-workspace" hidden
+ data-help-title="Editor focus" data-help-detail="Expand the editor without reloading. Exit focus restores the previous repository drawer.">Expand editor</button>
+</div>
+<div class="editor-identity"><strong id="mergecraft-current"></strong>
+<small class="muted" id="mergecraft-revision"></small></div>
+<div class="editor-session"><span id="mergecraft-connection" role="status"></span>
+<button type="button" class="text-button" id="mergecraft-reload" hidden data-help-title="Reload editor"
+ data-help-detail="Start again with saved settings. You will be asked before discarding unsaved changes.">Reload editor</button></div></div>
+<button type="button" class="button" id="mergecraft-return" hidden data-help-title="Return to draft"
+ data-help-detail="Focus the draft still open in this tab after a failed refresh.">Return to draft</button>
 <p id="mergecraft-status" class="muted" role="status"></p>
 <p id="mergecraft-banner" class="help-box" role="status" hidden>my-ci does not review this repository; nothing can be saved from here</p>
 <div id="mergecraft-workspace">
 <nav id="mergecraft-nav" aria-label="Review repositories">
-<input type="search" id="mergecraft-search" placeholder="Search owner/repository" aria-label="Search repositories">
-<div class="editor-choice"><select id="mergecraft-filter" aria-label="Filter by mode"><option value="">All modes</option><option value="0">Review on</option><option value="1">Run with review off</option><option value="2">Watched</option><option value="3">Off</option></select>
-<button class="text-button" id="mergecraft-clear" type="button">Clear</button></div>
+<input type="search" id="mergecraft-search" placeholder="Search owner/repository" aria-label="Search repositories"
+ data-help-title="Search repositories" data-help-detail="Filter by owner or repository name. Use the arrow keys and Enter to open a result. Escape closes search.">
+<div class="editor-choice"><select id="mergecraft-filter" aria-label="Filter by mode"
+ data-help-title="Review mode" data-help-detail="Filter by review mode. Watched and off repositories are read-only."><option value="">All modes</option><option value="0">Review on</option><option value="1">Run with review off</option><option value="2">Watched</option><option value="3">Off</option></select>
+<button class="text-button" id="mergecraft-clear" type="button"
+ data-help-title="Clear filters" data-help-detail="Show all repositories without changing the open draft.">Clear</button></div>
 <small class="muted" id="mergecraft-count" role="status"></small>
 <div id="mergecraft-list"></div></nav>
 <div id="mergecraft-panel" role="status"></div></div></section>

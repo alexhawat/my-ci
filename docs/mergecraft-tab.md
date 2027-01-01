@@ -10,12 +10,19 @@ answer `404`.
 
 - **Find a repository.** Press Ctrl+K or Cmd+K in the dashboard or a compatible
   editor. If the browser reserves the shortcut or the editor is older, use the dashboard’s
-  **Repositories** button. Search
-  by owner or name, narrow the list by mode, and use the arrow keys and Enter to open a
-  result. Escape closes the navigator and returns focus to the editor when it opened
-  the search. Clear restores all repositories. Stars and recent
-  selections are shortcuts for this dashboard page only. Filtering preserves the current
-  editor, including unsaved work.
+  **Repositories** button. Search by owner or name, narrow the list by mode, and use the
+  arrow keys and Enter to open a result. Escape closes the navigator. If you started
+  the search in the editor, focus returns there. Clear restores all repositories.
+  Stars and recent selections are shortcuts for this dashboard page only. Filtering
+  preserves the current editor, including unsaved work.
+- **Expand editor.** Hide the dashboard navigation and repository list to give the
+  editor more room. Compatible editors can also request this when you expand the graph.
+  You can still open **Repositories**. **Exit focus** restores the previous drawer
+  state and returns focus to the same draft. With an older dashboard, graph expansion
+  stays inside the frame.
+- **Control help.** Hover over a control or use Tab to focus it. On a touch screen,
+  tap **?** and then a control to read its explanation without activating it. Tap
+  **?** again or press Escape to leave help.
 - **The repository list.** One row per repository with whether review is on, where its reviewers
   come from (`my-ci pipeline · N reviewers`, `base config`, or `review off`), the failure
   threshold, and the first problem that would block the next review, a missing provider
@@ -53,7 +60,10 @@ and no `local-review-pipeline` file.
 
 ## Where a save goes
 
-The workspace shows the selected repository, loaded branch and short settings revision.
+The workspace shows the selected repository and two revision labels. **Settings**
+identifies the my-ci settings revision. **Base** names the branch and, when available,
+the commit used to load the base configuration. Saving settings alone leaves that
+base revision unchanged.
 The editor tells the dashboard when the current draft has **Unsaved changes**. The
 badge and the warnings for leaving, switching repositories and reloading follow that
 same signal. For example, turn on an inherited analyzer and reset it. If that was the
@@ -176,7 +186,9 @@ those messages, binds every request to the repository it opened (a repository na
 is refused), confirms each write in my-ci's own dialog, and never sends a token, cookie, login or
 header to the frame. After the contract 2 handshake, a compatible editor can also
 request repository search, expansion or restoration. These actions carry no search text
-or keystrokes and make no changes to the repository. The writes (`save-my-ci`, `save-base`, `set-key` and `try`) answer
+or keystrokes and make no changes to the repository.
+
+The writes (`save-my-ci`, `save-base`, `set-key` and `try`) answer
 `read-only` in a repository my-ci does not run. A second write while one is pending is refused
 as `busy`; a refused or cancelled write sends nothing.
 

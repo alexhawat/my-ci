@@ -949,3 +949,16 @@ test('a shell without workspace support preserves the recorded refusal and exist
   await send(h, data('dirty', {dirty: true}, 3));
   assert.equal(h.shell.dirty, true);
 });
+
+test('workspace readiness cannot transfer to another window or a non-opaque origin', async () => {
+  const calls = [];
+  for (const origin of ['null', 'https://dashboard.example.com']) {
+    let source = fakeFrame();
+    const ui = {frameWindow: () => source, workspace: action => calls.push(action)};
+    const shell = createShell({repo: REPO, origin, api: assert.fail, ui});
+    await shell.handle(event(source, origin, data('ready', {contract: 2})));
+    if (origin === 'null') source = fakeFrame();
+    await shell.handle(event(source, origin, workspace.requests[0]));
+  }
+  assert.deepEqual(calls, []);
+});

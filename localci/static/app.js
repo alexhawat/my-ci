@@ -928,6 +928,7 @@ function searchRepositories(fromEditor = false) {
 function setEditorFocus(expanded) {
   if (expanded === (explorerBeforeFocus !== null)) return;
   $('mergecraft').classList.toggle('editor-focus', expanded);
+  $('mergecraft-focus').textContent = expanded ? 'Exit focus' : 'Expand editor';
   if (expanded) {
     explorerBeforeFocus = !$('mergecraft-nav').hidden;
     showExplorer(false);
@@ -936,6 +937,11 @@ function setEditorFocus(expanded) {
     explorerBeforeFocus = null;
   }
 }
+$('mergecraft-tools').append(helpButton());
+$('mergecraft-focus').addEventListener('click', () => {
+  setEditorFocus(explorerBeforeFocus === null);
+  mergecraftData.frame?.focus();
+});
 function renderExplorer() {
   const result = explorer(mergecraftData.rows, {
     query: $('mergecraft-search').value, mode: $('mergecraft-filter').value, pins, recent,
@@ -943,22 +949,30 @@ function renderExplorer() {
   const selected = mergecraftData.selected;
   $('mergecraft-count').textContent = `${result.rows.length} of ${mergecraftData.rows.length} repositories`;
   const shortcut = (title, names) => names.length ? `<h3>${title}</h3>` + names.map(id =>
-    `<button class="text-button" type="button" data-shortcut="${esc(id)}">${esc(id)}</button>`).join('') : '';
+    `<button class="text-button" type="button" data-shortcut="${esc(id)}" data-help-title="${title}" data-help-detail="Open ${esc(id)} from this page’s shortcuts.">${esc(id)}</button>`).join('') : '';
   let last = '';
   const list = result.rows.map(row => {
     const group = groupName(row);
     const heading = last === group ? '' : `<h3>${group}</h3>`;
     last = group;
     const pinned = pins.includes(row.repo);
+    const help = row.blocker ? `Next review blocked by ${row.blocker}` :
+      row.readOnly ? 'Open this read-only pipeline.' : 'Open this repository’s pipeline in the editor.';
     return `${heading}<div class="editor-choice">
-      <button type="button" class="button${row.repo === selected ? ' primary' : ''}" data-mergecraft-repo="${esc(row.repo)}" aria-pressed="${row.repo === selected}">
+      <button type="button" class="button${row.repo === selected ? ' primary' : ''}" data-mergecraft-repo="${esc(row.repo)}"
+        data-help-title="${esc(row.repo)}" data-help-detail="${esc(help)}" aria-pressed="${row.repo === selected}">
       <strong>${esc(row.repo)}</strong><small>${esc(row.sentence)} · ${esc(row.threshold || 'No threshold')}${row.blocker ? ' · ' + esc(row.blocker) : ''}</small></button>
-      <button type="button" class="text-button" data-pin="${esc(row.repo)}" aria-pressed="${pinned}" aria-label="Pin ${esc(row.repo)}">${pinned ? '★' : '☆'}</button></div>`;
+      <button type="button" class="text-button" data-pin="${esc(row.repo)}"
+        data-help-title="Pinned repositories" data-help-detail="Add or remove a shortcut for this page only." aria-pressed="${pinned}" aria-label="Pin ${esc(row.repo)}">${pinned ? '★' : '☆'}</button></div>`;
   }).join('');
   replaceHTML($('mergecraft-list'), shortcut('Pinned', result.pins) + shortcut('Recent', result.recent) +
     (list || '<p class="muted">No matching repositories.</p>'));
 }
-$('mergecraft-search').addEventListener('input', renderExplorer);
+$('mergecraft-search').addEventListener('input', () => {
+  // The keyboard hint sits over Clear and the first search result.
+  $('context-help-tip').hidePopover();
+  renderExplorer();
+});
 $('mergecraft-filter').addEventListener('change', renderExplorer);
 $('mergecraft-clear').addEventListener('click', () => {
   $('mergecraft-search').value = $('mergecraft-filter').value = '';
@@ -1034,6 +1048,7 @@ function mergecraftDropFrame() {
   $('mergecraft-revision').textContent = '';
   $('mergecraft-connection').textContent = '';
   $('mergecraft-reload').hidden = true;
+  $('mergecraft-focus').hidden = true;
   $('mergecraft-return').hidden = true;
   mergecraftData.shell?.dispose();
   mergecraftData.shell = null;
@@ -1090,14 +1105,16 @@ function mergecraftAskKey(name) {
   });
 }
 function mergecraftUi() {
-  let branch = '';
+  let base = '';
   return {
     frameWindow: () => mergecraftData.frame?.contentWindow || null,
     theme: () => document.documentElement.dataset.theme || 'light',
     readOnly: () => !mergecraftRow() || mergecraftRow().readOnly || mergecraftData.editor?.editor?.state !== 'ready',
-    loaded: (name, revision) => {
-      if (typeof name === 'string') branch = name;
-      $('mergecraft-revision').textContent = [branch, typeof revision === 'string' && revision.slice(0, 8)].filter(Boolean).join(' · ');
+    loaded: (name, revision, commit) => {
+      // A settings-only acknowledgement has no new base revision.
+      if (typeof name === 'string') base = 'Base ' + name + (typeof commit === 'string' ? ' · ' + commit.slice(0, 8) : '');
+      const settings = typeof revision === 'string' && 'Settings ' + revision.slice(0, 8);
+      $('mergecraft-revision').textContent = [settings, base].filter(Boolean).join(' · ');
     },
     confirm: (action, explanation, options) => confirmAction(action, explanation, options),
     askKey: name => mergecraftAskKey(name),
@@ -1120,6 +1137,7 @@ function mergecraftUi() {
       mergecraftData.ready = true;
       $('mergecraft-connection').textContent = 'Connected';
       $('mergecraft-reload').hidden = false;
+      $('mergecraft-focus').hidden = false;
     },
     // The frame that asked for the write gets its reply and reloads by itself; a `reload`
     // event is only for a change made outside it (the Configure dialog).
