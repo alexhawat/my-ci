@@ -75,3 +75,24 @@ test('the page accepts the recorded compute answers', async () => {
     checkReply(type, payload);
   }
 });
+
+test('one hosted session follows M2 actionlint edits, reset, undo and redo', async () => {
+  const {analyzer} = JSON.parse(read('./fixtures/editor-contract/mergecraft/dirty.json'));
+  const replies = [];
+  const frame = {postMessage: message => replies.push(message)};
+  const changes = [];
+  const shell = createShell({repo: REPO, api: assert.fail,
+    ui: {frameWindow: () => frame, dirtyChanged: flag => changes.push(flag)}});
+  const states = [];
+  for (const data of analyzer) {
+    await shell.handle({source: frame, origin: 'null', data});
+    const reply = replies.shift();
+    assert.equal(reply.id, data.id);
+    assert.equal(reply.ok, true);
+    if (data.type === 'ready') checkReply('ready', reply.payload);
+    else assert.deepEqual(reply.payload, data.payload);
+    states.push(shell.dirty);
+  }
+  assert.deepEqual(states, [false, true, false, true, false]);
+  assert.deepEqual(changes, [true, false, true, false]);
+});

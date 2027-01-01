@@ -853,3 +853,46 @@ test('a late repository load cannot set the new revision or answer a reused requ
   assert.equal(reply(next).message.payload.revision, REVISION);
   assert.deepEqual(old.frame.messages, []);
 });
+
+test('malformed, foreign and retired dirty messages cannot change the active guard', async () => {
+  const changes = [];
+  const ui = {dirtyChanged: flag => changes.push(flag)};
+  const old = makeShell({ui});
+  await send(old, data('ready', {contract: 2}));
+  old.shell.dispose();
+  const current = makeShell({repo: 'example/relay', ui});
+  await send(current, data('ready', {contract: 2}));
+  await send(current, data('dirty', {dirty: true}, 2));
+  for (const payload of [{}, {dirty: 0}, {dirty: 'false'}, {dirty: null}, {dirty: false, repo: REPO}]) {
+    await send(current, data('dirty', payload, 3));
+    assertRefusal(current.frame.messages.at(-1).message, 3, 'bad-payload');
+  }
+  const clear = data('dirty', {dirty: false}, 4);
+  await send(old, clear);
+  await send(current, clear, {source: old.frame});
+  await send(current, clear, {origin: 'https://dashboard.example.com'});
+  assert.equal(current.shell.dirty, true);
+  assert.deepEqual(changes, [true]);
+  await send(current, clear);
+  await send(current, data('dirty', {dirty: true}, 5), {source: old.frame});
+  assert.equal(current.shell.dirty, false);
+  assert.deepEqual(changes, [true, false]);
+});
+
+test('a late settings save cannot mark a newer edit clean', async () => {
+  let complete;
+  const h = makeShell({api: path => path.endsWith('/review')
+    ? new Promise(resolve => { complete = resolve; }) : Promise.resolve({})});
+  await send(h, data('ready', {contract: 2}));
+  await send(h, data('dirty', {dirty: true}, 2));
+  const draft = {settings: SETTINGS, pipeline: PIPELINE};
+  const save = send(h, data('save-my-ci', {...draft, revision: REVISION, summary: []}, 3));
+  await Promise.resolve();
+  await send(h, data('effective', {...draft, settings: {...SETTINGS, timeoutSeconds: 900}, baseText: null}, 4));
+  complete({revision: 'new-revision'});
+  await save;
+  assert.equal(replyFor(h, 3).message.ok, true);
+  assert.equal(h.shell.dirty, true);
+  await send(h, data('dirty', {dirty: false}, 5));
+  assert.equal(h.shell.dirty, false);
+});

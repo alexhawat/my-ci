@@ -741,3 +741,187 @@ test('a replacement handshake cannot reuse the dirty session before iframe load'
     release();
   }
 });
+
+// Captured in one M2 session per case. The stub supplies the initial ready.
+const m2 = require('../fixtures/editor-contract/mergecraft/dirty.json');
+const editorFrame = '#mergecraft-panel iframe';
+
+function askEditorHost(page, message) {
+  return page.frameLocator(editorFrame).locator('body').evaluate((_, request) => new Promise(resolve => {
+    function receive(event) {
+      if (event.source !== parent || event.data?.friend !== 1 || event.data.id !== request.id) return;
+      removeEventListener('message', receive);
+      resolve(event.data);
+    }
+    addEventListener('message', receive);
+    parent.postMessage(request, '*');
+  }), message);
+}
+
+async function expectGuard(page, dirty) {
+  await expect(page.locator('#mergecraft-connection')).toHaveText(dirty ? 'Connected · Unsaved changes' : 'Connected');
+  const prevented = await page.evaluate(() => {
+    const event = new Event('beforeunload', {cancelable: true});
+    let calls = 0;
+    event.preventDefault = () => { calls++; Event.prototype.preventDefault.call(event); };
+    window.dispatchEvent(event);
+    return {calls, blocked: event.defaultPrevented};
+  });
+  expect(prevented).toEqual({calls: dirty ? 1 : 0, blocked: dirty});
+}
+
+async function replayDirty(page, message) {
+  expect(await askEditorHost(page, message)).toEqual({friend: 1, id: message.id, ok: true, payload: message.payload});
+  await expectGuard(page, message.payload.dirty);
+}
+
+async function attemptExit(page, action) {
+  if (action === 'Back') return page.goBack();
+  if (action === 'Forward') return page.goForward();
+  if (action === 'Reload') return page.locator('#mergecraft-reload').click();
+  await openExplorer(page);
+  await page.locator(`#mergecraft-list [data-mergecraft-repo="${WATCH}"]`).click();
+}
+
+for (const action of ['Back', 'Forward', 'Reload', 'Switch repository']) {
+  for (const [step, end] of [['initial', 0], ['reset', 2], ['redo', 4]]) {
+    test(`M2 ${action} respects the draft through the ${step} state`, async ({page}) => {
+      const fixture = await openTab(page, {query: action === 'Back' ? '?view=mergecraft' : undefined});
+      if (action === 'Back') {
+        await openExplorer(page);
+        await page.locator(`#mergecraft-list [data-mergecraft-repo="${REPO}"]`).click();
+      }
+      if (action === 'Forward') {
+        await expectGuard(page, false);
+        await navClick(page, 'prs');
+        await expect(page.locator('#prs')).toBeVisible();
+        await page.goBack();
+      }
+      await expectGuard(page, false);
+      const original = await page.locator(editorFrame).elementHandle();
+      const url = page.url();
+      await page.evaluate(() => {
+        window.leavePrompts = 0;
+        document.querySelector('#confirm-action').addEventListener('beforetoggle', event => {
+          if (event.newState === 'open') window.leavePrompts++;
+        });
+      });
+      let prompts = 0;
+      for (const message of m2.analyzer.slice(1, end + 1)) {
+        await replayDirty(page, message);
+        if (!message.payload.dirty) continue;
+        await attemptExit(page, action);
+        await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+        await page.locator('#confirmation-cancel').click();
+        await expect(page).toHaveURL(url);
+        await expectGuard(page, true);
+        expect(await original.evaluate(node => node.isConnected)).toBe(true);
+        expect(await page.evaluate(() => window.leavePrompts)).toBe(++prompts);
+      }
+      await attemptExit(page, action);
+      await expect.poll(() => original.evaluate(node => node.isConnected)).toBe(false);
+      expect(await page.evaluate(() => window.leavePrompts)).toBe(prompts);
+      await expect(page.locator('#confirm-action')).toBeHidden();
+      expect(editorRequests(fixture).filter(row => row.method !== 'GET')).toEqual([]);
+    });
+  }
+}
+
+function request(page, id, type, payload) {
+  return askEditorHost(page, {friend: 1, id, type, payload});
+}
+
+async function cancelDirtyExit(page) {
+  const url = page.url();
+  await navClick(page, 'prs');
+  await expect(page.locator('#confirmation-title')).toContainText('Leave the editor');
+  await page.locator('#confirmation-cancel').click();
+  await expect(page.locator('#confirm-action')).toBeHidden();
+  await expect(page).toHaveURL(url);
+  await expectGuard(page, true);
+}
+
+async function finishDraft(page, message) {
+  await replayDirty(page, message);
+  await navClick(page, 'prs');
+  await expect(page.locator('#prs')).toBeVisible();
+  await expect(page.locator('#confirm-action')).toBeHidden();
+}
+
+for (const destination of ['save-my-ci', 'save-base']) {
+  test(`M2 ${destination} and refresh leave the other destination guarded until reset`, async ({page}) => {
+    const fixture = await openTab(page);
+    await expectGuard(page, false);
+    const {revision, settings, pipeline, base, baseText} = fixture.editor.repo;
+    const mixed = {settings: {...settings, timeoutSeconds: 900}, pipeline,
+      baseText: baseText.replace('role: verifier', 'role: verifier, required: true')};
+    await replayDirty(page, m2.analyzer[1]);
+    expect((await request(page, 9, 'effective', mixed)).ok).toBe(true);
+    const savingSettings = destination === 'save-my-ci';
+    const payload = savingSettings
+      ? {revision, settings: mixed.settings, pipeline, summary: ['Change timeout']}
+      : {baseCommit: base.commit, configText: mixed.baseText, summary: ['Require verifier']};
+    const save = request(page, 10, destination, payload);
+    await page.locator('#confirmation-accept').click();
+    expect((await save).ok).toBe(true);
+    await expectGuard(page, true);
+    expect((await request(page, 11, 'load', {})).ok).toBe(true);
+    await cancelDirtyExit(page);
+    const writes = editorRequests(fixture).filter(row => /\/(review|base-pull)$/.test(row.path));
+    expect(writes.map(row => row.path.split('/').pop())).toEqual(
+      savingSettings ? ['review'] : ['base-pull', 'base-pull']);
+    await finishDraft(page, m2.analyzer[2]);
+  });
+}
+
+test('M2 pending validation, rejected 3060 and a late success keep the guard until correction', async ({page}) => {
+  await openTab(page);
+  await expectGuard(page, false);
+  const [, edited, valid, invalid, correction, clean] = m2.timeout;
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  await page.route('**/compute/stage-parse', async route => {
+    const settings = JSON.parse(route.request().postDataJSON().text);
+    if (settings.timeoutSeconds === 3000) await delayed;
+    if (settings.timeoutSeconds === 3060) {
+      return route.fulfill({status: 422, json: {code: 'settings', detail: 'timeoutSeconds: Maximum 3000'}});
+    }
+    await route.fulfill({json: {value: settings}});
+  });
+  await replayDirty(page, edited);
+  const started = page.waitForRequest('**/compute/stage-parse');
+  const pending = askEditorHost(page, valid);
+  await started;
+  await cancelDirtyExit(page);
+  const refusal = await askEditorHost(page, invalid);
+  expect(refusal.error.code).toBe('settings');
+  await expectGuard(page, true);
+  release();
+  expect((await pending).ok).toBe(true);
+  await cancelDirtyExit(page);
+  expect((await askEditorHost(page, correction)).ok).toBe(true);
+  await expectGuard(page, true);
+  await finishDraft(page, clean);
+});
+
+test('M2 cancelling Set key, an empty diff and an external conflict never clear the draft', async ({page}) => {
+  const fixture = await openTab(page);
+  await expectGuard(page, false);
+  await replayDirty(page, m2.analyzer[1]);
+  const key = request(page, 9, 'set-key', {name: 'OPENAI_API_KEY'});
+  await page.locator('#mergecraft-key-cancel').click();
+  expect((await key).payload).toEqual({stored: false});
+  await cancelDirtyExit(page);
+  fixture.editor.diff = '';
+  const payload = {baseCommit: fixture.editor.repo.base.commit, configText: 'agents: {}', summary: []};
+  const save = request(page, 10, 'save-base', payload);
+  await page.locator('#confirmation-cancel').click();
+  expect((await save).error.code).toBe('cancelled');
+  await expectGuard(page, true);
+  fixture.editor.basePullRefusal = {status: 409, code: 'stale', detail: 'The default branch moved'};
+  expect((await request(page, 11, 'save-base', payload)).error.code).toBe('stale');
+  await cancelDirtyExit(page);
+  expect(fixture.requests.filter(row => row.method !== 'GET').map(row =>
+    [row.path.split('/').pop(), JSON.parse(row.body).dryRun])).toEqual([['base-pull', true], ['base-pull', true]]);
+  await finishDraft(page, m2.analyzer[2]);
+});
