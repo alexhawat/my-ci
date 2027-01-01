@@ -145,6 +145,29 @@ A sheet written before the word share was added has only scores. `--score` refus
 
 Before upgrading, stop writers and keep a verified copy of the old data volume and matching images. Schema 15 separates credential encryption from agent authentication. On first startup, the controller re-encrypts stored credentials in a transaction. Existing agent tokens upgrade on successful use. Revoked tokens stay revoked. Never run old services against migrated data. Roll back by restoring the matching pre-upgrade snapshot and images together.
 
+### Verify the upgrade path
+
+For schema 17, Store names the automatic copy after the incoming version
+plus one. A direct upgrade from 15 creates `localci.pre-v16.sqlite` containing
+15. From 16 it creates `localci.pre-v17.sqlite` containing 16. Fresh installs
+and restarts at the current version create neither. Store skips any existing
+copy, even an empty file. Never rename it or assume it is current.
+
+Block traffic and new jobs, drain running jobs, stop worker and app, and
+ensure runtime-init and any other writers are stopped. Inventory the checkout,
+Compose inputs, volume ownership, keys and both image IDs. Save the complete
+offline volume separately from the encrypted database archive below.
+In isolation check `PRAGMA user_version` against the previous checkout's
+`SCHEMA_VERSION`, require `PRAGMA integrity_check` to return `ok`, and verify
+a recent known row and owner-only snapshot permissions (0600). Reject an
+unverified copy. Restore the independent archive into a new directory and
+test login and credential access with the corresponding older code and key.
+Keep outbound integrations disabled. Stop the upgrade if this fails.
+
+On failure isolate the failed volume and repeat the [release recovery steps](../releases.md#upgrade-and-recovery).
+Recover the complete prior state together and reconcile any later writes
+before reopening access. Never downgrade a live database.
+
 ### Create an encrypted backup
 
 Use an independent Fernet key. Keep it outside both the data volume and backup directory, with a separate recovery copy. Losing the key makes the archive unusable. For example, with the project dependencies installed, set `BACKUP_KEY` to a new absolute path in a private directory outside the checkout and generate the key once. The exclusive create prevents accidental overwrite.
