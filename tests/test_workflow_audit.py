@@ -89,7 +89,20 @@ def test_poor_workflow_fails_specific_checks():
     assert any("checkout@v4" in f["detail"] for f in pin_findings)
 
 
-def test_zizmor_unavailable_without_binary():
+@pytest.fixture
+def missing_zizmor(monkeypatch, tmp_path):
+    scanner = tmp_path / "zizmor"
+    scanner.write_text("#!/bin/sh\nexit 1\n")
+    scanner.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("localci.workflow_audit.shutil.which", lambda _: None)
+    monkeypatch.setattr(
+        "localci.workflow_audit.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("unexpected scanner invocation"),
+    )
+
+
+def test_zizmor_unavailable_without_binary(missing_zizmor):
     assert run_zizmor({".github/workflows/ci.yml": GOOD_WORKFLOW}, None) == (False, [], "")
 
 
@@ -171,7 +184,7 @@ def test_an_unpinned_reusable_workflow_is_reported():
     assert result["pinned_actions"]["status"] == "fail"
 
 
-def test_build_report_records_zizmor_flag():
+def test_build_report_records_zizmor_flag(missing_zizmor):
     report = build_report({".github/workflows/ci.yml": GOOD_WORKFLOW}, ref="main")
     assert report["ref"] == "main"
     assert report["zizmor_available"] is False
