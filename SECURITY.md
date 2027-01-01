@@ -56,6 +56,31 @@ Dashboard updates trust the stable releases of `LOCALCI_UPDATE_REPO` (default `a
 
 Verify a backup before confirming the release commit. The helper waits for active runs to finish, checks the tag against the confirmed commit and verifies the image digests and revision labels. It requires a fast-forward, a clean tracked checkout and an unchanged database schema. If startup fails, it attempts to restore the previous checkout and images. Recovery does not restore data. See [dashboard updates](README.md#updating-from-the-dashboard) for prerequisites and recovery steps.
 
+### Local login behind a reverse proxy
+
+Local password attempts share a budget per client address resolved by Uvicorn.
+With direct connections leave `FORWARDED_ALLOW_IPS` empty. Forwarding headers
+then have no effect. Behind a proxy the server may see a single peer for
+everyone, so one client can exhaust the budget for all users.
+
+1. Identify the immediate socket peer **as seen by the dashboard container**
+   after routing and address translation. Restrict dashboard access to the
+   ingress. At the edge discard incoming forwarding headers and replace
+   `X-Forwarded-For` with the actual client address and `X-Forwarded-Proto`
+   with the actual scheme. Only controlled downstream hops may append addresses.
+2. Set, for example, `FORWARDED_ALLOW_IPS=192.0.2.10,2001:db8::10` using
+   only your individual trusted proxy IPs. Compose passes this variable
+   to the dashboard. Recreate the service to apply changes. Never use a
+   wildcard, subnet or hostname. If a shared gateway hides untrusted peers
+   or the edge cannot sanitize headers, leave trust empty and expect a shared budget.
+3. On an isolated deployment use disposable accounts and two distinct client
+   addresses. Exhaust the first source with wrong passwords. A valid password
+   from that source must still fail with a forged forwarding header, while the
+   second source succeeds. Retry the first after the lockout expires. Repeat
+   directly with trust empty to check spoof rejection. Record only outcomes.
+   On failure restore the previous explicit list (or empty value), recreate
+   the service and repeat the check.
+
 ## Supported versions
 
 Security fixes are applied to the latest commit on `main`. Older commits and local forks should be reviewed and upgraded by their operators.
