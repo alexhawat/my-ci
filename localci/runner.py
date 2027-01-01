@@ -23,10 +23,10 @@ import yaml
 
 from localci import ci_report
 from localci.agent_sandbox import MAX_FRAME, NETWORK_POLICY
-from localci.dependency_cache import docker_host_path, merge_container_options, wiring_for_run
+from localci.dependency_cache import docker_host_path, guard_cache, merge_container_options, wiring_for_run
 from localci.git_mirror import checkout_from_mirror, checkout_from_network, git_mirrors_enabled
 from localci.github import GitHub
-from localci.job_storage import IMAGES, job_storage, mount_job_memory
+from localci.job_storage import IMAGES, bounded_image, job_storage, mount_job_memory
 from localci.nested_docker import FAULT_MESSAGE, PROBE, FaultEvidence, has_fault
 from localci.policy import (
     DEPENDABOT_SKIP,
@@ -64,6 +64,7 @@ from localci.review_evidence import (
 from localci.run_limits import ArchiveTooLarge, ArtifactBudget, has_memory, has_space, write_archive
 from localci.runtime_users import INSPECT, ISOLATED, ReviewRelay, pack_review
 from localci.runtime_users_init import share_outputs
+from localci.storage_budget import Lease, Policy
 from localci.store import NESTED_DOCKER_FAULT, PR_PAUSED, PR_PAUSED_MESSAGE, Store
 from localci.telemetry import sample_resources
 
@@ -666,6 +667,7 @@ class Runner:
     def __init__(self, store: Store, github: GitHub, root: Path, secret_reader):
         self.store, self.github, self.root, self.secret_reader = store, github, root, secret_reader
         self.log_path = root / "unused"
+        self.lease: Lease | None = None
         self.run: dict = {}
         self.sensitive: list[str] = []
         self.time_limit = 7200
@@ -1423,7 +1425,10 @@ class Runner:
         use_lightweight_jobs = False
         self.time_limit = config.get("timeout", 7200)
         self.deadline = time.monotonic() + self.time_limit
-        work = self.root / "work" / run["id"]
+        lease = self.lease
+        if not lease and Policy.read().required:
+            raise RuntimeError("Required storage reservation missing")
+        work = lease.path / "localci-work" if lease else self.root / "work" / run["id"]
         checkout, control = work / "repo", work / "control"
         self.log_path = self.root / "logs" / f"{run['id']}.log"
         name = f"localci-run-{run['id']}"
@@ -1459,7 +1464,9 @@ class Runner:
             for sha in (run["head"], run["base"]):
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     raise Blocked("Invalid GitHub commit SHA")
-            if git_mirrors_enabled(config.get("execution")):
+            if git_mirrors_enabled(config.get("execution")) and (
+                not lease or lease.storage.available("mirrors")
+            ):
                 await checkout_from_mirror(
                     self.command,
                     data_root=self.root,
@@ -1651,16 +1658,29 @@ class Runner:
                     return
                 cache_wiring = None
                 if config.get("dependency_cache_enabled"):
-                    host_root = await docker_host_path(self.command, self.root)
+                    host_root = (
+                        (lease.storage.optional.get("caches") if lease.storage.available("caches") else None)
+                        if lease
+                        else await docker_host_path(self.command, self.root)
+                    )
                     if host_root is None:
                         await asyncio.to_thread(
                             self.log,
-                            "Dependency cache unavailable: could not locate the data volume on the "
-                            "Docker host. CI runs without it.\n",
+                            "Dependency cache unavailable. Check storage mounts and free space. CI runs without it.\n",
                         )
                     else:
+                        if lease:
+                            # Persist across executor death. Only a successful Docker
+                            # inventory and slot cleanup can clear this guard.
+                            await _archive_io(guard_cache, self.root, run["repo"], lease.slot)
                         cache_wiring = await asyncio.to_thread(
-                            wiring_for_run, self.root, run["repo"], pr, enabled=True, host_root=host_root
+                            wiring_for_run,
+                            self.root,
+                            run["repo"],
+                            pr,
+                            enabled=True,
+                            host_root=host_root,
+                            cache_mount=bool(lease),
                         )
                 runtime = worker_runtime()
                 sysbox = runtime == "sysbox-runc"
@@ -1693,6 +1713,8 @@ class Runner:
                             "Lightweight CI job archive is unavailable; using the standard image.\n",
                         )
                 worker_image = os.environ.get("LOCALCI_WORKER_IMAGE", "localci-worker:1")
+                if lease:
+                    worker_image = await bounded_image(self.command, worker_image, nested=True)
                 storage = job_storage()
                 # Without enough free memory the job's files stay on disk.
                 job_memory = (
@@ -1706,6 +1728,7 @@ class Runner:
                     "--network",
                     network,
                     *WORKER_RUNTIMES[runtime],
+                    *(lease.worker_args() if lease else ()),
                     f"--memory={ci_memory + job_memory}g",
                     f"--cpus={ci_cpus}",
                     "--pids-limit=8192",
@@ -1718,7 +1741,13 @@ class Runner:
                     *nested_dns_arguments(),
                 ]
                 cloned = False
-                if storage.hybrid:
+                if lease:
+                    (lease.path / "localci-nested").mkdir(mode=0o700)
+                    if storage.hybrid:
+                        await asyncio.to_thread(
+                            self.log, "Using reserved disk instead of unbounded image volumes.\n"
+                        )
+                elif storage.hybrid:
                     problem = await IMAGES.start_worker(
                         self.command,
                         name=name,
@@ -2058,6 +2087,7 @@ class Runner:
                             "--label",
                             "localci.worker=true",
                             *NETWORK_POLICY,
+                            *(lease.layer_args() if lease else ()),
                             "--interactive",
                             "--user=mergecraft",
                             f"--memory={review_memory}g",
@@ -2069,7 +2099,11 @@ class Runner:
                             "/review",
                             "--entrypoint",
                             "python",
-                            os.environ["LOCALCI_REVIEW_IMAGE"],
+                            await bounded_image(
+                                self.command, os.environ["LOCALCI_REVIEW_IMAGE"], nested=False
+                            )
+                            if lease
+                            else os.environ["LOCALCI_REVIEW_IMAGE"],
                             "-I",
                             "/control/bridge.py",
                             "python",
