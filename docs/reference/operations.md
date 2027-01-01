@@ -124,11 +124,22 @@ A lane can give its fix agent [precedents](../lanes.md#what-an-attempt-does): fi
 | `false_precedent_rate` | The share of failures without a labelled record that would still get a precedent |
 | `attached`, `attached_irrelevant` | How many precedents all attempts together would get, and how many of those are not labelled |
 | `misses`, `vocabulary_misses` | Labelled records outside the first five results, and those of them that share fewer than two words with the failure |
-| `text_floor` | The score from which a text match counts |
+| `text_share` | The share of the words from which a text match counts |
 
 Label at least 30 failures. Set `precedents` to `on` only when `recall_at_3` is at least 0.70 and `false_precedent_rate` at most 0.20.
 
-**The false precedent rate depends on how many records there are.** The floor for text matches was set on the [synthetic set](../../tests/fixtures/failure-memory/eval-set.jsonl) of about 180 failures, where the rate is 0.10. In the same set among 500 unrelated generated records it was 0.17, among 2,000 it was 0.63 and among 5,000 it was 0.83, because a text score grows with the number of records. Matches by signature do not depend on it. Measure again as the history grows. `--set tests/fixtures/failure-memory/eval-set.jsonl` prints the report for the synthetic set from a source checkout.
+**The rule does not depend on how many records there are.** A text match counts when the two failures share [at least half of their weighed words](../lanes.md#precedents). On four sets of synthetic failures, with up to 10,000 unrelated generated records added:
+
+| Set | Recall@3, none added | Recall@3, most added | False precedent rate, none added | False precedent rate, highest with records added |
+|---|---|---|---|---|
+| [First set](../../tests/fixtures/failure-memory/eval-set.jsonl) | 1.00 | 1.00 | 0.07 | 0.07 |
+| [Held out 1](../../tests/fixtures/failure-memory/held-out-1.jsonl) | 0.92 | 0.92 | 0.04 | 0.04 |
+| [Held out 2](../../tests/fixtures/failure-memory/held-out-2.jsonl) | 0.90 | 0.90 | 0.00 | 0.00 |
+| [Held out 3](../../tests/fixtures/failure-memory/held-out-3.jsonl) | 0.80 | 0.74–0.82 | 0.15 | 0.10 |
+
+The rule was chosen on the first three. Expect results nearer to the last one, and measure your own failures: real output is more varied than these sets. Two kinds of false precedent remain. Failures of one tool with little output besides its own phrases can look alike. So can two failures whose only recorded error line is the same general one: they have the same signature, and a signature match always counts. `--set tests/fixtures/failure-memory/eval-set.jsonl` prints the report for a synthetic set from a source checkout.
+
+A sheet written before the word share was added has only scores. `--score` refuses it: write a new one.
 
 ## Backup and recovery
 
