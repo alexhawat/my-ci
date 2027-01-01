@@ -128,3 +128,29 @@ test('failed rediscovery preserves draft selections and cannot resurrect a delet
   await expect(page.locator('#settings')).toBeHidden();
   expect(payload.workflows).toEqual([kept, draft]);
 });
+
+test('resetting an override keeps its GitHub workflow selected on save', async ({ page }) => {
+  const path = '.github/workflows/ci.yml';
+  let payload;
+  await openDashboard(page, { query: '?view=repositories' });
+  await page.route('**/repos/example/atlas/workflow?*', (route) =>
+    route.fulfill({
+      json: route.request().method() === 'DELETE'
+        ? {}
+        : { path, version: 1, versions: [], content: 'name: edited', source_ref: 'base' },
+    }),
+  );
+  await page.route('**/repos/example/atlas', async (route) => {
+    payload = route.request().postDataJSON();
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.getByRole('button', { name: 'Configure example/atlas' }).click();
+  await page.locator(`[data-edit-workflow="${path}"]`).click();
+  await expect(page.locator('#workflow-yaml')).toHaveValue('name: edited');
+  await page.locator('#workflow-reset').click();
+  await expect(page.getByText('Future runs use the GitHub base workflow.', { exact: false }).first()).toBeVisible();
+  await page.locator('#repo-timeout').fill('5');
+  await page.locator('#repo-save').click();
+  await expect(page.locator('#settings')).toBeHidden();
+  expect(payload.workflows).toEqual([path]);
+});

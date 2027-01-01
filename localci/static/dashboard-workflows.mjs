@@ -435,7 +435,8 @@ export function createWorkflows({
         }
         credentialChoices();
       }
-      const selected = selectedWorkflows().filter((path) => path !== active.path);
+      // Only a local-only deletion removes a selection. Reset keeps the repository file.
+      const selected = selectedWorkflows();
       if (editor === active) $('workflow-editor').close();
       saved('workflow revision');
       const refreshed = await loadWorkflowChoices(selected);
