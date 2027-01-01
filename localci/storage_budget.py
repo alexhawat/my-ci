@@ -165,6 +165,7 @@ class Storage:
         self.slots: dict[int, int] = {}
         self.uncertain: set[int] = set()
         self.optional: dict[str, Path] = {}
+        self.optional_devices: dict[str, int] = {}
 
     async def configure(self, info: dict):
         if not self.policy.required:
@@ -218,6 +219,7 @@ class Storage:
                     continue
                 excluded.add(device.number)
                 self.optional[kind] = self.sources[path]
+                self.optional_devices[kind] = device.number
             else:
                 self.budget.report(kind, "Persistence disabled: mount a dedicated filesystem")
 
@@ -228,8 +230,10 @@ class Storage:
             return False
         try:
             path = self.root / kind
-            device = Device.read(path)
-            ok = device.free >= max(DISK_FLOOR, device.total // 10)
+            device = _isolated(path, getattr(self.policy, kind), set())
+            ok = device.number == self.optional_devices[kind] and device.free >= max(
+                DISK_FLOOR, device.total // 10
+            )
         except (Pressure, OSError):
             ok = False
         self.budget.report(kind, "" if ok else "Persistence disabled under pressure")
@@ -288,8 +292,9 @@ class Storage:
         return True
 
     def prepare(self, path: Path, number: int):
-        device = Device.read(path)
-        if device.number != number or path.is_symlink():
+        # Recheck mount topology before recursive deletion, even on a previously valid slot.
+        device = _isolated(path, self.policy.slot, set())
+        if device.number != number:
             raise Pressure("Job filesystem changed")
         work = path / "localci-work"
         if work.is_symlink():

@@ -283,3 +283,31 @@ def test_unknown_capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(sb.shutil, "disk_usage", lambda _: Device(0, 0, 0))
     with pytest.raises(Pressure):
         Device.read(tmp_path)
+
+
+async def test_capacity_changes_after_startup(storage):
+    manager, devices, mounts = storage
+    manager.validate()
+    for kind in ("mirrors", "caches"):
+        path = manager.root / kind
+        initial = devices[path]
+        devices[path] = devices[manager.root]
+        assert not manager.available(kind)
+        devices[path] = Device(initial.number, initial.free, 64 * sb.GIB)
+        assert not manager.available(kind)
+        devices[path] = initial
+        assert manager.available(kind)
+
+    # A newly mounted tree must never be traversed during slot cleanup.
+    slot = sb.SLOTS / "0"
+    nested = slot / "localci-nested"
+    nested.mkdir()
+    partial = nested / "partial"
+    partial.write_bytes(b"partial image")
+    mounts[nested] = ("/", "ext4", "rw")
+    with pytest.raises(Pressure):
+        await manager.acquire()
+    assert partial.exists() and not manager.budget.leases
+    del mounts[nested]
+    assert (await manager.acquire()).slot == 0
+    assert not partial.exists()

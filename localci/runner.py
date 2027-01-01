@@ -1465,7 +1465,7 @@ class Runner:
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     raise Blocked("Invalid GitHub commit SHA")
             if git_mirrors_enabled(config.get("execution")) and (
-                not lease or lease.storage.available("mirrors")
+                not lease or await asyncio.to_thread(lease.storage.available, "mirrors")
             ):
                 await checkout_from_mirror(
                     self.command,
@@ -1658,11 +1658,11 @@ class Runner:
                     return
                 cache_wiring = None
                 if config.get("dependency_cache_enabled"):
-                    host_root = (
-                        (lease.storage.optional.get("caches") if lease.storage.available("caches") else None)
-                        if lease
-                        else await docker_host_path(self.command, self.root)
-                    )
+                    if lease:
+                        available = await asyncio.to_thread(lease.storage.available, "caches")
+                        host_root = lease.storage.optional.get("caches") if available else None
+                    else:
+                        host_root = await docker_host_path(self.command, self.root)
                     if host_root is None:
                         await asyncio.to_thread(
                             self.log,
