@@ -56,6 +56,13 @@ badge and the warnings for leaving, switching repositories and reloading follow 
 same signal. For example, turn on an inherited analyzer and reset it. If that was the
 only edit, the warning clears. Undo brings it back and Redo clears it again.
 
+If the badge remains after a save, check both destinations below. Saving settings
+can leave base edits outstanding, and opening a base pull request can leave settings
+unsaved. Check for edits made during the save, wait for validation and correct any
+rejected input. An empty diff, a cancelled **Set key** dialog or a revision conflict
+does not by itself clear the warning. Return to the draft to finish or reset the
+remaining changes before leaving.
+
 Resizing the window or toggling Repositories keeps the editor and undo history mounted.
 If a refresh fails while a draft is open, **Return to draft** focuses that same session.
 **Reload editor** starts over from the server and asks before discarding unsaved changes.
