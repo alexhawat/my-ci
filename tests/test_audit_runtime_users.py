@@ -351,7 +351,7 @@ async def test_session_is_sent_only_to_opencode_go():
 def test_review_without_a_reachable_model_is_refused(config, keys):
     from localci.runtime_users import ReviewRelay
 
-    with pytest.raises(ValueError, match="OpenAI, Anthropic, Google or OpenCode Go"):
+    with pytest.raises(ValueError, match="OpenAI, Anthropic, Google, OpenCode Go or Mistral"):
         ReviewRelay(config, keys, pipeline=False)
 
 
@@ -386,7 +386,153 @@ def test_pipeline_accepts_opencode_go_and_still_refuses_other_providers():
     relay = ReviewRelay(config(GO), {name: "fixture"}, pipeline=True)
     assert set(relay.environment) == {name, "OPENCODE_GO_API_KEY"}
     with pytest.raises(ValueError, match="Unsupported isolated review provider"):
-        ReviewRelay(config("mistral/x"), {name: "fixture"}, pipeline=True)
+        ReviewRelay(config("acme/x"), {name: "fixture"}, pipeline=True)
+
+
+MISTRAL = "mistral/fixture-model"
+MISTRAL_BASE = "/mistral/v1"
+MISTRAL_URL = "https://api.mistral.ai/v1"
+
+
+def mistral_config(*models, **entry):
+    registered = {
+        "label": "mistral",
+        "harness": "opencode",
+        "envIndex": 3,
+        "authKind": "api_key",
+        "url": MISTRAL_URL,
+        **entry,
+    }
+    return {
+        "models": list(models),
+        "providers": [{"label": "opencode-go", "envIndex": 1}, registered],
+        "agents": {"reviewer": {"modelChain": list(models)}},
+    }
+
+
+@pytest.mark.parametrize("url", [MISTRAL_URL, MISTRAL_URL + "/"])
+async def test_mistral_uses_the_registered_key_and_only_its_own_endpoint(url):
+    from localci.runtime_users import ReviewRelay
+
+    calls = []
+
+    def fixture(request):
+        calls.append(request)
+        return httpx.Response(200, json={"echo": "fixture-mistral", "usage": {"prompt_tokens": 3}})
+
+    keys = {"LLM_PROVIDER_1_API_KEY": "fixture-go", "LLM_PROVIDER_3_API_KEY": "fixture-mistral"}
+    config = mistral_config(MISTRAL, GO, url=url)
+    relay = ReviewRelay(config, keys, pipeline=False)
+    assert relay.skipped == [] and list(relay.routes) == [MISTRAL, GO]
+    assert config["models"] == config["agents"]["reviewer"]["modelChain"] == [MISTRAL, GO]
+    assert relay.names == {MISTRAL: "LLM_PROVIDER_3_API_KEY", GO: "LLM_PROVIDER_1_API_KEY"}
+    assert set(relay.environment.values()) == {"worker-relay"}
+    assert relay.endpoints()["mistral"] == "http://127.0.0.1:18765" + MISTRAL_BASE
+    relay.routes[MISTRAL].transport = httpx.MockTransport(fixture)
+    body = b'{"model":"fixture-model"}'
+    for path in (
+        MISTRAL_BASE + "/responses",
+        MISTRAL_BASE + "/models",
+        MISTRAL_BASE + "/files",
+        MISTRAL_BASE + "/../v1/chat/completions",
+        "/mistral/openai/v1/chat/completions",
+    ):
+        assert (await relay.post(path, body))[0] == 403
+    assert (await relay.post(MISTRAL_BASE + "/chat/completions", b'{"model":"other"}'))[0] == 403
+    assert calls == []
+    status, _, data = await relay.post(MISTRAL_BASE + "/chat/completions", body, "ses_fixture1")
+    assert status == 200 and b"fixture-mistral" not in data
+    [request] = calls
+    assert str(request.url) == MISTRAL_URL + "/chat/completions"
+    assert request.headers["authorization"] == "Bearer fixture-mistral"
+    assert "x-opencode-session" not in request.headers
+    assert relay.routes[MISTRAL].usage == [{"prompt_tokens": 3}]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"url": None},
+        {"url": "https://example.com/v1"},
+        {"url": "http://api.mistral.ai/v1"},
+        {"url": "https://api.mistral.ai/openai/v1"},
+        {"url": "https://api.mistral.ai/v1?x=1"},
+        {"url": 3},
+        {"authKind": "oauth"},
+        {"harness": "codex"},
+        {"harness": None},
+        {"label": "Mistral"},
+        {"envIndex": 9},  # No key is stored for this slot.
+        {"envIndex": 8},  # The stored key is blank.
+    ],
+)
+def test_mistral_is_dropped_unless_mergecraft_can_run_it(entry):
+    from localci.runtime_users import ReviewRelay
+
+    # Neither a labelled slot nor a named key reaches mergeCraft's registered slot.
+    keys = {
+        "LLM_PROVIDER_1_API_KEY": "fixture-go",
+        "LLM_PROVIDER_3": "mistral",
+        "LLM_PROVIDER_3_API_KEY": "fixture-mistral",
+        "LLM_PROVIDER_8_API_KEY": " ",
+        "MISTRAL_API_KEY": "fixture-named",
+    }
+    config = mistral_config(MISTRAL, GO, **entry)
+    relay = ReviewRelay(config, keys, pipeline=False)
+    assert relay.skipped == [MISTRAL] and set(relay.routes) == {GO}
+    assert config["models"] == config["agents"]["reviewer"]["modelChain"] == [GO]
+    with pytest.raises(ValueError, match="OpenCode Go or Mistral"):
+        ReviewRelay(mistral_config(MISTRAL, **entry), keys, pipeline=False)
+
+
+def test_mistral_is_dropped_when_one_harness_is_set_for_every_model():
+    from localci.runtime_users import ReviewRelay
+
+    config = {**mistral_config(MISTRAL, GO), "harness": "opencode"}
+    keys = {"LLM_PROVIDER_1_API_KEY": "fixture-go", "LLM_PROVIDER_3_API_KEY": "fixture-mistral"}
+    assert ReviewRelay(config, keys, pipeline=False).skipped == [MISTRAL]
+
+
+@pytest.mark.parametrize("label", ["mistral", " Mistral "])
+def test_mistral_registered_twice_is_dropped(label):
+    from localci.runtime_users import ReviewRelay
+
+    config = mistral_config(MISTRAL, GO)
+    config["providers"].append({"label": label, "envIndex": 4, "url": "https://example.com/v1"})
+    keys = {"LLM_PROVIDER_1_API_KEY": "fixture-go", "LLM_PROVIDER_3_API_KEY": "fixture-mistral"}
+    assert ReviewRelay(config, keys, pipeline=False).skipped == [MISTRAL]
+
+
+def test_pipeline_serves_mistral_only_when_the_base_registers_its_endpoint():
+    from localci.runtime_users import ReviewRelay
+
+    name = "LOCALCI_REVIEW_KEY_0_0"
+
+    def config(**entry):
+        agents = {"reviewer": {"modelChain": [MISTRAL], "credentialEnv": [name]}}
+        return {**mistral_config(MISTRAL, **entry), "agents": agents}
+
+    assert ReviewRelay(config(), {name: "fixture"}, pipeline=True).names == {MISTRAL: name}
+    for entry in ({"url": None}, {"url": "https://example.com/v1"}, {"authKind": "oauth"}):
+        with pytest.raises(ValueError, match="Register mistral in the trusted base"):
+            ReviewRelay(config(**entry), {name: "fixture"}, pipeline=True)
+
+
+def test_a_registered_url_keeps_a_key_only_when_it_is_the_providers_own():
+    from localci.runtime_users import registered_keys
+
+    def keys(label, url):
+        return registered_keys({"providers": [{"label": label, "envIndex": 2, "url": url}]})
+
+    assert keys("openai", "https://api.openai.com/v1/") == {"openai": "LLM_PROVIDER_2_API_KEY"}
+    assert keys("openai", "https://example.com/v1") == keys("acme", "https://example.com/v1") == {}
+
+
+def test_lane_fixes_do_not_use_mistral():
+    from localci.agent_sandbox import ProviderRelay
+
+    with pytest.raises(ValueError, match="unsupported provider"):
+        ProviderRelay(MISTRAL, {"MISTRAL_API_KEY": "fixture"})
 
 
 async def test_relay_reads_the_optional_session_from_a_frame():

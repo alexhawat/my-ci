@@ -15,7 +15,9 @@ from localci.review_pipeline import BUILTIN_KEYS
 DEFAULT_MODELS = "anthropic/claude-sonnet-4-5,openai/gpt-5,google/gemini-2.5-pro"
 # Fixes need a price per token, so they stay on the providers lane_agent can price.
 FIX_PROVIDERS = frozenset({"openai", "anthropic", "google"})
-REVIEW_PROVIDERS = FIX_PROVIDERS | {"opencode-go"}
+REVIEW_PROVIDERS = FIX_PROVIDERS | {"opencode-go", "mistral"}
+# Not in BUILTIN_KEYS: mergeCraft knows Mistral only as a provider the base configuration registers.
+RELAY_KEYS = {**BUILTIN_KEYS, "mistral": "MISTRAL_API_KEY"}
 
 
 def provider(model: str, allowed: Collection[str] = FIX_PROVIDERS) -> str:
@@ -43,7 +45,7 @@ def fallback_models() -> list[str]:
 def selected_key(
     model: str, credentials: dict[str, str], allowed: Collection[str] = FIX_PROVIDERS
 ) -> dict[str, str]:
-    key = BUILTIN_KEYS[provider(model, allowed)]
+    key = RELAY_KEYS[provider(model, allowed)]
     value = credentials.get(key, "")
     if not value.strip() or not value.isascii() or not value.isprintable():
         raise ValueError("missing or invalid fix provider credential")
@@ -60,6 +62,7 @@ BASES = {
     "google": ("https://generativelanguage.googleapis.com", "/v1beta"),
     # Only Go's OpenAI-format endpoint. Its Anthropic- and Google-format models are denied.
     "opencode-go": ("https://opencode.ai", "/inference/go/openai/v1"),
+    "mistral": ("https://api.mistral.ai", "/v1"),
 }
 # OpenCode Go asks clients to name themselves and send a stable ID per conversation.
 GO_USER_AGENT = "my-ci-review/1.0"
@@ -106,6 +109,8 @@ class ProviderRelay:
             return False
         if self.provider in ("openai", "opencode-go"):
             return path in (self.prefix + "/responses", self.prefix + "/chat/completions")
+        if self.provider == "mistral":
+            return path == self.prefix + "/chat/completions"
         # OpenCode uses this exact query on Anthropic Messages requests.
         return path in ("/v1/messages", "/v1/messages?beta=true")
 
