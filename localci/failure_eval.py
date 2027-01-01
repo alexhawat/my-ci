@@ -153,10 +153,13 @@ def rankings(rows: list[dict], least: float = LEAST_SHARE) -> list[dict]:
                     continue
                 found = candidates(store, [record], before=row["at"])
                 query = _query_words(record)
+                relevant = [rid for rid, name in names.items() if name in row["relevant"]]
+                marks = ",".join("?" * len(relevant))
                 shared = {
                     names[other["id"]]: _shared(query, other)
-                    for other in store.rows("SELECT * FROM failure_records")
-                    if names[other["id"]] in row["relevant"]
+                    for other in store.rows(
+                        f"SELECT * FROM failure_records WHERE id IN ({marks})", tuple(relevant)
+                    )
                 }
                 made.append(
                     {
