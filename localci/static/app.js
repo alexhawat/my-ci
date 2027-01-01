@@ -970,7 +970,7 @@ function renderExplorer() {
 }
 $('mergecraft-search').addEventListener('input', () => {
   // The keyboard hint sits over Clear and the first search result.
-  $('context-help-tip').hidePopover();
+  document.querySelector('#context-help-tip:popover-open')?.hidePopover();
   renderExplorer();
 });
 $('mergecraft-filter').addEventListener('change', renderExplorer);
