@@ -24,7 +24,7 @@ account with access is the owner.
   the workflows (actionlint, zizmor), scans for secrets with gitleaks (a pull
   request's own commits; all of `main`'s history on a push; known false
   positives are listed in `.gitleaksignore`), reviews dependency changes, and runs the Python and JavaScript checks from
-  `TESTING.md` when those sources exist. `CI gate` is the one check to require.
+  `TESTING.md` when those sources exist. Require the aggregate `CI gate` alongside the checks below.
 - **`CodeQL`** (`.github/workflows/codeql.yml`) scans workflows, Python and
   JavaScript, for whichever of them exist on the ref.
 - **`mergeCraft`** (`.github/workflows/mergecraft.yml`) reviews pull requests
@@ -107,10 +107,10 @@ These cannot be set from a pull request. Do them once, in this order.
 2. **Merge the workflows to `main`.** `pull_request_target` only runs the copy
    on the default branch, so the first reviewed pull request is the one opened
    after this lands.
-3. **Import the ruleset.** Settings → Rules → Rulesets → New ruleset → Import a
+3. **For a new repository only**, use Settings → Rules → Rulesets → New ruleset → Import a
    ruleset → `.github/rulesets/protect-main.json`. It requires a pull request
    for every change to `main`, blocks force pushes and deletion, requires
-   resolved review threads, and requires `CI gate` and `mergeCraft review`
+   resolved review threads, and requires `CI gate`, all three CodeQL checks and `mergeCraft review`
    from GitHub Actions on an up-to-date branch. Pull requests merge with a
    merge commit or a rebase, never a squash; also turn off "Allow squash
    merging" under Settings → General so the merge button does not offer it.
@@ -157,3 +157,50 @@ These cannot be set from a pull request. Do them once, in this order.
 - **Write access is the real boundary.** Anyone later given write access can
   push a branch whose workflow reads repository secrets. Moving the API key
   into an environment restricted to `main` would close that.
+
+## Verify existing main protections
+
+The last comparison found only `CI gate` and `mergeCraft review` on main.
+The operator change remains pending. With read access and authenticated
+GitHub CLI, run `python3 scripts/check_ci_readiness.py --rules-only` for the
+effective contexts and integration IDs. For the full comparison run
+
+```sh
+python3 scripts/check_ci_readiness.py --prs "$ORDINARY" "$DOCS" "$PROMOTION" --smoke receipt.json
+```
+
+Supply three distinct same-repository PR numbers. Use a code change and a
+docs-only change (under docs/ or Markdown) targeting test, then test targeting
+main. Expect CI gate and all three CodeQL jobs on each, plus mergeCraft review
+on the promotion. Capture while PR associations remain available. A shared
+SHA can have push runs too. The verifier matches the workflow, event and PR
+through the Actions check suite. Missing associations, denied reads and
+incomplete pagination leave the result unknown. Verification covers check
+emission and source. Inspect conclusions separately before enabling anything.
+
+For offline comparisons replace `--prs` and its arguments with
+`--policy policy.json`. Use a `rules` array of effective branch rule pages
+and `ordinary`, `docs`, `promotion` arrays of already PR-filtered check-run
+pages with total_count, check_runs, name and app.id. See the synthetic
+fixtures in [the tests](../tests/test_audit_ci_readiness.py). The
+[smoke receipt](runtime-smoke.md) is independent. A missing receipt leaves
+smoke unknown. Either unresolved control returns a nonzero exit status.
+
+Only an authorized operator should export the complete current ruleset
+27554405 to private storage, review its enforcement, targets, approvals and
+bypass actors, and compare the export again immediately before editing.
+Stop on drift. Preserve both current checks, strictness, any stronger policy
+and all unrelated settings. Add only these required checks from GitHub
+Actions (integration ID 15368) if still absent.
+
+```diff
++ CodeQL (actions)
++ CodeQL (python)
++ CodeQL (javascript-typescript)
+```
+
+Never import the template over an existing policy. Read effective rules
+again, compare with the reviewed delta and demonstrate a blocked and a
+passing PR without bypass. Record links and head SHAs. If anything else
+changed, halt promotion, review the export against concurrent edits,
+restore the affected settings and repeat both checks.
