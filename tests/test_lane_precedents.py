@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import time
+from pathlib import Path
 
 import pytest
 from failure_support import ERROR, NOW, add_failure, add_record, resolved, sha
@@ -137,7 +138,28 @@ def test_shadow_writes_ids_to_result_json_and_no_file(tmp_path):
     record = earlier(made.store)
     made.run()
     assert given(made) is None
-    assert result(made) == {"reported_cost_usd": 0.25, "precedents": "shadow", "precedent_ids": [record]}
+    found = result(made)
+    compared = found.pop("precedents_compared")
+    assert found == {"reported_cost_usd": 0.25, "precedents": "shadow", "precedent_ids": [record]}
+    assert compared == [
+        {"record_id": record, "match": "signature", "score": 0.0, "share": None, "qualified": True}
+    ]
+
+
+def test_shadow_keeps_what_the_rule_decided_on_and_no_text(tmp_path):
+    made = case(tmp_path, "shadow")
+    close = earlier(made.store, f"{LOG}error: 1 other file is unsorted", pr=71)
+    far = earlier(made.store, "error: secret-sauce is 12% too slow for the limit", pr=72)
+    made.run()
+    found = result(made)
+    assert found["precedent_ids"] == [close]
+    first, second = found["precedents_compared"]
+    assert (first["record_id"], first["match"], first["qualified"]) == (close, "text", True)
+    assert (second["record_id"], second["match"], second["qualified"]) == (far, "text", False)
+    assert 1 >= first["share"] >= 0.5 > second["share"] > 0
+    assert first["score"] <= second["score"] <= 0
+    assert set(first) == {"record_id", "match", "score", "share", "qualified"}
+    assert "sauce" not in json.dumps(found) and "unsorted" not in json.dumps(found)
 
 
 def test_on_writes_precedents_json_with_envelope(tmp_path):
@@ -249,6 +271,125 @@ def test_a_fix_of_the_staging_branch_leaves_out_the_pull_requests_it_is_for(tmp_
     assert control_json(call, "task.json")["pull_requests"] == [1, 2, 3]
     assert FILE in call["control_files"], "the attempt got no precedent file"
     assert [item["record_id"] for item in control_json(call, FILE)["results"]] == [good]
+
+
+# ---------------------------------------------------------------- which text is like enough
+
+BROKEN = """error: linking with `cc` failed: cannot find -lsodium
+note: referenced from vault/src/seal.rs"""
+# The same failure seen by another job, with another error beside it.
+MOVED = f"{BROKEN}\nerror: aborting due to 2 previous errors"
+# Another failure of the same tool.
+NEAR = """error: linking with `cc` failed: duplicate symbol: seal_open
+note: referenced from vault/src/legacy.rs, first defined in vault/src/open.rs"""
+CLOSING = "##[error]Process completed with exit code 1."
+
+
+@pytest.fixture
+def store(tmp_path):
+    from localci.store import Store
+
+    made = Store(Path(tmp_path) / "localci.db")
+    yield made
+    made.close()
+
+
+def found_for(store, text: str, scope: str = "own: nightly") -> list[int]:
+    """The precedents of a failure of pull request 1 that was just recorded."""
+    from localci.failure_memory import failure_signature
+
+    signature, anchors = failure_signature(scope, text)
+    fields = {"outcome": "unresolved", "fix_kind": "", "resolved": None, "fix_summary": ""}
+    fields |= {"scope": scope, "signature": signature, "anchors": "\n".join(anchors), "attempt_id": "f" * 32}
+    earlier(store, text, pr=1, head=sha("f"), last_seen=NOW + 9, **fields)
+    chosen = precedents().select(store, lambda repo: [], "f" * 32)
+    assert chosen is not None
+    return [item["record_id"] for item in chosen.body["results"]]
+
+
+def grow(store, kind: str, count: int):
+    from failure_growth import GROWTH
+
+    from localci.failure_eval import _built
+
+    with store.connect() as db:
+        rows = ({**_built(row), "repo": "o/r"} for row in GROWTH[kind](count, NOW - 1_000_000))
+        store.add_failure_records(db, list(rows))
+
+
+@pytest.mark.parametrize(("kind", "count"), [("tools", 0), ("tools", 3000), ("letters", 3000)])
+def test_unrelated_records_do_not_change_the_decision(store, kind, count):
+    """One failure that is the same and one that only looks like it, in a small store and
+    a large one."""
+    grow(store, kind, count)
+    same = earlier(store, BROKEN)
+    earlier(store, NEAR, pr=71, head=sha("8"))
+    assert found_for(store, MOVED) == [same]
+
+
+@pytest.mark.parametrize("kind", ["tools", "letters"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "error: the bootloader image is not signed for board rev C",
+        f"error: failed\n{CLOSING}",
+        CLOSING,
+        "E   AssertionError: assert 'kelvin' == 'celsius'\nFAILED tests/test_probe.py::test_probe_unit",
+    ],
+    ids=["new words", "hardly a word", "no word", "a common tool"],
+)
+def test_a_large_store_without_a_like_failure_gives_none(store, kind, text):
+    grow(store, kind, 3000)
+    assert found_for(store, text) == []
+
+
+def test_the_first_record_of_a_store_can_be_a_precedent(store):
+    same = earlier(store, BROKEN)
+    assert found_for(store, MOVED) == [same]
+
+
+@pytest.mark.parametrize("text", [NEAR, "error: disk quota exceeded", CLOSING])
+def test_the_only_record_of_a_store_is_no_precedent_when_it_is_another_failure(store, text):
+    earlier(store, text)
+    assert found_for(store, MOVED) == []
+
+
+def test_the_line_that_closes_every_failed_step_makes_no_failures_alike(store):
+    earlier(store, f"npm error code ENOSPC\n{CLOSING}")
+    assert found_for(store, f"timetable.ics: exception in rule 4\n{CLOSING}", "own: lint") == []
+
+
+def test_a_failure_that_keeps_coming_back_is_still_found(store):
+    """Its words are no longer rare: every record of it holds them."""
+    for index in range(300):
+        earlier(store, BROKEN, pr=100 + index, head=f"{index:040x}", last_seen=NOW + index / 1000)
+    assert len(found_for(store, MOVED)) == 3
+
+
+def test_records_that_match_equally_come_newest_first(store):
+    ids = [earlier(store, BROKEN, pr=80 + index, head=f"{index:040x}") for index in range(5)]
+    assert found_for(store, MOVED) == ids[:1:-1]
+
+
+def test_half_of_the_words_is_enough_and_less_is_not():
+    module = precedents()
+    assert module.qualifies("text", 0.5) and not module.qualifies("text", 0.499)
+    assert module.qualifies("signature", None) and not module.qualifies("text", None)
+
+
+def test_without_the_index_only_the_same_signature_is_found(store):
+    from failure_support import drop_index
+
+    earlier(store, NEAR, pr=71, head=sha("8"))
+    same = earlier(store, MOVED, scope="own: nightly", signature=signature_of(MOVED))
+    drop_index(store)
+    assert found_for(store, MOVED) == [same]
+
+
+def signature_of(text: str) -> str:
+    from localci.failure_memory import failure_signature
+
+    return failure_signature("own: nightly", text)[0]
 
 
 # ---------------------------------------------------------------- bounds and redaction

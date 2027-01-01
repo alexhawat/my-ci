@@ -4,13 +4,17 @@ import asyncio
 import json
 import os
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import sdk_review
+from agents.exceptions import MaxTurnsExceeded
 from agents.tool_context import ToolContext
+from httpx import Request
+from openai import APIError
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -122,3 +126,28 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("<example>", body)
         self.assertIn("[review text truncated]", body)
         self.assertLess(len(body), 56_000)
+
+    def run_with(self, error):
+        self.run_agent.side_effect = error
+        output = Path("output")
+        output.touch()
+        settings = {"BASE_SHA": BASE, "HEAD_SHA": HEAD, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": str(output)}
+        with patch.dict(os.environ, settings):
+            try:
+                sdk_review.run()
+            finally:
+                self.outputs = output.read_text()
+
+    def test_provider_error_moves_to_the_next_reviewer(self):
+        printed = self.enterContext(redirect_stdout(StringIO()))
+        self.run_with(
+            APIError("private response", request=Request("POST", "https://example.invalid"), body=None)
+        )
+        self.assertEqual(self.outputs, "unavailable=true\n")
+        self.assertIn("OpenAI is unavailable (APIError)", printed.getvalue())
+        self.assertNotIn("private response", printed.getvalue())
+
+    def test_unfinished_review_does_not_move_on(self):
+        with self.assertRaisesRegex(SystemExit, "MaxTurnsExceeded"):
+            self.run_with(MaxTurnsExceeded("private response"))
+        self.assertEqual(self.outputs, "")

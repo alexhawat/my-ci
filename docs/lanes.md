@@ -156,15 +156,15 @@ With `fix.precedents` set to `shadow` or `on`, the worker looks through the [fai
 - A later commit turned that pull request green, pushed by a person or by a fix agent. A re-run or a branch update is not a fix.
 - It has output to compare, and so has this failure.
 - my-ci recorded no failure of the fixing commit itself, except one that a re-run cleared.
-- It has the same signature, or its text matches well enough. The floor for text matches lets more unrelated records through as their number grows (see [Measuring the search for precedents](reference/operations.md#measuring-the-search-for-precedents)).
+- It has the same signature, or the two failures share at least half of their words. The words are those of the error lines, the workflow, the job and the step. Each weighs less the more different failures hold it, so a tool's own phrases count for little. GitHub's closing line (`Process completed with exit code 1`) does not count. Unrelated records do not change the result, so the number of records does not decide it (see [Measuring the search for precedents](reference/operations.md#measuring-the-search-for-precedents)).
 
 **A precedent can be wrong.** A pull request merged by hand while its checks were red counts as resolved. my-ci leaves such a record out only when it also recorded a failure of the merged commit, which it does when a lane attempt or a run of its own failed there. Otherwise nothing stored tells the two apart. A pushed commit is also named without knowing which part of it was the fix.
 
 | `fix.precedents` | What happens |
 |---|---|
 | `off` | Nothing is looked up. The agent gets the same files as before |
-| `shadow` | The record ids are written to the attempt's `result.json` (`precedent_ids`). The agent gets nothing more |
-| `on` | The agent also gets `/control/evidence/precedents.json`: at most 3 records and 6,000 bytes, with at most the last 1,200 bytes of each failure's output, the fixing commit and at most 600 bytes of a fix agent's summary. The list is empty when nothing matches |
+| `shadow` | The record ids are written to the attempt's `result.json` (`precedent_ids`), with up to ten records that were compared, in rank order (`precedents_compared`: id, kind of match, search score, share of the words and whether it qualified; no text). The agent gets nothing more |
+| `on` | `result.json` holds the same. The agent also gets `/control/evidence/precedents.json`: at most 3 records and 6,000 bytes, with at most the last 1,200 bytes of each failure's output, the fixing commit and at most 600 bytes of a fix agent's summary. The list is empty when nothing matches |
 
 The text is redacted again with the credentials stored now and marked as untrusted. It is CI output from other pull requests of the repository, so `on` lets their authors' text reach the agent. It reaches nothing else: not the instruction, the task, a reason, or [the guard](#the-guard), which judges the agent's change as it does without precedents. The search has 2 seconds. If it fails or takes longer, the attempt starts without the file and the worker logs a warning with the `failure-memory` tag. With failure records turned off there are no precedents.
 

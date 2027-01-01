@@ -38,7 +38,7 @@ from localci.lane_agent import EngineResult as EngineResult
 from localci.lane_agent import FixEngine, Limits, WorkTooLarge, real_directory, reap
 from localci.lane_agent import OpenCodeEngine as OpenCodeEngine
 from localci.lane_agent import opencode_cost as opencode_cost
-from localci.lane_precedents import render
+from localci.lane_precedents import Selection, render
 from localci.lanes import unsafe_branch
 from localci.runner import (
     MIN_SECRET_FRAGMENT,
@@ -917,7 +917,7 @@ class Fixer:
         evidence: dict,
         model: str,
         env: dict[str, str],
-        precedents: dict | None = None,
+        precedents: Selection | None = None,
     ) -> Outcome:
         """Let the agent work on ``head`` and judge the result: ``accepted`` with the patch
         and the agent's summary, or the outcome that ends the attempt here, its summary
@@ -950,7 +950,7 @@ class Fixer:
         model: str,
         env: dict[str, str],
         secrets: list[str],
-        precedents: dict | None = None,
+        precedents: Selection | None = None,
     ) -> Outcome:
         directory = self.directory(attempt)
         work, control, out = directory / "work", directory / "control", directory / "out"
@@ -971,7 +971,9 @@ class Fixer:
             (control / "task.json").write_text(json.dumps(task))
             (control / "evidence" / "evidence.json").write_text(json.dumps(evidence))
             if precedents is not None and lane["fix"]["precedents"] == "on":
-                (control / "evidence" / "precedents.json").write_text(render(precedents), encoding="utf-8")
+                (control / "evidence" / "precedents.json").write_text(
+                    render(precedents.body), encoding="utf-8"
+                )
             out.mkdir()
             limits = Limits(
                 seconds=FIX_SECONDS,
@@ -994,7 +996,8 @@ class Fixer:
             reported: dict[str, object] = {"reported_cost_usd": result.cost_usd}
             if precedents is not None:
                 reported["precedents"] = lane["fix"]["precedents"]
-                reported["precedent_ids"] = [item["record_id"] for item in precedents["results"]]
+                reported["precedent_ids"] = [item["record_id"] for item in precedents.body["results"]]
+                reported["precedents_compared"] = precedents.compared
             await asyncio.to_thread((directory / "result.json").write_text, json.dumps(reported))
             judged = await self.judge(result, work, out, manifest, lane, secrets)
             return dataclasses.replace(judged, charge_usd=result.charge_usd)

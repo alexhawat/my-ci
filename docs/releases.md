@@ -1,10 +1,13 @@
 # Versioned releases
 
-v0.2.0 is an unpublished candidate. Before the first tag, land and verify the
-OAuth migration on combined main. Confirm schema 15 and [encrypted backup recovery](../README.md#backup-and-recovery), configure the GitHub
+The first release is v0.0.1a. Before tagging, confirm the schema version and
+[encrypted backup recovery](../README.md#backup-and-recovery), configure the GitHub
 allowlist with verified id:NUMBER or org:NAME entries and rehearse recovery of legacy login-only
 accounts with a separate administrator. Never infer ownership from a reused
 login. A release must wait if these checks or the rollback rehearsal fail.
+
+An alpha, beta or release candidate has a suffix: vX.Y.Za, vX.Y.Zb2 or vX.Y.Zrc1. The
+workflow publishes it as a normal GitHub release, so the dashboard offers it as the latest one.
 
 ## Producer checklist
 
@@ -25,6 +28,8 @@ login. A release must wait if these checks or the rollback rehearsal fail.
    revision again, and checks both Linux amd64 images offline before logging
    into GHCR. It pushes those same images and captures the registry digests.
    A completed GitHub release includes notes, source SHA and release.env.
+   GHCR creates both packages as private. After the first release, make the
+   dashboard and executor packages public, or the dashboard updater cannot pull them.
    An image tag by itself is insufficient. Other architectures and optional
    helper images are outside this release.
 
@@ -37,7 +42,7 @@ only for the validator. No tag, login, registry write or release is needed.
 ```sh
 uv sync --frozen
 sha=$(git rev-parse HEAD)
-GITHUB_REF=refs/tags/v0.2.0 GITHUB_REF_PROTECTED=true GITHUB_SHA="$sha" TESTED_SHA="$sha" \
+GITHUB_REF=refs/tags/v0.0.1a GITHUB_REF_PROTECTED=true GITHUB_SHA="$sha" TESTED_SHA="$sha" \
   uv run --frozen python scripts/release_contract.py
 uv run --frozen pytest -q tests/test_audit_release_contract.py
 ```
@@ -100,5 +105,5 @@ Repeat the image comparison and startup with those inputs, or restore the
 saved local images and previous source deployment command with builds
 disabled. Verify health, login and retained data before reopening access.
 Never run older code against the migrated database. Writes after the
-snapshot require separate reconciliation. Keep automatic source updates
-disabled operationally by declining update requests on this deployment.
+snapshot require separate reconciliation. This overlay names images by digest,
+so dashboard self-update is unavailable with it.

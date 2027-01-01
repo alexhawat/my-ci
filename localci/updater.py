@@ -1,4 +1,4 @@
-"""Install an explicitly confirmed published release from a detached executor helper."""
+"""Install an explicitly confirmed release or branch commit from a detached executor helper."""
 
 import asyncio
 import json
@@ -20,6 +20,13 @@ LOG_LIMIT = 8000
 SOCKET = "/var/run/docker.sock"
 IMAGES = {"dashboard": ("app", "localci-controller:1"), "executor": ("worker", "localci-executor:1")}
 DOCKER_TIMEOUT = 5
+# The branches the dashboard offers as an update source besides published releases.
+BRANCHES = ("main", "test")
+# Dashboard and worker must agree on what a requested update can contain. 2 added branches.
+PROTOCOL = 2
+# Overlays tracked in the repository. Any other Compose file could change what an update starts.
+COMPOSE_FILES = (("compose.yaml",), ("compose.yaml", "compose.lightweight.yaml"))
+BUILD_TIMEOUT = 1200
 
 # The editor is an optional profile; the helper is not part of the Compose project and
 # cannot read the database, so it asks the app for the add-on flag. A failure of either
@@ -44,9 +51,21 @@ def upstream() -> str:
 
 
 def validate(candidate: dict):
+    """A candidate is a release (tag and image digests) or a branch commit, never a mix."""
+    if "branch" in candidate:
+        if (
+            set(candidate) != {"repo", "branch", "sha"}
+            or candidate["repo"] != upstream()
+            or candidate["branch"] not in BRANCHES
+            or not re.fullmatch("[a-f0-9]{40}", candidate["sha"] or "")
+        ):
+            raise ValueError("Invalid branch identity")
+        return
     if (
         candidate.get("repo") != upstream()
-        or not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", candidate.get("tag", ""))
+        or not re.fullmatch(
+            r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:(?:a|b|rc)[0-9]*)?", candidate.get("tag", "")
+        )
         or not re.fullmatch("[a-f0-9]{40}", candidate.get("sha", ""))
         or any(not re.fullmatch("sha256:[a-f0-9]{64}", candidate.get(key, "")) for key in IMAGES)
     ):
@@ -80,6 +99,7 @@ def install():
     validate(candidate)
     source = "https://github.com/" + candidate["repo"]
     sha = candidate["sha"]
+    branch = candidate.get("branch")
     compose = shlex.split(os.environ["LOCALCI_COMPOSE"])
     owner = checkout.stat()
 
@@ -124,13 +144,37 @@ def install():
     running = os.environ["LOCALCI_RUNNING_VERSION"]
     if running and running != before:
         raise RuntimeError("Checkout differs from running revision")
-    ref = "refs/tags/" + candidate["tag"]
+    ref = "refs/heads/" + branch if branch else "refs/tags/" + candidate["tag"]
     if git("ls-remote", "--get-url", source + ".git") != source + ".git":
         raise RuntimeError("Git URL rewrite refused")
-    git("fetch", "--quiet", "--no-tags", source + ".git", ref)
-    if git("rev-parse", "FETCH_HEAD^{commit}") != sha:
-        raise RuntimeError("Release tag moved")
-    git("merge-base", "--is-ancestor", before, sha)
+
+    def fetch(wanted):
+        git("fetch", "--quiet", "--no-tags", source + ".git", wanted)
+        return git("rev-parse", "FETCH_HEAD^{commit}")
+
+    def contains(tip, commit):
+        try:
+            git("merge-base", "--is-ancestor", commit, tip)
+        except RuntimeError:
+            return False
+        return True
+
+    tip = fetch(ref)
+    if branch:
+        # The branch may have gained commits while runs drained: install what was confirmed.
+        if not contains(tip, sha):
+            raise RuntimeError("The confirmed commit is no longer on the branch")
+        # Branches can diverge, so this may not be a fast-forward. Never leave a commit
+        # behind that exists only in this checkout.
+        if not contains(tip, before) and not any(
+            contains(fetch("refs/heads/" + other), before) for other in BRANCHES if other != branch
+        ):
+            raise RuntimeError("The running revision is not on an upstream branch")
+    else:
+        if tip != sha:
+            raise RuntimeError("Release tag moved")
+        if not contains(sha, before):
+            raise RuntimeError("The release does not include the running revision")
     for rev in (before, sha):
         schema = re.findall(r"^SCHEMA_VERSION = ([0-9]+)$", git("show", rev + ":localci/store.py"), re.M)
         if schema != [os.environ["LOCALCI_SCHEMA"]]:
@@ -155,18 +199,34 @@ def install():
     check_config()
     previous = {service: current(service) for service, _ in IMAGES.values()}
     incoming = {}
-    for key, (service, _) in IMAGES.items():
-        image = f"ghcr.io/{candidate['repo'].lower()}/{key}@{candidate[key]}"
-        run("docker", "pull", image, timeout=300)
+    for key, (service, tag) in IMAGES.items():
+        if branch:
+            image = f"{tag.partition(':')[0]}:{sha}"
+            # BuildKit fetches the exact commit itself, so the checkout is not the build context.
+            run(
+                "docker",
+                "build",
+                "--progress=plain",
+                f"--target={key}",
+                f"--build-arg=LOCALCI_VERSION={sha}",
+                f"--label=org.opencontainers.image.revision={sha}",
+                f"--label=org.opencontainers.image.source={source}",
+                f"--tag={image}",
+                f"{source}.git#{sha}",
+                timeout=BUILD_TIMEOUT,
+            )
+        else:
+            image = f"ghcr.io/{candidate['repo'].lower()}/{key}@{candidate[key]}"
+            run("docker", "pull", image, timeout=300)
         record = json.loads(run("docker", "image", "inspect", image))[0]
         labels = record["Config"]["Labels"]
         if (
-            image not in record["RepoDigests"]
+            (not branch and image not in record["RepoDigests"])
             or labels["org.opencontainers.image.revision"] != sha
             or labels["org.opencontainers.image.source"] != source
             or f"LOCALCI_VERSION={sha}" not in record["Config"]["Env"]
         ):
-            raise RuntimeError("Unexpected release image")
+            raise RuntimeError("Unexpected image")
         incoming[service] = record["Id"]
 
     def recreate(images):
@@ -194,9 +254,12 @@ def install():
     print(f"localci-update: {before} {sha}", flush=True)
     replacing = False
     try:
-        git("merge", "--quiet", "--ff-only", sha)
+        if branch:
+            git("reset", "--quiet", "--keep", sha)  # Refuses to overwrite local changes.
+        else:
+            git("merge", "--quiet", "--ff-only", sha)
         if git("rev-parse", "HEAD") != sha:
-            raise RuntimeError("Unexpected checkout after fast-forward")
+            raise RuntimeError("Unexpected checkout after update")
         verify_clean()
         check_config()
         replacing = True
@@ -275,7 +338,7 @@ def deployment(inspect: dict) -> tuple[dict | None, str]:
         posixpath.normpath(directory) != directory
         or directory in ("/", "/app")
         or directory.startswith("/app/")
-        or files != [directory + "/compose.yaml"]
+        or files not in [[f"{directory}/{name}" for name in names] for names in COMPOSE_FILES]
     ):
         return None, "Self-update requires the standard compose.yaml outside the helper runtime."
     socket = next(
@@ -407,7 +470,7 @@ async def start(store, target: dict | None, reason: str):
         transition(
             store,
             ("requested",),
-            {**state, "state": "failed", "finished": time.time(), "error": "Release confirmation expired."},
+            {**state, "state": "failed", "finished": time.time(), "error": "Update confirmation expired."},
             state,
         )
         return

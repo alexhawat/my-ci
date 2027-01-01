@@ -64,7 +64,12 @@ scope, so these properties matter:
   DeepSeek's own approval check and evidence packet still gate completed
   DeepSeek reviews. A policy rejection, conflicting verdicts, or a check-runs
   API error fails the required job.
-- **The backup runs on a fresh GitHub-hosted runner.** It reads the event's
+- **A second OpenCode Go subscription is the last backup.** When OpenAI answers
+  with an API error, or no OpenAI key is set, a third job repeats the DeepSeek
+  review with `OPENCODE_GO_API_KEY_2`, behind the same approval and coverage
+  gates. It never runs after OpenAI reported findings or returned an incomplete
+  review; those fail the required job. Without this key the required job fails.
+- **The OpenAI backup runs on a fresh GitHub-hosted runner.** It reads the event's
   base and head commits as Git objects and uses the OpenAI Responses API
   through the Agents SDK. The SDK step receives only the OpenAI key. A
   separate step publishes a COMMENT review on the exact head and verifies
@@ -93,7 +98,10 @@ These cannot be set from a pull request. Do them once, in this order.
 
 1. **Configure the reviewers.** In Settings → Secrets and variables → Actions,
    set the repository secret `OPENCODE_GO_API_KEY` for DeepSeek and `OPENAI_API_KEY`
-   for the backup. Use API keys with spend limits. The backup defaults to
+   for the backup. Optionally set `OPENCODE_GO_API_KEY_2` for the last backup, to a
+   key from another OpenCode Go subscription; a second key from the same
+   subscription shares its limits. Use API keys with spend limits. The OpenAI
+   backup defaults to
    `openai/gpt-5.6-terra`. To select another OpenAI model available to your
    API project, set the Actions variable `MERGECRAFT_AGENTS_SDK_MODEL`.
 2. **Merge the workflows to `main`.** `pull_request_target` only runs the copy

@@ -21,7 +21,8 @@ from failure_support import (
     sha,
 )
 
-SET = Path(__file__).parent / "fixtures" / "failure-memory" / "eval-set.jsonl"
+SETS = Path(__file__).parent / "fixtures" / "failure-memory"
+SET = SETS / "eval-set.jsonl"
 FIELDS = {
     "queries",
     "with_relevant",
@@ -38,7 +39,7 @@ FIELDS = {
     "misses",
     "vocabulary_misses",
     "recall_at_3_by_family",
-    "text_floor",
+    "text_share",
     "recall_at_3_without_rule",
 }
 
@@ -50,8 +51,8 @@ def evaluation():
     return failure_eval
 
 
-def lines() -> list[dict]:
-    return [json.loads(line) for line in SET.read_text().splitlines()]
+def lines(path: Path = SET) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def record(rid: str, at: float, text: str, **fields) -> dict:
@@ -125,6 +126,36 @@ def test_near_misses_share_the_step_of_a_family():
     assert len(near) >= 12 and min(near.values()) >= 3
 
 
+HELD_OUT = ["held-out-1.jsonl", "held-out-2.jsonl", "held-out-3.jsonl"]
+
+
+@pytest.mark.parametrize("name", HELD_OUT)
+def test_held_out_sets_share_no_failure_with_the_committed_one(name):
+    def families(rows: list[dict]) -> set[str]:
+        return {row["family"].split("/")[0] for row in rows} - {"new", "unrelated", "merged-red"}
+
+    rows = lines(SETS / name)
+    assert families(rows) and not families(rows) & families(lines())
+    assert sum(row["role"] == "query" and not row["relevant"] for row in rows) >= 20
+    assert sum(row["role"] == "query" and bool(row["relevant"]) for row in rows) >= 20
+
+
+@pytest.mark.parametrize(
+    ("name", "recall", "false"),
+    [("eval-set.jsonl", 0.95, 0.1), *zip(HELD_OUT, (0.9, 0.85, 0.7), (0.1, 0.1, 0.15), strict=True)],
+)
+def test_the_false_precedent_rate_does_not_grow_with_the_store(name, recall, false):
+    from failure_growth import GROWTH
+
+    rows = lines(SETS / name)
+    small = evaluation().evaluate(rows)
+    assert small["recall_at_3"] >= recall and small["false_precedent_rate"] <= false
+    for grow in GROWTH.values():
+        large = evaluation().evaluate([*grow(2000, 1_779_000_000), *rows])
+        assert large["false_precedents"] <= small["false_precedents"]
+        assert large["recall_at_3"] >= recall
+
+
 # ---------------------------------------------------------------- the measures
 
 
@@ -179,11 +210,11 @@ def test_vocabulary_miss_count():
     rows = [
         record("same-words", 100, "error: cart total mismatch", checks=["unit"]),
         record("other-words", 200, "panic: goroutine deadlock", checks=["race"], klass="conflict"),
-        # Both are found neither by signature nor, at a floor nothing reaches, by text.
+        # Both are found neither by signature nor, at a share nothing reaches, by text.
         query("q1", 300, "error: mismatch in cart total", ["same-words"]),
         query("q2", 400, "assert widget", ["other-words"]),
     ]
-    report = evaluation().evaluate(rows, floor=-math.inf)
+    report = evaluation().evaluate(rows, least=math.inf)
     assert (report["misses"], report["vocabulary_misses"]) == (2, 1)
 
 
@@ -303,6 +334,18 @@ def test_a_label_the_search_did_not_find_is_counted_from_the_stored_records(host
     report = json.loads(capsys.readouterr().out)
     # The first has the query's own words, the other none of them.
     assert (report["misses"], report["vocabulary_misses"]) == (2, 1)
+
+
+def test_a_sheet_of_an_earlier_version_is_an_error(host, capsys):
+    """Its results have only a score, which says nothing on its own."""
+    root, (first, second, _), _ = host
+    sheet = root / "sheet.jsonl"
+    old = {"record_id": first, "match": "text", "score": -40.0, "shared_words": 4}
+    row = {"query": second, "repo": REPO, "scope": "s", "results": [old], "relevant": [first]}
+    sheet.write_text(json.dumps(row) + "\n")
+    with pytest.raises(SystemExit):
+        evaluation().main(["--score", str(sheet)])
+    assert "--replay" in capsys.readouterr().err
 
 
 def test_a_query_that_is_no_longer_stored_is_an_error(host, capsys):

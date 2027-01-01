@@ -23,7 +23,7 @@ from urllib.parse import quote
 from localci import key_backups
 from localci.failure_memory import attempt_record, run_records
 from localci.failure_search import words
-from localci.lane_precedents import CANDIDATE, PRECEDENTS, TEXT_FLOOR, candidates, qualifies
+from localci.lane_precedents import CANDIDATE, LEAST_SHARE, PRECEDENTS, candidates, qualifies
 from localci.runner import redact, redaction_values
 from localci.store import Store
 
@@ -75,7 +75,7 @@ def measure(rankings: list[dict]) -> dict[str, Any]:
         "misses": misses,
         "vocabulary_misses": vocabulary,
         "recall_at_3_by_family": {name: _mean(values) for name, values in sorted(families.items())},
-        "text_floor": TEXT_FLOOR,
+        "text_share": LEAST_SHARE,
     }
 
 
@@ -137,7 +137,7 @@ def _built(row: dict) -> dict:
     }
 
 
-def rankings(rows: list[dict], floor: float = TEXT_FLOOR) -> list[dict]:
+def rankings(rows: list[dict], least: float = LEAST_SHARE) -> list[dict]:
     """Every query of the set against the records that were there when it failed. The failure
     itself is recorded first, as a fix attempt does."""
     made, names = [], {}
@@ -153,10 +153,13 @@ def rankings(rows: list[dict], floor: float = TEXT_FLOOR) -> list[dict]:
                     continue
                 found = candidates(store, [record], before=row["at"])
                 query = _query_words(record)
+                relevant = [rid for rid, name in names.items() if name in row["relevant"]]
+                marks = ",".join("?" * len(relevant))
                 shared = {
                     names[other["id"]]: _shared(query, other)
-                    for other in store.rows("SELECT * FROM failure_records")
-                    if names[other["id"]] in row["relevant"]
+                    for other in store.rows(
+                        f"SELECT * FROM failure_records WHERE id IN ({marks})", tuple(relevant)
+                    )
                 }
                 made.append(
                     {
@@ -164,7 +167,7 @@ def rankings(rows: list[dict], floor: float = TEXT_FLOOR) -> list[dict]:
                         "results": [
                             names[item["id"]]
                             for item in found
-                            if qualifies(item["match"], item["score"], floor)
+                            if qualifies(item["match"], item["share"], least)
                         ],
                         "ranking": [(names[item["id"]], item["match"], item["score"]) for item in found],
                         "shared": shared,
@@ -175,12 +178,12 @@ def rankings(rows: list[dict], floor: float = TEXT_FLOOR) -> list[dict]:
     return made
 
 
-def evaluate(rows: list[dict], floor: float = TEXT_FLOOR) -> dict[str, Any]:
-    found = rankings(rows, floor)
+def evaluate(rows: list[dict], least: float = LEAST_SHARE) -> dict[str, Any]:
+    found = rankings(rows, least)
     ranked = [{**item, "results": [rid for rid, *_ in item["ranking"]]} for item in found]
     return {
         **measure(found),
-        "text_floor": floor,
+        "text_share": least,
         # The search's own order, before weak text matches are left out.
         "recall_at_3_without_rule": measure(ranked)["recall_at_3"],
     }
@@ -259,6 +262,7 @@ def replay(history: History, out: Path, limit: int = QUERIES) -> int:
                         "record_id": item["id"],
                         "match": item["match"],
                         "score": item["score"],
+                        "share": item["share"],
                         "shared_words": _shared(query, item),
                         **_shown(item, values),
                         "fix": {
@@ -286,6 +290,8 @@ def score(sheet: Path, history: History) -> dict[str, Any]:
         return found[0]
 
     rows = [json.loads(line) for line in sheet.read_text().splitlines() if line.strip()]
+    if any("share" not in item for row in rows for item in row["results"]):
+        raise ValueError("an earlier version wrote this sheet: write a new one with --replay and label it")
     labelled = [row for row in rows if row["relevant"] is not None]
     made = []
     for row in labelled:
@@ -301,7 +307,7 @@ def score(sheet: Path, history: History) -> dict[str, Any]:
                 "family": row["scope"],
                 "relevant": row["relevant"],
                 "results": [
-                    item["record_id"] for item in row["results"] if qualifies(item["match"], item["score"])
+                    item["record_id"] for item in row["results"] if qualifies(item["match"], item["share"])
                 ],
                 "shared": shared,
             }

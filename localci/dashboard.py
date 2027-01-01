@@ -738,11 +738,32 @@ def register_dashboard(app, controller, repo_name, get_run):
         # Only stored: the worker's next lane pass decides and acts (it alone writes to GitHub).
         return lane_operations.request_promotion(store, repo_name(owner, repo), lane_id)
 
-    latest: dict = {}
+    latest: dict[str | None, dict] = {}  # By branch; None is the latest published release.
 
-    async def latest_release(*, fresh=False) -> dict:
-        if not fresh and latest and time.time() - latest["fetched"] < (300 if latest.get("sha") else 60):
-            return latest.copy()
+    async def latest_candidate(branch: str | None, *, fresh=False) -> dict:
+        known = latest.get(branch)
+        if not fresh and known and time.time() - known["fetched"] < (300 if known.get("sha") else 60):
+            return known.copy()
+        value = await (latest_commit(branch) if branch else latest_release())
+        latest[branch] = {**value, "fetched": time.time()}
+        return latest[branch].copy()
+
+    async def latest_commit(branch: str) -> dict:
+        try:
+            repo = updater.upstream()
+            data = await controller.github.request("GET", f"repos/{repo}/commits/{branch}")
+            value = {"repo": repo, "branch": branch, "sha": data["sha"]}
+            updater.validate(value)
+            when = datetime.fromisoformat(data["commit"]["committer"]["date"].replace("Z", "+00:00"))
+            return {
+                **value,
+                "date": when.timestamp(),
+                "url": f"https://github.com/{repo}/commit/{value['sha']}",
+            }
+        except (RuntimeError, httpx.HTTPError, KeyError, TypeError, ValueError, OSError, AttributeError):
+            return {"error": f"Could not read the {branch} branch. Check the update repository."}
+
+    async def latest_release() -> dict:
         try:
             repo = updater.upstream()
             data = await controller.github.request("GET", f"repos/{repo}/releases/latest")
@@ -753,9 +774,7 @@ def register_dashboard(app, controller, repo_name, get_run):
             value = {
                 "error": "No verified release available. Check the update repository and release metadata."
             }
-        latest.clear()
-        latest.update(value, fetched=time.time())
-        return latest.copy()
+        return value
 
     def update_status() -> dict:
         worker = controller.status()
@@ -763,8 +782,8 @@ def register_dashboard(app, controller, repo_name, get_run):
         unavailable = worker.get("update_unavailable", "The execution worker does not support updates yet.")
         if not worker["online"]:
             unavailable = "The execution worker is offline."
-        elif not unavailable and worker.get("update_protocol") != 1:
-            unavailable = "Upgrade the worker manually to enable confirmed releases."
+        elif not unavailable and worker.get("update_protocol") != updater.PROTOCOL:
+            unavailable = "Upgrade the worker manually to enable updates."
         return {
             "current": worker.get("version") or updater.version(),
             "update": updater.load(store),
@@ -773,9 +792,10 @@ def register_dashboard(app, controller, repo_name, get_run):
         }
 
     @app.get("/api/update")
-    async def get_update():
+    async def get_update(branch: Literal["main", "test"] | None = None):
         status = await asyncio.to_thread(update_status)
-        return {**status, "latest": {k: v for k, v in (await latest_release()).items() if k != "fetched"}}
+        candidate = await latest_candidate(branch)
+        return {**status, "latest": {k: v for k, v in candidate.items() if k != "fetched"}}
 
     @app.post("/api/update")
     async def request_update(request: Request, confirmation: dict | None = None):
@@ -783,17 +803,21 @@ def register_dashboard(app, controller, repo_name, get_run):
         if status["unavailable"]:
             raise HTTPException(400, status["unavailable"])
         if not confirmation:
-            raise HTTPException(400, "Confirm the exact published release")
-        release = await latest_release(fresh=True)
+            raise HTTPException(400, "Confirm the exact release or branch commit")
+        branch = confirmation.get("branch")
+        if branch is not None and branch not in updater.BRANCHES:
+            raise HTTPException(400, "Updates are offered from the main and test branches only")
+        release = await latest_candidate(branch, fresh=True)
         status = await asyncio.to_thread(update_status)
-        identity = {key: release.get(key) for key in ("repo", "tag", "sha", *updater.IMAGES)}
+        fields = ("repo", "branch", "sha") if branch else ("repo", "tag", "sha", *updater.IMAGES)
+        identity = {key: release.get(key) for key in fields}
         if (
             status["unavailable"]
             or not release.get("sha")
             or confirmation != {**identity, "from": status["current"]}
             or release["sha"] == status["current"]
         ):
-            raise HTTPException(409, "The release or deployment changed. Refresh and confirm again.")
+            raise HTTPException(409, "The update or deployment changed. Refresh and confirm again.")
         value = {
             "release": identity,
             "state": "requested",
