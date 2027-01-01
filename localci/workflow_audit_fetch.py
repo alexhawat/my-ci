@@ -49,9 +49,11 @@ async def zizmor_config(github, name: str, ref: str) -> str | None:
 
 
 async def audit_repository(controller, name: str, *, ref: str | None = None) -> dict:
-    record = controller.store.repo(name)
-    data = json.loads(record["data"])
-    branch = ref or data["default_branch"]
+    def resolve_branch():
+        record = controller.store.repo(name)
+        return ref or json.loads(record["data"])["default_branch"]
+
+    branch = await asyncio.to_thread(resolve_branch)
     github = controller.github
     files = await workflow_files_on_ref(github, controller.store, name, branch)
     if not files:

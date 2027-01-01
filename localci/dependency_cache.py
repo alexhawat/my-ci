@@ -13,6 +13,7 @@ service removes them; the dashboard records a request that the worker carries ou
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -20,8 +21,8 @@ import re
 import shutil
 import stat
 import sys
-import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -147,14 +148,36 @@ def repo_cache_size(data_root: Path, repo: str) -> int:
     return directory_size(_repo_root(data_root, repo))
 
 
+@contextmanager
+def _purge_lock(data_root: Path):
+    # Serialize only slot registration and rename. Never hold across recursive deletion.
+    fd = os.open(data_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def guard_cache(data_root: Path, repo: str, slot: int):
+    with _purge_lock(data_root):
+        (data_root / f".localci-cache-slot-{slot}-{repo_slug(repo)}").touch(exist_ok=False)
+
+
 def purge_repo_cache(data_root: Path, repo: str) -> int:
     """Remove all cache data for one repository; returns bytes removed."""
     base = _repo_root(data_root, repo)
+    trash = base.parent / f".removed-{base.name}"
+    # A previous cleanup may have failed after the rename. Resume only this
+    # repository's detached tree before accepting another purge.
+    if trash.exists():
+        shutil.rmtree(trash)
     if not base.exists():
         return 0
-    # Out of the way first, so a run that starts now gets a new, whole tree.
-    trash = base.parent / f".removed-{uuid.uuid4().hex}"
-    base.rename(trash)
+    with _purge_lock(data_root):
+        if any(data_root.glob(f".localci-cache-slot-*-{repo_slug(repo)}")):
+            raise BlockingIOError("Wait for active storage slots to drain")
+        base.rename(trash)
     size = directory_size(trash)
     shutil.rmtree(trash)
     return size
@@ -178,7 +201,10 @@ def apply_purges(store, data_root: Path) -> dict[str, int]:
         repo = row["key"][len(_PURGE_KEY) :]
         if store.rows("SELECT 1 FROM runs WHERE repo=? AND state='running' LIMIT 1", (repo,)):
             continue
-        removed[repo] = purge_repo_cache(data_root, repo)
+        try:
+            removed[repo] = purge_repo_cache(data_root, repo)
+        except BlockingIOError:
+            continue
         store.execute("DELETE FROM settings WHERE key=?", (row["key"],))
     return removed
 
@@ -192,14 +218,22 @@ class DependencyCacheWiring:
 
 
 def wiring_for_run(
-    data_root: Path, repo: str, pr: dict, *, enabled: bool, host_root: Path | None = None
+    data_root: Path,
+    repo: str,
+    pr: dict,
+    *,
+    enabled: bool,
+    host_root: Path | None = None,
+    cache_mount: bool = False,
 ) -> DependencyCacheWiring | None:
     """``host_root`` is ``data_root`` as the Docker daemon sees it (see ``docker_host_path``)."""
     if not enabled:
         return None
     tier = cache_tier(pr, repo)
     root = ensure_tier_directories(data_root, repo, tier)
-    host = (host_root or data_root.resolve()) / root.relative_to(data_root.resolve())
+    host = (host_root or data_root.resolve()) / root.relative_to(
+        data_root.resolve() / "caches" if cache_mount else data_root.resolve()
+    )
     worker_volumes: list[str] = []
     for relative in (_ACTIONS_DIR, *_TOOL_DIRS):
         worker_volumes += ["-v", f"{host / relative}:{_CACHE_PREFIX}/{relative}"]
@@ -255,7 +289,13 @@ def _cli_main(argv: list[str] | None = None) -> int:
         print(repo_cache_size(data_root, args.repo))
         return 0
     if args.command == "purge":
-        print(purge_repo_cache(data_root, args.repo))
+        try:
+            with (data_root / "execution-worker.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                print(purge_repo_cache(data_root, args.repo))
+        except BlockingIOError:
+            print("Drain the worker and stop it before manual cache purge", file=sys.stderr)
+            return 1
         return 0
     return 1
 
