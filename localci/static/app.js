@@ -914,9 +914,27 @@ async function loadMergecraft(repo = null) {
 const narrowEditor = matchMedia('(max-width: 760px)');
 // Scoped to this dashboard page. Never retain a repository after it disappears.
 let pins = [], recent = [];
-function showExplorer(open) {
+let searchFromEditor = false;
+let explorerBeforeFocus = null;
+function showExplorer(open, fromEditor = false) {
+  searchFromEditor = open && fromEditor;
   $('mergecraft-nav').hidden = !open;
   $('mergecraft-toggle').setAttribute('aria-expanded', String(open));
+}
+function searchRepositories(fromEditor = false) {
+  showExplorer(true, fromEditor);
+  $('mergecraft-search').focus();
+}
+function setEditorFocus(expanded) {
+  if (expanded === (explorerBeforeFocus !== null)) return;
+  $('mergecraft').classList.toggle('editor-focus', expanded);
+  if (expanded) {
+    explorerBeforeFocus = !$('mergecraft-nav').hidden;
+    showExplorer(false);
+  } else {
+    showExplorer(explorerBeforeFocus);
+    explorerBeforeFocus = null;
+  }
 }
 function renderExplorer() {
   const result = explorer(mergecraftData.rows, {
@@ -953,17 +971,18 @@ $('mergecraft-toggle').addEventListener('click', () => {
 });
 document.addEventListener('keydown', event => {
   if (currentView !== 'mergecraft' || !mergecraft() || document.querySelector('dialog[open]') || event.isComposing) return;
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+  if (event.defaultPrevented) return;
+  if (event.ctrlKey !== event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
     event.preventDefault();
-    showExplorer(true);
-    $('mergecraft-search').focus();
+    if (!event.repeat) searchRepositories();
     return;
   }
   if (!$('mergecraft-nav').contains(event.target)) return;
   if (event.key === 'Escape') {
     event.preventDefault();
+    const target = searchFromEditor && mergecraftData.frame ? mergecraftData.frame : $('mergecraft-toggle');
     showExplorer(false);
-    $('mergecraft-toggle').focus();
+    target.focus();
     return;
   }
   const buttons = [...$('mergecraft-list').querySelectorAll('[data-mergecraft-repo]')];
@@ -1007,6 +1026,8 @@ function mergecraftPanelMarkup(state, editor) {
   return '';
 }
 function mergecraftDropFrame() {
+  setEditorFocus(false);
+  searchFromEditor = false;
   mergecraftDirty(false);
   if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }
   mergecraftData.ready = false;
@@ -1086,6 +1107,13 @@ function mergecraftUi() {
     },
     configure: name => { configure(name).catch(error => notice(error.message)); },
     docs: () => window.open(MERGECRAFT_DOCS, '_blank', 'noopener,noreferrer'),
+    workspace: action => {
+      if (currentView !== 'mergecraft' || !mergecraftData.frame?.isConnected ||
+          !mergecraftData.ready || document.querySelector('dialog[open]')) return false;
+      if (action === 'search') searchRepositories(true);
+      else setEditorFocus(action === 'expand');
+      return true;
+    },
     lost: mergecraftLostFrame,
     ready: () => {
       if (mergecraftData.readyTimer) { clearTimeout(mergecraftData.readyTimer); mergecraftData.readyTimer = null; }

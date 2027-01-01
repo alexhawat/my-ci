@@ -342,6 +342,17 @@ export function createShell({repo, origin = 'null', api, ui}) {
     return refuse(id, 'bad-payload', 'Unknown open target');
   }
 
+  function workspace(id, payload) {
+    if (!Number.isSafeInteger(id)) return null;
+    if (!connected) return refuse(id, 'not-ready', 'Connect the editor first');
+    if (!exact(payload, ['action']) || !['search', 'expand', 'restore'].includes(payload.action)) {
+      return refuse(id, 'bad-payload', 'Unknown workspace action');
+    }
+    if (!ui.workspace) return refuse(id, 'unknown-type', 'Unknown message type');
+    if (ui.workspace(payload.action) === false) return refuse(id, 'busy', 'Workspace unavailable');
+    return succeed(id, {handled: true});
+  }
+
   function markDirty(id, payload) {
     if (!exact(payload, ['dirty']) || typeof payload.dirty !== 'boolean') {
       return refuse(id, 'bad-payload', 'dirty takes exactly {dirty}');
@@ -371,6 +382,7 @@ export function createShell({repo, origin = 'null', api, ui}) {
         case 'save-base': return await saveBase(id, payload);
         case 'set-key': return await setKey(id, payload);
         case 'open': return open(id, payload);
+        case 'workspace': return workspace(id, payload);
         case 'dirty': return markDirty(id, payload);
         default: return refuse(id, 'unknown-type', 'Unknown message type');
       }
