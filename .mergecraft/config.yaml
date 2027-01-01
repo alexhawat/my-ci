@@ -4,7 +4,7 @@ models:
 - opencode-go/deepseek-v4.1-flash
 
 # The key is the OPENCODE_GO_API_KEY repository secret, or OPENCODE_GO_API_KEY_2
-# when the first is used up. The workflow passes the chosen one to this slot as
+# in the last backup review. The workflow passes it to this slot as
 # LLM_PROVIDER_9_API_KEY.
 providers:
 - label: opencode-go

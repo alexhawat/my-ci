@@ -23,14 +23,10 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
     assert action["with"]["model_pin"] == "enabled"
     (provider,) = config["providers"]
     assert provider["label"] == model.split("/")[0]
-    key = (
-        "${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2"
-        " || secrets.OPENCODE_GO_API_KEY }}"
-    )
-    assert action["env"][f"LLM_PROVIDER_{provider['envIndex']}_API_KEY"] == key
-    assert action["env"]["OPENCODE_GO_API_KEY"] == key
-    either = "(secrets.OPENCODE_GO_API_KEY != '' || secrets.OPENCODE_GO_API_KEY_2 != '') && ("
-    assert either in primary["env"]["HAS_AUTH"]
+    key = "${{ secrets.OPENCODE_GO_API_KEY }}"
+    slot = f"LLM_PROVIDER_{provider['envIndex']}_API_KEY"
+    assert action["env"][slot] == key
+    assert "secrets.OPENCODE_GO_API_KEY != ''" in primary["env"]["HAS_AUTH"]
     assert not any("ANTHROPIC" in name for name in action["env"])
     assert action["with"]["shell"] == action["with"]["push"] == "disabled"
     assert action["if"] == "env.HAS_AUTH == 'true'"
@@ -45,6 +41,22 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
         "toJSON(fromJSON(steps.mergecraft.outputs.evidence_packet).coverage.complete)"
         in coverage["env"]["COMPLETE"]
     )
+    # The last backup is the same review and gates on the second key alone.
+    secondary = yaml.safe_load(WORKFLOW.read_text())["jobs"]["secondary"]
+    repeat = next(step for step in secondary["steps"] if step.get("id") == "mergecraft")
+    assert (repeat["uses"], repeat["with"]) == (action["uses"], action["with"])
+    second = "${{ secrets.OPENCODE_GO_API_KEY_2 }}"
+    assert repeat["env"] == {
+        "MERGECRAFT_ACTION_SHA": pin,
+        "OPENCODE_GO_API_KEY": second,
+        slot: second,
+    }
+    for label in ("gate", "coverage"):
+        assert job_step("secondary", label) == job_step("primary", label)
+    assert secondary["env"]["HAS_BACKUP_AUTH"] == "false"
+    assert secondary["permissions"] == primary["permissions"]
+    same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
+    assert same_repo in secondary["if"] and "needs.sdk.outputs.unavailable == 'true'" in secondary["if"]
 
 
 @pytest.mark.parametrize(

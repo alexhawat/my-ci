@@ -71,7 +71,7 @@ def run_primary_gate(tmp_path, packet, check, kind, settings, stale=None, stale_
             "REVIEW_VERDICT": packet,
             "REVIEW_SKIP_RECOGNIZER": "",
             "REVIEWED_HEAD_SHA": "",
-            "HAS_SDK_AUTH": "true",
+            "HAS_BACKUP_AUTH": "true",
             "ACTION_OUTCOME": "failure",
             "FAILOVER_ELIGIBLE": "false",
             "DIAGNOSTIC": "",
@@ -101,7 +101,7 @@ def run_primary_gate(tmp_path, packet, check, kind, settings, stale=None, stale_
         ("neutral", "neutral", "inconclusive", {}, None),
         ("neutral", "neutral", "infra_error", {"DIAGNOSTIC": "policy_rejection"}, None),
         ("neutral", "neutral", "infra_error", {"REVIEW_SKIP_RECOGNIZER": "ignorePaths"}, "ignored"),
-        ("", "", "infra_error", {"HAS_SDK_AUTH": "false"}, None),
+        ("", "", "infra_error", {"HAS_BACKUP_AUTH": "false"}, None),
         ("", "", "", {"ACTION_OUTCOME": "success"}, None),
         # A review-policy skip passes only on this event's head, after a clean step.
         ("neutral", "neutral", "", {"REVIEW_SKIP_RECOGNIZER": "reviewPolicy", **POLICY}, "policy"),
@@ -192,68 +192,8 @@ def test_sdk_publication_gate(tmp_path, verdict, returned, passes):
         "PUBLISHED_HEAD": returned,
         "REPO": "example/project",
     }
-    publish = job_step("review", "Publish the backup review and enforce its verdict")
+    publish = job_step("sdk", "Publish the backup review and enforce its verdict")
     assert (subprocess.run(["bash", "-c", publish], env=env).returncode == 0) == passes
-
-
-def usage(**limits):
-    meters = {"rolling": "ok", "weekly": "ok", "monthly": "ok"} | limits
-    return json.dumps({"usage": {name: {"status": status} for name, status in meters.items()}}) + "\n200"
-
-
-OK, USED_UP = usage(), usage(weekly="rate-limited")
-REFUSED = "{}\n403"
-
-
-@pytest.mark.parametrize(
-    "first,second,slot,asked",
-    [
-        (OK, OK, "1", 1),
-        (USED_UP, OK, "2", 2),
-        (usage(rolling="rate-limited"), OK, "2", 2),
-        (usage(monthly="rate-limited"), OK, "2", 2),
-        (REFUSED, OK, "2", 2),
-        ("{}\n401", OK, "2", 2),
-        # Nothing better to move to, so the first key keeps its own fallback.
-        (USED_UP, USED_UP, "1", 2),
-        (USED_UP, REFUSED, "1", 2),
-        (USED_UP, "{}\n500", "1", 2),
-        # An unclear answer about the first key does not move the review.
-        ("{}\n500", OK, "1", 1),
-        ("{}\n200", OK, "1", 1),
-        ("not json\n200", OK, "1", 1),
-        ("unreachable", OK, "1", 1),
-        # With one key there is nothing to choose, and nothing is asked.
-        (USED_UP, None, "1", 0),
-        (None, OK, "2", 0),
-    ],
-)
-def test_review_key_choice(tmp_path, first, second, slot, asked):
-    curl = tmp_path / "curl"
-    curl.write_text(
-        '#!/bin/sh\nread -r header\necho "$*" >> "$CALLS"\n'
-        'case "$header" in *first-key) reply="$FIRST_REPLY" ;; *second-key) reply="$SECOND_REPLY" ;; esac\n'
-        '[ "$reply" != unreachable ] || exit 7\nprintf "%s" "$reply"\n'
-    )
-    curl.chmod(0o755)
-    calls, output = tmp_path / "calls", tmp_path / "output"
-    calls.touch()
-    env = os.environ | {
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "CALLS": str(calls),
-        "GITHUB_OUTPUT": str(output),
-        "FIRST_KEY": "first-key" if first else "",
-        "SECOND_KEY": "second-key" if second else "",
-        "FIRST_REPLY": first or "",
-        "SECOND_REPLY": second or "",
-    }
-    script = job_step("primary", "go_key")
-    result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert output.read_text() == f"slot={slot}\n"
-    assert calls.read_text().count("/inference/go/v1/usage") == asked
-    # Neither key is printed or passed as a process argument.
-    assert "-key" not in calls.read_text() + output.read_text() + result.stdout.replace("-key is", "")
 
 
 def run_ci_wait(tmp_path, check_runs):
@@ -310,19 +250,77 @@ def test_ci_wait_cannot_add_outputs_through_a_job_name(tmp_path):
     assert len(names) <= 400 and "\n" not in names and "=" not in names
 
 
+@pytest.mark.parametrize("verdict,expected", [("success", "reviewer=primary"), ("neutral", None)])
+def test_last_backup_ignores_the_primary_check(tmp_path, verdict, expected):
+    def check(conclusion, started, completed):
+        return UNFINISHED | {
+            "status": "completed",
+            "conclusion": conclusion,
+            "started_at": f"2027-01-01T10:{started}:00Z",
+            "completed_at": f"2027-01-01T10:{completed}:00Z",
+        }
+
+    primary = check("neutral", "01", "02")
+    settings = {**POLICY, "HAS_BACKUP_AUTH": "false", "REVIEW_SINCE": "2027-01-01T10:03:00Z"}
+    # GitHub first lists only the primary's check, then this review's own.
+    answers = tmp_path / "answers"
+    answers.write_text(json.dumps({"check_runs": [primary, check(verdict, "04", "05")]}))
+    result, output = run_primary_gate(
+        tmp_path, verdict, "", "", settings | {"CHECK_RESPONSE": answers.read_text()}, [primary], 2
+    )
+    assert (result.returncode == 0) == (expected is not None), result.stdout
+    assert output == expected
+    assert len((tmp_path / "reads").read_text().split()) == 3
+
+
+def test_last_backup_does_not_hand_off_again(tmp_path):
+    settings = {"HAS_BACKUP_AUTH": "false"}
+    result, output = run_primary_gate(tmp_path, "neutral", "neutral", "infra_error", settings)
+    assert result.returncode == 1 and output is None
+
+
 @pytest.mark.parametrize(
-    "reviewer,passes",
+    "key,since,passes", [("true", "now", True), ("false", "now", False), ("true", "", False)]
+)
+def test_last_backup_requires_its_key(key, since, passes):
+    env = os.environ | {"HAS_AUTH": key, "REVIEW_SINCE": since}
+    script = job_step("secondary", "second_key")
+    assert (
+        subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True).returncode == 0
+    ) == passes
+
+
+def test_missing_openai_key_moves_to_the_last_backup(tmp_path):
+    output = tmp_path / "output"
+    env = os.environ | {"OPENAI_API_KEY": "", "GITHUB_OUTPUT": str(output)}
+    subprocess.run(["bash", "-e", "-c", job_step("sdk", "sdk")], env=env, check=True, capture_output=True)
+    assert output.read_text() == "unavailable=true\n"
+
+
+DIRECT = {"SDK_RESULT": "skipped", "SECONDARY_RESULT": "skipped"}
+OPENAI = {"REVIEWER": "sdk", "SDK_RESULT": "success", "SECONDARY_RESULT": "skipped"}
+LAST = OPENAI | {"SDK_UNAVAILABLE": "true", "SECONDARY_RESULT": "success"}
+
+
+@pytest.mark.parametrize(
+    "settings,passes",
     [
-        ("primary", True),
-        ("sdk", True),
-        ("ignored", True),
-        ("policy", True),
-        ("manual", True),
-        ("", False),
-        ("other", False),
+        *[(DIRECT | {"REVIEWER": r}, True) for r in ("primary", "ignored", "policy", "skipped", "manual")],
+        *[(DIRECT | {"REVIEWER": r}, False) for r in ("", "other", "sdk")],
+        (DIRECT | {"REVIEWER": "primary", "PRIMARY_RESULT": "failure"}, False),
+        (OPENAI | {"SDK_VERDICT": "success"}, True),
+        (OPENAI | {"SDK_VERDICT": "failure"}, False),
+        (OPENAI, False),
+        # OpenAI's findings stand, whatever else is reported.
+        (LAST | {"SDK_RESULT": "failure", "SECONDARY_REVIEWER": "primary"}, False),
+        *[(LAST | {"SECONDARY_REVIEWER": r}, True) for r in ("primary", "ignored", "policy")],
+        *[(LAST | {"SECONDARY_REVIEWER": r}, False) for r in ("", "sdk", "skipped", "manual")],
+        (LAST | {"SECONDARY_RESULT": "failure", "SECONDARY_REVIEWER": "primary"}, False),
+        (LAST | {"SECONDARY_RESULT": "skipped"}, False),
     ],
 )
-def test_required_job_accepts_only_known_review_paths(reviewer, passes):
-    enforce = job_step("review", "Enforce the primary result")
-    env = os.environ | {"PRIMARY_RESULT": "success", "REVIEWER": reviewer}
+def test_required_job_accepts_only_a_completed_review(settings, passes):
+    unset = ("SDK_UNAVAILABLE", "SDK_VERDICT", "SECONDARY_REVIEWER")
+    env = os.environ | dict.fromkeys(unset, "") | {"PRIMARY_RESULT": "success"} | settings
+    enforce = job_step("review", "Enforce the review result")
     assert (subprocess.run(["bash", "-c", enforce], env=env, capture_output=True).returncode == 0) == passes

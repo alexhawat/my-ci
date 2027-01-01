@@ -18,11 +18,11 @@
 # review job to let those PRs through with a warning instead (see the comment
 # there).
 #
-# DeepSeek runs on the first OpenCode Go key, or on the second when the first
-# is used up. A same-repository PR can use the OpenAI Agents SDK when DeepSeek
-# cannot run.
+# A same-repository PR can use the OpenAI Agents SDK when DeepSeek cannot run,
+# and then DeepSeek again on a second OpenCode Go subscription when OpenAI
+# cannot answer either.
 # A completed DeepSeek verdict stays authoritative. The required job fails if
-# neither reviewer can finish or if the effective reviewer reports blockers.
+# no reviewer can finish or if the effective reviewer reports blockers.
 #
 # ---------------------------------------------------------------------------
 # Trigger choice: pull_request_target vs pull_request
@@ -247,10 +247,10 @@ jobs:
       # Same-repo guard: fork PRs must never receive repository secrets under
       # pull_request_target.
       IS_SAME_REPO: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
-      # Only the primary reviewer receives the OpenCode Go secrets. The SDK job
-      # has its own runner, checkout and credential.
-      HAS_SDK_AUTH: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && secrets.OPENAI_API_KEY != '' }}
-      HAS_AUTH: ${{ (secrets.OPENCODE_GO_API_KEY != '' || secrets.OPENCODE_GO_API_KEY_2 != '') && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      # Each reviewer job has its own runner and checkout, and receives only
+      # its own credential. This says whether any backup can take over.
+      HAS_BACKUP_AUTH: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && (secrets.OPENAI_API_KEY != '' || secrets.OPENCODE_GO_API_KEY_2 != '') }}
+      HAS_AUTH: ${{ secrets.OPENCODE_GO_API_KEY != '' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
       # What this job concludes when HAS_AUTH is false and no review runs (fork
       # PR, or no provider credential). `fail` (default): the job fails, so a
       # required check never passes unreviewed; fork PRs then need a maintainer
@@ -275,7 +275,8 @@ jobs:
       # all supported majors 2026-07-20) it hard-fails on fork PRs unless you
       # pass `allow-unsafe-pr-checkout`. If you find yourself reaching for that
       # flag under pull_request_target, switch to `pull_request` instead.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &trusted_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           # MUST stay false. actions/checkout persists its token as an
@@ -287,7 +288,8 @@ jobs:
           # own `token:` input and needs nothing persisted here.
           persist-credentials: false
 
-      - name: Ensure PR base ref exists locally
+      - &base_ref
+        name: Ensure PR base ref exists locally
         if: github.event_name == 'pull_request_target'
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -309,8 +311,8 @@ jobs:
         id: skipped
         if: env.HAS_AUTH != 'true'
         run: |
-          if [ "${HAS_SDK_AUTH}" = "true" ]; then
-            echo "::notice::OpenCode Go key unavailable. Using the OpenAI Agents SDK backup."
+          if [ "${HAS_BACKUP_AUTH}" = "true" ]; then
+            echo "::notice::OpenCode Go key unavailable. Using the backup reviewers."
             echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -331,7 +333,8 @@ jobs:
       # stays readable. Every interpolated value is repo-controlled (PR number,
       # base ref, our own wait-job outputs) — no PR-authored free text reaches the
       # prompt.
-      - name: Compose review prompt
+      - &review_prompt
+        name: Compose review prompt
         id: prompt
         if: env.HAS_AUTH == 'true'
         env:
@@ -378,59 +381,6 @@ jobs:
             echo "MERGECRAFT_PROMPT_EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      # One review runs on one key, chosen here. The usage endpoint spends no
-      # allowance. The first key stays selected unless it is missing, or it is
-      # refused or used up while the second still has allowance: an unclear
-      # answer must not move the review. A limit reached during the review is
-      # handled by the SDK backup instead.
-      - name: Choose the OpenCode Go key
-        id: go_key
-        if: env.HAS_AUTH == 'true'
-        env:
-          FIRST_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
-          SECOND_KEY: ${{ secrets.OPENCODE_GO_API_KEY_2 }}
-        run: |
-          set -uo pipefail
-          # ok | used-up | refused | unknown. The key reaches curl on stdin, so
-          # it is never a process argument.
-          state() {
-            local reply code
-            reply="$(printf 'Authorization: Bearer %s' "$1" | curl -sS --max-time 20 \
-              -A my-ci-review/1.0 -H @- -w '\n%{http_code}' https://opencode.ai/inference/go/v1/usage)" ||
-              { echo unknown; return; }
-            code="${reply##*$'\n'}"
-            case "${code}" in
-              401|403) echo refused ;;
-              200)
-                printf '%s' "${reply%$'\n'*}" | jq -r '
-                  [.usage | .rolling, .weekly, .monthly | .status]
-                  | if any(. == "rate-limited") then "used-up"
-                    elif all(. == "ok") then "ok" else "unknown" end' 2>/dev/null || echo unknown
-                ;;
-              *) echo unknown ;;
-            esac
-          }
-          slot=1
-          if [ -z "${FIRST_KEY}" ]; then
-            slot=2
-            echo "::notice title=OpenCode Go::The first key is not set. Using the second key."
-          elif [ -n "${SECOND_KEY}" ]; then
-            first="$(state "${FIRST_KEY}")"
-            case "${first}" in
-              used-up|refused)
-                second="$(state "${SECOND_KEY}")"
-                if [ "${second}" = ok ]; then
-                  slot=2
-                  echo "::notice title=OpenCode Go::The first key is ${first}. Using the second key."
-                else
-                  echo "::warning title=OpenCode Go::The first key is ${first} and the second is ${second}. Keeping the first key."
-                fi
-                ;;
-              *) echo "The first key is ${first}. Using it." ;;
-            esac
-          fi
-          echo "slot=${slot}" >> "${GITHUB_OUTPUT}"
-
       - name: mergeCraft PR review
         if: env.HAS_AUTH == 'true'
         id: mergecraft
@@ -439,7 +389,7 @@ jobs:
         # which rejects a branch ref at action-resolution time — before the step
         # runs. Keep this SHA equal to any other place you pin mergeCraft.
         uses: alexhawat/mergeCraft@c63574a2e92b8f4692b9b1a956d940f99bc1babb # read_diff, image b68a714f
-        with:
+        with: &review_inputs
           prompt: ${{ steps.prompt.outputs.text }}
           # Must stay BELOW the job's timeout-minutes: when GitHub kills the job
           # first, the action never posts its `mergecraft` completion check and
@@ -476,10 +426,11 @@ jobs:
           # mismatch. Keep it equal to the `uses:` ref.
           MERGECRAFT_ACTION_SHA: c63574a2e92b8f4692b9b1a956d940f99bc1babb
           # The registered provider reads slot 9 (see .mergecraft/config.yaml).
-          OPENCODE_GO_API_KEY: ${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2 || secrets.OPENCODE_GO_API_KEY }}
-          LLM_PROVIDER_9_API_KEY: ${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2 || secrets.OPENCODE_GO_API_KEY }}
+          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          LLM_PROVIDER_9_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
 
-      - name: mergeCraft review incomplete (non-fatal)
+      - &incomplete_notice
+        name: mergeCraft review incomplete (non-fatal)
         if: env.HAS_AUTH == 'true' && steps.mergecraft.outcome != 'success'
         run: |
           echo "::notice title=mergeCraft incomplete::DeepSeek did not finish successfully. The gate will check the recorded verdict and backup eligibility."
@@ -511,7 +462,8 @@ jobs:
       # the case with neither a verdict nor a mergecraft-approval check at all
       # (upstream fails open there): this job is the required check in this
       # repository, so nothing else would block that merge.
-      - name: Check the DeepSeek verdict or select the SDK backup
+      - &verdict_gate
+        name: Check the DeepSeek verdict or select a backup
         id: gate
         if: github.event_name == 'pull_request_target' && env.HAS_AUTH == 'true'
         env:
@@ -562,11 +514,13 @@ jobs:
               check="$(printf '%s' "${checks}" | jq -r \
                 --arg head "${HEAD_SHA}" \
                 --arg ext "${expected_external}" \
-                --arg app "${EXPECTED_APP_ID:-}" '
+                --arg app "${EXPECTED_APP_ID:-}" \
+                --arg since "${REVIEW_SINCE:-}" '
                   [ .check_runs[]
                     | select(.name == "mergecraft-approval")
                     | select(.head_sha == $head)
                     | select(.external_id == $ext)
+                    | select($since == "" or (.started_at // "") >= $since)
                     | select((.app.slug // "") == "github-actions"
                              or ($app != "" and ((.app.id // 0) | tostring) == $app))
                   ]
@@ -589,7 +543,7 @@ jobs:
           # A blocking or approving packet/check is terminal even if the
           # container exited nonzero. Only infrastructure can hand off a
           # neutral result. An image/startup failure can leave no outputs.
-          if [[ "${HAS_SDK_AUTH}" == true && "${ACTION_OUTCOME}" == failure &&
+          if [[ "${HAS_BACKUP_AUTH}" == true && "${ACTION_OUTCOME}" == failure &&
                 -z "${REVIEW_SKIP_RECOGNIZER}" &&
                 ( -z "${DIAGNOSTIC}" || "${DIAGNOSTIC}" == provider_failure ) &&
                 ( -z "${verdict}" || "${verdict}" == neutral ) &&
@@ -597,7 +551,7 @@ jobs:
                 ( "${FAILOVER_ELIGIBLE}" == true || "${DIAGNOSTIC}" == provider_failure ||
                   "${FAILURE_KIND}" == infra_error || "${FAILURE_KIND}" == timed_out ||
                   ( "${NO_OUTPUT}" == true && -z "${check}${DIAGNOSTIC}" ) ) ]]; then
-            echo "::notice::DeepSeek could not complete the review. Using the OpenAI Agents SDK backup."
+            echo "::notice::DeepSeek could not complete the review. Using the backup reviewers."
             echo "reviewer=sdk" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -672,7 +626,8 @@ jobs:
       # A fresh approval must include the orchestrator's same-head coverage.
       # Keep the packet out of the environment. Preserve JSON types so a
       # missing field or the string "true" cannot stand in for boolean true.
-      - name: Require observed changes for DeepSeek approval
+      - &coverage_gate
+        name: Require observed changes for DeepSeek approval
         id: coverage
         if: steps.gate.outputs.reviewer == 'primary'
         env:
@@ -686,43 +641,36 @@ jobs:
             exit 1
           fi
 
-  review:
-    name: mergeCraft review
+  sdk:
+    name: mergeCraft OpenAI backup
+    outputs:
+      started: ${{ steps.clock.outputs.started }}
+      unavailable: ${{ steps.sdk.outputs.unavailable }}
+      verdict: ${{ steps.sdk.outputs.verdict }}
     needs: [primary, wait-for-ci]
     if: >-
       !cancelled() &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.draft == false &&
-        github.event.pull_request.user.login != 'dependabot[bot]'))
+      needs.primary.outputs.reviewer == 'sdk' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Enforce the primary result
-        env:
-          PRIMARY_RESULT: ${{ needs.primary.result }}
-          REVIEWER: ${{ needs.primary.outputs.reviewer }}
-        run: |
-          set -euo pipefail
-          test "${PRIMARY_RESULT}" = success
-          case "${REVIEWER}" in
-            primary|sdk|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}" ;;
-            *) echo "::error::Missing primary review decision"; exit 1 ;;
-          esac
+      - name: Record when the primary review was over
+        id: clock
+        run: echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
 
-      # In the ordinary DeepSeek path this required job ends at the step above.
       # A fresh runner ensures the SDK script and Python imports come only
       # from the trusted workflow revision, regardless of the primary reviewer's checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.primary.outputs.reviewer == 'sdk'
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Prepare SDK and fetch the exact review commits
-        if: needs.primary.outputs.reviewer == 'sdk'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -734,10 +682,6 @@ jobs:
 
       - name: Review with the OpenAI Agents SDK
         id: sdk
-        if: >-
-          needs.primary.outputs.reviewer == 'sdk' &&
-          github.event_name == 'pull_request_target' &&
-          github.event.pull_request.head.repo.full_name == github.repository
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MERGECRAFT_AGENTS_SDK_MODEL: ${{ vars.MERGECRAFT_AGENTS_SDK_MODEL || 'openai/gpt-5.6-terra' }}
@@ -746,10 +690,16 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_STATE: ${{ needs.wait-for-ci.outputs.state }}
           CI_FAILED_COUNT: ${{ needs.wait-for-ci.outputs.failed_count }}
-        run: '"${RUNNER_TEMP}/review-sdk/bin/python" -I .github/scripts/sdk_review.py'
+        run: |
+          if [ -z "${OPENAI_API_KEY}" ]; then
+            echo "::notice::No OpenAI key is set. Using the second OpenCode Go key."
+            echo "unavailable=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/review-sdk/bin/python" -I .github/scripts/sdk_review.py
 
       - name: Publish the backup review and enforce its verdict
-        if: needs.primary.outputs.reviewer == 'sdk'
+        if: steps.sdk.outputs.unavailable != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -768,3 +718,104 @@ jobs:
             echo "::error::The SDK review reported blocking findings."
             exit 1
           fi
+
+  # Runs only when OpenAI gave no answer at all, never to override its findings.
+  # It repeats the primary review's steps on a second OpenCode Go subscription.
+  secondary:
+    name: mergeCraft second OpenCode Go review
+    outputs:
+      reviewer: ${{ steps.gate.outputs.reviewer }}
+    needs: [primary, sdk, wait-for-ci]
+    if: >-
+      !cancelled() &&
+      needs.sdk.result == 'success' &&
+      needs.sdk.outputs.unavailable == 'true' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      checks: write
+    env:
+      HAS_AUTH: ${{ secrets.OPENCODE_GO_API_KEY_2 != '' }}
+      # The last reviewer: with no verdict here, the gate fails closed.
+      HAS_BACKUP_AUTH: 'false'
+      # The primary's approval check carries the same run id and attempt. Only
+      # a check started after that review ended can answer for this one.
+      REVIEW_SINCE: ${{ needs.sdk.outputs.started }}
+      MERGECRAFT_CI_WAIT_STATE: ${{ needs.wait-for-ci.outputs.state }}
+      MERGECRAFT_CI_FAILED_COUNT: ${{ needs.wait-for-ci.outputs.failed_count }}
+      CI_STATE: ${{ needs.wait-for-ci.outputs.state }}
+      CI_FAILED_COUNT: ${{ needs.wait-for-ci.outputs.failed_count }}
+    steps:
+      - name: Require the second key
+        id: second_key
+        run: |
+          if [ "${HAS_AUTH}" != "true" ]; then
+            echo "::error title=mergeCraft review did not run::DeepSeek and OpenAI are unavailable, and OPENCODE_GO_API_KEY_2 is not set. Re-run all jobs once a reviewer is available."
+            exit 1
+          fi
+          test -n "${REVIEW_SINCE}"
+      - *trusted_checkout
+      - *base_ref
+      - *review_prompt
+      - name: mergeCraft PR review
+        id: mergecraft
+        continue-on-error: true
+        # Keep equal to the primary review's pin.
+        uses: alexhawat/mergeCraft@c63574a2e92b8f4692b9b1a956d940f99bc1babb # read_diff, image b68a714f
+        with: *review_inputs
+        env:
+          MERGECRAFT_ACTION_SHA: c63574a2e92b8f4692b9b1a956d940f99bc1babb
+          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY_2 }}
+          LLM_PROVIDER_9_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY_2 }}
+      - *incomplete_notice
+      - *verdict_gate
+      - *coverage_gate
+
+  review:
+    name: mergeCraft review
+    needs: [primary, sdk, secondary]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.draft == false &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # The required check. It passes on exactly one completed review path.
+      - name: Enforce the review result
+        env:
+          PRIMARY_RESULT: ${{ needs.primary.result }}
+          REVIEWER: ${{ needs.primary.outputs.reviewer }}
+          SDK_RESULT: ${{ needs.sdk.result }}
+          SDK_UNAVAILABLE: ${{ needs.sdk.outputs.unavailable }}
+          SDK_VERDICT: ${{ needs.sdk.outputs.verdict }}
+          SECONDARY_RESULT: ${{ needs.secondary.result }}
+          SECONDARY_REVIEWER: ${{ needs.secondary.outputs.reviewer }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "${PRIMARY_RESULT}" = success ] || fail "The primary review job did not pass."
+          case "${REVIEWER}" in
+            primary|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}"; exit 0 ;;
+            sdk) ;;
+            *) fail "Missing primary review decision" ;;
+          esac
+          [ "${SDK_RESULT}" = success ] || fail "The OpenAI backup did not pass."
+          if [ "${SDK_UNAVAILABLE}" != true ]; then
+            [ "${SDK_VERDICT}" = success ] || fail "Missing OpenAI backup verdict"
+            echo "Review path: OpenAI backup"
+            exit 0
+          fi
+          [ "${SECONDARY_RESULT}" = success ] || fail "The second OpenCode Go review did not pass."
+          case "${SECONDARY_REVIEWER}" in
+            primary|ignored|policy) echo "Review path: second OpenCode Go key (${SECONDARY_REVIEWER})" ;;
+            *) fail "Missing second OpenCode Go review decision" ;;
+          esac
