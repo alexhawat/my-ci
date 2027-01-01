@@ -271,8 +271,9 @@ async def test_scheduler_pause_and_live_parallel_limit(tmp_path):
     c.execute_run = execute
     task = asyncio.create_task(c.schedule())
     try:
-        await asyncio.sleep(0.1)
-        assert len(started) == 2
+        async with asyncio.timeout(5):
+            while len(started) < 2:  # noqa: ASYNC110  (observes the scheduler loop from outside)
+                await asyncio.sleep(0.05)
         c.store.save_settings({**settings, "paused": True})
         release.set()
         await asyncio.sleep(1.1)

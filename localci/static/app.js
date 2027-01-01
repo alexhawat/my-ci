@@ -1639,6 +1639,8 @@ async function loadExecution() {
 }
 let updateActive = false;
 let pendingRelease;
+let updateSourceChosen = false;
+const updateBranch = () => $('update-from-branch').checked ? $('update-branch').value : '';
 const updatePoll = createPoller(readUpdate, {
   // A brief disconnect is expected during a restart. Retry once at normal cadence.
   firstRetry: 5000,
@@ -1656,12 +1658,25 @@ function loadUpdate() {
 const shortSha = sha => sha ? sha.slice(0,7) : 'unknown';
 async function readUpdate() {
   if (currentView !== 'execution') return;
-  const data = await api('/update');
+  const branch = updateBranch();
+  const data = await api('/update' + (branch ? '?branch=' + encodeURIComponent(branch) : ''));
+  if (branch !== updateBranch()) return readUpdate();  // The source changed while this was loading.
+  if (!updateSourceChosen) {
+    // Start from the source of the last update, so a deployment that follows a branch stays on it.
+    updateSourceChosen = true;
+    const last = data.update?.release?.branch;
+    if (last) {
+      $('update-from-branch').checked = true;
+      $('update-branch').value = last;
+      $('update-branch').disabled = false;
+      return readUpdate();
+    }
+  }
   const u=data.update||{}, latest=data.latest||{}, active=['requested','running'].includes(u.state);
   const current=data.current?`<code>${esc(shortSha(data.current))}</code>`:'an unrecorded build';
-  const upstream=latest.sha?`<a href="${esc(latest.url)}" target="_blank" rel="noreferrer"><code>${esc(shortSha(latest.sha))}</code></a> ${esc(latest.tag)} · ${date(latest.date)}`:esc(latest.error||'unknown');
+  const upstream=latest.sha?`<a href="${esc(latest.url)}" target="_blank" rel="noreferrer"><code>${esc(shortSha(latest.sha))}</code></a>${latest.tag?' '+esc(latest.tag):''} · ${date(latest.date)}`:esc(latest.error||'unknown');
   const upToDate=Boolean(data.current&&latest.sha&&data.current===latest.sha);
-  $('update-versions').innerHTML=`Running ${current}. Latest release from ${esc(latest.repo||'upstream')}: ${upstream}.${upToDate?' This deployment is up to date.':''}`;
+  $('update-versions').innerHTML=`Running ${current}. Latest ${branch?`commit on ${esc(branch)}`:'release'} from ${esc(latest.repo||'upstream')}: ${upstream}.${upToDate?' This deployment is up to date.':''}`;
   const status={
     requested:`Update requested ${date(u.requested)}. New runs are paused until it finishes; waiting for ${data.active_runs} active run${data.active_runs===1?'':'s'} to finish.`,
     running:`Updating since ${date(u.started)}: pulling, rebuilding and restarting my-ci. The dashboard disconnects for about a minute.`,
@@ -1671,9 +1686,11 @@ async function readUpdate() {
   }[u.state];
   $('update-status').innerHTML=[status,data.unavailable&&!active?esc(data.unavailable):''].filter(Boolean).join(' ');
   const {repo,tag,sha,dashboard,executor}=latest;
-  pendingRelease=repo&&tag&&sha&&dashboard&&executor?{repo,tag,sha,dashboard,executor,from:data.current}:null;
+  if (branch) pendingRelease=repo&&sha&&latest.branch===branch?{repo,branch,sha,from:data.current}:null;
+  else pendingRelease=repo&&tag&&sha&&dashboard&&executor?{repo,tag,sha,dashboard,executor,from:data.current}:null;
   $('update-now').disabled=active||Boolean(data.unavailable)||upToDate||!pendingRelease;
-  $('update-now').textContent=upToDate?'Up to date':'Update to release';
+  $('update-now').textContent=upToDate?'Up to date':branch?`Update to latest ${branch}`:'Update to release';
+  $('update-from-branch').disabled=active; $('update-branch').disabled=active||!branch;
   $('update-cancel').hidden=u.state!=='requested';
   $('update-log-box').hidden=!u.log; $('update-log').textContent=u.log||'';
   updateActive = active;
@@ -2202,9 +2219,16 @@ $('all-runs').addEventListener('click', async event => {
 $('execution-form').addEventListener('input',capacityPlan);
 $('update-now').addEventListener('click',async()=>{
   const release=pendingRelease;
-  if(!release||!await confirmAction('Update my-ci',`Install ${release.repo} ${release.tag} at commit ${release.sha}? New runs pause until the dashboard and worker restart. Verify your backup first.`)) return;
+  if(!release||!await confirmAction('Update my-ci',`Install ${release.repo} ${release.tag||`branch ${release.branch}`} at commit ${release.sha}?${release.branch?' This commit is built on this host and is not a release.':''} New runs pause until the dashboard and worker restart. Verify your backup first.`)) return;
   try {await api('/update',{method:'POST',body:JSON.stringify(release)}); notice('');} catch(error) {notice(error.message);}
   await loadUpdate();
+});
+for (const id of ['update-from-branch', 'update-branch']) $(id).addEventListener('change', () => {
+  updateSourceChosen = true;
+  pendingRelease = null;  // Never confirm the previous source's candidate.
+  $('update-now').disabled = true;
+  $('update-branch').disabled = !$('update-from-branch').checked;
+  loadUpdate();
 });
 $('update-cancel').addEventListener('click',async()=>{
   try {await api('/update',{method:'DELETE'}); notice('');} catch(error) {notice(error.message);}

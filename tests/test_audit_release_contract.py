@@ -38,6 +38,31 @@ def test_refusals(ref, protected, source, tested):
         validate(ref, protected, source, tested)
 
 
+@pytest.mark.parametrize(
+    "version,locked,valid",
+    [
+        ("0.0.1a", "0.0.1a0", True),
+        ("1.2.3rc2", "1.2.3rc2", True),
+        ("1.2.3", "1.2.3", True),
+        ("0.0.1a", "0.0.1a", False),
+        ("1.2.3-alpha", "1.2.3a0", False),
+    ],
+)
+def test_pre_release_versions(tmp_path, monkeypatch, version, locked, valid):
+    from scripts.release_contract import validate
+
+    monkeypatch.chdir(tmp_path)
+    Path("pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
+    Path("uv.lock").write_text(f'[[package]]\nname = "localci"\nversion = "{locked}"\n')
+    notes = "".join(f"### {t}\n\nText.\n" for t in ("Upgrade", "Data compatibility", "Rollback"))
+    Path("CHANGELOG.md").write_text(f"## v{version}\n\n{notes}")
+    if valid:
+        assert validate(f"refs/tags/v{version}", "true", SHA, SHA).startswith(f"## v{version}")
+    else:
+        with pytest.raises(ValueError):
+            validate(f"refs/tags/v{version}", "true", SHA, SHA)
+
+
 def test_release_workflow():
     workflow = yaml.load(Path(".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"] == {"push": {"tags": ["v*"]}}

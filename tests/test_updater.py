@@ -54,6 +54,11 @@ def test_deployment_comes_from_the_worker_compose_labels(monkeypatch):
         "socket": "/run/docker.sock",
     }
     assert updater.deployment({"Config": {"Labels": {}}})[0] is None
+    files = [f"{DIRECTORY}/compose.yaml", f"{DIRECTORY}/compose.lightweight.yaml"]
+    overlay = inspect(**{"com.docker.compose.project.config_files": ",".join(files)})
+    assert updater.deployment(overlay)[0]["files"] == files
+    custom = inspect(**{"com.docker.compose.project.config_files": f"{files[0]},{DIRECTORY}/custom.yaml"})
+    assert "standard compose.yaml" in updater.deployment(custom)[1]
     outside = inspect(**{"com.docker.compose.project.config_files": "/etc/compose.yaml"})
     assert "inside the project directory" in updater.deployment(outside)[1]
     assert "socket" in updater.deployment({**inspect(), "Mounts": []})[1]
@@ -236,7 +241,7 @@ def worker_online(controller, unavailable=""):
                     "heartbeat": time.time(),
                     "version": "a" * 40,
                     "update_unavailable": unavailable,
-                    "update_protocol": 1,
+                    "update_protocol": updater.PROTOCOL,
                 }
             ),
         ),
@@ -341,3 +346,67 @@ def test_moved_release_requires_a_new_confirmation(client):
     assert http.post("/api/update", json=CONFIRM).status_code == 409
     assert updater.load(controller.store) == {}
     controller.github.request.assert_awaited_with("GET", "repos/example/project/releases/latest")
+
+
+def test_a_branch_candidate_is_exact_and_limited_to_offered_branches():
+    branch = {"repo": RELEASE["repo"], "branch": "test", "sha": "c" * 40}
+    updater.validate(branch)
+    for bad in (
+        {"branch": "feature"},
+        {"branch": None},
+        {"repo": "example/other"},
+        {"sha": "c" * 7},
+        {"tag": "v1.2.3"},
+    ):
+        with pytest.raises(ValueError):
+            updater.validate({**branch, **bad})
+
+
+@pytest.mark.parametrize("tag,valid", [("v0.0.1a", True), ("v1.2.3rc1", True), ("v0.0.1x", False)])
+def test_pre_release_tags(tag, valid):
+    if valid:
+        updater.validate({**RELEASE, "tag": tag})
+    else:
+        with pytest.raises(ValueError):
+            updater.validate({**RELEASE, "tag": tag})
+
+
+def test_update_from_a_branch_confirms_its_latest_commit(client):
+    http, controller = client
+    worker_online(controller)
+    tips = {"main": "a" * 40, "test": "b" * 40}
+
+    async def request(method, path):
+        sha = tips[path.removeprefix("repos/example/project/commits/")]
+        return {"sha": sha, "commit": {"committer": {"date": "2026-11-20T10:00:00Z"}}}
+
+    controller.github.request = AsyncMock(side_effect=request)
+    latest = http.get("/api/update?branch=test").json()["latest"]
+    assert latest["branch"] == "test" and latest["sha"] == tips["test"] and "tag" not in latest
+    # Sources are cached separately.
+    assert http.get("/api/update?branch=main").json()["latest"]["sha"] == tips["main"]
+    assert http.get("/api/update?branch=test").json()["latest"]["sha"] == tips["test"]
+    assert controller.github.request.await_count == 2
+    assert http.get("/api/update?branch=feature").status_code == 422
+
+    confirm = {"repo": "example/project", "branch": "test", "sha": tips["test"], "from": "a" * 40}
+    assert http.post("/api/update", json={**confirm, "branch": "feature"}).status_code == 400
+    assert http.post("/api/update", json={**confirm, "branch": ["test"]}).status_code == 400
+    assert http.post("/api/update", json={**confirm, "sha": "f" * 40}).status_code == 409
+    # The running revision is already the tip of main.
+    assert (
+        http.post("/api/update", json={**confirm, "branch": "main", "sha": tips["main"]}).status_code == 409
+    )
+    tips["test"] = "d" * 40
+    assert http.post("/api/update", json=confirm).status_code == 409
+    confirm["sha"] = tips["test"]
+    state = http.post("/api/update", json=confirm).json()["update"]
+    assert state["state"] == "requested"
+    assert state["release"] == {"repo": "example/project", "branch": "test", "sha": tips["test"]}
+
+
+def test_an_unreadable_branch_offers_no_update(client):
+    http, controller = client
+    worker_online(controller)
+    controller.github.request = AsyncMock(side_effect=RuntimeError("HTTP 404"))
+    assert "test branch" in http.get("/api/update?branch=test").json()["latest"]["error"]
