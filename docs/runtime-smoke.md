@@ -52,3 +52,30 @@ contain credentials and is discarded. Investigate failures with synthetic
 fixtures on a new isolated VM. To roll back, disable the schedule, drain and
 destroy the pool and revoke the test credential. The manual procedures in
 TESTING.md remain available.
+
+## Check a redacted receipt
+
+After verifying [main protections](repository-security.md), collect evidence
+for one scheduled run and attempt. Record its Actions URL separately. Use
+the JSON shape of the `smoke` fixture in
+[the readiness tests](../tests/test_audit_ci_readiness.py) with the
+`--smoke` option in the main protection check. Supply only metadata.
+
+- Obtain `job` from GitHub and `admission` independently from the provisioner.
+  Each must identify repository, workflow path, event, ref, sha, run_id,
+  attempt, job_id, runner_id, labels and environment. Verify `trusted_sha`
+  against the protected main revision at scheduling time.
+- Set `branches` to the allowed environment branches and `token_scopes` to
+  the scopes containing the RUNTIME_SMOKE_TOKEN name. Expect only main and
+  runtime-smoke respectively. Check for inherited access. Never copy values.
+- Require completed status and success conclusion for both job and run.
+  Copy the two nested Docker PASS lines, four script PASS lines and cleanup
+  PASS in order into `stages`. Reject any failure, skip or truncated log.
+- From the independent VM lifecycle record, verify `admitted_before_steps`,
+  `ephemeral`, `jobs_on_vm` (only the assigned ID), `deregistered` and
+  `destroyed` including disks. An empty runner list proves none of these.
+
+The comparison checks the supplied evidence only. Keep activation pending
+until an operator confirms the source records for the same attempt. On
+failure drain the pool, deregister the runner, destroy the VM and disks,
+revoke the test credential and verify disposal before another schedule.

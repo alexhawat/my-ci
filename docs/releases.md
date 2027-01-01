@@ -1,6 +1,8 @@
 # Versioned releases
 
-The first release is v0.0.1a. Before tagging, confirm the schema version and
+Before tagging, confirm the target with
+`uv run --frozen python -c 'from localci.store import SCHEMA_VERSION; print(SCHEMA_VERSION)'`.
+For schema 17, check the schema 14 identity migration, schema 15 key separation and
 [encrypted backup recovery](../README.md#backup-and-recovery), configure the GitHub
 allowlist with verified id:NUMBER or org:NAME entries and rehearse recovery of legacy login-only
 accounts with a separate administrator. Never infer ownership from a reused
@@ -11,13 +13,15 @@ workflow publishes it as a normal GitHub release, so the dashboard offers it as 
 
 ## Producer checklist
 
-1. Set the same new X.Y.Z in pyproject.toml and the editable localci entry in
-   uv.lock. Add one matching vX.Y.Z section in CHANGELOG.md with Upgrade,
+1. For a new candidate set the same new X.Y.Z (including any suffix) in pyproject.toml and the editable localci entry in
+   uv.lock (uv normalizes a bare alpha suffix to a0). Add one matching vX.Y.Z section in CHANGELOG.md with Upgrade,
    Data compatibility and Rollback headings. Run the rehearsal below.
 2. Before allowing tag creation, protect main and v* tags. Limit tag creation
    to release maintainers, prohibit updates and deletion, and restrict the
    release environment to these tags with independent required approval.
-   Check repository package access and Actions permissions. These are separate
+   Enable prevention of self-review. Inspect the creation bypass list and
+   ensure that update and deletion rules have no bypass actors.
+   Check Actions write access to **both** packages before approving. These are separate
    operator actions. This change enables none of those settings.
 3. Only after required CI passes on the exact main tip, a maintainer may create
    a fresh protected vX.Y.Z tag there. Review the tag's resolved commit,
@@ -36,15 +40,13 @@ workflow publishes it as a normal GitHub release, so the dashboard offers it as 
 ## Local rehearsal without publication
 
 Use a clean checkout, Python 3.12 or newer, uv and Docker Compose with
-support for the !reset YAML tag. The protected flag below is simulated
+support for the !reset YAML tag. The protected flag and digest values are simulated
 only for the validator. No tag, login, registry write or release is needed.
 
 ```sh
 uv sync --frozen
-sha=$(git rev-parse HEAD)
-GITHUB_REF=refs/tags/v0.0.1a GITHUB_REF_PROTECTED=true GITHUB_SHA="$sha" TESTED_SHA="$sha" \
-  uv run --frozen python scripts/release_contract.py
-uv run --frozen pytest -q tests/test_audit_release_contract.py
+uv run --frozen --offline python scripts/verify_release.py --offline example/project "$(git rev-parse HEAD)"
+uv run --frozen pytest -q tests/test_audit_release_contract.py tests/test_audit_release_recovery.py
 ```
 
 The test serves synthetic manifest responses on loopback, renders both
@@ -65,7 +67,45 @@ for target in dashboard executor; do
 done
 ```
 
+## Read-only publication checks
+
+Before main advances, use a clean checkout of the exact approved commit.
+Supply its independently recorded full SHA and repository name. Use an
+authenticated GitHub CLI with read access to rulesets, environments, runs
+and release assets. The registry check always uses anonymous pull access.
+
+```sh
+uv run --frozen python scripts/verify_release.py "${REPOSITORY:?}" "${TESTED_SHA:?}"
+```
+
+Record the tag object and peeled SHA, CI and release run URLs, release URL,
+image digests, approval and rehearsal results. The verifier checks the
+versioned notes and release.env as data, hashes the public image manifests
+and configurations, checks source and revision labels and renders Compose.
+It does not start services. Review tag creation bypass actors manually.
+
+- **verified (0)** requires successful main CI and protected publication.
+- **unpublished (2)** means no matching tag was found.
+- **failed (1)** includes missing or inaccessible evidence, moved main,
+  a tag without a complete release, and retries whose approval history
+  cannot be attributed to an individual attempt. The policy check recognizes
+  active tag rules for all tags, v* or the exact tag with no exclusions and
+  a single release environment tag policy for v* or the exact tag.
+
+If one push succeeds and the other is denied, preserve the run and original
+digest. Stop deployment, review package permissions and use a new version.
+Never overwrite a partial upload or move a published tag. A published alpha
+also consumes its version. Rehearse the following update and rollback on a
+disposable deployment before production use.
+
 ## Upgrade and recovery
+
+Follow the [offline restore rehearsal](reference/operations.md#backup-and-recovery).
+The snapshot number is the incoming schema plus one, even across skipped
+migrations. For schema 17, verify version 15 in `localci.pre-v16.sqlite`
+or version 16 in `localci.pre-v17.sqlite`. A stale file blocks creation.
+Use a separately verified backup even if the name matches. Cross-schema
+changes require a manual upgrade. The dashboard refuses them.
 
 The default compose.yaml still builds from source. For a published release,
 verify release.env against the approved release notes and checked-out

@@ -404,18 +404,18 @@ def create_app(root: Path = ROOT, *, background: bool = False) -> FastAPI:
 
     @app.get("/api/repos/{owner}/{repo}/workflow-audit")
     async def workflow_audit_get(owner: str, repo: str):
-        name = repo_name(owner, repo)
+        name = await asyncio.to_thread(repo_name, owner, repo)
         from localci.workflow_audit import load_cached
         from localci.workflow_audit_fetch import audit_repository
 
-        cached = load_cached(controller.store, name)
+        cached = await asyncio.to_thread(load_cached, controller.store, name)
         if cached:
             return cached
         return await audit_repository(controller, name)
 
     @app.post("/api/repos/{owner}/{repo}/workflow-audit")
     async def workflow_audit_refresh(owner: str, repo: str):
-        name = repo_name(owner, repo)
+        name = await asyncio.to_thread(repo_name, owner, repo)
         from localci.workflow_audit_fetch import audit_repository
 
         return await audit_repository(controller, name)

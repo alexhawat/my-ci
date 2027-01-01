@@ -9,7 +9,10 @@ CREATED_BY_SCRIPT = {"select-visible-runs"}
 
 
 def test_every_element_app_js_looks_up_is_in_index_html():
-    script = (STATIC / "app.js").read_text()
+    script = "\n".join(
+        (STATIC / name).read_text()
+        for name in ("app.js", "dashboard-analytics.mjs", "dashboard-workflows.mjs")
+    )
     page = (STATIC / "index.html").read_text()
     wanted = set(re.findall(r"\$\('([A-Za-z0-9_-]+)'\)", script))
     present = set(re.findall(r'\bid="([^"]+)"', page))
