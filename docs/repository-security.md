@@ -55,9 +55,18 @@ scope, so these properties matter:
   read check-runs. The primary job writes reviews and checks. The SDK job
   can read contents and publish a pull request review.
 - **Dependabot pull requests are gated by CI only.** When GitHub identifies
-  `dependabot[bot]` as the pull request author, the mergeCraft jobs are
-  skipped. GitHub accepts the skipped `mergeCraft review` job as a required
-  check, and `CI gate` must still pass.
+  `dependabot[bot]` as the pull request author, the review jobs are skipped.
+  The `mergeCraft review` job still runs and passes with a notice that nothing
+  was reviewed, and `CI gate` must still pass.
+- **The required job is never skipped.** GitHub counts a skipped required check
+  as passing, so `mergeCraft review` runs even when the jobs before it were
+  skipped or the run was cancelled. A draft pull request gets a failing
+  `mergeCraft review` until it is marked ready and its review completes. A
+  cancelled run fails unless its review had already finished.
+- **A manual run does not report the required check.** Starting the workflow by
+  hand (`workflow_dispatch`) reports `mergeCraft manual review` on the chosen
+  branch instead. It fails when the review step fails, but passing it does not
+  mean there were no findings. It never counts toward merging.
 - **DeepSeek's verdict is final when it reports blockers.** The backup runs
   for same-repository PRs when the OpenCode Go key is absent or the primary
   review fails to produce a verdict because of a provider or runtime error.

@@ -2,8 +2,8 @@
 #
 # Adapted from examples/workflows/mergecraft-hardened.yml at mergeCraft v0.1.0a6.
 # Local changes: the Action pin, the primary DeepSeek reviewer and OpenAI
-# Agents SDK fallback, CI_JOB_PREFIX, job-level skips for Dependabot,
-# and a gate that fails closed when a review produced no result.
+# Agents SDK fallback, CI_JOB_PREFIX, no review for Dependabot, and a gate
+# that fails closed when a review produced no result.
 # Repository access rules are in docs/repository-security.md.
 #
 # Auto-reviews PRs on open / ready / new commits, posting inline comments plus a
@@ -221,11 +221,11 @@ jobs:
   primary:
     name: mergeCraft primary review
     outputs:
-      reviewer: ${{ steps.gate.outputs.reviewer || steps.skipped.outputs.reviewer || (github.event_name == 'workflow_dispatch' && 'manual') }}
+      reviewer: ${{ steps.gate.outputs.reviewer || steps.skipped.outputs.reviewer || (github.event_name == 'workflow_dispatch' && steps.mergecraft.outcome == 'success' && 'manual') }}
     needs: wait-for-ci
-    # `always()` keeps the required check reporting even if the (fail-open) wait
-    # job errors out on a runner fault. GitHub accepts a skipped job for the
-    # required check, so Dependabot PRs can proceed once the CI gate passes.
+    # `always()` runs the review even if the (fail-open) wait job errors out on
+    # a runner fault. Drafts and Dependabot PRs are not reviewed; the `review`
+    # job decides what the required check reports for them.
     if: >-
       always() &&
       (github.event_name == 'workflow_dispatch' ||
@@ -778,20 +778,23 @@ jobs:
       - *coverage_gate
 
   review:
-    name: mergeCraft review
+    # A manual run reviews no pull request, so it must not report the required
+    # name on the branch head.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'mergeCraft manual review' || 'mergeCraft review' }}
     needs: [primary, sdk, secondary]
-    if: >-
-      !cancelled() &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.draft == false &&
-        github.event.pull_request.user.login != 'dependabot[bot]'))
+    # Never skip this job: GitHub counts a skipped required check as passing.
+    # Drafts and cancelled runs must fail, and Dependabot PRs pass in the step.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      # The required check. It passes on exactly one completed review path.
+      # The required check. It passes on exactly one completed review path, or
+      # for a Dependabot PR, which only CI gates.
       - name: Enforce the review result
         env:
+          IS_DEPENDABOT: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+          IS_DRAFT: ${{ github.event.pull_request.draft == true }}
           PRIMARY_RESULT: ${{ needs.primary.result }}
           REVIEWER: ${{ needs.primary.outputs.reviewer }}
           SDK_RESULT: ${{ needs.sdk.result }}
@@ -802,6 +805,11 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
+          if [ "${IS_DEPENDABOT}" = true ]; then
+            echo "::notice title=mergeCraft not reviewed::Dependabot pull requests are gated by CI only."
+            exit 0
+          fi
+          [ "${IS_DRAFT}" != true ] || fail "Draft pull requests are not reviewed. Mark this one ready for review to start one."
           [ "${PRIMARY_RESULT}" = success ] || fail "The primary review job did not pass."
           case "${REVIEWER}" in
             primary|ignored|policy|skipped|manual) echo "Review path: ${REVIEWER}"; exit 0 ;;
