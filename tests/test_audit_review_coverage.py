@@ -23,9 +23,14 @@ def test_hosted_review_uses_observable_reads_and_trusted_policy():
     assert action["with"]["model_pin"] == "enabled"
     (provider,) = config["providers"]
     assert provider["label"] == model.split("/")[0]
-    key = "${{ secrets.OPENCODE_GO_API_KEY }}"
+    key = (
+        "${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2"
+        " || secrets.OPENCODE_GO_API_KEY }}"
+    )
     assert action["env"][f"LLM_PROVIDER_{provider['envIndex']}_API_KEY"] == key
-    assert "secrets.OPENCODE_GO_API_KEY != ''" in primary["env"]["HAS_AUTH"]
+    assert action["env"]["OPENCODE_GO_API_KEY"] == key
+    either = "(secrets.OPENCODE_GO_API_KEY != '' || secrets.OPENCODE_GO_API_KEY_2 != '') && ("
+    assert either in primary["env"]["HAS_AUTH"]
     assert not any("ANTHROPIC" in name for name in action["env"])
     assert action["with"]["shell"] == action["with"]["push"] == "disabled"
     assert action["if"] == "env.HAS_AUTH == 'true'"

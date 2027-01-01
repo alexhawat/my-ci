@@ -196,6 +196,66 @@ def test_sdk_publication_gate(tmp_path, verdict, returned, passes):
     assert (subprocess.run(["bash", "-c", publish], env=env).returncode == 0) == passes
 
 
+def usage(**limits):
+    meters = {"rolling": "ok", "weekly": "ok", "monthly": "ok"} | limits
+    return json.dumps({"usage": {name: {"status": status} for name, status in meters.items()}}) + "\n200"
+
+
+OK, USED_UP = usage(), usage(weekly="rate-limited")
+REFUSED = "{}\n403"
+
+
+@pytest.mark.parametrize(
+    "first,second,slot,asked",
+    [
+        (OK, OK, "1", 1),
+        (USED_UP, OK, "2", 2),
+        (usage(rolling="rate-limited"), OK, "2", 2),
+        (usage(monthly="rate-limited"), OK, "2", 2),
+        (REFUSED, OK, "2", 2),
+        ("{}\n401", OK, "2", 2),
+        # Nothing better to move to, so the first key keeps its own fallback.
+        (USED_UP, USED_UP, "1", 2),
+        (USED_UP, REFUSED, "1", 2),
+        (USED_UP, "{}\n500", "1", 2),
+        # An unclear answer about the first key does not move the review.
+        ("{}\n500", OK, "1", 1),
+        ("{}\n200", OK, "1", 1),
+        ("not json\n200", OK, "1", 1),
+        ("unreachable", OK, "1", 1),
+        # With one key there is nothing to choose, and nothing is asked.
+        (USED_UP, None, "1", 0),
+        (None, OK, "2", 0),
+    ],
+)
+def test_review_key_choice(tmp_path, first, second, slot, asked):
+    curl = tmp_path / "curl"
+    curl.write_text(
+        '#!/bin/sh\nread -r header\necho "$*" >> "$CALLS"\n'
+        'case "$header" in *first-key) reply="$FIRST_REPLY" ;; *second-key) reply="$SECOND_REPLY" ;; esac\n'
+        '[ "$reply" != unreachable ] || exit 7\nprintf "%s" "$reply"\n'
+    )
+    curl.chmod(0o755)
+    calls, output = tmp_path / "calls", tmp_path / "output"
+    calls.touch()
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "GITHUB_OUTPUT": str(output),
+        "FIRST_KEY": "first-key" if first else "",
+        "SECOND_KEY": "second-key" if second else "",
+        "FIRST_REPLY": first or "",
+        "SECOND_REPLY": second or "",
+    }
+    script = job_step("primary", "go_key")
+    result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == f"slot={slot}\n"
+    assert calls.read_text().count("/inference/go/v1/usage") == asked
+    # Neither key is printed or passed as a process argument.
+    assert "-key" not in calls.read_text() + output.read_text() + result.stdout.replace("-key is", "")
+
+
 def run_ci_wait(tmp_path, check_runs):
     gh = tmp_path / "gh"
     gh.write_text('#!/bin/sh\nprintf "%s" "$CHECK_RESPONSE"\n')

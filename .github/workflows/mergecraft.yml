@@ -18,7 +18,9 @@
 # review job to let those PRs through with a warning instead (see the comment
 # there).
 #
-# A same-repository PR can use the OpenAI Agents SDK when DeepSeek cannot run.
+# DeepSeek runs on the first OpenCode Go key, or on the second when the first
+# is used up. A same-repository PR can use the OpenAI Agents SDK when DeepSeek
+# cannot run.
 # A completed DeepSeek verdict stays authoritative. The required job fails if
 # neither reviewer can finish or if the effective reviewer reports blockers.
 #
@@ -245,10 +247,10 @@ jobs:
       # Same-repo guard: fork PRs must never receive repository secrets under
       # pull_request_target.
       IS_SAME_REPO: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
-      # Only the primary reviewer receives the OpenCode Go secret. The SDK job
+      # Only the primary reviewer receives the OpenCode Go secrets. The SDK job
       # has its own runner, checkout and credential.
       HAS_SDK_AUTH: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && secrets.OPENAI_API_KEY != '' }}
-      HAS_AUTH: ${{ secrets.OPENCODE_GO_API_KEY != '' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      HAS_AUTH: ${{ (secrets.OPENCODE_GO_API_KEY != '' || secrets.OPENCODE_GO_API_KEY_2 != '') && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
       # What this job concludes when HAS_AUTH is false and no review runs (fork
       # PR, or no provider credential). `fail` (default): the job fails, so a
       # required check never passes unreviewed; fork PRs then need a maintainer
@@ -376,6 +378,59 @@ jobs:
             echo "MERGECRAFT_PROMPT_EOF"
           } >> "${GITHUB_OUTPUT}"
 
+      # One review runs on one key, chosen here. The usage endpoint spends no
+      # allowance. The first key stays selected unless it is missing, or it is
+      # refused or used up while the second still has allowance: an unclear
+      # answer must not move the review. A limit reached during the review is
+      # handled by the SDK backup instead.
+      - name: Choose the OpenCode Go key
+        id: go_key
+        if: env.HAS_AUTH == 'true'
+        env:
+          FIRST_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          SECOND_KEY: ${{ secrets.OPENCODE_GO_API_KEY_2 }}
+        run: |
+          set -uo pipefail
+          # ok | used-up | refused | unknown. The key reaches curl on stdin, so
+          # it is never a process argument.
+          state() {
+            local reply code
+            reply="$(printf 'Authorization: Bearer %s' "$1" | curl -sS --max-time 20 \
+              -A my-ci-review/1.0 -H @- -w '\n%{http_code}' https://opencode.ai/inference/go/v1/usage)" ||
+              { echo unknown; return; }
+            code="${reply##*$'\n'}"
+            case "${code}" in
+              401|403) echo refused ;;
+              200)
+                printf '%s' "${reply%$'\n'*}" | jq -r '
+                  [.usage | .rolling, .weekly, .monthly | .status]
+                  | if any(. == "rate-limited") then "used-up"
+                    elif all(. == "ok") then "ok" else "unknown" end' 2>/dev/null || echo unknown
+                ;;
+              *) echo unknown ;;
+            esac
+          }
+          slot=1
+          if [ -z "${FIRST_KEY}" ]; then
+            slot=2
+            echo "::notice title=OpenCode Go::The first key is not set. Using the second key."
+          elif [ -n "${SECOND_KEY}" ]; then
+            first="$(state "${FIRST_KEY}")"
+            case "${first}" in
+              used-up|refused)
+                second="$(state "${SECOND_KEY}")"
+                if [ "${second}" = ok ]; then
+                  slot=2
+                  echo "::notice title=OpenCode Go::The first key is ${first}. Using the second key."
+                else
+                  echo "::warning title=OpenCode Go::The first key is ${first} and the second is ${second}. Keeping the first key."
+                fi
+                ;;
+              *) echo "The first key is ${first}. Using it." ;;
+            esac
+          fi
+          echo "slot=${slot}" >> "${GITHUB_OUTPUT}"
+
       - name: mergeCraft PR review
         if: env.HAS_AUTH == 'true'
         id: mergecraft
@@ -421,8 +476,8 @@ jobs:
           # mismatch. Keep it equal to the `uses:` ref.
           MERGECRAFT_ACTION_SHA: c63574a2e92b8f4692b9b1a956d940f99bc1babb
           # The registered provider reads slot 9 (see .mergecraft/config.yaml).
-          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
-          LLM_PROVIDER_9_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+          OPENCODE_GO_API_KEY: ${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2 || secrets.OPENCODE_GO_API_KEY }}
+          LLM_PROVIDER_9_API_KEY: ${{ steps.go_key.outputs.slot == '2' && secrets.OPENCODE_GO_API_KEY_2 || secrets.OPENCODE_GO_API_KEY }}
 
       - name: mergeCraft review incomplete (non-fatal)
         if: env.HAS_AUTH == 'true' && steps.mergecraft.outcome != 'success'
