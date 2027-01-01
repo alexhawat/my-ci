@@ -925,3 +925,185 @@ test('M2 cancelling Set key, an empty diff and an external conflict never clear 
     [row.path.split('/').pop(), JSON.parse(row.body).dryRun])).toEqual([['base-pull', true], ['base-pull', true]]);
   await finishDraft(page, m2.analyzer[2]);
 });
+
+const workspace = require('../fixtures/editor-contract/mergecraft/workspace.json');
+
+test('workspace shortcuts focus repository search from the graph and input without losing a dirty reviewer', async ({page}) => {
+  await script(page, 'workspace');
+  const fixture = makeFixture();
+  for (let i = 0; i < 110; i++) {
+    fixture.editor.repos.push({...fixture.editor.repos[0], repo: 'team-' + i + '/atlas', review: i < 2});
+  }
+  await openTab(page, {fixture});
+  const url = page.url();
+  const child = page.frameLocator(editorFrame);
+  const reviewer = child.getByLabel('Reviewer');
+  await reviewer.fill('Backup');
+  await expectGuard(page, true);
+  const search = page.locator('#mergecraft-search');
+  for (const control of [child.getByText('Graph'), reviewer]) {
+    for (const key of ['Control+k', 'Meta+k']) {
+      await control.press(key);
+      await expect(search).toBeFocused();
+      await search.press('Escape');
+      await expect(page.locator(editorFrame)).toBeFocused();
+    }
+  }
+  await reviewer.press('Control+Shift+k');
+  await reviewer.press('Meta+Alt+k');
+  await expect(search).not.toBeFocused();
+  await reviewer.press('Control+k');
+  await expect(search).toBeFocused();
+  await search.fill('team-1/');
+  await expect(page.locator('#mergecraft-count')).toHaveText('1 of 113 repositories');
+  await search.press('ArrowDown');
+  const other = page.locator('[data-mergecraft-repo="team-1/atlas"]');
+  await expect(other).toBeFocused();
+  await other.press('Enter');
+  await page.locator('#confirmation-cancel').click();
+  await expect(other).toBeFocused();
+  await expect(page).toHaveURL(url);
+  await page.locator('#mergecraft-clear').click();
+  await expect(page.locator(`#mergecraft-list [data-mergecraft-repo="${REPO}"]`)).toHaveAttribute('aria-pressed', 'true');
+  await search.press('Escape');
+  await expect(page.locator(editorFrame)).toBeFocused();
+  await expect(reviewer).toHaveValue('Backup');
+  await expectGuard(page, true);
+  expect(editorRequests(fixture).filter(row => row.method !== 'GET')).toEqual([]);
+});
+
+test('workspace dashboard shortcuts ignore IME, conflicting modifiers and cancelled events', async ({page}) => {
+  await openTab(page);
+  const toggle = page.locator('#mergecraft-toggle');
+  const search = page.locator('#mergecraft-search');
+  for (const key of ['Control+k', 'Meta+k']) {
+    await toggle.press(key);
+    await expect(search).toBeFocused();
+    await search.press('Escape');
+    await expect(toggle).toBeFocused();
+  }
+  for (const flags of [{isComposing: true}, {shiftKey: true}, {altKey: true}, {metaKey: true}, {repeat: true}, {cancel: true}]) {
+    await toggle.evaluate((button, init) => {
+      const event = new KeyboardEvent('keydown', {bubbles: true, cancelable: true, key: 'k', ctrlKey: true, ...init});
+      if (init.cancel) event.preventDefault();
+      button.dispatchEvent(event);
+    }, flags);
+    await expect(search).toBeHidden();
+  }
+});
+
+test('workspace handles the M3 recording, rejects extra data and ignores a retired frame', async ({page}) => {
+  await openTab(page);
+  await expectGuard(page, false);
+  const [search, expand, restore] = workspace.requests;
+  const frame = page.locator(editorFrame);
+  const nav = page.locator('#mergecraft-nav');
+  const wasOpen = await nav.isVisible();
+  for (const message of [expand, restore]) {
+    expect(await askEditorHost(page, message)).toEqual({...workspace.success, id: message.id});
+    await expect(nav).toBeVisible({visible: message === restore && wasOpen});
+  }
+  expect(await askEditorHost(page, search)).toEqual(workspace.success);
+  await expect(page.locator('#mergecraft-search')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(frame).toBeFocused();
+  expect((await request(page, 5, 'workspace', {action: 'search', text: 'test'})).error.code).toBe('bad-payload');
+  await expect(nav).toBeHidden();
+  const retired = await frame.evaluateHandle(node => node.contentWindow);
+  await page.locator('#mergecraft-reload').click();
+  await expect.poll(() => frame.evaluate((node, old) => node.contentWindow !== old, retired)).toBe(true);
+  await expectGuard(page, false);
+  await page.evaluate(([source, data]) => window.dispatchEvent(new MessageEvent('message', {source, origin: 'null', data})),
+    [retired, search]);
+  await expect(nav).toBeHidden();
+});
+
+test('workspace focus mode fits rotation, narrow screens and long warnings without replacing the editor', async ({page}) => {
+  const seen = replies(page);
+  await script(page, 'workspace');
+  const fixture = makeFixture();
+  fixture.editor.repos[0].blockers = ['missing-credential: ' + 'LONG_'.repeat(20) + 'API_KEY'];
+  await page.emulateMedia({reducedMotion: 'reduce'});
+  await openTab(page, {fixture});
+  const frame = page.locator(editorFrame);
+  const reviewer = frame.contentFrame().getByLabel('Reviewer');
+  await reviewer.fill('Backup');
+  await expectGuard(page, true);
+  const original = await frame.elementHandle();
+  const focus = page.locator('#mergecraft-focus');
+  const nav = page.locator('#mergecraft-nav');
+  const toggle = page.locator('#mergecraft-toggle');
+  await openExplorer(page);
+  await page.locator(`[data-pin="${REPO}"]`).click();
+  await page.locator('#mergecraft-filter').selectOption('0');
+  await expect(page.locator('#mergecraft-count')).toHaveText('1 of 3 repositories');
+  await expect(focus).toBeVisible();
+  await focus.click();
+  await expect(focus).toHaveText('Exit focus');
+  await expect(nav).toBeHidden();
+  await expect(page.locator('.app-bar')).toBeHidden();
+  for (const [width, height] of [[320,740], [740,320], [768,960], [1280,720], [640,360]]) {
+    await page.setViewportSize({width, height});
+    await expect(focus).toBeInViewport({ratio: 1});
+    await expect(toggle).toBeInViewport({ratio: 1});
+    await expect(frame).toBeInViewport({ratio: 1});
+    expect((await frame.boundingBox()).height).toBeGreaterThan(height * 0.6);
+    await toggle.click();
+    await expect(page.locator('#mergecraft-search')).toBeFocused();
+    expect(await nav.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await toggle.click();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+  await focus.click();
+  await expect(frame).toBeFocused();
+  await expect(nav).toBeVisible();
+  await expect(page.locator('#mergecraft-list h3')).toHaveText(['Pinned', 'Recent', 'Review on']);
+  await expect(page.locator('#mergecraft-filter')).toHaveValue('0');
+  await toggle.click();
+  await focus.click();
+  await focus.click();
+  await expect(nav).toBeHidden();
+  await expect(reviewer).toHaveValue('Backup');
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await expectGuard(page, true);
+  expect(seen.filter(reply => reply.id === 1)).toHaveLength(1);
+});
+
+test('workspace shows separate revisions and contextual help on hover, keyboard and touch', async ({page}, testInfo) => {
+  await script(page, 'dirty-loaded');
+  await openTab(page);
+  const revision = page.locator('#mergecraft-revision');
+  await expect(revision).toContainText('Settings a4ff1559');
+  await expect(revision).toContainText('Base main · cccccccc');
+  await openExplorer(page);
+  const tip = page.locator('#context-help-tip');
+  const pin = page.locator(`[data-pin="${REPO}"]`);
+  if (testInfo.project.use.hasTouch) {
+    await page.locator('.app-bar [data-help-toggle]').tap();
+    await pin.tap();
+    await expect(pin).toHaveAttribute('aria-pressed', 'false');
+  } else {
+    await pin.hover();
+  }
+  await expect(tip).toContainText('this page');
+  await page.keyboard.press('Escape');
+  await page.locator('#mergecraft-search').press('Tab');
+  await expect(tip).toContainText('mode');
+  await page.locator('#mergecraft-clear').press('Tab');
+  await page.locator(`#mergecraft-list [data-mergecraft-repo="${REPO}"]`).focus();
+  await expect(tip).toContainText('missing-credential');
+});
+
+test('workspace focus mode exits on frame loss and stays available with a legacy editor', async ({page}) => {
+  await script(page, 'dirty-loaded');
+  await openTab(page);
+  await expectGuard(page, true);
+  const expand = page.getByRole('button', {name: 'Expand editor'});
+  await expect(expand).toBeVisible();
+  await expand.click();
+  await expect(page.locator('.app-bar')).toBeHidden();
+  await page.locator(editorFrame).evaluate(node => node.remove());
+  await expect(page.locator('.app-bar')).toBeVisible();
+  await expect(page.locator('#mergecraft-focus')).toBeHidden();
+  await expect(page.locator('[data-mergecraft-retry]')).toBeVisible();
+});
