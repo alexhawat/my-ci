@@ -1,3 +1,5 @@
+import {createAnalytics} from './dashboard-analytics.mjs';
+import {createWorkflows} from './dashboard-workflows.mjs';
 import {helpButton} from './context-help.mjs';
 import {confirmAction} from './confirmation.mjs';
 import {dataTable, tableCells} from './table-columns.mjs';
@@ -8,11 +10,11 @@ import {renderActivity, updatePanel} from './activity-view.mjs';
 import {mountDecisionLane} from './decisions.mjs';
 import {destinations, routeFrom, routeHref} from './navigation.mjs';
 import {agentConnections} from './connections.mjs';
-import {allocation, usageDays} from './worker-ui.mjs';
+import {allocation} from './worker-ui.mjs';
 import {effectiveMode, modeFlags, runsLocally, modeLabels, automationState, modeDescription} from './repository-ui.mjs';
 import {logPaths} from './log-paths.mjs';
 import {historyColumns, historyRows} from './history.mjs';
-import {availableForRerun, selectedPRs, retrySelected, stoppableRuns, workflowsToSave} from './selection.mjs';
+import {availableForRerun, selectedPRs, retrySelected, stoppableRuns} from './selection.mjs';
 import * as prLinks from './pr-link.mjs';
 import {createDashboardApi} from './dashboard-api.mjs';
 import {createPoller} from './polling.mjs';
@@ -50,14 +52,13 @@ const defaultRunSort = {key:'created', direction:'desc'};
 const historySort = {...defaultRunSort}, overviewSort = {...defaultRunSort};
 const selectedRuns = new Set();
 let selectionAction = '';
-let currentView = 'overview', workflowChoices = [], workflowsLoaded = false, editor = null;
+let currentView = 'overview';
 const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
 const date = t => t ? new Date(t*1000).toLocaleString(undefined, {dateStyle:'short',timeStyle:'medium'}) : '—';
 const fixed = n => Number(n || 0).toLocaleString(undefined,{maximumFractionDigits:1});
 const memory = n => n ? fixed(n / 2**30)+' GiB' : '—';
 function elapsed(seconds) { if(seconds == null) return '—'; const s=Math.max(0,Math.floor(seconds)); return `${Math.floor(s/60)}m ${s%60}s`; }
-const timingSec = value => value == null ? '—' : elapsed(value);
 function duration(run) {
   if (!run.started) return run.state === 'queued' ? 'Awaiting start' : 'Unmeasured';
   const end = run.finished || (run.state === 'running' ? Date.now()/1000 : null);
@@ -70,6 +71,10 @@ function notice(message) {if($('settings').open){$('settings-error').textContent
 function csrfToken(){const match=document.cookie.match(/(?:^|; )myci_csrf=([^;]+)/);return match?decodeURIComponent(match[1]):'';}
 const client = createDashboardApi({csrfToken, onExpire: endSession});
 const {api} = client;
+const analytics = createAnalytics({
+  get:$, api, esc, fixed, memory, elapsed, dataTable, tableCells, replaceHTML,
+  repositories:() => state.repos,
+});
 async function endSession() {
   client.stop();
   dashboardPoll.stop();
@@ -83,7 +88,7 @@ async function endSession() {
     });
   }
   if (mergecraftData.shell?.dirty || pendingRunLimit !== null ||
-      (editor && $('workflow-yaml').value !== editor.content) ||
+      workflows.hasDraft() ||
       ($('settings').open && (savingRepo || changedGroups().length))) {
     notice('Session ended. Copy your changes before signing in again.');
     if (!await confirmAction('Discard changes and sign in', 'Your session ended. Leaving this tab will discard unsaved changes.')) return;
@@ -111,6 +116,7 @@ function prepareView(name) {
   pendingRunLimit = null;
   renderRunLimit();
   if(currentView==='preferences' && name!=='preferences') {connections.setActive(false);$('app-key').value='';}
+  if (currentView === 'analytics' && name !== 'analytics') analytics.leave();
   currentView = name;
   document.querySelectorAll('.view').forEach(el => el.hidden = el.id !== name);
   document.querySelectorAll('#primary-nav a').forEach(el => {
@@ -133,7 +139,7 @@ async function view(name, repo = null) {
   if (name === 'lanes') return loadLanes();
   if (name === 'mergecraft') await loadMergecraft(repo);
   if (name === 'execution') await loadExecution();
-  if (name === 'analytics') return loadAnalytics();
+  if (name === 'analytics') return analytics.load();
 }
 let prRefreshFailed = false;
 async function loadPRs() {
@@ -1327,7 +1333,7 @@ async function readDashboard(shellOnly) {
   render();
   if (shellOnly) return;
   if (selectedRun && $('run-detail').open) await refreshRun();
-  if (currentView === 'analytics') return loadAnalytics();
+  if (currentView === 'analytics') return analytics.load();
   if (currentView === 'prs' && prMode === 'open') return loadPRs();
   if (currentView === 'lanes') return loadLanes();
 }
@@ -1342,126 +1348,84 @@ function addVariable(name='',value='') {
   row.addEventListener('input',()=>{try{$('repo-vars').value=JSON.stringify(variables(),null,2);}catch{}});
 }
 function variables() {
-  const result={};for(const row of document.querySelectorAll('.variable-row')) {const name=row.querySelector('.variable-name').value.trim(),value=row.querySelector('.variable-value').value;if(!name&&!value)continue;if(!/^[A-Z][A-Z0-9_]*$/.test(name))throw new Error('Variable names use uppercase letters, numbers and underscores.');if(Object.hasOwn(result,name))throw new Error('Duplicate variable: '+name);result[name]=value;}return result;
-}
-async function dependencyCacheSize(name) {
-  const el=$('repo-dependency-cache-size'); if(!el) return;
-  try{const r=await api(`/repos/${name}/dependency-cache`);el.textContent=(r.bytes?` (${(r.bytes/(1024*1024)).toFixed(1)} MiB on disk)`:'')+(r.purge_pending?' (clearing)':'');
-  }catch{el.textContent='';}
+  const result = {};
+  for (const row of document.querySelectorAll('.variable-row')) {
+    const name = row.querySelector('.variable-name').value.trim(),
+      value = row.querySelector('.variable-value').value;
+    if (!name && !value) continue;
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name))
+      throw new Error('Variable names use uppercase letters, numbers and underscores.');
+    if (Object.hasOwn(result, name)) throw new Error('Duplicate variable: ' + name);
+    result[name] = value;
+  }
+  return result;
 }
 async function configure(name) {
-  selectedRepo=state.repos.find(r=>r.name===name);const r=selectedRepo;addedPaths.clear();
-  repoSession++; draftBase=null; immediateActions.clear();
-  $('workflow-audit-refresh').disabled=false;
-  for(const scope of ['ci','review']) $(scope+'-credential-result').textContent='';
-  document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked=true;
-  $('repo-backup-workflow').value=r.config.backup_workflow||'ci.yml';
-  $('repo-backup-delay').value=r.config.backup_delay_minutes??10;
-  $('settings-error').textContent='';$('settings-title').textContent=name;$('repo-hosted-pause').checked=!!r.config.github_actions_pause;showLocalSettings();$('repo-run-bot-prs').checked=!!r.config.run_bot_prs;$('repo-dependency-cache').checked=!!r.config.dependency_cache_enabled;dependencyCacheSize(name);$('repo-publish-workflow-review').checked=!!r.config.publish_workflow_review;$('repo-review').checked=!!r.config.review;$('repo-review-threshold').value=r.config.review_failure_threshold||'major';
-  const reviewPipeline=Array.isArray(r.config.review_pipeline)?r.config.review_pipeline:[];
-  $('repo-mergecraft-summary').textContent=`${reviewersSentence({reviewers:reviewPipeline.length?'my-ci':r.config.review?'base':'none',reviewerCount:reviewPipeline.length})} · ${reviewThresholdLabel(r.config.review_failure_threshold)||'Major or Critical'}`;
-  $('repo-mergecraft-edit').dataset.mergecraftRepo=name;
-  $('repo-mergecraft-edit').href=routeHref('mergecraft',null,name);
-  $('repo-require-previous').checked=!!r.config.require_previous_workflow_success;
-  $('repo-ci-requires-review').checked=!!r.config.ci_requires_review;
-  const merge=r.config.auto_merge||{};$('repo-auto-merge').checked=!!merge.enabled;$('repo-auto-merge-label').value=merge.label||'execution-files';$('repo-auto-merge-prefix').value=merge.path_prefix||'';$('repo-auto-merge-method').value=merge.method||'merge';$('repo-auto-merge-delete-branch').checked=merge.delete_branch??true;$('auto-merge-options').open=!!merge.enabled;$('repo-auto-merge-result').textContent=merge.enabled||r.auto_merge_result?autoMergeSummary(r.auto_merge_result):'';
-  $('repo-github-auth').value=r.config.github_auth||'none';$('repo-parallel').value=r.config.job_parallelism||1;$('repo-timeout').value=(r.config.timeout||7200)/60;$('repo-review-timeout').value=(r.config.review_timeout||3000)/60;$('repo-review-token-ceiling').value=r.config.review_token_ceiling??'';
-  variableRows(r.config.variables||{});$('workflow-options').textContent='Loading workflows…';workflowChoices=[];workflowsLoaded=false;
-  $('add-workflow').open=false;for(const id of ['add-path','add-name','add-yaml','add-file'])$(id).value='';$('add-workflow-result').textContent='';
-  $('base-credentials').open=false;
-  resetLanes(r);loadLaneChoices(r);
-  renderSecrets();credentialChoices();showLocalSettings();draftBase=Object.fromEntries(Object.entries(readDraft()).map(([key,value])=>[key,JSON.stringify(value)]));updateDraft();$('settings').showModal();
-  await loadWorkflowChoices(r.config.workflows||[]);
-  void loadWorkflowAudit();
+  selectedRepo = state.repos.find((r) => r.name === name);
+  const r = selectedRepo;
+  draftBase = null;
+  immediateActions.clear();
+  const loaded = workflows.open(r);
+  for (const scope of ['ci', 'review']) $(scope + '-credential-result').textContent = '';
+  document.querySelector(`input[name="repo-mode"][value="${effectiveMode(r)}"]`).checked = true;
+  $('repo-backup-workflow').value = r.config.backup_workflow || 'ci.yml';
+  $('repo-backup-delay').value = r.config.backup_delay_minutes ?? 10;
+  $('settings-error').textContent = '';
+  $('settings-title').textContent = name;
+  $('repo-hosted-pause').checked = !!r.config.github_actions_pause;
+  $('repo-run-bot-prs').checked = !!r.config.run_bot_prs;
+  $('repo-dependency-cache').checked = !!r.config.dependency_cache_enabled;
+  $('repo-publish-workflow-review').checked = !!r.config.publish_workflow_review;
+  $('repo-review').checked = !!r.config.review;
+  $('repo-review-threshold').value = r.config.review_failure_threshold || 'major';
+  const reviewPipeline = Array.isArray(r.config.review_pipeline) ? r.config.review_pipeline : [];
+  $('repo-mergecraft-summary').textContent =
+    `${reviewersSentence({ reviewers: reviewPipeline.length ? 'my-ci' : r.config.review ? 'base' : 'none', reviewerCount: reviewPipeline.length })} · ${reviewThresholdLabel(r.config.review_failure_threshold) || 'Major or Critical'}`;
+  $('repo-mergecraft-edit').dataset.mergecraftRepo = name;
+  $('repo-mergecraft-edit').href = routeHref('mergecraft', null, name);
+  $('repo-require-previous').checked = !!r.config.require_previous_workflow_success;
+  $('repo-ci-requires-review').checked = !!r.config.ci_requires_review;
+  const merge = r.config.auto_merge || {};
+  $('repo-auto-merge').checked = !!merge.enabled;
+  $('repo-auto-merge-label').value = merge.label || 'execution-files';
+  $('repo-auto-merge-prefix').value = merge.path_prefix || '';
+  $('repo-auto-merge-method').value = merge.method || 'merge';
+  $('repo-auto-merge-delete-branch').checked = merge.delete_branch ?? true;
+  $('auto-merge-options').open = !!merge.enabled;
+  $('repo-auto-merge-result').textContent =
+    merge.enabled || r.auto_merge_result ? autoMergeSummary(r.auto_merge_result) : '';
+  $('repo-github-auth').value = r.config.github_auth || 'none';
+  $('repo-parallel').value = r.config.job_parallelism || 1;
+  $('repo-timeout').value = (r.config.timeout || 7200) / 60;
+  $('repo-review-timeout').value = (r.config.review_timeout || 3000) / 60;
+  $('repo-review-token-ceiling').value = r.config.review_token_ceiling ?? '';
+  variableRows(r.config.variables || {});
+  $('base-credentials').open = false;
+  resetLanes(r);
+  loadLaneChoices(r);
+  renderSecrets();
+  credentialChoices();
+  showLocalSettings();
+  draftBase = Object.fromEntries(
+    Object.entries(readDraft()).map(([key, value]) => [key, JSON.stringify(value)]),
+  );
+  updateDraft();
+  $('settings').showModal();
+  await loaded;
 }
-// Files outside .github/workflows/ added in this dialog, listed until it closes.
-const addedPaths=new Set();
-const sourceLabel={workflows:'GITHUB BASE → LOCAL DOCKER',repository:'REPOSITORY FILE · BASE → LOCAL DOCKER',local:'LOCAL ONLY'};
-const auditStatus = {pass:['success','Pass'],fail:['failure','Fail'],n_a:['none','Not applicable']};
-function renderWorkflowAudit(report) {
-  const panel = $('workflow-audit-score'), table = $('workflow-audit-checks'), status = $('workflow-audit-status');
-  if (!report) {
-    panel.hidden = table.hidden = true;
-    status.textContent = 'No workflow audit yet.';
-    return;
-  }
-  const when = report.audited_at ? date(report.audited_at) : 'unknown time';
-  const ziz = report.zizmor_error ? report.zizmor_error : report.zizmor_available ? `${(report.zizmor_findings || []).length} zizmor finding(s)` : 'zizmor not installed';
-  status.textContent = `Audited ${report.ref || 'default branch'} at ${when} · ${ziz}.`;
-  replaceHTML(panel, `<div><dt>Score</dt><dd>${esc(String(report.score?.percent ?? 0))}%</dd></div><div><dt>Passed</dt><dd>${esc(String(report.score?.passed ?? 0))}</dd></div><div><dt>Failed</dt><dd>${esc(String(report.score?.failed ?? 0))}</dd></div>`);
-  panel.hidden = false;
-  const rows = (report.checks || []).map(check => {
-    const findings = (check.findings || []).slice(0, 3).map(f => `<small>${esc(f.file)}${f.job ? ' · ' + esc(f.job) : ''} — ${esc(f.detail)}</small>`).join('');
-    const extra = check.pinned_ratio != null ? `<small>Pinned ${Math.round(check.pinned_ratio * 100)}% (${check.pinned_count}/${(check.pinned_count||0)+(check.unpinned_count||0)})</small>` : '';
-    const [tone, label] = auditStatus[check.status] || ['none', check.status];
-    return `<tr><td><span class="badge ${esc(tone)}">${esc(label)}</span></td><td>${esc(check.title)}</td><td>${findings}${extra}</td></tr>`;
-  });
-  replaceHTML(table, rows.length ? `<div class="data-table"><table><thead><tr><th>Status</th><th>Check</th><th>Details</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="muted">No checks ran.</p>');
-  table.hidden = false;
-}
-async function loadWorkflowAudit() {
-  const session = repoSession, name = selectedRepo?.name;
-  if (!name) return;
-  $('workflow-audit-status').textContent = 'Loading workflow audit…';
-  $('workflow-audit-score').hidden = $('workflow-audit-checks').hidden = true;
-  try {
-    const report = await api(`/repos/${name}/workflow-audit`);
-    if (session !== repoSession) return;
-    renderWorkflowAudit(report);
-  } catch (error) {
-    if (session !== repoSession) return;
-    $('workflow-audit-status').textContent = error.message || 'Workflow audit failed.';
-  }
-}
-async function refreshWorkflowAudit() {
-  const session = repoSession, name = selectedRepo?.name;
-  if (!name) return;
-  const button = $('workflow-audit-refresh');
-  button.disabled = true;
-  $('workflow-audit-status').textContent = 'Refreshing workflow audit…';
-  try {
-    const report = await api(`/repos/${name}/workflow-audit`, {method:'POST'});
-    if (session !== repoSession) return;
-    renderWorkflowAudit(report);
-  } catch (error) {
-    if (session !== repoSession) return;
-    $('workflow-audit-status').textContent = error.message || 'Workflow audit refresh failed.';
-  } finally {
-    if (session === repoSession) button.disabled = false;
-  }
-}
-async function loadWorkflowChoices(selected) {
-  const session=repoSession, request=++workflowRequest, name=selectedRepo.name, include=[...addedPaths].map(p=>'include='+encodeURIComponent(p)).join('&');
-  try {
-    const choices=await api(`/repos/${name}/workflows${include?'?'+include:''}`);
-    if(session!==repoSession||request!==workflowRequest)return;
-    workflowChoices=choices.filter(w=>!w.review);
-    workflowsLoaded=true;
-    const saved = new Set(selectedRepo.config.workflows || []);
-    const listed = new Set(workflowChoices.map(w => w.path));
-    const rows = workflowChoices.map(w=>{
-      const off=!!w.error || (!w.pr && !saved.has(w.path));
-      const why=w.error?` · ${w.error}`:!w.pr?' · not a PR workflow':'';
-      const version=w.local_version?`${w.source==='local'?'LOCAL ONLY':'LOCAL'} v${w.local_version}`:sourceLabel[w.source]||sourceLabel.workflows;
-      return `<div class="workflow-row"><label class="workflow ${off?'workflow-disabled':''}"><input type="checkbox" name="workflow" value="${esc(w.path)}" ${off?'disabled':''} ${selected.includes(w.path)&&!off?'checked':''}><span>${esc(w.name)}<small>${esc(w.path)} · ${version}${esc(why)}</small><small>${esc((w.jobs||[]).join(' · '))}</small></span></label>${w.error?'':`<button type="button" class="button" data-edit-workflow="${esc(w.path)}">Edit local copy</button>`}</div>`;
-    });
-    for (const path of saved) {
-      if (listed.has(path)) continue;
-      rows.push(`<div class="workflow-row"><label class="workflow"><input type="checkbox" name="workflow" value="${esc(path)}" ${selected.includes(path)?'checked':''}>
-        <span>${esc(path)}<small>Saved workflow missing from discovery. Uncheck to remove it.</small></span></label></div>`);
-    }
-    replaceHTML($('workflow-options'),rows.join('') || '<p class="muted">No CI workflows found. Add one from a YAML file below.</p>');
-    $('variable-names').innerHTML=[...new Set(choices.flatMap(w=>w.variables||[]))].map(v=>`<option value="${esc(v)}"></option>`).join('');credentialChoices();
-  }catch(e){if(session===repoSession && request===workflowRequest) $('workflow-options').textContent=e.message;}
-}
-let repoSession=0, workflowRequest=0, draftBase=null, savingRepo=false;
+let draftBase=null, savingRepo=false;
 const immediateActions = new Set();
+const workflows = createWorkflows({
+  get:$, root:document, api, esc, date, replaceHTML, credentialChoices, notice, confirmAction, updateDraft,
+  confirmPurge:message => confirm(message),
+  saved(action) { immediateActions.add(action); updateDraft(); },
+});
 const repositoryMode = () => document.querySelector('input[name=repo-mode]:checked')?.value || 'off';
 function readDraft() {
   const values = ids => ids.map(id => $(id).type==='checkbox' ? $(id).checked : $(id).value);
   return {
     Mode:repositoryMode(),
-    Workflows:workflowsToSave({saved:selectedRepo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}).slice().sort(),
+    Workflows:workflows.selection().slice().sort(),
     'Dependency cache':values(['repo-dependency-cache']),
     'Backup CI':values(['repo-backup-workflow','repo-backup-delay']),
     Limits:values(['repo-require-previous','repo-parallel','repo-timeout','repo-github-auth','repo-run-bot-prs']),
@@ -1511,64 +1475,22 @@ function showIntegrations() {
 async function mayDiscardRepo() {
   return !savingRepo && (!changedGroups().length || await confirmAction('Discard repository changes','Discard the unsaved repository draft. Credentials and workflow revisions saved separately are already active.'));
 }
-function workflowSource() {return document.querySelector('input[name=workflow-source]:checked').value;}
-function showWorkflowSource() {
-  const source=workflowSource();
-  document.querySelectorAll('[data-workflow-source]').forEach(el=>el.hidden=!el.dataset.workflowSource.split(' ').includes(source));
-  $('add-workflow-result').textContent='';
-}
-function localName(value) {
-  const name=value.trim().split(/[\\/]/).pop().replace(/[^A-Za-z0-9_.-]+/g,'-').replace(/^-+|-+$/g,'');
-  return !name?'':/\.ya?ml$/i.test(name)?name.replace(/\.YA?ML$/i,m=>m.toLowerCase()):name+'.yml';
-}
-async function addWorkflow() {
-  const session=repoSession, repo=selectedRepo, result=$('add-workflow-result'),source=workflowSource(),selected=selectedWorkflows();
-  let path;
-  if(source==='repository'){
-    path=$('add-path').value.trim().replace(/^\/+/,'');
-    if(!/^(?:[A-Za-z0-9_.-]+\/){0,20}[A-Za-z0-9_.-]+\.ya?ml$/.test(path)||path.split('/').some(part=>part==='.'||part==='..')){
-      result.textContent='Enter the path of a .yml or .yaml file in this repository, such as ci/pipeline.yml.';return;
-    }
-    addedPaths.add(path);
-  }else{
-    const file=$('add-file').files[0];
-    if(source==='file'&&!file){result.textContent='Choose a .yml or .yaml file.';return;}
-    if(file&&file.size>200000){result.textContent='Workflow files are limited to 200 KB.';return;}
-    const content=source==='file'?await file.text():$('add-yaml').value;
-    const name=localName($('add-name').value||(file?.name??''));
-    if(!content.trim()){result.textContent='Paste the workflow YAML first.';return;}
-    if(!name||name.length>100){result.textContent='Give the workflow a name of up to 100 characters, such as my-checks.yml.';return;}
-    path='local:'+name;
-    if(session!==repoSession)return;
-    await api(`/repos/${repo.name}/workflow`,{method:'PUT',body:JSON.stringify({path,content,source_ref:source==='file'?`uploaded file ${file.name}`.slice(0,200):'pasted YAML',expected_version:0})});
-  }
-  if(session!==repoSession)return;
-  await loadWorkflowChoices([...selected,path]);
-  if(session!==repoSession)return;
-  const added=workflowChoices.find(w=>w.path===path);
-  if(!added){addedPaths.delete(path);await loadWorkflowChoices(selected);result.textContent=`${path} could not be listed.`;return;}
-  result.textContent=added.error||!added.pr?`${path} was added but cannot run: ${added.error||'it has no on: pull_request trigger'}.`:`Added and selected ${path}. Save repository settings to use it in new runs.`;
-  if(source!=='repository'){immediateActions.add('local workflow');updateDraft();}
-  if(source==='repository'&&!added.error)$('add-path').value='';
-  if(source!=='repository'){for(const id of ['add-name','add-yaml','add-file'])$(id).value='';}
-}
-function selectedWorkflows(){return [...document.querySelectorAll('input[name=workflow]:checked:not(:disabled)')].map(x=>x.value);}
 async function removeCredential(button) {
   const [scope,name]=button.dataset.deleteSecret.split(':');
-  const repo=selectedRepo, session=repoSession, status=$(scope+'-credential-result');
-  if (button.disabled || !await confirmAction('Remove credential',`Remove ${scope.toUpperCase()} credential ${name} from ${repo.name}. This takes effect immediately.`) || session!==repoSession) return;
+  const repo=selectedRepo, session=workflows.session, status=$(scope+'-credential-result');
+  if (button.disabled || !await confirmAction('Remove credential',`Remove ${scope.toUpperCase()} credential ${name} from ${repo.name}. This takes effect immediately.`) || session!==workflows.session) return;
   button.disabled=true;
   try {
     await api(`/repos/${repo.name}/secrets/${scope}/${encodeURIComponent(name)}`,{method:'DELETE'});
     const scoped=scope+':'+name;
     for(const entry of new Set([repo,state.repos.find(r=>r.name===repo.name)])) if(entry) entry.secrets=(entry.secrets||[]).filter(k=>k!==scoped);
-    if(session!==repoSession) return;
+    if(session!==workflows.session) return;
     renderSecrets();credentialChoices();immediateActions.add('credential removal');updateDraft();
     status.textContent=`Removed ${name} from ${repo.name}.`;
     const list=$(scope==='ci'?'secret-list':'review-secret-list');
     (list.querySelector('button') || $(scope==='ci'?'secret-choice':'base-secret-name')).focus();
   } catch(error) {
-    if(session===repoSession) {status.textContent=error.message;button.disabled=false;button.focus();}
+    if(session===workflows.session) {status.textContent=error.message;button.disabled=false;button.focus();}
   }
 }
 function renderSecrets() {
@@ -1582,7 +1504,7 @@ function renderSecrets() {
 }
 function credentialChoices() {
   const old=$('secret-choice').value;
-  const detected=workflowChoices.filter(w=>selectedWorkflows().includes(w.path)).flatMap(w=>w.secrets||[]);
+  const detected=workflows.detectedSecrets();
   const saved=(selectedRepo?.secrets||[]).filter(k=>k.startsWith('ci:')).map(k=>k.split(':')[1]);
   const keys=[...new Set([...detected,...saved])].filter(k=>!['GITHUB_TOKEN','GH_TOKEN'].includes(k));
   $('secret-choice').innerHTML=keys.map(k=>`<option value="${esc(k)}">${esc(k)}</option>`).join('')+'<option value="custom">Custom credential name…</option>';
@@ -1591,23 +1513,6 @@ function credentialChoices() {
 function credentialHelp() {
   const custom=$('secret-choice').value==='custom';
   $('custom-secret-label').hidden=!custom;$('secret-name').required=custom;
-}
-let editorRequest=0;
-async function openEditor(path) {
-  const session=repoSession, repo=selectedRepo, request=++editorRequest;editor=null;$('workflow-save').disabled=$('workflow-reset').disabled=true;
-  $('editor-result').textContent='';$('editor-title').textContent=path;$('workflow-yaml').value='Loading…';$('workflow-editor').showModal();
-  let data;
-  try {data=await api(`/repos/${repo.name}/workflow?path=${encodeURIComponent(path)}`);}
-  catch(e){if(session===repoSession && request===editorRequest)$('editor-result').textContent=e.message;return;}
-  if(session!==repoSession||request!==editorRequest||!$('workflow-editor').open)return;
-  $('workflow-save').disabled=$('workflow-reset').disabled=false;
-  editor={...data,repo:repo.name,expected_version:data.version};renderEditor(data);
-  $('editor-version').innerHTML=`<option value="current">${data.version?'Active local v'+data.version:'Imported GitHub version'}</option>`+data.versions.filter(v=>v.version!==data.version).map(v=>`<option value="${v.version}">Local v${v.version} · ${date(v.created)}</option>`).join('');
-}
-function renderEditor(data) {
-  const local=data.path?.startsWith('local:');$('workflow-yaml').value=data.content;
-  $('editor-source').textContent=local?`Local-only workflow, version ${data.version} · ${data.source_ref}. It exists only on this worker; saving creates a new version for future runs.`:`${data.version?'Local version '+data.version:'GitHub import'} · source commit/ref ${data.source_ref}. Saving creates a new local version for future runs.`;
-  $('workflow-reset').textContent=local?'Delete local workflow':'Use GitHub version again';$('workflow-reset').classList.toggle('danger',local);
 }
 async function openRun(id) {
   selectedRun = id;
@@ -1727,106 +1632,6 @@ function capacityPlan() {
   });
   replaceHTML(panel,dataTable('capacity','<tbody>' + rows.join('') + '</tbody>')+`<p>${constraint.length?'Reduce the proposed '+constraint.join(' and ')+' allocation before saving.':'The proposed allocation fits this host.'}</p><small class="muted">Allocation ceilings apply to new runs. CI and review share each run’s allocation.</small>`);
 }
-let analyticsRequest=0, analyticsData=null, analyticsLoadedAt=0;
-function timingStatsTable(id, rows, emptyText) {
-  if (!rows?.length) return `<p class="muted">${emptyText}</p>`;
-  const body = rows.map(row => {
-    const cells = {
-      label: esc(row.label || row.workflow || row.step || '—'),
-      level: esc(row.level || '—'),
-      samples: esc(row.samples ?? 0),
-      p50: timingSec(row.p50_seconds),
-      p95: timingSec(row.p95_seconds),
-      total: timingSec(row.total_seconds),
-      previous: timingSec(row.previous_p95_seconds),
-      current: timingSec(row.current_p95_seconds),
-      delta: row.delta_seconds == null ? '—' : '+' + timingSec(row.delta_seconds),
-    };
-    return '<tr>' + tableCells(id, cells) + '</tr>';
-  }).join('');
-  return dataTable(id, '<tbody>' + body + '</tbody>');
-}
-function renderTimingAnalytics(timings) {
-  if (!timings) return;
-  const queue = timings.queue || {};
-  const cards = [
-    ['Queue median', timingSec(queue.p50_seconds), 'Worker start − run created'],
-    ['Queue p95', timingSec(queue.p95_seconds), `${queue.samples || 0} samples`],
-    ['Slowest p95', timingSec(timings.slowest_gating?.[0]?.p95_seconds), timings.slowest_gating?.[0]?.label || 'No gating checks'],
-    ['Regressions', String(timings.regressions?.length || 0), 'vs equal prior window'],
-  ];
-  replaceHTML($('analytics-timing-metrics'), cards.map(([label,value,detail]) => `<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
-  replaceHTML($('analytics-timing-slow'), timingStatsTable('timing-slow', timings.slowest_gating, 'No gating check timings in this period.'));
-  replaceHTML($('analytics-timing-regress'), timingStatsTable('timing-regress', timings.regressions, 'No significant slowdowns versus the prior window.'));
-  replaceHTML($('analytics-timing-workflows'), timingStatsTable('timing-workflow', timings.workflows, 'No workflow-level timings recorded.'));
-  replaceHTML($('analytics-timing-jobs'), timingStatsTable('timing-job', timings.jobs, 'No job timings (act events may have been pruned).'));
-  replaceHTML($('analytics-timing-steps'), timingStatsTable('timing-step', timings.steps, 'No step timings (act events may have been pruned).'));
-  $('analytics-timing-note').textContent = timings.note || '';
-}
-function syncAnalyticsRepoOptions(repositories = [], selected) {
-  const select = $('analytics-repo');
-  const value = selected ?? select.value;
-  // A filtered answer names only the selected repository; keep offering the others.
-  const repos = [...new Set([...state.repos.map(repo => repo.name), ...repositories.map(row => row.repo), value].filter(Boolean))].sort();
-  select.innerHTML = '<option value="">All repositories</option>' + repos.map(repo => `<option value="${esc(repo)}">${esc(repo)}</option>`).join('');
-  if (value && repos.includes(value)) select.value = value;
-}
-function usageTable(rows, first) {
-  if(!rows.length)return '<p class="muted">No retained runs in this period.</p>';
-  const id = first === 'day' ? 'daily' : 'usage';
-  const body = rows.map(r => {
-    const cells = {
-      [first]:esc(r[first]), runs:esc(r.runs), success:esc(r.success), failure:esc(r.failure),
-      minutes:fixed(r.minutes), cpu:r.runs && !r.measured_runs ? 'Unmeasured' : fixed(r.cpu_minutes),
-      peak:r.measured_runs ? memory(r.peak_memory_bytes) : '—', coverage:esc(r.measured_runs) + ' / ' + esc(r.runs),
-      unmeasured:esc(r.runs - r.measured_runs), average:r.runs ? fixed(r.minutes / r.runs) : '—',
-    };
-    return '<tr>' + tableCells(id,cells) + '</tr>';
-  }).join('');
-  return dataTable(id,'<tbody>' + body + '</tbody>');
-}
-function renderDailyUsage() {
-  if(!analyticsData) return;
-  const metric=$('analytics-measure').value, cpu=metric==='cpu_minutes';
-  const days=usageDays(analyticsData.daily,analyticsData.days,analyticsLoadedAt),max=Math.max(1,...days.map(d=>d[metric]));
-  const bars=days.map((d,i)=>{
-    const unknown=cpu&&d.runs>0&&!d.measured_runs, height=!d.runs||unknown?3:Math.max(2,d[metric]/max*90);
-    const reading=!d.runs?'No retained runs':unknown?'Unmeasured CPU':fixed(d[metric])+(cpu?' core-min':' min');
-    return `<rect x="${i*10+1}" y="${95-height}" width="8" height="${height}" class="usage-${!d.runs?'empty':unknown?'missing':'measured'}"><title>${esc(d.day)} · ${reading} · ${d.measured_runs} of ${d.runs} runs measured</title></rect>`;
-  });
-  const unit=cpu?'CPU core-minutes':'elapsed minutes';
-  $('analytics-chart').innerHTML=`<svg class="usage-chart" role="img" aria-label="Daily ${unit} in UTC. Values are available in Daily measurements." viewBox="0 0 ${days.length*10} 96" preserveAspectRatio="none">${bars.join('')}</svg><div class="usage-axis"><span>${days[0].day}</span><span>${days.at(-1).day}</span></div><p class="muted">Peak daily scale · ${fixed(max)} ${unit}. Grey marks days with no retained runs.${cpu?' Amber marks runs without CPU samples.':''}</p>`;
-  replaceHTML($('analytics-daily'),usageTable(days,'day'));
-}
-async function loadAnalytics() {
-  const request=++analyticsRequest, days=Number($('analytics-days').value);
-  const repo=$('analytics-repo').value;
-  const live=()=>request===analyticsRequest && currentView==='analytics' && Number($('analytics-days').value)===days && $('analytics-repo').value===repo;
-  if(analyticsData?.days!==days || analyticsData?.repo!==repo){$('analytics-content').hidden=true;$('analytics-status').textContent='Loading usage for the selected period…';}
-  try {
-    const params=new URLSearchParams({days:String(days)});
-    if(repo) params.set('repo', repo);
-    const data=await api('/analytics?'+params);
-    if(!live()||data.days!==days||(data.repo||'')!==repo)return;
-    analyticsData=data;analyticsLoadedAt=Date.now();
-    syncAnalyticsRepoOptions(data.repositories, repo);
-    const t=data.totals;
-    const cards=[['Runs',t.runs,`${t.success} passed · ${t.failure} failed / blocked`],['Run minutes',fixed(t.minutes),'Elapsed across runs'],['CPU core-minutes',t.runs&&!t.measured_runs?'Unmeasured':fixed(t.cpu_minutes),`${t.measured_runs} of ${t.runs} runs sampled`],['Peak memory',t.measured_runs?memory(t.peak_memory_bytes):'—','Largest sampled single-run usage']];
-    replaceHTML($('analytics-metrics'),cards.map(([label,value,detail])=>`<article><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></article>`).join(''));
-    $('analytics-note').textContent=data.measurement;
-    renderDailyUsage();
-    renderTimingAnalytics(data.timings);
-    replaceHTML($('analytics-repos'),usageTable(data.repositories,'repo'));
-    $('analytics-content').hidden=false;
-    const repoLabel=repo?` · ${repo}`:'';
-    $('analytics-status').textContent=`Last ${days===1?'24 hours':days+' days'}${repoLabel} · UTC day buckets`;
-  } catch(error) {
-    if (!live()) return;
-    $('analytics-status').textContent=`${analyticsData?.days===days?'Showing previously loaded '+days+'-day usage. ':''}Could not refresh usage: ${error.message}`;
-    return false;
-  }
-}
-$('analytics-measure').addEventListener('change',renderDailyUsage);
 let timelineRequest = 0, logCursors = [''], logNextPage = null;
 const logSourceLabels = {run:'Workflow', dashboard:'Dashboard', worker:'Worker', update:'Update'};
 const logLevelClasses = {debug:'', info:'running', success:'success', warning:'blocked', error:'error'};
@@ -1995,7 +1800,7 @@ document.addEventListener('click',async e=>{const target=e.target.closest('butto
     await loaded;
   }
   if(target.dataset.run)await navigate(currentView,target.dataset.run,target);
-  if(target.dataset.editWorkflow)await openEditor(target.dataset.editWorkflow);
+  if(target.dataset.editWorkflow)await workflows.openEditor(target.dataset.editWorkflow);
   if(target.dataset.removeVariable){target.closest('.variable-row').remove();updateDraft();}
   if(target.dataset.deleteSecret)await removeCredential(target);
   if(target.dataset.section){const el=$(target.dataset.section);el.tabIndex=-1;el.focus();el.scrollIntoView({block:'start'});}
@@ -2083,11 +1888,6 @@ $('merge-confirm').addEventListener('click', async () => {
 });
 $('search').addEventListener('input',filterRepos);$('pr-search').addEventListener('input',filterPRs);
 $('add-variable').addEventListener('click',()=>addVariable());
-$('repo-dependency-cache-purge')?.addEventListener('click',async()=>{
-  if(!selectedRepo||!confirm(`Clear all dependency cache data for ${selectedRepo.name}?`))return;
-  try{await api(`/repos/${selectedRepo.name}/dependency-cache`,{method:'DELETE'});notice('The worker clears this cache once no run of the repository is in progress.');await dependencyCacheSize(selectedRepo.name);}
-  catch(e){notice(e.message);}
-});
 $('repo-failure-memory-delete').addEventListener('click',async()=>{
   const name=selectedRepo?.name;
   if(!name||!await confirmAction('Delete failure records',`Delete every failure record and review summary of ${name}. Runs, logs and artifacts stay. This cannot be undone.`))return;
@@ -2121,7 +1921,7 @@ $('settings-form').addEventListener('submit',async event=>{
         delete_branch:$('repo-auto-merge-delete-branch').checked,
       },
       github_auth:$('repo-github-auth').value,
-      workflows:workflowsToSave({saved:repo.config.workflows||[],choices:workflowChoices,checked:selectedWorkflows(),loaded:workflowsLoaded}),
+      workflows:workflows.selection(),
       variables:variables(), timeout:Number($('repo-timeout').value)*60,
       review_timeout:Number($('repo-review-timeout').value)*60,
       review_token_ceiling:$('repo-review-token-ceiling').value===''?null:Number($('repo-review-token-ceiling').value),
@@ -2143,48 +1943,26 @@ $('settings-form').addEventListener('submit',async event=>{
   } catch(error){if(!showLaneErrors(error.detail))notice(error.message);}
   finally {savingRepo=false;button.disabled=false;}
 });
-$('secret-choice').addEventListener('change',credentialHelp);$('workflow-options').addEventListener('change',credentialChoices);
+$('secret-choice').addEventListener('change',credentialHelp);
 async function saveCredential(scope,name,valueInput) {
-  const repo=selectedRepo, session=repoSession;
+  const repo=selectedRepo, session=workflows.session;
   await api(`/repos/${repo.name}/secrets`,{method:'PUT',body:JSON.stringify({scope,name,value:valueInput.value})});
-  if(session!==repoSession)return;
+  if(session!==workflows.session)return;
   valueInput.value='';repo.secrets=[...new Set([...repo.secrets,`${scope}:${name}`])];
   const current=state.repos.find(r=>r.name===repo.name);if(current)current.secrets=repo.secrets;
   renderSecrets();credentialChoices();$(scope+'-credential-result').textContent=`Saved ${name} for ${repo.name}.`;
   immediateActions.add('credential');updateDraft();
 }
-$('secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=repoSession;try{await saveCredential('ci',$('secret-choice').value==='custom'?$('secret-name').value:$('secret-choice').value,$('secret-value'));}catch(err){if(session===repoSession)$('ci-credential-result').textContent=err.message;}});
-$('base-secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=repoSession;try{await saveCredential('review',$('base-secret-name').value,$('base-secret-value'));}catch(err){if(session===repoSession)$('review-credential-result').textContent=err.message;}});
+$('secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=workflows.session;try{await saveCredential('ci',$('secret-choice').value==='custom'?$('secret-name').value:$('secret-choice').value,$('secret-value'));}catch(err){if(session===workflows.session)$('ci-credential-result').textContent=err.message;}});
+$('base-secret-form').addEventListener('submit',async e=>{e.preventDefault();const session=workflows.session;try{await saveCredential('review',$('base-secret-name').value,$('base-secret-value'));}catch(err){if(session===workflows.session)$('review-credential-result').textContent=err.message;}});
 $('settings').addEventListener('cancel', async e=>{e.preventDefault();if(await mayDiscardRepo()) $('settings').close();});
-$('settings').addEventListener('close',()=>{repoSession++;draftBase=null;$('secret-value').value='';$('base-secret-value').value='';$('base-secret-name').value='';});
-$('workflow-editor').addEventListener('close',()=>{editorRequest++;editor=null;$('workflow-yaml').value='';});
-$('workflow-save').addEventListener('click',async()=>{const active=editor;if(!active)return;$('workflow-save').disabled=true;try{const result=await api(`/repos/${editor.repo}/workflow`,{method:'PUT',body:JSON.stringify({path:editor.path,content:$('workflow-yaml').value,source_ref:editor.source_ref,expected_version:editor.expected_version})});if(editor!==active)return;immediateActions.add('workflow revision');updateDraft();editor.expected_version=result.version;editor.version=result.version;editor.content=$('workflow-yaml').value;renderEditor(editor);$('editor-version').options[0].textContent='Active local v'+result.version;$('editor-version').value='current';$('editor-result').textContent=`Saved local v${result.version}. GitHub is unchanged. New runs will use this version when the workflow is selected.`;await loadWorkflowChoices(selectedWorkflows());}catch(e){if(editor===active)$('editor-result').textContent=e.message;}finally{if(editor===active)$('workflow-save').disabled=false;}});
-$('workflow-reset').addEventListener('click',async()=>{
-  const active=editor, session=repoSession;
-  if(!active)return;
-  const local=active.path.startsWith('local:');
-  if(local && !await confirmAction('Delete local workflow',`Delete ${active.path} and remove its saved selection. Existing runs keep their copy.`))return;
-  if(editor!==active || session!==repoSession)return;
-  $('workflow-reset').disabled=true;
-  try {
-    await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}`,{method:'DELETE'});
-    if(editor!==active || session!==repoSession)return;
-    if(local)selectedRepo.config.workflows=(selectedRepo.config.workflows||[]).filter(path=>path!==active.path);
-    const selected=selectedWorkflows().filter(path=>path!==active.path);
-    $('workflow-editor').close();
-    immediateActions.add('workflow revision');await loadWorkflowChoices(selected);
-    if(session===repoSession){updateDraft();notice(local?`Deleted ${active.path}.`:'Future runs use the GitHub base workflow. Local revision history is retained.');}
-  } catch(error){if(editor===active)$('editor-result').textContent=error.message;}
-  finally{if(editor===active)$('workflow-reset').disabled=false;}
-});
-$('editor-version').addEventListener('change',async()=>{
-  const active=editor, version=$('editor-version').value, request=++editorRequest;
-  if(!active)return;
-  if(version==='current'){renderEditor(active);return;}
-  try {
-    const data=await api(`/repos/${active.repo}/workflow?path=${encodeURIComponent(active.path)}&version=${encodeURIComponent(version)}`);
-    if(editor===active && request===editorRequest)renderEditor(data);
-  } catch(error){if(editor===active && request===editorRequest)$('editor-result').textContent=error.message;}
+$('settings').addEventListener('close', () => {
+  if ($('settings').open) return;
+  workflows.close();
+  draftBase = null;
+  $('secret-value').value = '';
+  $('base-secret-value').value = '';
+  $('base-secret-name').value = '';
 });
 $('sync').addEventListener('click',async()=>{try{await api('/sync',{method:'POST'});notice('Checking GitHub now: new repositories and pull requests appear within a few seconds. This happens on its own every 60 seconds for PRs and every 10 minutes for repositories.');}catch(e){notice(e.message);}});
 const pendingHistoryPRs = new Set();
@@ -2274,7 +2052,6 @@ $('auto-merge-form').addEventListener('submit', async event => {
     $('auto-merge-saved').textContent = error.message;
   }
 });
-for (const id of ['analytics-days','analytics-repo']) $(id).addEventListener('change',()=>loadAnalytics().catch(e=>notice(e.message)));
 const connections=agentConnections({get:$,api,escape:esc,formatDate:date});
 let connectionsRevision=0, repoLinksHTML='';
 function renderPreferences() {
@@ -2354,12 +2131,6 @@ $('repo-review').addEventListener('change',()=>{
 });
 $('settings').addEventListener('change',updateDraft);
 $('apply-vars').addEventListener('click',updateDraft);
-document.querySelectorAll('input[name=workflow-source]').forEach(el=>el.addEventListener('change',showWorkflowSource));
-$('add-file').addEventListener('change',()=>{const file=$('add-file').files[0];if(file&&!$('add-name').value)$('add-name').value=localName(file.name);});
-$('add-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
-$('add-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('add-workflow-button').click();}});
-$('add-workflow-button').addEventListener('click',async()=>{const button=$('add-workflow-button');button.disabled=true;try{await addWorkflow();}catch(e){$('add-workflow-result').textContent=e.message;}finally{button.disabled=false;}});
-$('workflow-audit-refresh').addEventListener('click',()=>void refreshWorkflowAudit());
 // ------------------------------------------------------------------ Lane rules editor
 // The repository dialog's Lanes section edits the draft's lanes directly; Save repository
 // settings sends them with the rest of the configuration, and the server's refusal is
@@ -2413,13 +2184,13 @@ function resetLanes(repo) {
   renderLaneEditor();
 }
 async function loadLaneChoices(repo) {
-  const request = ++laneChoicesRequest, session = repoSession;
+  const request = ++laneChoicesRequest, session = workflows.session;
   laneChoices = noLaneChoices();
   renderLaneChoices();
   let value;
   try { value = await api(`/repos/${repo.name}/lane-choices`); }
   catch (error) { value = {error:error.message}; }
-  if (request !== laneChoicesRequest || session !== repoSession) return;
+  if (request !== laneChoicesRequest || session !== workflows.session) return;
   const list = items => Array.isArray(items) ? items.filter(item => typeof item === 'string') : [];
   const error = typeof value?.error === 'string' ? value.error : '';
   const branches = list(value?.branches), labels = list(value?.labels);
@@ -2840,7 +2611,7 @@ async function applyRoute({initial = false, restore = false} = {}) {
     }
     if (restore && name === 'analytics') {
       if (saved?.filters?.['analytics-days']) $('analytics-days').value = saved.filters['analytics-days'];
-      if (saved?.filters?.['analytics-repo']) syncAnalyticsRepoOptions([], saved.filters['analytics-repo']);
+      if (saved?.filters?.['analytics-repo']) analytics.syncRepoOptions([], saved.filters['analytics-repo']);
     }
     viewResult = await view(name, repo);
     if (routeFrom(location.search).view !== name || routeFrom(location.search).run !== run) return;
