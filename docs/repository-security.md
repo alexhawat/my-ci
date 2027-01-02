@@ -92,14 +92,17 @@ an untrusted run can only conclude `neutral`, which the workflow counts as
 blocking. `full` lets a pull request from a branch in this repository reach
 `success`. It does not apply to forks.
 
-`review.coverage.onIncomplete` is `warn`. mergeCraft's default ends a run
-`inconclusive`, which also yields `neutral`, whenever a changed hunk is not
-recorded as read. In this setup no read is recorded at all: every run reports
-0 hunks covered and 0 files read, although the reviewer is handed the full
-diff. With the default the check could never pass. `warn` keeps the reviewer's
-verdict and reports the gap in the run record. The cost is that a passing
-check no longer proves that every changed hunk was read; it rests on the
-reviewer's verdict and findings. A blocking finding still fails the check.
+`review.coverage.onIncomplete` is `inconclusive`. The two DeepSeek paths
+require complete recorded changed-line coverage for this exact head before
+accepting a fresh approval. A verdict alone cannot establish that coverage.
+
+Distinguish a **successful gate** from a **completed model review**. Besides
+the Dependabot exception above, the required job can succeed when every
+changed file matches the trusted ignore paths or the base review policy
+explicitly skips review. Check the workflow notice and leave approval to
+a human in those cases. A skipped job conclusion, a superseded head and a
+manual dispatch never qualify as a successful PR gate. Keep
+`SKIPPED_REVIEW: fail` for missing review credentials.
 
 ## Settings that live outside the tree
 
@@ -169,31 +172,62 @@ These cannot be set from a pull request. Do them once, in this order.
 
 ## Verify existing main protections
 
-The last comparison found only `CI gate` and `mergeCraft review` on main.
-The operator change remains pending. With read access and authenticated
-GitHub CLI, run `python3 scripts/check_ci_readiness.py --rules-only` for the
-effective contexts and integration IDs. For the full comparison run
+With read access and an authenticated GitHub CLI, run these from the
+repository root. The first command checks effective strictness, context
+names and GitHub Actions app IDs on `main`. The second also compares the
+checked-in template and three PR samples. Both commands are read-only.
 
 ```sh
-python3 scripts/check_ci_readiness.py --prs "$ORDINARY" "$DOCS" "$PROMOTION" --smoke receipt.json
+python3 scripts/check_ci_readiness.py --rules-only
+python3 scripts/check_ci_readiness.py --prs "$ORDINARY" "$DOCS" "$PROMOTION"
 ```
 
-Supply three distinct same-repository PR numbers. Use a code change and a
-docs-only change (under docs/ or Markdown) targeting test, then test targeting
-main. Expect CI gate and all three CodeQL jobs on each, plus mergeCraft review
-on the promotion. Capture while PR associations remain available. A shared
-SHA can have push runs too. The verifier matches the workflow, event and PR
-through the Actions check suite. Missing associations, denied reads and
-incomplete pagination leave the result unknown. Verification covers check
-emission and source. Inspect conclusions separately before enabling anything.
+Supply three distinct, non-draft, same-repository PR numbers in this order.
 
-For offline comparisons replace `--prs` and its arguments with
-`--policy policy.json`. Use a `rules` array of effective branch rule pages
-and `ordinary`, `docs`, `promotion` arrays of already PR-filtered check-run
-pages with total_count, check_runs, name and app.id. See the synthetic
-fixtures in [the tests](../tests/test_audit_ci_readiness.py). The
-[smoke receipt](runtime-smoke.md) is independent. A missing receipt leaves
-smoke unknown. Either unresolved control returns a nonzero exit status.
+| Sample | Target | Required successful jobs |
+|---|---|---|
+| Code change | `test` | `CI gate`, `CodeQL (actions)`, `CodeQL (python)`, `CodeQL (javascript-typescript)` |
+| Docs only (all files under `docs/` or ending in `.md`) | `test` | Same four |
+| Promotion from `test` | `main` | Same four plus `mergeCraft review` |
+
+For each job require a single completed success from GitHub Actions
+(app 15368) on the PR head. The check suite must belong to a run of the
+expected workflow on that PR. CI and CodeQL use `pull_request`, mergeCraft
+uses `pull_request_target`. Neither a push on the same SHA nor
+`mergeCraft manual review` counts. A passing policy report verifies
+these jobs, including any explicit exceptions above. It grants no merge
+authorization and does not attest to model output.
+
+Capture while GitHub still returns PR associations. The live checker reads
+each PR again after collecting evidence. A changed head, branch or draft
+state, missing association data, incomplete pages or denied access can leave
+the policy unknown. Obtain fresh samples when this happens. Record the PR
+numbers and head SHAs with the report. Never infer a pass from job names alone.
+
+### Offline replay and runtime evidence
+
+Replace `--prs` and its arguments with `--policy policy.json` for a redacted
+snapshot. Keep `rules` as an array of effective branch rule pages. Each of
+`ordinary`, `docs` and `promotion` now holds the following fields, as shown
+in [the sample fixture](../tests/test_audit_ci_readiness.py).
+
+- `pr` contains the number, draft flag, head SHA, head ref, head repo full
+  name and base ref. For PRs into test include `changed_files` and supply
+  `files` as pages of filename records.
+- `runs` contains Actions run pages with `total_count` and `workflow_runs`.
+  Preserve the event, workflow path, head SHA, head branch, check suite ID
+  and PR associations (number, base ref and head SHA).
+- `jobs` contains check-run pages from the latest filter with `total_count`
+  and `check_runs`. Preserve the name, app ID, suite ID, head SHA, status
+  and conclusion. Use the same synthetic IDs and revisions across records.
+
+Old name-only snapshots cannot establish a conclusion and return unknown.
+The policy command alone reports `smoke: not requested`. Append
+`--smoke receipt.json` to `--prs` or `--policy` to check the independent
+[smoke receipt](runtime-smoke.md) too. Any failed or unknown requested
+check returns nonzero. A policy pass alone leaves the runtime gate open.
+
+### Operator changes
 
 Only an authorized operator should export the complete current ruleset
 27554405 to private storage, review its enforcement, targets, approvals and

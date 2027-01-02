@@ -38,7 +38,7 @@ def compare(source, pairs, expected=CHECKS):
             errors.append(f"{source}: missing {name}")
         elif len(seen[name]) > 1:
             errors.append(f"{source}: duplicate {name}")
-        elif seen[name] != [15368]:
+        elif type(seen[name][0]) is not int or seen[name][0] != 15368:
             errors.append(f"{source}: wrong source {name}")
     return errors
 
@@ -46,32 +46,120 @@ def compare(source, pairs, expected=CHECKS):
 def rules(pages, source="main"):
     if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
         raise ValueError
-    return compare(
+    checks = [
+        rule["parameters"] for page in pages for rule in page if rule["type"] == "required_status_checks"
+    ]
+    errors = compare(
         source,
         (
             (check["context"], check.get("integration_id"))
-            for page in pages
-            for rule in page
-            if rule["type"] == "required_status_checks"
-            for check in rule["parameters"]["required_status_checks"]
+            for params in checks
+            for check in params["required_status_checks"]
         ),
     )
+    if any(
+        params["strict_required_status_checks_policy"] is not True
+        and any(item["context"] in CHECKS for item in params["required_status_checks"])
+        for params in checks
+    ):
+        errors.append(f"{source}: strict checks disabled")
+    return errors
+
+
+def positive(value):
+    # JSON booleans compare equal to integers in Python.
+    if type(value) is not int or value <= 0:
+        raise ValueError
+    return value
 
 
 def unpack(pages, key):
+    if not isinstance(pages, list) or not pages or any(not isinstance(page[key], list) for page in pages):
+        raise ValueError
     rows = [row for page in pages for row in page[key]]
-    if not pages or any(page["total_count"] != len(rows) for page in pages):
+    if any(type(page["total_count"]) is not int or page["total_count"] != len(rows) for page in pages):
         raise ValueError
     return rows
+
+
+def identity(pr, case):
+    head = pr["head"]
+    base = pr["base"]["ref"]
+    if (
+        head["repo"]["full_name"] != REPO
+        or not re.fullmatch("[0-9a-f]{40}", head["sha"])
+        or not isinstance(head["ref"], str)
+        or not head["ref"]
+        or type(pr["draft"]) is not bool
+        or base != ("main" if case == "promotion" else "test")
+        or (case == "promotion" and head["ref"] != "test")
+    ):
+        raise ValueError
+    return positive(pr["number"]), head["sha"], head["ref"], base, pr["draft"]
+
+
+def check_sample(case, data):
+    pr = data["pr"]
+    number, sha, branch, base, draft = identity(pr, case)
+    if draft:
+        return [f"{case}: draft"]
+    if case != "promotion":
+        files = [file["filename"] for page in data["files"] for file in page]
+        if len(files) != positive(pr["changed_files"]) or any(not isinstance(f, str) or not f for f in files):
+            raise ValueError
+        if all(name.startswith("docs/") or name.endswith(".md") for name in files) != (case == "docs"):
+            raise ValueError
+
+    # A branch push or manual run can share a PR's exact SHA and check names.
+    suites = {}
+    for run in unpack(data["runs"], "workflow_runs"):
+        if run["event"] not in ("pull_request", "pull_request_target"):
+            continue
+        if run["head_sha"] != sha or run["head_branch"] != branch:
+            continue
+        if not any(
+            positive(link["number"]) == number and link["base"]["ref"] == base and link["head"]["sha"] == sha
+            for link in run["pull_requests"]
+        ):
+            continue
+        suite = positive(run["check_suite_id"])
+        if suite in suites:
+            raise ValueError
+        suites[suite] = (run["event"], run["path"])
+    if not suites:
+        raise ValueError
+
+    expected = [name for name in CHECKS if case == "promotion" or name != "mergeCraft review"]
+    pairs = []
+    errors = []
+    for job in unpack(data["jobs"], "check_runs"):
+        name = job["name"]
+        if name not in expected:
+            continue
+        suite = positive(job["check_suite"]["id"])
+        if suite not in suites:
+            continue
+        pairs.append((name, (job["app"] or {}).get("id")))
+        workflow = {"CI gate": "ci", "mergeCraft review": "mergecraft"}.get(name, "codeql")
+        event = "pull_request_target" if workflow == "mergecraft" else "pull_request"
+        if suites[suite] != (event, f".github/workflows/{workflow}.yml"):
+            errors.append(f"{case}: wrong workflow {name}")
+        elif job["head_sha"] != sha:
+            errors.append(f"{case}: wrong head {name}")
+        elif job["status"] != "completed":
+            errors.append(f"{case}: incomplete {name}")
+        elif job["conclusion"] != "success":
+            errors.append(f"{case}: unsuccessful {name}")
+    return errors + compare(case, pairs, expected)
 
 
 def policy(data):
     errors = rules([json.loads(TEMPLATE.read_text())["rules"]], "template")
     errors.extend(rules(data["rules"]))
+    if len({positive(data[case]["pr"]["number"]) for case in CASES}) != len(CASES):
+        raise ValueError
     for case in CASES:
-        jobs = unpack(data[case], "check_runs")
-        expected = [name for name in CHECKS if case == "promotion" or name != "mergeCraft review"]
-        errors.extend(compare(case, ((job["name"], (job["app"] or {}).get("id")) for job in jobs), expected))
+        errors.extend(check_sample(case, data[case]))
     return errors
 
 
@@ -89,63 +177,26 @@ def live_rules():
     return rules(api("rules/branches/main?per_page=100"))
 
 
-def emitted(number, head, base):
-    # Push and PR runs can share a SHA. Only accept suites tied to this PR.
-    sha = head["sha"]
-    runs = unpack(api(f"actions/runs?head_sha={sha}&per_page=100"), "workflow_runs")
-    suites = {}
-    for run in runs:
-        if run["event"] not in ("pull_request", "pull_request_target"):
-            continue
-        if run["head_sha"] != sha or run["head_branch"] != head["ref"]:
-            continue
-        if not any(
-            pr["number"] == number and pr["base"]["ref"] == base and pr["head"]["sha"] == sha
-            for pr in run["pull_requests"]
-        ):
-            continue
-        suites[run["check_suite_id"]] = (run["event"], run["path"])
-    if not suites:
-        raise ValueError
-    jobs = unpack(api(f"commits/{sha}/check-runs?filter=latest&per_page=100"), "check_runs")
-    found = []
-    for job in jobs:
-        suite = job["check_suite"]["id"]
-        name = job["name"]
-        if suite not in suites or name not in CHECKS:
-            continue
-        workflow = {"CI gate": "ci", "mergeCraft review": "mergecraft"}.get(name, "codeql")
-        event = "pull_request_target" if workflow == "mergecraft" else "pull_request"
-        if suites[suite] != (event, f".github/workflows/{workflow}.yml"):
-            raise ValueError
-        found.append(job)
-    return [{"total_count": len(found), "check_runs": found}]
-
-
 def live_policy(prs):
     data = {"rules": api("rules/branches/main?per_page=100")}
-    if len(set(prs)) != 3 or min(prs) <= 0:
+    if len({positive(number) for number in prs}) != len(CASES):
         raise ValueError
     for case, number in zip(CASES, prs, strict=True):
         path = f"pulls/{number}"
         (pr,) = api(path)
-        head = pr["head"]
-        sha = head["sha"]
-        if not re.fullmatch("[0-9a-f]{40}", sha) or head["repo"]["full_name"] != REPO:
+        before = identity(pr, case)
+        if before[0] != number:
             raise ValueError
-        if case == "promotion":
-            if head["ref"] != "test" or pr["base"]["ref"] != "main":
-                raise ValueError
-        else:
-            files = [file["filename"] for page in api(path + "/files?per_page=100") for file in page]
-            if not files or len(files) != pr["changed_files"] or pr["base"]["ref"] != "test":
-                raise ValueError
-            if all(name.startswith("docs/") or name.endswith(".md") for name in files) != (case == "docs"):
-                raise ValueError
-        data[case] = emitted(number, head, pr["base"]["ref"])
-        latest = api(path)[0]
-        if latest["head"]["sha"] != sha or latest["base"]["ref"] != pr["base"]["ref"]:
+        sha = pr["head"]["sha"]
+        sample = {"pr": pr}
+        if case != "promotion":
+            sample["files"] = api(path + "/files?per_page=100")
+        sample["runs"] = api(f"actions/runs?head_sha={sha}&per_page=100")
+        sample["jobs"] = api(f"commits/{sha}/check-runs?filter=latest&per_page=100")
+        (latest,) = api(path)
+        if identity(latest, case) != before:
             raise ValueError
+        data[case] = sample
     return policy(data)
 
 
@@ -204,13 +255,18 @@ def main():
     source.add_argument("--rules-only", action="store_true")
     parser.add_argument("--smoke", type=Path)
     args = parser.parse_args()
+    if args.rules_only and args.smoke:
+        parser.error("--smoke requires --prs or --policy")
     if args.rules_only:
         return int(not report("effective checks", live_rules))
     checks = report(
         "policy",
         lambda: policy(json.loads(args.policy.read_text())) if args.policy else live_policy(args.prs),
     )
-    runtime = report("smoke", lambda: smoke(json.loads(args.smoke.read_text()) if args.smoke else {}))
+    if not args.smoke:
+        print("smoke: not requested")
+        return int(not checks)
+    runtime = report("smoke", lambda: smoke(json.loads(args.smoke.read_text())))
     return int(not (checks and runtime))
 
 
