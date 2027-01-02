@@ -79,3 +79,36 @@ The comparison checks the supplied evidence only. Keep activation pending
 until an operator confirms the source records for the same attempt. On
 failure drain the pool, deregister the runner, destroy the VM and disks,
 revoke the test credential and verify disposal before another schedule.
+
+## Corroborate the receipt with GitHub
+
+From a clean checkout, use an authenticated GitHub CLI with read access to
+Actions on github.com. Pass the independently recorded run ID, attempt and
+full main SHA from the provisioner, plus the redacted JSON file described
+above. Do not select the revision from the result you are trying to check.
+
+```sh
+python3 scripts/check_smoke_run.py "$RUN_ID" "$ATTEMPT" "$TRUSTED_SHA" receipt.json
+```
+
+This command issues GET requests only. It checks the current run's repository,
+scheduled event, workflow, main branch, SHA, attempt and outcome. It reads
+the jobs for that exact attempt (at most four pages of 100 jobs, 30 seconds
+per request). Expect one successful `smoke` job with a successful
+`Check isolated runtime` step, the unique run label and the same job and
+runner IDs in GitHub and both receipt records. It applies the existing
+seven-stage and VM lifecycle checks, then reads the run again to rule out
+a superseding attempt. For a retry, collect a new receipt.
+
+- Exit 0 (`verified`) means the metadata and the supplied receipt agree.
+  GitHub does not attest to the seven log lines, environment restrictions,
+  credential scope, admission timing or destruction. Check those independent
+  records before signing off. Never copy a successful conclusion into a
+  missing provisioner field.
+- Exit 1 (`failed`) means the run or evidence did not meet the requirements.
+  A cancellation or a queued job cannot establish coverage.
+- Exit 2 (`unknown`) covers unusable input, inaccessible metadata, incomplete
+  pagination or API errors. Check the inputs and read access before retrying.
+
+Keep the gate open on either nonzero result and follow the recovery procedure
+above. The offline receipt check alone cannot corroborate a GitHub assignment.
