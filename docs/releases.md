@@ -70,19 +70,35 @@ done
 ## Read-only publication checks
 
 Before main advances, use a clean checkout of the exact approved commit.
-Supply its independently recorded full SHA and repository name. Use an
-authenticated GitHub CLI with read access to rulesets, environments, runs
-and release assets. The registry check always uses anonymous pull access.
+Supply its independently recorded full SHA, repository name and the exact
+new tag approved for that version. Use an authenticated GitHub CLI with
+read access to rulesets, environments, runs and release assets. The registry
+check always uses anonymous pull access. In this fresh checkout fetch the
+specific tag without forcing an update. Stop on any mismatch.
 
 ```sh
-uv run --frozen python scripts/verify_release.py "${REPOSITORY:?}" "${TESTED_SHA:?}"
+set -eu
+test "${TAG:?}" = "v$(uv run --frozen python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+test "$(git rev-parse HEAD)" = "${TESTED_SHA:?}"
+test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$TESTED_SHA"
+uv run --frozen python scripts/verify_release.py "${REPOSITORY:?}" "$TESTED_SHA"
 ```
 
 Record the tag object and peeled SHA, CI and release run URLs, release URL,
 image digests, approval and rehearsal results. The verifier checks the
 versioned notes and release.env as data, hashes the public image manifests
 and configurations, checks source and revision labels and renders Compose.
-It does not start services. Review tag creation bypass actors manually.
+It checks the remote tag object and peeled commit before and after the
+artifact reads. The GitHub release tag and RELEASE_TAG must match TAG.
+SOURCE_SHA and both image revision labels must match TESTED_SHA. Compare the
+printed tag object with the local `git rev-parse "refs/tags/$TAG"`. It does
+not start services. Review tag creation bypass actors manually.
+
+Record environment policy and actual approval as separate evidence. Require
+prevention of self-review today and an independent reviewer of the release
+environment on the first attempt, distinct from both the original actor and
+the triggering actor. Approval history alone cannot identify a retry attempt.
 
 - **verified (0)** requires successful main CI and protected publication.
 - **unpublished (2)** means no matching tag was found.
@@ -98,6 +114,29 @@ Never overwrite a partial upload or move a published tag. A published alpha
 also consumes its version. Rehearse the following update and rollback on a
 disposable deployment before production use.
 
+## Historical artifact inspection
+
+Use the current verifier in a trusted full checkout containing the original
+tag. Supply the published tag and a full commit SHA from an independent
+record. The following example inspects the alpha, whose recovery instructions
+were corrected on main **after** it shipped.
+
+```sh
+uv run --frozen python scripts/verify_release.py --historical v0.0.1a \
+  "${REPOSITORY:?}" d6ae61844aee1a2fab7b6d023e984727c4b0a702
+```
+
+A match prints **historical-only** and deliberately exits **3**. Never
+accept this as a publication or rollout pass. A missing or mismatched
+artifact, tag or commit fails with exit 1. This mode cannot be combined
+with `--offline`. The checker reads the package version and changelog
+directly from the commit named by the local peeled tag. It compares the
+remote tag before and after checking the published notes, release.env
+and both public image identities. It neither switches revisions nor runs
+code from the tag. It makes no claim about current main, Compose, approval,
+CI, full image pulls, startup or restore. Never move an old tag or reuse an
+alpha receipt to certify a new version.
+
 ## Upgrade and recovery
 
 Follow the [offline restore rehearsal](reference/operations.md#backup-and-recovery).
@@ -106,6 +145,26 @@ migrations. For schema 17, verify version 15 in `localci.pre-v16.sqlite`
 or version 16 in `localci.pre-v17.sqlite`. A stale file blocks creation.
 Use a separately verified backup even if the name matches. Cross-schema
 changes require a manual upgrade. The dashboard refuses them.
+
+### Rehearsal evidence
+
+Before promotion to production, repeat the disposable rehearsal below
+separately for schema 15 and schema 16 with the **same freshly verified**
+release. Record one receipt per incoming schema. Bind each to the exact
+release tag, peeled full SHA, dashboard digest and executor digest from
+the current verification. Record the two successful image pulls, timestamp,
+operator and results. Reject either receipt if any identity differs, a result
+is missing, or a historical or simulated result was used.
+
+For each rehearsal insert a synthetic marker and take an independent
+encrypted backup with its key held separately. Check that the upgraded
+database reports schema 17, passes integrity checks and retains the marker.
+Repeat with a stale snapshot to confirm it cannot be trusted. Simulate a
+failed health check with traffic stopped. Follow the rollback steps below
+using the previous image pair and a clean volume restored from the encrypted
+backup. Confirm the original schema, integrity, marker, login and worker
+health. Record outcomes only. Do not retain keys, plaintext or raw logs
+in the receipt.
 
 The default compose.yaml still builds from source. For a published release,
 verify release.env against the approved release notes and checked-out

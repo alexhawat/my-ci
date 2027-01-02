@@ -1,4 +1,4 @@
-"""Read-only checks for a reviewed main checkout and its public release."""
+"""Verify a current release or inspect historical release artifacts read-only."""
 
 import argparse
 import hashlib
@@ -138,7 +138,6 @@ def artifacts(repo, tag, sha, notes, body, asset):
     require(asset.splitlines() == [f"{k}={v}" for k, v in values.items()], "unexpected release.env")
     require(values["DASHBOARD_DIGEST"] != values["EXECUTOR_DIGEST"], "duplicate images")
     require(body.rstrip() == notes + f"\n\nSource commit {sha}", "release notes mismatch")
-    compose(values)
     for target in TARGETS:
         digest = values[target.upper() + "_DIGEST"]
         config = image_config(f"{repo.lower()}/{target}", digest)
@@ -150,17 +149,71 @@ def artifacts(repo, tag, sha, notes, body, asset):
             f"wrong {target} identity",
         )
         print(f"{target} sha256:{digest}")
+    return values
 
 
-def verify(repo, tag, sha, notes):
+def published_artifacts(repo, tag, sha, notes):
+    release = api(repo, f"releases/tags/{tag}")
+    require(
+        release["tag_name"] == tag and not release["draft"] and not release["prerelease"],
+        "expected published release",
+    )
+    asset = subprocess.check_output(
+        ["gh", "release", "download", tag, "-R", repo, "-p", "release.env", "-O", "-"], text=True
+    )
+    values = artifacts(repo, tag, sha, notes, release["body"], asset)
+    return release["html_url"], values
+
+
+def tag_refs(repo, tag, sha):
     refs = api(repo, f"git/matching-refs/tags/{tag}")
     ref = next((r["object"] for r in refs if r["ref"] == "refs/tags/" + tag), None)
     if ref is None:
-        return "unpublished"
+        return None
     print("tag object", ref["sha"])
     if ref["type"] == "tag":
         ref = api(repo, f"git/tags/{ref['sha']}")["object"]
     require(ref["type"] == "commit" and ref["sha"] == sha, "tag does not resolve to tested SHA")
+    return refs
+
+
+def historical_notes(tag, sha):
+    """Read tracked data at the pinned commit without checking out or running old code."""
+    require(
+        re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:(?:a|b|rc)[0-9]*)?", tag)
+        and re.fullmatch(r"[a-f0-9]{40}", sha),
+        "invalid historical tag or SHA",
+    )
+    git = ["git", "--no-replace-objects"]
+    peeled = subprocess.check_output(
+        [*git, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], text=True
+    ).strip()
+    require(peeled == sha, "local tag does not resolve to recorded SHA")
+
+    def read(path):
+        return subprocess.check_output([*git, "cat-file", "blob", f"{sha}:{path}"], text=True)
+
+    version = tomllib.loads(read("pyproject.toml"))["project"]["version"]
+    require(tag == f"v{version}", "historical tag and package version differ")
+    sections = re.split(r"^## ", read("CHANGELOG.md"), flags=re.M)[1:]
+    notes = [section for section in sections if section.startswith(tag + "\n")]
+    require(len(notes) == 1, "expected one tagged changelog entry")
+    return "## " + notes[0].strip()
+
+
+def inspect_history(repo, tag, sha):
+    notes = historical_notes(tag, sha)
+    refs = tag_refs(repo, tag, sha)
+    require(refs is not None, "missing historical tag")
+    url, _ = published_artifacts(repo, tag, sha, notes)
+    require(tag_refs(repo, tag, sha) == refs, "tag changed during historical inspection")
+    print(url)
+
+
+def verify(repo, tag, sha, notes):
+    refs = tag_refs(repo, tag, sha)
+    if refs is None:
+        return "unpublished"
     require(api(repo, "branches/main")["commit"]["sha"] == sha, "main moved from tested SHA")
     protection(repo, tag)
     for workflow, branch in (("ci", "main"), ("release", tag)):
@@ -189,32 +242,32 @@ def verify(repo, tag, sha, notes):
         ),
         "missing independent release approval",
     )
-    release = api(repo, f"releases/tags/{tag}")
+    url, values = published_artifacts(repo, tag, sha, notes)
+    compose(values)
     require(
-        release["tag_name"] == tag and not release["draft"] and not release["prerelease"],
-        "expected published release",
-    )
-    asset = subprocess.check_output(
-        ["gh", "release", "download", tag, "-R", repo, "-p", "release.env", "-O", "-"], text=True
-    )
-    artifacts(repo, tag, sha, notes, release["body"], asset)
-    require(
-        api(repo, "branches/main")["commit"]["sha"] == sha
-        and api(repo, f"git/matching-refs/tags/{tag}") == refs,
+        api(repo, "branches/main")["commit"]["sha"] == sha and tag_refs(repo, tag, sha) == refs,
         "main or tag changed during verification",
     )
-    print(release["html_url"])
+    print(url)
     return "verified"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", help="OWNER/REPOSITORY")
-    parser.add_argument("tested", help="approved full main SHA")
-    parser.add_argument("--offline", action="store_true", help="simulate protected tag and image digests")
+    parser.add_argument("tested", help="approved full main SHA or recorded historical commit SHA")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--historical", metavar="TAG", help="inspect only the tagged artifacts (exit 3 on match)"
+    )
+    mode.add_argument("--offline", action="store_true", help="simulate protected tag and image digests")
     args = parser.parse_args()
     try:
         require(re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", args.repo), "invalid repository")
+        if args.historical is not None:
+            inspect_history(args.repo, args.historical, args.tested)
+            print("historical-only", args.historical, args.tested)
+            return 3
         tag = "v" + tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         require(not subprocess.check_output(["git", "status", "--porcelain"]), "expected clean checkout")

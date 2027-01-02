@@ -25,6 +25,9 @@ def check_database(path, version, cipher):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (version,)
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert ("run_timings" in tables) == (version >= 16)
+        assert ("failure_records" in tables) == (version >= 17)
         row = db.execute("SELECT ciphertext FROM secrets WHERE name='ci:ONE'").fetchone()
         assert cipher.decrypt(row[0].encode()) == b"fixture-only"
 
@@ -42,7 +45,13 @@ def test_direct_upgrade(tmp_path, incoming, stale):
             "INSERT INTO secrets VALUES (?,?,?)",
             ("a/b", "ci:ONE", initial.cipher.encrypt(b"fixture-only").decode()),
         )
+        # Exercise the actual table creation paths, not just a user_version change.
+        for table in ("failure_records_fts", "failure_records", "review_summaries", "failure_captured"):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
+        if incoming == 15:
+            db.execute("DROP TABLE run_timings")
         db.execute(f"PRAGMA user_version={incoming}")
+    check_database(path, incoming, initial.cipher)
     if stale:
         copy.touch(mode=0o600)
     key = tmp_path / "independent"
@@ -298,3 +307,125 @@ def test_registry_digest_chain(monkeypatch):
     responses[f"/v2/{REPO}/dashboard/blobs/{config}"] = b"{}"
     with pytest.raises(ValueError, match="digest mismatch"):
         release.image_config(f"{REPO}/dashboard", index[7:])
+
+
+def test_historical_notes_read_only_the_tagged_commit(tmp_path, monkeypatch):
+    from scripts import verify_release as release
+
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                *args,
+            ],
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    Path("pyproject.toml").write_text('[project]\nversion = "1.2.3a"\n')
+    Path("CHANGELOG.md").write_text("# Log\n\n## v1.2.3a\n\nPublished text\n\n## v1.2.2\nOld\n")
+    git("add", "pyproject.toml", "CHANGELOG.md")
+    git("commit", "-qm", "Release")
+    sha = git("rev-parse", "HEAD")
+    git("tag", "-a", "v1.2.3a", "-m", "Release")
+    git("tag", "v2.0.0")
+    Path("CHANGELOG.md").write_text("## v1.2.3a\n\nCorrection after publication\n")
+    git("commit", "-qam", "Correct recovery guidance")
+    head = git("rev-parse", "HEAD")
+    assert release.historical_notes("v1.2.3a", sha) == "## v1.2.3a\n\nPublished text"
+    assert git("rev-parse", "HEAD") == head and not git("status", "--porcelain")
+    with pytest.raises(ValueError, match="version"):
+        release.historical_notes("v2.0.0", sha)
+    with pytest.raises(ValueError, match="local tag"):
+        release.historical_notes("v1.2.3a", head)
+    with pytest.raises(ValueError, match="historical"):
+        release.historical_notes("main", sha)
+    with pytest.raises(ValueError, match="historical"):
+        release.historical_notes("v1.2.3a", sha[:7])
+
+
+def test_historical_cli_cannot_certify_candidate(publication, monkeypatch, capsys):
+    import sys
+
+    from scripts import verify_release as release
+
+    current, evidence, _, _, _ = publication
+    evidence["branches/main"]["commit"]["sha"] = "d" * 40
+    with pytest.raises(ValueError, match="main moved"):
+        current()
+    # A historical inspection makes no certification about current policy or past approvals.
+    del evidence["environments/release"], evidence["actions/runs/1/approvals"]
+    monkeypatch.setattr(release, "historical_notes", lambda tag, sha: validate(REF, "true", sha, SHA))
+    monkeypatch.setattr(release, "compose", lambda *_: pytest.fail("rendered current Compose for old tag"))
+    monkeypatch.setattr(sys, "argv", ["verify_release.py", REPO, SHA, "--historical", TAG])
+    assert release.main() == 3
+    output = capsys.readouterr().out
+    assert f"historical-only {TAG} {SHA}" in output
+    assert "verified" not in output
+    sys.argv.append("--offline")
+    with pytest.raises(SystemExit) as exc:
+        release.main()
+    assert exc.value.code != 0
+
+
+@pytest.mark.parametrize("defect", ["missing", "tag", "sha", "notes", "digest", "mixed", "labels", "moved"])
+def test_historical_mismatch_is_not_inspection_success(publication, monkeypatch, defect):
+    from scripts import verify_release as release
+
+    _, evidence, _, files, images = publication
+    notes = validate(REF, "true", SHA, SHA)
+    monkeypatch.setattr(release, "historical_notes", lambda tag, sha: notes)
+    key = f"git/matching-refs/tags/{TAG}"
+    match defect:
+        case "missing":
+            evidence[key] = []
+        case "tag":
+            evidence[f"releases/tags/{TAG}"]["tag_name"] = "v9.9.9"
+        case "sha":
+            files["release.env"] = files["release.env"].replace(SHA, "f" * 40)
+        case "notes":
+            evidence[f"releases/tags/{TAG}"]["body"] = "newer correction"
+        case "digest":
+            files["release.env"] = files["release.env"].replace("2" * 64, "")
+        case "mixed":
+            images[f"{REPO}/executor", "2" * 64]["config"]["Labels"]["org.opencontainers.image.revision"] = (
+                "f" * 40
+            )
+        case "labels":
+            images[f"{REPO}/dashboard", "1" * 64]["config"]["Labels"].clear()
+        case "moved":
+            first = evidence[key]
+            second = [{"ref": REF, "object": {"type": "commit", "sha": SHA}}]
+            refs = iter((first, second))
+            monkeypatch.setattr(
+                release, "api", lambda repo, path: next(refs) if path == key else evidence[path]
+            )
+    with pytest.raises((ValueError, KeyError)):
+        release.inspect_history(REPO, TAG, SHA)
+
+
+@pytest.mark.parametrize("changed", ["tag", "main"])
+def test_candidate_identity_rechecked_after_artifacts(publication, monkeypatch, changed):
+    from scripts import verify_release as release
+
+    current, evidence, *_ = publication
+    key = f"git/matching-refs/tags/{TAG}" if changed == "tag" else "branches/main"
+    replacement = (
+        [{"ref": REF, "object": {"type": "commit", "sha": SHA}}]
+        if changed == "tag"
+        else {"commit": {"sha": "c" * 40}}
+    )
+    reads = iter((evidence[key], replacement))
+    monkeypatch.setattr(release, "api", lambda repo, path: next(reads) if path == key else evidence[path])
+    with pytest.raises(ValueError, match="main or tag changed"):
+        current()
