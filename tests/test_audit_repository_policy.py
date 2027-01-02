@@ -72,9 +72,15 @@ def test_required_checks():
     job = workflow("codeql")["jobs"]["analyze"]
     languages = job["strategy"]["matrix"]["language"]
     assert set(languages) == {"actions", "python", "javascript-typescript"}
+    # Only a manual run reports another name.
+    review_name = re.fullmatch(
+        r"\$\{\{ github\.event_name == 'workflow_dispatch' && '[^']+' \|\| '([^']+)' \}\}",
+        workflow("mergecraft")["jobs"]["review"]["name"],
+    )
+    assert review_name
     expected = {
         workflow("ci")["jobs"]["gate"]["name"],
-        workflow("mergecraft")["jobs"]["review"]["name"],
+        review_name[1],
         *(job["name"].replace("${{ matrix.language }}", lang) for lang in languages),
     }
     checks = rules["required_status_checks"]["required_status_checks"]
